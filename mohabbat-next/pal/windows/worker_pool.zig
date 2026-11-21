@@ -4,7 +4,7 @@ const win = @import("win_ffi.zig");
 pub const DEFAULT_T_READY_NS: u64 = 50_000; // 50 us initial estimate
 pub const DEFAULT_T_IDLE_NS: u64 = 5_000_000_000; // 5 s linear retirement step
 pub const MAX_POOL_WORKERS: usize = 64;
-pub const QUEUE_CAP: usize = 256;
+pub const INITIAL_QUEUE_CAP: usize = 256;
 
 /// Implements the Spec §7 / 10.9 Thread-Spawn Pacing Law and Linear Time-Based Retirement.
 pub const PacedScalingPolicy = struct {
@@ -72,8 +72,8 @@ pub const WorkerSlot = struct {
     slot_idx: u16 = 0,
 };
 
-pub const ExecWorkFn = *const fn (*anyopaque, u16) void;
-pub const PostDoneFn = *const fn (*anyopaque, u16) void;
+pub const ExecWorkFn = *const fn (*anyopaque, usize) void;
+pub const PostDoneFn = *const fn (*anyopaque, usize) void;
 
 pub const WinWorkerPool = struct {
     policy: PacedScalingPolicy = .{},
@@ -90,27 +90,70 @@ pub const WinWorkerPool = struct {
     p_create_thread: ?*const fn (?*anyopaque, usize, *const fn (?*anyopaque) callconv(win.win_cc) u32, ?*anyopaque, u32, ?*u32) callconv(win.win_cc) win.HANDLE = null,
     p_close_handle: ?*const fn (win.HANDLE) callconv(win.win_cc) i32 = null,
     p_get_tick_count64: ?*const fn () callconv(win.win_cc) u64 = null,
-    queue: [QUEUE_CAP]u16 = @splat(0),
+    pal_heap: win.HANDLE = null,
+    p_heap_alloc: ?*const fn (win.HANDLE, u32, usize) callconv(win.win_cc) ?[*]u8 = null,
+    p_heap_free: ?*const fn (win.HANDLE, u32, ?*anyopaque) callconv(win.win_cc) i32 = null,
+    p_virtual_alloc: ?*const fn (?*anyopaque, usize, u32, u32) callconv(win.win_cc) ?[*]u8 = null,
+    p_virtual_free: ?*const fn (?*anyopaque, usize, u32) callconv(win.win_cc) i32 = null,
+    initial_queue: [INITIAL_QUEUE_CAP]usize = @splat(0),
+    dyn_queue: ?[*]usize = null,
+    q_cap: usize = INITIAL_QUEUE_CAP,
     q_head: usize = 0,
     q_tail: usize = 0,
     slots: [MAX_POOL_WORKERS]WorkerSlot = @splat(.{}),
+
+    fn queueSlice(self: *WinWorkerPool) [*]usize {
+        return self.dyn_queue orelse &self.initial_queue;
+    }
+
+    fn growQueue(self: *WinWorkerPool) bool {
+        const new_cap = self.q_cap * 2;
+        const bytes = new_cap * @sizeOf(usize);
+        const raw: ?[*]u8 = if (self.pal_heap != null and self.p_heap_alloc != null)
+            self.p_heap_alloc.?(self.pal_heap, 0, bytes)
+        else if (self.p_virtual_alloc) |va|
+            va(null, bytes, 0x3000, 0x04)
+        else
+            null;
+        const mem_raw = raw orelse return false;
+        const new_q: [*]usize = @ptrCast(@alignCast(mem_raw));
+        const old_q = self.queueSlice();
+        for (0..self.policy.queued_items) |i| {
+            new_q[i] = old_q[(self.q_head + i) % self.q_cap];
+        }
+        if (self.dyn_queue) |dq| {
+            if (self.pal_heap != null and self.p_heap_free != null) {
+                _ = self.p_heap_free.?(self.pal_heap, 0, @ptrCast(dq));
+            } else if (self.p_virtual_free) |vf| {
+                _ = vf(@ptrCast(dq), 0, 0x8000);
+            }
+        }
+        self.dyn_queue = new_q;
+        self.q_cap = new_cap;
+        self.q_head = 0;
+        self.q_tail = self.policy.queued_items;
+        return true;
+    }
 
     fn nowNs(self: *const WinWorkerPool) u64 {
         if (self.p_get_tick_count64) |gtc| return gtc() * 1_000_000;
         return 0;
     }
 
-    pub fn submit(self: *WinWorkerPool, op_idx: u16) bool {
+    pub fn submit(self: *WinWorkerPool, op_ptr: usize) bool {
         const acq = self.p_acquire_srw orelse return false;
         const rel = self.p_release_srw orelse return false;
         const rsem = self.p_release_sem orelse return false;
         acq(&self.srw_lock);
-        if (self.policy.queued_items >= QUEUE_CAP) {
-            rel(&self.srw_lock);
-            return false;
+        if (self.policy.queued_items >= self.q_cap) {
+            if (!self.growQueue()) {
+                rel(&self.srw_lock);
+                return false;
+            }
         }
-        self.queue[self.q_tail] = op_idx;
-        self.q_tail = (self.q_tail + 1) % QUEUE_CAP;
+        const q = self.queueSlice();
+        q[self.q_tail] = op_ptr;
+        self.q_tail = (self.q_tail + 1) % self.q_cap;
         self.policy.queued_items += 1;
 
         const now = self.nowNs();
@@ -156,7 +199,7 @@ pub const WinWorkerPool = struct {
             return;
         };
 
-        const th = cth(null, 64 * 1024, workerEntry, &self.slots[idx], 0, null);
+        const th = cth(null, 128 * 1024, workerEntry, &self.slots[idx], 0, null);
         if (th == null) {
             acq(&self.srw_lock);
             self.slots[idx].used = false;
@@ -187,14 +230,15 @@ pub const WinWorkerPool = struct {
         while (@atomicLoad(u32, &self.stopping, .acquire) == 0) {
             acq(&self.srw_lock);
             if (self.policy.queued_items > 0) {
-                const op_idx = self.queue[self.q_head];
-                self.q_head = (self.q_head + 1) % QUEUE_CAP;
+                const q = self.queueSlice();
+                const op_ptr = q[self.q_head];
+                self.q_head = (self.q_head + 1) % self.q_cap;
                 self.policy.queued_items -= 1;
                 self.policy.busy_workers += 1;
                 rel(&self.srw_lock);
 
-                if (self.exec_fn) |ef| ef(self.ctx.?, op_idx);
-                if (self.post_fn) |pf| pf(self.ctx.?, op_idx);
+                if (self.exec_fn) |ef| ef(self.ctx.?, op_ptr);
+                if (self.post_fn) |pf| pf(self.ctx.?, op_ptr);
 
                 acq(&self.srw_lock);
                 if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
