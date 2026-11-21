@@ -3,12 +3,11 @@ const pal_abi = @import("pal_abi");
 const win = @import("win_ffi.zig");
 const worker_pool = @import("worker_pool.zig");
 
-pub const MAX_HANDLES = 64;
-pub const MAX_OPS = 80;
-
 pub const HandleEntry = struct {
     used: bool = false,
     token: u64 = 0,
+    prev: ?*HandleEntry = null,
+    next: ?*HandleEntry = null,
     handle: win.HANDLE = null,
     is_socket: bool = false,
     is_udp: bool = false,
@@ -64,6 +63,8 @@ pub const WorkOpKind = enum(u8) {
 
 pub const PendingOp = struct {
     used: bool = false,
+    prev: ?*PendingOp = null,
+    next: ?*PendingOp = null,
     kind: OpKind = .none,
     work_kind: WorkOpKind = .none,
     guest_ov: ?*pal_abi.Overlapped = null,
@@ -108,8 +109,13 @@ pub const PalState = struct {
     stdout_h: win.HANDLE = null,
     stderr_h: win.HANDLE = null,
     next_token: u64 = 3,
-    handles: [MAX_HANDLES]HandleEntry = @splat(.{}),
-    ops: [MAX_OPS]PendingOp = @splat(.{}),
+    pal_heap: win.HANDLE = null,
+    fail_alloc: bool = false,
+    fail_pool_alloc: bool = false,
+    free_handles_head: ?*HandleEntry = null,
+    free_ops_head: ?*PendingOp = null,
+    active_handles_head: ?*HandleEntry = null,
+    active_ops_head: ?*PendingOp = null,
     pending_count: usize = 0,
     next_pipe_id: u64 = 1,
     wsa_started: bool = false,
@@ -120,8 +126,13 @@ pub const PalState = struct {
     system_info_version: u32 = 1,
     pool_ptr: ?*worker_pool.WinWorkerPool = null,
     handles_srw: usize = 0,
+    ops_srw: usize = 0,
     p_acquire_srw: ?*const fn (*usize) callconv(win.win_cc) void = null,
     p_release_srw: ?*const fn (*usize) callconv(win.win_cc) void = null,
+    p_heap_create: ?*const fn (u32, usize, usize) callconv(win.win_cc) win.HANDLE = null,
+    p_heap_alloc: ?*const fn (win.HANDLE, u32, usize) callconv(win.win_cc) ?[*]u8 = null,
+    p_heap_realloc: ?*const fn (win.HANDLE, u32, ?*anyopaque, usize) callconv(win.win_cc) ?[*]u8 = null,
+    p_heap_free: ?*const fn (win.HANDLE, u32, ?*anyopaque) callconv(win.win_cc) i32 = null,
 
     // Resolved kernel32 functions
     p_get_std_handle: ?*const fn (u32) callconv(win.win_cc) win.HANDLE = null,
@@ -157,6 +168,19 @@ pub const PalState = struct {
     p_get_file_type: ?*const fn (win.HANDLE) callconv(win.win_cc) u32 = null,
     p_get_proc_address: ?*const fn (?*anyopaque, [*:0]const u8) callconv(win.win_cc) ?*anyopaque = null,
     p_load_library_a: ?*const fn ([*:0]const u8) callconv(win.win_cc) ?*anyopaque = null,
+    p_get_file_attributes_ex_w: ?*const fn ([*:0]const u16, u32, *win.Win32FileAttributeData) callconv(win.win_cc) i32 = null,
+    p_get_file_attributes_w: ?*const fn ([*:0]const u16) callconv(win.win_cc) u32 = null,
+    p_find_first_file_w: ?*const fn ([*:0]const u16, *win.Win32FindDataW) callconv(win.win_cc) win.HANDLE = null,
+    p_find_next_file_w: ?*const fn (win.HANDLE, *win.Win32FindDataW) callconv(win.win_cc) i32 = null,
+    p_find_close: ?*const fn (win.HANDLE) callconv(win.win_cc) i32 = null,
+    p_create_directory_w: ?*const fn ([*:0]const u16, ?*anyopaque) callconv(win.win_cc) i32 = null,
+    p_remove_directory_w: ?*const fn ([*:0]const u16) callconv(win.win_cc) i32 = null,
+    p_delete_file_w: ?*const fn ([*:0]const u16) callconv(win.win_cc) i32 = null,
+    p_move_file_ex_w: ?*const fn ([*:0]const u16, [*:0]const u16, u32) callconv(win.win_cc) i32 = null,
+    p_create_hard_link_w: ?*const fn ([*:0]const u16, [*:0]const u16, ?*anyopaque) callconv(win.win_cc) i32 = null,
+    p_create_symbolic_link_w: ?*const fn ([*:0]const u16, [*:0]const u16, u32) callconv(win.win_cc) u8 = null,
+    p_get_file_info_by_handle: ?*const anyopaque = null,
+    p_set_file_time: ?*const anyopaque = null,
 };
 
 pub fn resolveKernel32(s: *PalState, name: [*:0]const u8) ?*anyopaque {
@@ -190,19 +214,46 @@ pub fn completeInline(ov: *pal_abi.Overlapped, err: u32, continued: u64, result_
     @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
 }
 
+pub fn allocNative(s: *PalState, bytes_needed: usize) ?*anyopaque {
+    if (s.fail_alloc) return null;
+    if (s.pal_heap != null) {
+        if (s.p_heap_alloc) |ha| {
+            return @ptrCast(ha(s.pal_heap, 0, @max(bytes_needed, 1)));
+        }
+    }
+    if (s.p_virtual_alloc) |va| {
+        return va(null, bytes_needed, 0x3000, 0x04);
+    } else if (s.host.alloc) |alloc| {
+        return alloc(bytes_needed);
+    }
+    if (builtin.is_test) {
+        const slice = std.heap.page_allocator.alloc(u8, @max(bytes_needed, 1)) catch return null;
+        return slice.ptr;
+    }
+    return null;
+}
+
+pub fn freeWideAlloc(s: *PalState, raw: *anyopaque) void {
+    if (s.pal_heap != null) {
+        if (s.p_heap_free) |hf| {
+            _ = hf(s.pal_heap, 0, raw);
+            return;
+        }
+    }
+    if (s.p_virtual_free) |vf| {
+        _ = vf(raw, 0, 0x8000);
+    } else if (s.host.free) |free| {
+        free(raw);
+    }
+}
+
 pub fn utf8ToWideAlloc(s: *PalState, ptr: [*]const u8, len: usize) ?[*:0]u16 {
     const mb = s.p_mb_to_wide orelse return null;
     if (len == 0 or len > 32767) return null;
     const wlen = mb(65001, 0, ptr, @intCast(len), null, 0);
     if (wlen <= 0) return null;
     const bytes_needed = @as(usize, @intCast(wlen + 1)) * 2;
-    const buf_raw: ?*anyopaque = if (s.p_virtual_alloc) |va|
-        @ptrCast(va(null, bytes_needed, 0x3000, 0x04))
-    else if (s.host.alloc) |alloc|
-        alloc(bytes_needed)
-    else
-        null;
-    const raw = buf_raw orelse return null;
+    const raw = allocNative(s, bytes_needed) orelse return null;
     const wbuf: [*]u16 = @ptrCast(@alignCast(raw));
     const written = mb(65001, 0, ptr, @intCast(len), wbuf, wlen);
     if (written <= 0) {
@@ -213,21 +264,42 @@ pub fn utf8ToWideAlloc(s: *PalState, ptr: [*]const u8, len: usize) ?[*:0]u16 {
     return @ptrCast(wbuf);
 }
 
-pub fn allocNative(s: *PalState, bytes_needed: usize) ?*anyopaque {
-    if (s.p_virtual_alloc) |va| {
-        return va(null, bytes_needed, 0x3000, 0x04);
-    } else if (s.host.alloc) |alloc| {
-        return alloc(bytes_needed);
+pub fn utf8ToWideBuf(s: *PalState, ptr: [*]const u8, len: usize, stack: *[512]u16) ?[*:0]u16 {
+    const mb = s.p_mb_to_wide orelse return null;
+    if (len == 0 or len > 32767) return null;
+    if (len < 512) {
+        const n = mb(65001, 0, ptr, @intCast(len), stack, 511);
+        if (n > 0 and n < 512) {
+            stack[@intCast(n)] = 0;
+            return @ptrCast(stack);
+        }
     }
-    return null;
+    return utf8ToWideAlloc(s, ptr, len);
 }
 
-pub fn freeWideAlloc(s: *PalState, raw: *anyopaque) void {
-    if (s.p_virtual_free) |vf| {
-        _ = vf(raw, 0, 0x8000);
-    } else if (s.host.free) |free| {
-        free(raw);
+pub fn freeWideBuf(s: *PalState, stack: *const [512]u16, wpath: [*:0]const u16) void {
+    if (@intFromPtr(wpath) != @intFromPtr(stack)) {
+        freeWideAlloc(s, @ptrCast(@constCast(wpath)));
     }
+}
+
+const builtin = @import("builtin");
+
+fn allocSlotBytes(s: *PalState, bytes: usize) ?*anyopaque {
+    if (s.fail_alloc or s.fail_pool_alloc) return null;
+    if (s.pal_heap != null) {
+        if (s.p_heap_alloc) |ha| {
+            return @ptrCast(ha(s.pal_heap, 0, bytes));
+        }
+    }
+    if (s.p_virtual_alloc) |va| {
+        return va(null, bytes, 0x3000, 0x04);
+    }
+    if (builtin.is_test) {
+        const slice = std.heap.page_allocator.alloc(u8, bytes) catch return null;
+        return slice.ptr;
+    }
+    return null;
 }
 
 pub fn wideToUtf8(s: *PalState, wptr: [*]const u16, wlen: i32, out: [*]u8, cap: usize) usize {
@@ -238,44 +310,85 @@ pub fn wideToUtf8(s: *PalState, wptr: [*]const u16, wlen: i32, out: [*]u8, cap: 
     return @intCast(n);
 }
 
+pub fn lockHandles(s: *PalState) void {
+    if (s.p_acquire_srw) |acq| acq(&s.handles_srw);
+}
+
+pub fn unlockHandles(s: *PalState) void {
+    if (s.p_release_srw) |rel| rel(&s.handles_srw);
+}
+
 pub fn findHandle(s: *PalState, token: u64) ?*HandleEntry {
     if (token < 3) return null;
-    if (s.p_acquire_srw) |acq| acq(&s.handles_srw);
-    defer if (s.p_release_srw) |rel| rel(&s.handles_srw);
-    for (&s.handles) |*h| {
+    lockHandles(s);
+    defer unlockHandles(s);
+    var cur = s.active_handles_head;
+    while (cur) |h| : (cur = h.next) {
         if (h.used and h.token == token) return h;
     }
     return null;
 }
 
+pub fn allocHandleLocked(s: *PalState) ?*HandleEntry {
+    const h: *HandleEntry = if (s.free_handles_head) |fh| blk: {
+        s.free_handles_head = fh.next;
+        break :blk fh;
+    } else blk: {
+        const raw = allocSlotBytes(s, @sizeOf(HandleEntry)) orelse return null;
+        break :blk @ptrCast(@alignCast(raw));
+    };
+    h.* = .{ .used = true, .token = s.next_token, .next = s.active_handles_head };
+    if (s.active_handles_head) |head| head.prev = h;
+    s.active_handles_head = h;
+    s.next_token += 1;
+    return h;
+}
+
 pub fn allocHandle(s: *PalState) ?*HandleEntry {
-    if (s.p_acquire_srw) |acq| acq(&s.handles_srw);
-    defer if (s.p_release_srw) |rel| rel(&s.handles_srw);
-    for (&s.handles) |*h| {
-        if (!h.used) {
-            h.* = .{ .used = true, .token = s.next_token };
-            s.next_token += 1;
-            return h;
-        }
-    }
-    return null;
+    lockHandles(s);
+    defer unlockHandles(s);
+    return allocHandleLocked(s);
+}
+
+pub fn freeHandleLocked(s: *PalState, h: *HandleEntry) void {
+    if (!h.used) return;
+    if (h.prev) |p| p.next = h.next else s.active_handles_head = h.next;
+    if (h.next) |n| n.prev = h.prev;
+    h.* = .{ .next = s.free_handles_head };
+    s.free_handles_head = h;
+}
+
+pub fn freeHandle(s: *PalState, h: *HandleEntry) void {
+    lockHandles(s);
+    defer unlockHandles(s);
+    freeHandleLocked(s, h);
 }
 
 pub fn allocOp(s: *PalState) ?*PendingOp {
-    for (&s.ops) |*op| {
-        if (!op.used) {
-            op.* = .{ .used = true };
-            s.pending_count += 1;
-            return op;
-        }
-    }
-    return null;
+    if (s.p_acquire_srw) |acq| acq(&s.ops_srw);
+    defer if (s.p_release_srw) |rel| rel(&s.ops_srw);
+    const op: *PendingOp = if (s.free_ops_head) |fo| blk: {
+        s.free_ops_head = fo.next;
+        break :blk fo;
+    } else blk: {
+        const raw = allocSlotBytes(s, @sizeOf(PendingOp)) orelse return null;
+        break :blk @ptrCast(@alignCast(raw));
+    };
+    op.* = .{ .used = true, .next = s.active_ops_head };
+    if (s.active_ops_head) |head| head.prev = op;
+    s.active_ops_head = op;
+    s.pending_count += 1;
+    return op;
 }
 
 pub fn freeOp(s: *PalState, op: *PendingOp) void {
+    if (s.p_acquire_srw) |acq| acq(&s.ops_srw);
+    defer if (s.p_release_srw) |rel| rel(&s.ops_srw);
     if (op.used) {
-        op.used = false;
-        op.kind = .none;
+        if (op.prev) |p| p.next = op.next else s.active_ops_head = op.next;
+        if (op.next) |n| n.prev = op.prev;
         if (s.pending_count > 0) s.pending_count -= 1;
+        op.* = .{ .next = s.free_ops_head };
+        s.free_ops_head = op;
     }
 }

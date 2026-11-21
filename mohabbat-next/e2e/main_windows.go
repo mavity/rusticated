@@ -62,6 +62,7 @@ type config struct {
 	drainDuration          time.Duration
 	cooperativeExit        bool
 	cooperativeExitTimeout time.Duration
+	panelStress            bool
 }
 
 type event struct {
@@ -386,6 +387,7 @@ func parseFlags() config {
 	flag.StringVar(&cfg.fastText, "fast-text", "FAST0123456789abcdefghijklmnopqrstuvwxyz", "Text sent one key at a time during the fast burst")
 	flag.DurationVar(&cfg.fastInterval, "fast-interval", 20*time.Millisecond, "Interval between fast-burst key writes")
 	flag.StringVar(&cfg.editText, "edit-text", "EDIT-12345", "Text sent and then erased during the edit burst")
+	flag.BoolVar(&cfg.panelStress, "panel-stress", false, "Open dual file panels with Ctrl+O and navigate entries rapidly")
 	flag.DurationVar(&cfg.sampleInterval, "sample-interval", 100*time.Millisecond, "Process counter sample interval")
 	flag.DurationVar(&cfg.threadInterval, "thread-sample-interval", time.Second, "Thread ID/count enumeration interval")
 	flag.DurationVar(&cfg.drainDuration, "drain", time.Second, "Time to collect output after the final typing burst")
@@ -619,6 +621,41 @@ func run(cfg config) (runErr error) {
 		"typed_bytes": len(cfg.editText), "erase_bytes": len(cfg.editText),
 	}); err != nil {
 		return err
+	}
+	if cfg.panelStress {
+		if err := phaseMarker(log, pid, "panel.stress", "started", nil); err != nil {
+			return err
+		}
+		// Ctrl+O to open dual blue file panels
+		if err := sendInput(terminal, log, pid, "panel.stress", []byte{0x0f}, nil); err != nil {
+			return err
+		}
+		if err := sleepUntilExit(300*time.Millisecond, processState); err != nil {
+			return err
+		}
+		navSeq := [][]byte{
+			[]byte("\x1b[B"), []byte("\x1b[B"), []byte("\x1b[B"), []byte("\x1b[B"),
+			[]byte("\x1b[A"), []byte("\x1b[A"), []byte("\t"),
+			[]byte("\x1b[B"), []byte("\x1b[B"), []byte("\r"),
+			[]byte("\x1b[B"), []byte("\x1b[B"), []byte("\x1b[A"),
+			[]byte("\x1b[B"), []byte("\x1b[B"), []byte("\t"),
+			[]byte("\x1b[B"), []byte("\x1b[A"),
+			// Ctrl+O to close panels before cooperative exit
+			{0x0f},
+		}
+		for _, seq := range navSeq {
+			if err := sendInput(terminal, log, pid, "panel.stress", seq, nil); err != nil {
+				return err
+			}
+			if err := sleepUntilExit(40*time.Millisecond, processState); err != nil {
+				return err
+			}
+		}
+		if err := phaseMarker(log, pid, "panel.stress", "finished", map[string]any{
+			"keys_sent": len(navSeq) + 1,
+		}); err != nil {
+			return err
+		}
 	}
 	if err := phaseMarker(log, pid, "capture.drain", "started", map[string]any{
 		"duration_ns": cfg.drainDuration.Nanoseconds(),
