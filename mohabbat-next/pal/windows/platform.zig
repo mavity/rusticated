@@ -154,7 +154,9 @@ fn abiTimerSet(ov: *pal_abi.Overlapped, delay_ms: u32) callconv(win.win_cc) void
 
 fn abiCancel(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
     const s = statePtr();
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.guest_ov == ov) {
             @atomicStore(bool, &op.canceled, true, .release);
             if (op.kind == .worker_op) {
@@ -182,6 +184,7 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
             }
             return;
         }
+        cur = nxt;
     }
 }
 
@@ -703,9 +706,9 @@ fn abiWrite(ov: *pal_abi.Overlapped, handle: u64, buf: [*]const u8, len: usize) 
     }
 }
 
-fn executeWinWorkItem(ctx: *anyopaque, op_idx: u16) void {
+fn executeWinWorkItem(ctx: *anyopaque, op_ptr: usize) void {
     const s: *PalState = @ptrCast(@alignCast(ctx));
-    const op = &s.ops[op_idx];
+    const op: *mem.PendingOp = @ptrFromInt(op_ptr);
     op.res_ov = .{};
     switch (op.work_kind) {
         .path_open => @call(.never_inline, fs_ops.pathOpen, .{ s, &op.res_ov, op.buf.?, op.len, op.flags }),
@@ -726,23 +729,19 @@ fn executeWinWorkItem(ctx: *anyopaque, op_idx: u16) void {
     }
 }
 
-fn postWinWorkDone(ctx: *anyopaque, op_idx: u16) void {
+fn postWinWorkDone(ctx: *anyopaque, op_ptr: usize) void {
     const s: *PalState = @ptrCast(@alignCast(ctx));
-    const op = &s.ops[op_idx];
+    const op: *mem.PendingOp = @ptrFromInt(op_ptr);
     if (s.p_post_queued) |pq| {
         _ = pq(s.iocp, 0, @intFromPtr(op), &op.win_ov);
     }
 }
 
-fn winOpIndex(s: *PalState, op: *mem.PendingOp) u16 {
-    return @intCast((@intFromPtr(op) - @intFromPtr(&s.ops[0])) / @sizeOf(mem.PendingOp));
-}
-
 fn submitWinWork(s: *PalState, op: *mem.PendingOp) void {
     if (s.pool_ptr) |pool| {
-        if (pool.submit(winOpIndex(s, op))) return;
+        if (pool.submit(@intFromPtr(op))) return;
     }
-    executeWinWorkItem(s, winOpIndex(s, op));
+    executeWinWorkItem(s, @intFromPtr(op));
     const gov = op.guest_ov.?;
     const res_ov = op.res_ov;
     mem.freeOp(s, op);
@@ -780,34 +779,58 @@ fn abiHandleTruncate(ov: *pal_abi.Overlapped, handle: u64, size: i64) callconv(w
 
 fn abiHandleClose(handle: u64) callconv(win.win_cc) void {
     const s = statePtr();
-    const he = mem.findHandle(s, handle) orelse return;
-    if (he.is_pty) {
-        if (s.p_close_handle) |ch| {
-            if (he.pty_read != null) _ = ch(he.pty_read);
-            if (he.pty_write != null) _ = ch(he.pty_write);
+    if (handle < 3) return;
+    mem.lockHandles(s);
+    var found: ?*mem.HandleEntry = null;
+    var cur = s.active_handles_head;
+    while (cur) |h| : (cur = h.next) {
+        if (h.used and h.token == handle) {
+            found = h;
+            break;
         }
-        he.* = .{};
-    } else if (he.is_dir) {
-        if (he.dir_find != win.INVALID_HANDLE_VALUE) {
-            if (mem.resolveKernel32(s, "FindClose")) |p_fc| {
+    }
+    const he = found orelse {
+        mem.unlockHandles(s);
+        return;
+    };
+    const is_pty = he.is_pty;
+    const pty_read = he.pty_read;
+    const pty_write = he.pty_write;
+    const is_dir = he.is_dir;
+    const dir_find = he.dir_find;
+    const dir_path_w = he.dir_path_w;
+    const is_socket = he.is_socket;
+    const raw_handle = he.handle;
+    mem.freeHandleLocked(s, he);
+    mem.unlockHandles(s);
+
+    if (is_pty) {
+        if (s.p_close_handle) |ch| {
+            if (pty_read != null) _ = ch(pty_read);
+            if (pty_write != null) _ = ch(pty_write);
+        }
+    } else if (is_dir) {
+        if (dir_find != win.INVALID_HANDLE_VALUE) {
+            if (s.p_find_close) |fc| {
+                _ = fc(dir_find);
+            } else if (mem.resolveKernel32(s, "FindClose")) |p_fc| {
                 const FindCloseFn = *const fn (win.HANDLE) callconv(win.win_cc) i32;
                 const fc: FindCloseFn = @ptrCast(@alignCast(p_fc));
-                _ = fc(he.dir_find);
+                _ = fc(dir_find);
             }
         }
-        if (he.dir_path_w) |p| {
+        if (dir_path_w) |p| {
             mem.freeWideAlloc(s, @ptrCast(@constCast(p)));
         }
-    } else if (he.is_socket) {
+    } else if (is_socket) {
         if (mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "closesocket")) |p_cs| {
             const CloseSockFn = *const fn (usize) callconv(win.win_cc) i32;
             const cs: CloseSockFn = @ptrCast(@alignCast(p_cs));
-            _ = cs(@intFromPtr(he.handle));
+            _ = cs(@intFromPtr(raw_handle));
         }
-    } else if (he.handle != null and he.handle != win.INVALID_HANDLE_VALUE) {
-        if (s.p_close_handle) |ch| _ = ch(he.handle);
+    } else if (raw_handle != null and raw_handle != win.INVALID_HANDLE_VALUE) {
+        if (s.p_close_handle) |ch| _ = ch(raw_handle);
     }
-    he.* = .{};
 }
 
 fn abiPathOpen(ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, flags: u32) callconv(win.win_cc) void {
@@ -1056,7 +1079,8 @@ const SYSTEM_INFO_POLL_MS: u64 = 250;
 fn armSystemInfoWait(s: *PalState, ov: *pal_abi.Overlapped) void {
     // Capture baseline hash when the first waiter arms so changes are relative to registration.
     var has_waiter = false;
-    for (&s.ops) |*existing| {
+    var cur = s.active_ops_head;
+    while (cur) |existing| : (cur = existing.next) {
         if (existing.used and existing.kind == .system_info_wait) {
             has_waiter = true;
             break;
@@ -1078,7 +1102,8 @@ fn armSystemInfoWait(s: *PalState, ov: *pal_abi.Overlapped) void {
 
 fn processSystemInfoTimers(s: *PalState, now: u64) bool {
     var due = false;
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| : (cur = op.next) {
         if (op.used and op.kind == .system_info_wait and op.deadline_ms <= now) {
             due = true;
             break;
@@ -1087,17 +1112,21 @@ fn processSystemInfoTimers(s: *PalState, now: u64) bool {
     if (!due) return false;
 
     if (env_time.pollSystemContextChanged(s)) {
-        for (&s.ops) |*op| {
+        cur = s.active_ops_head;
+        while (cur) |op| {
+            const nxt = op.next;
             if (op.used and op.kind == .system_info_wait) {
                 const gov = op.guest_ov.?;
                 mem.freeOp(s, op);
                 mem.completeInline(gov, 0, 0, 0);
             }
+            cur = nxt;
         }
         return true;
     }
 
-    for (&s.ops) |*op| {
+    cur = s.active_ops_head;
+    while (cur) |op| : (cur = op.next) {
         if (op.used and op.kind == .system_info_wait and op.deadline_ms <= now) {
             op.deadline_ms = now + SYSTEM_INFO_POLL_MS;
         }
@@ -1202,6 +1231,26 @@ fn initKernel32(s: *PalState) bool {
     s.p_release_srw = @ptrCast(@alignCast(mem.resolveKernel32(s, "ReleaseSRWLockExclusive")));
     s.p_get_proc_address = @ptrCast(@alignCast(mem.resolveKernel32(s, "GetProcAddress")));
     s.p_load_library_a = @ptrCast(@alignCast(mem.resolveKernel32(s, "LoadLibraryA")));
+    s.p_heap_create = @ptrCast(@alignCast(mem.resolveKernel32(s, "HeapCreate")));
+    s.p_heap_alloc = @ptrCast(@alignCast(mem.resolveKernel32(s, "HeapAlloc")));
+    s.p_heap_realloc = @ptrCast(@alignCast(mem.resolveKernel32(s, "HeapReAlloc")));
+    s.p_heap_free = @ptrCast(@alignCast(mem.resolveKernel32(s, "HeapFree")));
+    if (s.p_heap_create) |hc| {
+        s.pal_heap = hc(0, 64 * 1024, 0);
+    }
+    if (mem.resolveKernel32(s, "GetFileAttributesExW")) |p| s.p_get_file_attributes_ex_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "GetFileAttributesW")) |p| s.p_get_file_attributes_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "FindFirstFileW")) |p| s.p_find_first_file_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "FindNextFileW")) |p| s.p_find_next_file_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "FindClose")) |p| s.p_find_close = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "CreateDirectoryW")) |p| s.p_create_directory_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "RemoveDirectoryW")) |p| s.p_remove_directory_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "DeleteFileW")) |p| s.p_delete_file_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "MoveFileExW")) |p| s.p_move_file_ex_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "CreateHardLinkW")) |p| s.p_create_hard_link_w = @ptrCast(@alignCast(p));
+    if (mem.resolveKernel32(s, "CreateSymbolicLinkW")) |p| s.p_create_symbolic_link_w = @ptrCast(@alignCast(p));
+    s.p_get_file_info_by_handle = mem.resolveKernel32(s, "GetFileInformationByHandle");
+    s.p_set_file_time = mem.resolveKernel32(s, "SetFileTime");
 
     const gsh = s.p_get_std_handle.?;
     s.stdin_h = gsh(@bitCast(@as(i32, -10)));
@@ -1216,7 +1265,7 @@ fn initKernel32(s: *PalState) bool {
         if (p_csem != null and p_rsem != null) {
             const CreateSemFn = *const fn (?*anyopaque, i32, i32, ?[*:0]const u16) callconv(win.win_cc) win.HANDLE;
             const csem: CreateSemFn = @ptrCast(@alignCast(p_csem.?));
-            const sem = csem(null, 0, worker_pool.QUEUE_CAP, null);
+            const sem = csem(null, 0, 0x7fff_ffff, null);
             if (sem != null) {
                 const va = s.p_virtual_alloc.?;
                 if (va(null, pageAlign(@sizeOf(worker_pool.WinWorkerPool)), 0x3000, 0x04)) |pmem| {
@@ -1233,6 +1282,11 @@ fn initKernel32(s: *PalState) bool {
                     pool.p_create_thread = s.p_create_thread;
                     pool.p_close_handle = s.p_close_handle;
                     pool.p_get_tick_count64 = s.p_get_tick_count64;
+                    pool.pal_heap = s.pal_heap;
+                    pool.p_heap_alloc = s.p_heap_alloc;
+                    pool.p_heap_free = s.p_heap_free;
+                    pool.p_virtual_alloc = s.p_virtual_alloc;
+                    pool.p_virtual_free = s.p_virtual_free;
                     s.pool_ptr = pool;
                 }
             }
@@ -1277,7 +1331,9 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
         const now = if (s.p_get_tick_count64) |gtc| gtc() else 0;
         var timeout_ms: u32 = 0xffff_ffff;
         var fired_timer = processSystemInfoTimers(s, now);
-        for (&s.ops) |*op| {
+        var cur_op = s.active_ops_head;
+        while (cur_op) |op| {
+            const nxt_op = op.next;
             if (op.used and (op.kind == .timer or op.kind == .system_info_wait)) {
                 if (op.kind == .timer and op.deadline_ms <= now) {
                     const gov = op.guest_ov.?;
@@ -1289,6 +1345,7 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                     if (rem < timeout_ms) timeout_ms = rem;
                 }
             }
+            cur_op = nxt_op;
         }
         if (fired_timer) continue;
 
@@ -2230,14 +2287,14 @@ test "Windows ABI timer_set records each nonzero delay against the host clock" {
         table.timer_set(&ov, delay);
         try std.testing.expectEqual(@as(u32, 0), ov.flags);
         try std.testing.expectEqual(@as(usize, 1), state.pending_count);
-        try std.testing.expectEqual(mem.OpKind.timer, state.ops[0].kind);
-        try std.testing.expectEqual(@as(u64, 500) + delay, state.ops[0].deadline_ms);
-        try std.testing.expect(state.ops[0].guest_ov.? == &ov);
+        const first_op = state.active_ops_head.?;
+        try std.testing.expectEqual(mem.OpKind.timer, first_op.kind);
+        try std.testing.expectEqual(@as(u64, 500) + delay, first_op.deadline_ms);
+        try std.testing.expect(first_op.guest_ov.? == &ov);
     }
 
     var full_state: PalState = .{};
-    full_state.ops = @splat(.{ .used = true });
-    full_state.pending_count = mem.MAX_OPS;
+    full_state.fail_alloc = true;
     const full_table = testAbiTable(&full_state, null, 0);
     var full_ov: pal_abi.Overlapped = .{};
     full_table.timer_set(&full_ov, 1);
@@ -2776,8 +2833,9 @@ test "Windows ABI read submits sequential and positional offsets" {
         try std.testing.expectEqual(@as(u32, @truncate(case.offset)), abi_test_read_offset);
         try std.testing.expectEqual(@as(u32, @truncate(case.offset >> 32)), abi_test_read_offset_high);
         try std.testing.expectEqual(@as(usize, 1), state.pending_count);
-        try std.testing.expectEqual(case.offset, state.ops[0].file_offset);
-        try std.testing.expectEqual(!case.positional, state.ops[0].advance_seq);
+        const op0 = state.active_ops_head.?;
+        try std.testing.expectEqual(case.offset, op0.file_offset);
+        try std.testing.expectEqual(!case.positional, op0.advance_seq);
     }
 }
 
@@ -2827,9 +2885,10 @@ test "Windows ABI write submits sequential positional pipe and append requests" 
         try std.testing.expectEqual(handle.handle, abi_test_write_handle);
         try std.testing.expectEqual(@as(u32, buf.len), abi_test_write_len);
         try std.testing.expectEqual(@as(usize, 1), state.pending_count);
-        try std.testing.expectEqual(mem.OpKind.write, state.ops[0].kind);
-        try std.testing.expectEqual(if (case.pipe) @as(u64, 0) else case.offset, state.ops[0].file_offset);
-        try std.testing.expectEqual(case.append, state.ops[0].append_write);
+        const op0 = state.active_ops_head.?;
+        try std.testing.expectEqual(mem.OpKind.write, op0.kind);
+        try std.testing.expectEqual(if (case.pipe) @as(u64, 0) else case.offset, op0.file_offset);
+        try std.testing.expectEqual(case.append, op0.append_write);
         if (case.append) {
             try std.testing.expectEqual(@as(u32, 0xffff_ffff), abi_test_write_offset);
             try std.testing.expectEqual(@as(u32, 0xffff_ffff), abi_test_write_offset_high);
