@@ -9,34 +9,43 @@ pub fn pathOpen(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
     };
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
+    defer mem.freeWideBuf(s, &wstack, wpath);
+
+    const GetAttrFn = *const fn ([*:0]const u16, u32, *win.Win32FileAttributeData) callconv(win.win_cc) i32;
+    const get_attr: ?GetAttrFn = s.p_get_file_attributes_ex_w orelse blk: {
+        const p = mem.resolveKernel32(s, "GetFileAttributesExW") orelse break :blk null;
+        break :blk @ptrCast(@alignCast(p));
+    };
 
     var is_dir = (flags & pal_abi.OPEN_FLAG_DIRECTORY) != 0;
     const create = (flags & pal_abi.OPEN_FLAG_CREATE) != 0;
+    var attr: win.Win32FileAttributeData = .{};
+    var attr_checked = false;
+    var attr_ok = false;
+
     if (!is_dir and !create) {
-        if (mem.resolveKernel32(s, "GetFileAttributesExW")) |p_attr| {
-            const GetAttrFn = *const fn ([*:0]const u16, u32, *win.Win32FileAttributeData) callconv(win.win_cc) i32;
-            const get_attr: GetAttrFn = @ptrCast(@alignCast(p_attr));
-            var attr: win.Win32FileAttributeData = .{};
-            if (get_attr(wpath, 0, &attr) != 0 and (attr.attributes & 0x10) != 0) {
+        if (get_attr) |ga| {
+            attr_checked = true;
+            attr_ok = ga(wpath, 0, &attr) != 0;
+            if (attr_ok and (attr.attributes & 0x10) != 0) {
                 is_dir = true;
             }
         }
     }
     if (is_dir) {
-        // Verify directory exists via GetFileAttributesExW
-        const p_attr = mem.resolveKernel32(s, "GetFileAttributesExW") orelse {
-            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-            return;
-        };
-        const GetAttrFn = *const fn ([*:0]const u16, u32, *win.Win32FileAttributeData) callconv(win.win_cc) i32;
-        const get_attr: GetAttrFn = @ptrCast(@alignCast(p_attr));
-        var attr: win.Win32FileAttributeData = .{};
-        if (get_attr(wpath, 0, &attr) == 0) {
+        if (!attr_checked) {
+            const ga = get_attr orelse {
+                mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+                return;
+            };
+            attr_ok = ga(wpath, 0, &attr) != 0;
+        }
+        if (!attr_ok) {
             const gle = s.p_get_last_error orelse {
                 mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
                 return;
@@ -48,23 +57,28 @@ pub fn pathOpen(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
             mem.completeInline(ov, pal_abi.ERROR_NOTDIR, 0, 0);
             return;
         }
-        const he = mem.allocHandle(s) orelse {
+        var wlen: usize = 0;
+        while (wpath[wlen] != 0) : (wlen += 1) {}
+        const pat_raw = mem.allocNative(s, (wlen + 3) * 2);
+        mem.lockHandles(s);
+        const he = mem.allocHandleLocked(s) orelse {
+            mem.unlockHandles(s);
+            if (pat_raw) |pr| mem.freeWideAlloc(s, pr);
             mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
         he.is_dir = true;
-        // Build search pattern "<wpath>\*"
-        var wlen: usize = 0;
-        while (wpath[wlen] != 0) : (wlen += 1) {}
-        if (mem.allocNative(s, (wlen + 3) * 2)) |pat_raw| {
-            const pat: [*]u16 = @ptrCast(@alignCast(pat_raw));
+        if (pat_raw) |pr| {
+            const pat: [*]u16 = @ptrCast(@alignCast(pr));
             @memcpy(pat[0..wlen], wpath[0..wlen]);
             pat[wlen] = '\\';
             pat[wlen + 1] = '*';
             pat[wlen + 2] = 0;
             he.dir_path_w = @ptrCast(pat);
         }
-        mem.completeInline(ov, 0, 0, he.token);
+        const tok = he.token;
+        mem.unlockHandles(s);
+        mem.completeInline(ov, 0, 0, tok);
         return;
     }
 
@@ -225,18 +239,22 @@ pub fn dirRead(s: *PalState, ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, l
         mem.completeInline(ov, 0, 0, 0);
         return;
     }
-    const p_ff = mem.resolveKernel32(s, "FindFirstFileW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
-    const p_fn = mem.resolveKernel32(s, "FindNextFileW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
     const FindFirstFn = *const fn ([*:0]const u16, *win.Win32FindDataW) callconv(win.win_cc) win.HANDLE;
     const FindNextFn = *const fn (win.HANDLE, *win.Win32FindDataW) callconv(win.win_cc) i32;
-    const find_first: FindFirstFn = @ptrCast(@alignCast(p_ff));
-    const find_next: FindNextFn = @ptrCast(@alignCast(p_fn));
+    const find_first: FindFirstFn = s.p_find_first_file_w orelse blk: {
+        const p = mem.resolveKernel32(s, "FindFirstFileW") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        break :blk @ptrCast(@alignCast(p));
+    };
+    const find_next: FindNextFn = s.p_find_next_file_w orelse blk: {
+        const p = mem.resolveKernel32(s, "FindNextFileW") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        break :blk @ptrCast(@alignCast(p));
+    };
 
     if (he.dir_find == win.INVALID_HANDLE_VALUE) {
         he.dir_find = find_first(he.dir_path_w.?, &he.dir_find_data);
@@ -290,27 +308,32 @@ pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
-    const p_attr = mem.resolveKernel32(s, "GetFileAttributesExW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
-        mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
-        return;
-    };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
-
     const GetAttrFn = *const fn ([*:0]const u16, u32, *win.Win32FileAttributeData) callconv(win.win_cc) i32;
-    const get_attr: GetAttrFn = @ptrCast(@alignCast(p_attr));
-    var attr: win.Win32FileAttributeData = .{};
-    var st: pal_abi.AbiStat = .{};
-    if ((flags & pal_abi.PATH_STAT_FLAG_NOFOLLOW) != 0) {
-        const p_gfa = mem.resolveKernel32(s, "GetFileAttributesW") orelse {
+    const get_attr: GetAttrFn = s.p_get_file_attributes_ex_w orelse blk: {
+        const p = mem.resolveKernel32(s, "GetFileAttributesExW") orelse {
             mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
             return;
         };
+        break :blk @ptrCast(@alignCast(p));
+    };
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
+        mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+        return;
+    };
+    defer mem.freeWideBuf(s, &wstack, wpath);
+
+    var attr: win.Win32FileAttributeData = .{};
+    var st: pal_abi.AbiStat = .{};
+    if ((flags & pal_abi.PATH_STAT_FLAG_NOFOLLOW) != 0) {
         const GetAttrSimpleFn = *const fn ([*:0]const u16) callconv(win.win_cc) u32;
-        const get_attr_simple: GetAttrSimpleFn = @ptrCast(@alignCast(p_gfa));
+        const get_attr_simple: GetAttrSimpleFn = s.p_get_file_attributes_w orelse blk: {
+            const p = mem.resolveKernel32(s, "GetFileAttributesW") orelse {
+                mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+                return;
+            };
+            break :blk @ptrCast(@alignCast(p));
+        };
         const simple = get_attr_simple(wpath);
         if (simple != 0xffff_ffff and (simple & 0x400) != 0) {
             st.kind = pal_abi.STAT_KIND_SYMLINK;
@@ -335,7 +358,7 @@ pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
             mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
             return;
         };
-        const p_info = mem.resolveKernel32(s, "GetFileInformationByHandle") orelse {
+        const p_info = s.p_get_file_info_by_handle orelse mem.resolveKernel32(s, "GetFileInformationByHandle") orelse {
             mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
             return;
         };
@@ -421,19 +444,30 @@ fn fileTimeToInt64(time: win.FileTime) i64 {
 }
 
 pub fn pathRemove(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, flags: u32) void {
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
+    defer mem.freeWideBuf(s, &wstack, wpath);
     const is_dir = (flags & (pal_abi.PATH_REMOVE_FLAG_DIR | 0x200)) != 0;
-    const fn_name: [*:0]const u8 = if (is_dir) "RemoveDirectoryW" else "DeleteFileW";
-    const p_fn = mem.resolveKernel32(s, fn_name) orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
     const DelFn = *const fn ([*:0]const u16) callconv(win.win_cc) i32;
-    const del: DelFn = @ptrCast(@alignCast(p_fn));
+    const del: DelFn = if (is_dir)
+        s.p_remove_directory_w orelse blk: {
+            const p = mem.resolveKernel32(s, "RemoveDirectoryW") orelse {
+                mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+                return;
+            };
+            break :blk @ptrCast(@alignCast(p));
+        }
+    else
+        s.p_delete_file_w orelse blk: {
+            const p = mem.resolveKernel32(s, "DeleteFileW") orelse {
+                mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+                return;
+            };
+            break :blk @ptrCast(@alignCast(p));
+        };
     if (del(wpath) != 0) {
         mem.completeInline(ov, 0, 0, 0);
         return;
@@ -475,18 +509,21 @@ pub fn pathRemove(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len:
 }
 
 pub fn pathMkdir(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, _: u32) void {
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
+    defer mem.freeWideBuf(s, &wstack, wpath);
 
-    const p_fn = mem.resolveKernel32(s, "CreateDirectoryW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
     const MkdirFn = *const fn ([*:0]const u16, ?*anyopaque) callconv(win.win_cc) i32;
-    const mkdir: MkdirFn = @ptrCast(@alignCast(p_fn));
+    const mkdir: MkdirFn = s.p_create_directory_w orelse blk: {
+        const p = mem.resolveKernel32(s, "CreateDirectoryW") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        break :blk @ptrCast(@alignCast(p));
+    };
     if (mkdir(wpath, null) == 0) {
         const gle = s.p_get_last_error orelse {
             mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
@@ -499,22 +536,26 @@ pub fn pathMkdir(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: 
 }
 
 pub fn pathRename(s: *PalState, ov: *pal_abi.Overlapped, old_p: [*]const u8, o_len: usize, new_p: [*]const u8, n_len: usize) void {
-    const w_old = mem.utf8ToWideAlloc(s, old_p, o_len) orelse {
+    var wstack_old: [512]u16 = undefined;
+    const w_old = mem.utf8ToWideBuf(s, old_p, o_len, &wstack_old) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(w_old)));
-    const w_new = mem.utf8ToWideAlloc(s, new_p, n_len) orelse {
+    defer mem.freeWideBuf(s, &wstack_old, w_old);
+    var wstack_new: [512]u16 = undefined;
+    const w_new = mem.utf8ToWideBuf(s, new_p, n_len, &wstack_new) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(w_new)));
-    const p_fn = mem.resolveKernel32(s, "MoveFileExW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
+    defer mem.freeWideBuf(s, &wstack_new, w_new);
     const MoveFn = *const fn ([*:0]const u16, [*:0]const u16, u32) callconv(win.win_cc) i32;
-    const mv: MoveFn = @ptrCast(@alignCast(p_fn));
+    const mv: MoveFn = s.p_move_file_ex_w orelse blk: {
+        const p = mem.resolveKernel32(s, "MoveFileExW") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        break :blk @ptrCast(@alignCast(p));
+    };
     // MOVEFILE_REPLACE_EXISTING = 1
     if (mv(w_old, w_new, 1) == 0) {
         const gle = s.p_get_last_error orelse {
@@ -528,17 +569,18 @@ pub fn pathRename(s: *PalState, ov: *pal_abi.Overlapped, old_p: [*]const u8, o_l
 }
 
 pub fn pathChmod(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, mode: u32) void {
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
+    defer mem.freeWideBuf(s, &wstack, wpath);
 
     const create_file = s.p_create_file_w orelse {
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
     };
-    const p_get_info = mem.resolveKernel32(s, "GetFileInformationByHandle") orelse {
+    const p_get_info = s.p_get_file_info_by_handle orelse mem.resolveKernel32(s, "GetFileInformationByHandle") orelse {
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
     };
@@ -669,15 +711,16 @@ pub fn pathSetTimes(
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
     };
-    const p_sft = mem.resolveKernel32(s, "SetFileTime") orelse {
+    const p_sft = s.p_set_file_time orelse mem.resolveKernel32(s, "SetFileTime") orelse {
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
     };
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
+    defer mem.freeWideBuf(s, &wstack, wpath);
 
     var win_flags: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
     if ((flags & PathTimesFlag.nofollow) != 0) {
@@ -714,22 +757,26 @@ pub fn pathLink(s: *PalState, ov: *pal_abi.Overlapped, src: [*]const u8, s_len: 
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
-    const w_src = mem.utf8ToWideAlloc(s, src, s_len) orelse {
+    var wstack_src: [512]u16 = undefined;
+    const w_src = mem.utf8ToWideBuf(s, src, s_len, &wstack_src) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(w_src)));
-    const w_dst = mem.utf8ToWideAlloc(s, dst, d_len) orelse {
+    defer mem.freeWideBuf(s, &wstack_src, w_src);
+    var wstack_dst: [512]u16 = undefined;
+    const w_dst = mem.utf8ToWideBuf(s, dst, d_len, &wstack_dst) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(w_dst)));
-    const p_fn = mem.resolveKernel32(s, "CreateHardLinkW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
+    defer mem.freeWideBuf(s, &wstack_dst, w_dst);
     const LinkFn = *const fn ([*:0]const u16, [*:0]const u16, ?*anyopaque) callconv(win.win_cc) i32;
-    const link: LinkFn = @ptrCast(@alignCast(p_fn));
+    const link: LinkFn = s.p_create_hard_link_w orelse blk: {
+        const p = mem.resolveKernel32(s, "CreateHardLinkW") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        break :blk @ptrCast(@alignCast(p));
+    };
     var link_source: [*:0]const u16 = w_src;
     var resolved_path: [32768]u16 = undefined;
     if (flags & 1 != 0) {
@@ -780,22 +827,26 @@ pub fn pathLink(s: *PalState, ov: *pal_abi.Overlapped, src: [*]const u8, s_len: 
 }
 
 pub fn pathSymlink(s: *PalState, ov: *pal_abi.Overlapped, target: [*]const u8, t_len: usize, link: [*]const u8, l_len: usize, kind: u32) void {
-    const w_tgt = mem.utf8ToWideAlloc(s, target, t_len) orelse {
+    var wstack_tgt: [512]u16 = undefined;
+    const w_tgt = mem.utf8ToWideBuf(s, target, t_len, &wstack_tgt) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(w_tgt)));
-    const w_lnk = mem.utf8ToWideAlloc(s, link, l_len) orelse {
+    defer mem.freeWideBuf(s, &wstack_tgt, w_tgt);
+    var wstack_lnk: [512]u16 = undefined;
+    const w_lnk = mem.utf8ToWideBuf(s, link, l_len, &wstack_lnk) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(w_lnk)));
-    const p_fn = mem.resolveKernel32(s, "CreateSymbolicLinkW") orelse {
-        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
+    defer mem.freeWideBuf(s, &wstack_lnk, w_lnk);
     const SymFn = *const fn ([*:0]const u16, [*:0]const u16, u32) callconv(win.win_cc) u8;
-    const sym: SymFn = @ptrCast(@alignCast(p_fn));
+    const sym: SymFn = s.p_create_symbolic_link_w orelse blk: {
+        const p = mem.resolveKernel32(s, "CreateSymbolicLinkW") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        break :blk @ptrCast(@alignCast(p));
+    };
     // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2, DIRECTORY = 1
     const flags: u32 = 2 | (if (kind == pal_abi.STAT_KIND_DIR) @as(u32, 1) else 0);
     if (sym(w_lnk, w_tgt, flags) == 0) {
@@ -818,11 +869,12 @@ pub fn pathReadlink(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, le
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
     };
-    const wpath = mem.utf8ToWideAlloc(s, path, len) orelse {
+    var wstack: [512]u16 = undefined;
+    const wpath = mem.utf8ToWideBuf(s, path, len, &wstack) orelse {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     };
-    defer mem.freeWideAlloc(s, @ptrCast(@constCast(wpath)));
+    defer mem.freeWideBuf(s, &wstack, wpath);
 
     // FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) | FILE_FLAG_BACKUP_SEMANTICS (0x02000000)
     const h = cf(wpath, 0, 0x7, null, 3, 0x0220_0000, null);

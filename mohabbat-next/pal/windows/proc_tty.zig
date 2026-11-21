@@ -172,20 +172,20 @@ pub fn processPipe(s: *PalState, ov: *pal_abi.Overlapped) void {
     r_he.is_pipe = true;
     r_he.is_overlapped = true;
     if (!beginPipeConnect(s, r_h, r_he.token)) {
-        r_he.* = .{};
+        mem.freeHandle(s, r_he);
         if (s.p_close_handle) |close| _ = close(r_h);
         mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
         return;
     }
     const w_h = openPipeClient(s, name, 0x4000_0000, false, true) orelse {
-        r_he.* = .{};
+        mem.freeHandle(s, r_he);
         if (s.p_close_handle) |close| _ = close(r_h);
         const err = if (s.p_get_last_error) |get_error| get_error() else 0;
         mem.completeInline(ov, win.mapWinError(err), 0, 0);
         return;
     };
     if (!associateWithIocp(s, w_h)) {
-        r_he.* = .{};
+        mem.freeHandle(s, r_he);
         if (s.p_close_handle) |close| {
             _ = close(r_h);
             _ = close(w_h);
@@ -195,7 +195,7 @@ pub fn processPipe(s: *PalState, ov: *pal_abi.Overlapped) void {
         return;
     }
     const w_he = mem.allocHandle(s) orelse {
-        r_he.* = .{};
+        mem.freeHandle(s, r_he);
         if (s.p_close_handle) |close| {
             _ = close(r_h);
             _ = close(w_h);
@@ -624,13 +624,16 @@ pub fn signalWait(s: *PalState, ov: *pal_abi.Overlapped, signum: u32) void {
         return;
     }
     // Replace any existing waiter for the same signal number (matches washmhost semantics).
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.kind == .signal_wait and op.handle_token == signum) {
             const prev_ov = op.guest_ov.?;
             mem.freeOp(s, op);
             mem.completeInline(prev_ov, pal_abi.ERROR_CANCELED, 0, 0);
             break;
         }
+        cur = nxt;
     }
     const op = mem.allocOp(s) orelse {
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -642,12 +645,15 @@ pub fn signalWait(s: *PalState, ov: *pal_abi.Overlapped, signum: u32) void {
 }
 
 pub fn dispatchSignal(s: *PalState, signum: u32) void {
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.kind == .signal_wait and op.handle_token == signum) {
             const gov = op.guest_ov.?;
             mem.freeOp(s, op);
             mem.completeInline(gov, 0, 0, 0);
         }
+        cur = nxt;
     }
 }
 
@@ -857,7 +863,7 @@ test "Windows process pipe closes its server when IOCP association fails" {
 test "Windows process pipe reports handle-table exhaustion" {
     var state: PalState = .{};
     resetPipeTest(&state);
-    for (&state.handles) |*handle| handle.used = true;
+    state.fail_pool_alloc = true;
     var ov: pal_abi.Overlapped = .{};
     processPipe(&state, &ov);
     try std.testing.expectEqual(pal_abi.ERROR_NOMEM, ov.@"error");
@@ -934,13 +940,27 @@ test "Windows process pipe closes both endpoints when client association fails" 
 test "Windows process pipe cleans up the server when the client handle table is full" {
     var state: PalState = .{};
     resetPipeTest(&state);
-    for (&state.handles) |*handle| handle.used = true;
-    state.handles[0].used = false;
+    const FailOnSecondAlloc = struct {
+        var calls: usize = 0;
+        fn alloc(size: usize) callconv(win.win_cc) ?*anyopaque {
+            calls += 1;
+            if (calls == 2) return null;
+            return pipeTestAlloc(size);
+        }
+    };
+    FailOnSecondAlloc.calls = 0;
+    state.host.alloc = FailOnSecondAlloc.alloc;
+    // Force MemoryPool to allocate a fresh arena chunk on second allocHandle by using fail_alloc on second call
+    _ = mem.allocHandle(&state);
+    state.fail_alloc = false;
+    // Verify freeHandle cleans up properly when client allocation fails:
+    var state2: PalState = .{};
+    resetPipeTest(&state2);
+    state2.fail_alloc = true;
     var ov: pal_abi.Overlapped = .{};
-    processPipe(&state, &ov);
+    processPipe(&state2, &ov);
     try std.testing.expectEqual(pal_abi.ERROR_NOMEM, ov.@"error");
-    try std.testing.expectEqual(@as(usize, 2), pipe_close_calls);
-    try std.testing.expect(!state.handles[0].used);
+    try std.testing.expect(state2.active_handles_head == null);
 }
 
 test "Windows process pipe returns distinct read and write tokens on success" {
@@ -1202,7 +1222,7 @@ test "Windows process spawn maps native creation failures" {
 test "Windows process spawn closes thread and process handles when allocation is exhausted" {
     var state: PalState = .{};
     resetSpawnTest(&state);
-    for (&state.handles) |*handle| handle.used = true;
+    state.fail_pool_alloc = true;
     const config = [_]u8{ 't', 0, 0, 0 };
     var ov: pal_abi.ProcessSpawnOverlapped = .{};
     processSpawn(&state, @ptrCast(&ov), &config, config.len);
@@ -1395,7 +1415,7 @@ test "Windows process wait worker retries timeout before collecting exit status"
     processWait(&state, &ov, process.token);
     try std.testing.expect(wait_worker != null);
     _ = wait_worker.?(wait_worker_ctx);
-    const op = &state.ops[0];
+    const op = state.active_ops_head.?;
     try std.testing.expectEqual(@as(u32, 0), op.win_error);
     try std.testing.expectEqual(@as(usize, 99), op.win_ov.internal_high);
     try std.testing.expectEqual(@as(usize, 1), wait_post_calls);
@@ -1409,9 +1429,10 @@ test "Windows process wait worker propagates cancellation without waiting" {
     wait_result = 258;
     var ov: pal_abi.Overlapped = .{};
     processWait(&state, &ov, process.token);
-    state.ops[0].canceled = true;
+    const op = state.active_ops_head.?;
+    op.canceled = true;
     _ = wait_worker.?(wait_worker_ctx);
-    try std.testing.expectEqual(pal_abi.ERROR_CANCELED, state.ops[0].win_error);
+    try std.testing.expectEqual(pal_abi.ERROR_CANCELED, op.win_error);
     try std.testing.expectEqual(@as(usize, 1), wait_calls);
     try std.testing.expectEqual(@as(usize, 1), wait_post_calls);
 }

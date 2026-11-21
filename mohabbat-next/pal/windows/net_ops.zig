@@ -971,7 +971,7 @@ test "Windows net open validates setup, addresses, and native socket failures" {
 
     initNetTestState(&state);
     state.wsa_started = true;
-    for (&state.handles) |*handle| handle.used = true;
+    state.fail_alloc = true;
     ov = .{};
     netOpen(&state, &ov, "127.0.0.1", 9, 80, 0);
     try expectNetResult(&ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -981,10 +981,11 @@ test "Windows net open validates setup, addresses, and native socket failures" {
     state.wsa_started = true;
     ov = .{};
     netOpen(&state, &ov, "192.0.2.9", 9, 443, 0);
-    try expectNetResult(&ov, 0, 443, state.handles[0].token);
-    try std.testing.expect(state.handles[0].is_socket);
-    try std.testing.expect(!state.handles[0].is_udp);
-    try std.testing.expect(state.handles[0].is_listener);
+    const h0 = state.active_handles_head.?;
+    try expectNetResult(&ov, 0, 443, h0.token);
+    try std.testing.expect(h0.is_socket);
+    try std.testing.expect(!h0.is_udp);
+    try std.testing.expect(h0.is_listener);
     try std.testing.expectEqual(@as(i32, 1), net_test_socket_type);
     try std.testing.expectEqual(@as(i32, 6), net_test_socket_protocol);
     try std.testing.expectEqual(@as(usize, 1), net_test_bind_calls);
@@ -995,9 +996,10 @@ test "Windows net open validates setup, addresses, and native socket failures" {
     state.wsa_started = true;
     ov = .{};
     netOpen(&state, &ov, "0.0.0.0", 7, 53, 1 << 2);
-    try expectNetResult(&ov, 0, 53, state.handles[0].token);
-    try std.testing.expect(state.handles[0].is_udp);
-    try std.testing.expect(!state.handles[0].is_listener);
+    const h1 = state.active_handles_head.?;
+    try expectNetResult(&ov, 0, 53, h1.token);
+    try std.testing.expect(h1.is_udp);
+    try std.testing.expect(!h1.is_listener);
     try std.testing.expectEqual(@as(i32, 2), net_test_socket_type);
     try std.testing.expectEqual(@as(i32, 17), net_test_socket_protocol);
     try std.testing.expectEqual(@as(usize, 0), net_test_listen_calls);
@@ -1023,10 +1025,11 @@ test "Windows net open validates setup, addresses, and native socket failures" {
     state.wsa_started = true;
     ov = .{};
     netOpen(&state, &ov, "127.0.0.1", 9, 443, 1);
-    try expectNetResult(&ov, 0, 443, state.handles[0].token);
+    const h2 = state.active_handles_head.?;
+    try expectNetResult(&ov, 0, 443, h2.token);
     try std.testing.expectEqual(@as(usize, 1), net_test_connect_calls);
-    try std.testing.expect(state.handles[0].is_socket);
-    try std.testing.expect(!state.handles[0].is_listener);
+    try std.testing.expect(h2.is_socket);
+    try std.testing.expect(!h2.is_listener);
 }
 
 test "Windows net accept validates handles and dispatches native accept results" {
@@ -1061,10 +1064,11 @@ test "Windows net accept validates handles and dispatches native accept results"
     const no_op_listener = mem.allocHandle(&state).?;
     no_op_listener.is_socket = true;
     no_op_listener.is_listener = true;
-    for (&state.ops) |*op| op.used = true;
+    state.fail_alloc = true;
     ov = .{};
     netAccept(&state, &ov, no_op_listener.token);
     try expectNetResult(&ov, pal_abi.ERROR_NOMEM, 0, 0);
+    state.fail_alloc = false;
 
     initNetTestState(&state);
     const no_thread_listener = mem.allocHandle(&state).?;
