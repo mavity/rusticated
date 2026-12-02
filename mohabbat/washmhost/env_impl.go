@@ -43,9 +43,13 @@ type HostEnv struct {
 	lastLog                   time.Time
 	forcedExitCode            int32
 	args                      []string
+	envOverrides              []string
 	owningGID                 uint64
 	mod                       api.Module
 	cwd                       string
+	embedded                  bool
+	kwemuPayload              []byte
+	kwemuSysroot              string
 }
 
 type OpState struct {
@@ -124,6 +128,49 @@ func NewHostEnv() *HostEnv {
 	return env
 }
 
+func NewEmbeddedHostEnv(args, envVars []string, cwd string, stdin io.Reader, stdout, stderr io.Writer) *HostEnv {
+	env := &HostEnv{
+		activeOps:         make(map[uint32]*OpState),
+		handles:           make(map[uint64]interface{}),
+		nextHandle:        3,
+		outstandingOps:    0,
+		fileOpsQueue:      make(chan func(), 1000),
+		signals:           make(chan os.Signal, 10),
+		signalWaiters:     make(map[uint32]*OpState),
+		systemInfoWaiters: make(map[uint32]*OpState),
+		pendingSignals:    make(chan *OpState, 100),
+		timers:            make(map[uint32]*time.Timer),
+		forcedExitCode:    -1,
+		args:              args,
+		envOverrides:      envVars,
+		cwd:               cwd,
+		embedded:          true,
+	}
+	if env.cwd == "" {
+		if resolved, err := resolveUsableCwd(); err == nil {
+			env.cwd = resolved
+		} else {
+			env.cwd = "/"
+		}
+	}
+	if stdin != nil {
+		env.handles[0] = stdin
+	} else {
+		env.handles[0] = os.Stdin
+	}
+	if stdout != nil {
+		env.handles[1] = stdout
+	} else {
+		env.handles[1] = os.Stdout
+	}
+	if stderr != nil {
+		env.handles[2] = stderr
+	} else {
+		env.handles[2] = os.Stderr
+	}
+	return env
+}
+
 func (h *HostEnv) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -155,6 +202,12 @@ func (h *HostEnv) currentCwd() string {
 }
 
 func (h *HostEnv) resolveGuestPathForHost(p string) string {
+	if h.kwemuSysroot != "" && strings.HasPrefix(p, "/") && p != "/" {
+		cand := filepath.Join(h.kwemuSysroot, filepath.FromSlash(p[1:]))
+		if _, err := os.Lstat(cand); err == nil {
+			return filepath.Clean(cand)
+		}
+	}
 	if p == "" || (runtime.GOOS == "windows" && p == "/") {
 		return h.currentCwd()
 	}
