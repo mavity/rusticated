@@ -1,0 +1,337 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/sys"
+)
+
+const (
+	elfClass64    = 2
+	elfData2LSB   = 1
+	elfMachineA64 = 183 // EM_AARCH64 (0x00B7)
+)
+
+// isArm64ElfFile reports whether path starts with an ELF64 little-endian AArch64 header.
+func isArm64ElfFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	var hdr [64]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && n < 20 {
+		return false
+	}
+	if !bytes.Equal(hdr[0:4], []byte{0x7f, 'E', 'L', 'F'}) {
+		return false
+	}
+	if hdr[4] != elfClass64 || hdr[5] != elfData2LSB {
+		return false
+	}
+	return binary.LittleEndian.Uint16(hdr[18:20]) == elfMachineA64
+}
+
+// parseShebang reads a leading "#!interpreter [arg]" line from path if present.
+func parseShebang(path string) (interp string, arg string, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+
+	var buf [256]byte
+	n, err := f.Read(buf[:])
+	if err != nil && n < 2 {
+		return "", "", false
+	}
+	if n < 2 || buf[0] != '#' || buf[1] != '!' {
+		return "", "", false
+	}
+	line := string(buf[2:n])
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = line[:idx]
+	}
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", "", false
+	}
+	parts := strings.Fields(line)
+	if len(parts) == 0 {
+		return "", "", false
+	}
+	if len(parts) == 1 {
+		return parts[0], "", true
+	}
+	return parts[0], strings.Join(parts[1:], " "), true
+}
+
+func isRegularFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
+}
+
+func lookupExecutablePath(program, cwd string, env []string, sysroot string) string {
+	if program == "" {
+		return ""
+	}
+	// Explicit path (contains separator)
+	if strings.ContainsAny(program, `/\`) {
+		if filepath.IsAbs(program) {
+			if isRegularFile(program) {
+				return program
+			}
+			if sysroot != "" {
+				cand := filepath.Join(sysroot, filepath.FromSlash(strings.TrimPrefix(program, "/")))
+				if isRegularFile(cand) {
+					return cand
+				}
+			}
+			return ""
+		}
+		base := cwd
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		cand := filepath.Join(base, program)
+		if isRegularFile(cand) {
+			return cand
+		}
+		return ""
+	}
+
+	// Search PATH from env
+	var pathVal string
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "PATH") {
+			pathVal = v
+			break
+		}
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, program)
+		if isRegularFile(cand) {
+			return cand
+		}
+	}
+	if sysroot != "" {
+		for _, sub := range []string{"usr/local/bin", "usr/bin", "bin"} {
+			cand := filepath.Join(sysroot, filepath.FromSlash(sub), program)
+			if isRegularFile(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+// resolveExecutableForKwemu resolves program via PATH and #! shebangs (including
+// `#!/usr/bin/env <prog>`) and reports whether the final binary is an ARM64 ELF.
+func resolveExecutableForKwemu(program string, args []string, cwd string, env []string, sysroot string) (string, []string, bool) {
+	resolved := lookupExecutablePath(program, cwd, env, sysroot)
+	if resolved == "" {
+		return program, args, false
+	}
+
+	curPath := resolved
+	curArgs := append([]string{}, args...)
+
+	for hop := 0; hop < 4; hop++ {
+		if isArm64ElfFile(curPath) {
+			return curPath, curArgs, true
+		}
+		interp, interpArg, ok := parseShebang(curPath)
+		if !ok {
+			return curPath, curArgs, false
+		}
+		// Handle `#!/usr/bin/env <prog>`
+		if (interp == "/usr/bin/env" || strings.HasSuffix(interp, "/env")) && interpArg != "" {
+			envFields := strings.Fields(interpArg)
+			targetProg := envFields[0]
+			extra := envFields[1:]
+			nextPath := lookupExecutablePath(targetProg, cwd, env, sysroot)
+			if nextPath == "" {
+				return curPath, curArgs, false
+			}
+			newArgs := make([]string, 0, len(extra)+1+len(curArgs))
+			newArgs = append(newArgs, extra...)
+			newArgs = append(newArgs, curPath)
+			newArgs = append(newArgs, curArgs...)
+			curPath = nextPath
+			curArgs = newArgs
+			continue
+		}
+		nextPath := lookupExecutablePath(interp, cwd, env, sysroot)
+		if nextPath == "" {
+			return curPath, curArgs, false
+		}
+		newArgs := make([]string, 0, 2+len(curArgs))
+		if interpArg != "" {
+			newArgs = append(newArgs, interpArg)
+		}
+		newArgs = append(newArgs, curPath)
+		newArgs = append(newArgs, curArgs...)
+		curPath = nextPath
+		curArgs = newArgs
+	}
+	return curPath, curArgs, isArm64ElfFile(curPath)
+}
+
+// kwemuProcessEntry tracks a running kwemu.wasm child process spawned from sys_process_spawn.
+type kwemuProcessEntry struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	mu       sync.Mutex
+	exitCode int
+	err      error
+}
+
+func (p *kwemuProcessEntry) Wait() (int, error) {
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.exitCode, p.err
+}
+
+func (p *kwemuProcessEntry) Signal(signum uint32) {
+	switch signum {
+	case 2, 9, 15:
+		if p.cancel != nil {
+			p.cancel()
+		}
+	}
+}
+
+// kwemuPtySession provides a pipe-backed PtySession for interactive kwemu.wasm processes.
+type kwemuPtySession struct {
+	r    *os.File
+	w    *os.File
+	mu   sync.Mutex
+	cols int
+	rows int
+}
+
+func (s *kwemuPtySession) Read(p []byte) (int, error)  { return s.r.Read(p) }
+func (s *kwemuPtySession) Write(p []byte) (int, error) { return s.w.Write(p) }
+func (s *kwemuPtySession) Close() error {
+	e1 := s.r.Close()
+	e2 := s.w.Close()
+	if e1 != nil {
+		return e1
+	}
+	return e2
+}
+func (s *kwemuPtySession) Resize(cols, rows int) error {
+	s.mu.Lock()
+	s.cols = cols
+	s.rows = rows
+	s.mu.Unlock()
+	return nil
+}
+
+type kwemuRunOptions struct {
+	args         []string
+	env          []string
+	cwd          string
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	closers      []io.Closer
+	kwemuWasm    []byte
+	kwemuSysroot string
+}
+
+// RunKwemuWasm executes a kwemu.wasm payload in its own isolated wazero.Runtime
+// using the standard Rusticated env.* ABI without calling os.Exit on guest exit.
+func RunKwemuWasm(ctx context.Context, opts kwemuRunOptions) (int, error) {
+	defer func() {
+		for _, c := range opts.closers {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+
+	rConfig := wazero.NewRuntimeConfig()
+	if ctx.Done() != nil {
+		rConfig = rConfig.WithCloseOnContextDone(true)
+	}
+	r := wazero.NewRuntimeWithConfig(ctx, rConfig)
+	defer r.Close(context.Background())
+
+	decoded, err := r.CompileModule(ctx, opts.kwemuWasm)
+	if err != nil {
+		return 1, fmt.Errorf("kwemu compile failed: %w", err)
+	}
+
+	hEnv := NewEmbeddedHostEnv(opts.args, opts.env, opts.cwd, opts.stdin, opts.stdout, opts.stderr)
+	hEnv.kwemuPayload = opts.kwemuWasm
+	hEnv.kwemuSysroot = opts.kwemuSysroot
+	defer hEnv.Close()
+
+	if err := hEnv.Register(ctx, r); err != nil {
+		return 1, fmt.Errorf("kwemu host ABI registration failed: %w", err)
+	}
+
+	cfg := wazero.NewModuleConfig().WithName("kwemu").WithArgs(opts.args...)
+	mod, err := r.InstantiateModule(ctx, decoded, cfg)
+	if err != nil {
+		if exitErr, ok := err.(*sys.ExitError); ok {
+			return int(exitErr.ExitCode()), nil
+		}
+		return 1, fmt.Errorf("kwemu instantiate failed: %w", err)
+	}
+	hEnv.mod = mod
+
+	runFunc := mod.ExportedFunction("run")
+	if runFunc == nil {
+		return 1, fmt.Errorf("kwemu module missing 'run' export")
+	}
+
+	for {
+		res, err := runFunc.Call(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 130, nil
+			}
+			if exitErr, ok := err.(*sys.ExitError); ok {
+				return int(exitErr.ExitCode()), nil
+			}
+			return 1, fmt.Errorf("kwemu run failed: %w", err)
+		}
+
+		hEnv.mu.Lock()
+		forcedCode := hEnv.forcedExitCode
+		hEnv.mu.Unlock()
+		if forcedCode != -1 {
+			return int(forcedCode), nil
+		}
+
+		if !hEnv.HasActiveOps() {
+			code := int32(0)
+			if len(res) > 0 {
+				code = int32(res[0])
+				if code == -1 {
+					code = 0
+				}
+			}
+			return int(code), nil
+		}
+
+		hEnv.Poll(ctx, mod)
+	}
+}

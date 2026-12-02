@@ -48,6 +48,10 @@ func runPrebuild(ws string, verbose bool, scope PrebuildScope) error {
 		if err := buildDloadWorkers(ws, verbose); err != nil {
 			return fmt.Errorf("dload workers build: %w", err)
 		}
+
+		if err := ApplyKwemuOverlay(ws, verbose); err != nil {
+			return fmt.Errorf("kwemu overlay: %w", err)
+		}
 	}
 	vlogf(verbose, "🍆  Prebuild complete.\n")
 	return nil
