@@ -50,6 +50,13 @@ type HostEnv struct {
 	embedded                  bool
 	kwemuPayload              []byte
 	kwemuSysroot              string
+	jitRuntime                wazero.Runtime
+	jitMods                   map[uint32]jitSlotEntry
+}
+
+type jitSlotEntry struct {
+	mod      api.Module
+	compiled wazero.CompiledModule
 }
 
 type OpState struct {
@@ -183,6 +190,21 @@ func (h *HostEnv) Close() {
 		h.systemInfoTimer = nil
 		h.systemInfoTimerGeneration++
 	}
+	var toClose []jitSlotEntry
+	for slot, entry := range h.jitMods {
+		toClose = append(toClose, entry)
+		delete(h.jitMods, slot)
+	}
+	h.mu.Unlock()
+	for _, entry := range toClose {
+		if entry.mod != nil {
+			_ = entry.mod.Close(context.Background())
+		}
+		if entry.compiled != nil {
+			_ = entry.compiled.Close(context.Background())
+		}
+	}
+	h.mu.Lock()
 }
 
 func (h *HostEnv) currentCwd() string {
@@ -489,6 +511,10 @@ func (h *HostEnv) Register(ctx context.Context, r wazero.Runtime) error {
 	builder.NewFunctionBuilder().WithGoModuleFunction(h.wrapFunc(h.sys_fd_isatty), []api.ValueType{api.ValueTypeI32}, []api.ValueType{api.ValueTypeI32}).Export("fd_isatty")
 
 	builder.NewFunctionBuilder().WithGoModuleFunction(h.wrapFunc(h.sys_process_exit), []api.ValueType{api.ValueTypeI32}, []api.ValueType{}).Export("process_exit")
+
+	builder.NewFunctionBuilder().WithGoModuleFunction(h.wrapFunc(h.sys_kw_host_jit_caps), []api.ValueType{}, []api.ValueType{api.ValueTypeI32}).Export("kw_host_jit_caps")
+	builder.NewFunctionBuilder().WithGoModuleFunction(h.wrapFunc(h.sys_kw_host_jit_compile), []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}, []api.ValueType{api.ValueTypeI32}).Export("kw_host_jit_compile")
+	builder.NewFunctionBuilder().WithGoModuleFunction(h.wrapFunc(h.sys_kw_host_jit_free), []api.ValueType{api.ValueTypeI32}, []api.ValueType{}).Export("kw_host_jit_free")
 
 	builder.NewFunctionBuilder().
 		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, m api.Module, stack []uint64) {

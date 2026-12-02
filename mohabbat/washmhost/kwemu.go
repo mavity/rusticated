@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/sys"
 )
 
@@ -281,6 +282,8 @@ func RunKwemuWasm(ctx context.Context, opts kwemuRunOptions) (int, error) {
 	hEnv := NewEmbeddedHostEnv(opts.args, opts.env, opts.cwd, opts.stdin, opts.stdout, opts.stderr)
 	hEnv.kwemuPayload = opts.kwemuWasm
 	hEnv.kwemuSysroot = opts.kwemuSysroot
+	hEnv.jitRuntime = r
+	hEnv.jitMods = make(map[uint32]jitSlotEntry)
 	defer hEnv.Close()
 
 	if err := hEnv.Register(ctx, r); err != nil {
@@ -333,5 +336,90 @@ func RunKwemuWasm(ctx context.Context, opts kwemuRunOptions) (int, error) {
 		}
 
 		hEnv.Poll(ctx, mod)
+	}
+}
+
+func (h *HostEnv) sys_kw_host_jit_caps(ctx context.Context, m api.Module, stack []uint64) {
+	if h.jitRuntime == nil {
+		stack[0] = 0
+		return
+	}
+	// cap_available (1) | cap_mem32 (2) | cap_table (16) | cap_simd (32)
+	const caps = 1 | 2 | 16 | 32
+	stack[0] = uint64(caps)
+}
+
+func (h *HostEnv) sys_kw_host_jit_compile(ctx context.Context, m api.Module, stack []uint64) {
+	ptr := uint32(stack[0])
+	length := uint32(stack[1])
+	slot := uint32(stack[2])
+	flags := uint32(stack[3])
+
+	if h.jitRuntime == nil {
+		stack[0] = api.EncodeI32(-1)
+		return
+	}
+	raw, ok := m.Memory().Read(ptr, length)
+	if !ok {
+		stack[0] = api.EncodeI32(-1)
+		return
+	}
+	wasmBytes := make([]byte, len(raw))
+	copy(wasmBytes, raw)
+
+	compiled, err := h.jitRuntime.CompileModule(ctx, wasmBytes)
+	if err != nil {
+		debugLog("kw_host_jit_compile slot=%d compile failed: %v", slot, err)
+		stack[0] = api.EncodeI32(-1)
+		return
+	}
+	jitMod, err := h.jitRuntime.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithName(""))
+	if err != nil {
+		_ = compiled.Close(ctx)
+		debugLog("kw_host_jit_compile slot=%d instantiate failed: %v", slot, err)
+		stack[0] = api.EncodeI32(-1)
+		return
+	}
+	if (flags & 1) != 0 {
+		if f := jitMod.ExportedFunction("f"); f != nil {
+			_, _ = f.Call(ctx, 0, 0, 0, 0)
+		}
+	}
+
+	h.mu.Lock()
+	if h.jitMods == nil {
+		h.jitMods = make(map[uint32]jitSlotEntry)
+	}
+	prev, hadPrev := h.jitMods[slot]
+	h.jitMods[slot] = jitSlotEntry{mod: jitMod, compiled: compiled}
+	h.mu.Unlock()
+
+	if hadPrev {
+		if prev.mod != nil {
+			_ = prev.mod.Close(ctx)
+		}
+		if prev.compiled != nil {
+			_ = prev.compiled.Close(ctx)
+		}
+	}
+	debugLog("kw_host_jit_compile slot=%d bytes=%d ok", slot, len(wasmBytes))
+	stack[0] = 0
+}
+
+func (h *HostEnv) sys_kw_host_jit_free(ctx context.Context, m api.Module, stack []uint64) {
+	slot := uint32(stack[0])
+	h.mu.Lock()
+	entry, ok := h.jitMods[slot]
+	if ok {
+		delete(h.jitMods, slot)
+	}
+	h.mu.Unlock()
+	if ok {
+		if entry.mod != nil {
+			_ = entry.mod.Close(ctx)
+		}
+		if entry.compiled != nil {
+			_ = entry.compiled.Close(ctx)
+		}
 	}
 }
