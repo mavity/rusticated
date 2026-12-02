@@ -20,9 +20,11 @@ const washmhostGuestArgsEnv = "MOHABBAT_WASHMHOST_GUEST_ARGS"
 const washmhostTestTimeoutEnv = "MOHABBAT_WASHMHOST_TEST_TIMEOUT"
 
 var (
-	BuildVersion  = "0.0.0-dev"
-	BuildTime     = "unknown"
-	BuildPlatform = "unknown"
+	BuildVersion         = "0.0.0-dev"
+	BuildTime            = "unknown"
+	BuildPlatform        = "unknown"
+	washmhostKwemuWasm   = ""
+	washmhostKwemuRoot   = ""
 )
 
 func ensurePosixOutputRunnable(args []string) {
@@ -85,6 +87,26 @@ func splitWashmhostArgs(args []string) (platform string, cwd string, guestArgs [
 				return "", "", nil, fmt.Errorf("missing argument after --cwd")
 			}
 			cwd = raw[i+1]
+			i++
+		case "--kwemu":
+			if i+1 >= len(raw) {
+				return "", "", nil, fmt.Errorf("missing argument after --kwemu")
+			}
+			if abs, absErr := filepath.Abs(raw[i+1]); absErr == nil {
+				washmhostKwemuWasm = abs
+			} else {
+				washmhostKwemuWasm = raw[i+1]
+			}
+			i++
+		case "--kwemu-sysroot":
+			if i+1 >= len(raw) {
+				return "", "", nil, fmt.Errorf("missing argument after --kwemu-sysroot")
+			}
+			if abs, absErr := filepath.Abs(raw[i+1]); absErr == nil {
+				washmhostKwemuRoot = abs
+			} else {
+				washmhostKwemuRoot = raw[i+1]
+			}
 			i++
 		default:
 			guestArgs = append(guestArgs, arg)

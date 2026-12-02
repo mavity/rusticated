@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -97,6 +98,208 @@ func (h *HostEnv) sys_process_spawn(ctx context.Context, m api.Module, stack []u
 			cmd.Dir = h.resolveGuestPathForHost(cwd)
 		} else if hcwd := h.currentCwd(); hcwd != "" {
 			cmd.Dir = hcwd
+		}
+
+		// Auto-dispatch ARM64 ELF binaries (and #! scripts resolving to them) to kwemu.wasm.
+		if len(h.kwemuPayload) > 0 {
+			if resolvedProg, resolvedArgs, isArm64 := resolveExecutableForKwemu(program, args, cmd.Dir, cmd.Env, h.kwemuSysroot); isArm64 {
+				var (
+					stdinR      io.Reader = os.Stdin
+					stdoutW     io.Writer = os.Stdout
+					stderrW     io.Writer = os.Stderr
+					closers     []io.Closer
+					pipeHandles []uint64
+					ptySpec     string
+					ptySession  *kwemuPtySession
+				)
+				for _, spec := range stdio {
+					if spec == "pty" || strings.HasPrefix(spec, "pty:") {
+						ptySpec = spec
+						break
+					}
+				}
+				if ptySpec != "" {
+					cols, rows := 80, 24
+					if strings.HasPrefix(ptySpec, "pty:") {
+						parts := strings.Split(ptySpec[4:], ",")
+						if len(parts) >= 2 {
+							fmt.Sscanf(parts[0], "%d", &cols)
+							fmt.Sscanf(parts[1], "%d", &rows)
+						}
+						if len(parts) >= 3 && parts[2] != "" {
+							mergedEnv = append(mergedEnv, "TERM="+parts[2])
+							cmd.Env = guestRuntimeEnvForWasm(mergedEnv)
+						}
+					}
+					inR, inW, err1 := os.Pipe()
+					outR, outW, err2 := os.Pipe()
+					if err1 != nil || err2 != nil {
+						if inR != nil {
+							_ = inR.Close()
+						}
+						if inW != nil {
+							_ = inW.Close()
+						}
+						if outR != nil {
+							_ = outR.Close()
+						}
+						if outW != nil {
+							_ = outW.Close()
+						}
+						err := err1
+						if err == nil {
+							err = err2
+						}
+						h.fileOpsQueue <- func() {
+							defer h.DecOpsFor(state)
+							if !h.IsOpActive(ovPtr, state.opID) {
+								return
+							}
+							h.mu.Lock()
+							delete(h.activeOps, ovPtr)
+							h.mu.Unlock()
+							writeOverlapped(m, ovPtr, mapErrno(err), 0, 0)
+						}
+						return
+					}
+					stdinR = inR
+					stdoutW = outW
+					stderrW = outW
+					closers = append(closers, inR, outW)
+					ptySession = &kwemuPtySession{r: outR, w: inW, cols: cols, rows: rows}
+				} else {
+					for i, spec := range stdio {
+						if spec == "inherit" {
+							continue
+						} else if spec == "pipe" {
+							pr, pw, err := os.Pipe()
+							if err == nil {
+								h.mu.Lock()
+								ph := h.nextHandle
+								h.nextHandle++
+								if i == 0 {
+									h.handles[ph] = pw
+									stdinR = pr
+									closers = append(closers, pr)
+								} else {
+									h.handles[ph] = pr
+									if i == 1 {
+										stdoutW = pw
+									} else if i == 2 {
+										stderrW = pw
+									}
+									closers = append(closers, pw)
+								}
+								h.mu.Unlock()
+								pipeHandles = append(pipeHandles, ph)
+							}
+						} else if spec == "null" {
+							if f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0); err == nil {
+								switch i {
+								case 0:
+									stdinR = f
+								case 1:
+									stdoutW = f
+								case 2:
+									stderrW = f
+								}
+								closers = append(closers, f)
+							}
+						} else if strings.HasPrefix(spec, "fd:") {
+							var handle uint64
+							fmt.Sscanf(spec[3:], "%d", &handle)
+							h.mu.Lock()
+							fAny, ok := h.handles[handle]
+							h.mu.Unlock()
+							if ok {
+								if f, isFile := fAny.(*os.File); isFile && f != os.Stdin && f != os.Stdout && f != os.Stderr {
+									if dup, dupErr := dupHostFile(f); dupErr == nil {
+										fAny = dup
+										closers = append(closers, dup)
+									}
+								}
+								switch i {
+								case 0:
+									if r, ok := fAny.(io.Reader); ok {
+										stdinR = r
+									}
+								case 1:
+									if w, ok := fAny.(io.Writer); ok {
+										stdoutW = w
+									}
+								case 2:
+									if w, ok := fAny.(io.Writer); ok {
+										stderrW = w
+									}
+								}
+							}
+						}
+					}
+				}
+				var resExt uint64
+				for j, ph := range pipeHandles {
+					if j < 4 {
+						resExt |= (ph & 0xFFFF) << (j * 16)
+					}
+				}
+				childCtx, childCancel := context.WithCancel(context.Background())
+				entry := &kwemuProcessEntry{
+					cancel: childCancel,
+					done:   make(chan struct{}),
+				}
+				kwArgs := append([]string{resolvedProg}, resolvedArgs...)
+				go func() {
+					defer close(entry.done)
+					code, runErr := RunKwemuWasm(childCtx, kwemuRunOptions{
+						args:         kwArgs,
+						env:          cmd.Env,
+						cwd:          cmd.Dir,
+						stdin:        stdinR,
+						stdout:       stdoutW,
+						stderr:       stderrW,
+						closers:      closers,
+						kwemuWasm:    h.kwemuPayload,
+						kwemuSysroot: h.kwemuSysroot,
+					})
+					entry.mu.Lock()
+					entry.exitCode = code
+					entry.err = runErr
+					entry.mu.Unlock()
+				}()
+
+				h.mu.Lock()
+				ph := h.nextHandle
+				h.nextHandle++
+				h.handles[ph] = entry
+				var ptyHandle uint64
+				if ptySession != nil {
+					ptyHandle = h.nextHandle
+					h.nextHandle++
+					h.handles[ptyHandle] = ptySession
+				}
+				h.mu.Unlock()
+
+				extra := make([]byte, 40)
+				binary.LittleEndian.PutUint64(extra[0:8], ph)
+				var extResult uint64
+				if ptyHandle != 0 {
+					binary.LittleEndian.PutUint64(extra[8:16], ptyHandle)
+					extResult = ph | (ptyHandle << 32)
+				} else {
+					extResult = ph | (resExt << 32)
+				}
+				h.fileOpsQueue <- func() {
+					defer h.DecOpsFor(state)
+					if !h.IsOpActive(ovPtr, state.opID) {
+						return
+					}
+					h.mu.Lock()
+					delete(h.activeOps, ovPtr)
+					h.mu.Unlock()
+					writeOverlappedExtended(m, ovPtr, 0, 0, extResult, extra)
+				}
+				return
+			}
 		}
 
 		if len(stdio) > 0 {
@@ -315,6 +518,10 @@ func (h *HostEnv) sys_process_wait(ctx context.Context, m api.Module, stack []ui
 				ptyWaiter = w
 			}
 		}
+	case *kwemuProcessEntry:
+		if v != nil {
+			ptyWaiter = v
+		}
 	}
 	if cmd == nil && ptyWaiter == nil {
 		writeOverlapped(m, ovPtr, wasiEBADF, 0, 0)
@@ -368,6 +575,11 @@ func (h *HostEnv) sys_process_signal(ctx context.Context, m api.Module, stack []
 		if v != nil {
 			cmd = v.cmd
 		}
+	case *kwemuProcessEntry:
+		if v != nil {
+			v.Signal(signum)
+		}
+		return
 	}
 	if cmd == nil || cmd.Process == nil {
 		return
@@ -434,7 +646,9 @@ func (h *HostEnv) sys_process_exit(ctx context.Context, m api.Module, stack []ui
 		handlesCount, timersCount, waitersCount)
 
 	h.Close()
-	os.Exit(int(code))
+	if !h.embedded {
+		os.Exit(int(code))
+	}
 }
 
 func (h *HostEnv) sys_get_args(ctx context.Context, m api.Module, stack []uint64) {
@@ -472,7 +686,12 @@ func (h *HostEnv) sys_get_env(ctx context.Context, m api.Module, stack []uint64)
 	ptr := uint32(stack[0])
 	lenBytes := uint32(stack[1])
 
-	vars := guestEnvForWasm(os.Environ())
+	var vars []string
+	if h.envOverrides != nil {
+		vars = guestEnvForWasm(h.envOverrides)
+	} else {
+		vars = guestEnvForWasm(os.Environ())
+	}
 
 	var bytesNeeded uint32
 	for _, envVar := range vars {
