@@ -180,6 +180,14 @@ func RunWasm(ctx context.Context, payload []byte, args []string) (int, error) {
 	hEnv := NewHostEnv()
 	defer hEnv.Close()
 	hEnv.args = args
+	if washmhostKwemuWasm != "" {
+		kwBytes, err := os.ReadFile(washmhostKwemuWasm)
+		if err != nil {
+			return 1, fmt.Errorf("failed to read --kwemu wasm %q: %w", washmhostKwemuWasm, err)
+		}
+		hEnv.kwemuPayload = kwBytes
+		hEnv.kwemuSysroot = washmhostKwemuRoot
+	}
 	debugLog("host environment created: cwd=%q stdin_tty=%t stdout_tty=%t",
 		hEnv.currentCwd(), term.IsTerminal(int(os.Stdin.Fd())), term.IsTerminal(int(os.Stdout.Fd())))
 	if err := hEnv.Register(ctx, r); err != nil {
