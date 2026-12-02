@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(u32, "a64_fuzz", 0);
     opts.addOption(u64, "a64_fuzz_seed", 1);
     opts.addOption(bool, "stats", false);
-    opts.addOption(bool, "jit", false);
+    opts.addOption(bool, "jit", true);
     opts.addOption(u32, "jit_threshold", 1 << 17);
     opts.addOption(u32, "jit_grow", 32768);
     const kw_opts = opts.createModule();
