@@ -630,11 +630,14 @@ class HostState {
     return active !== undefined && active.opId === opId;
   }
 
-  completeOp(ovPtr, opId, errorCode, continued, resultExt) {
+  completeOp(ovPtr, opId, errorCode, continued, resultExt, extraBytes = null) {
     if (!this.isOpActive(ovPtr, opId)) return false;
     this.activeOps.delete(ovPtr);
     this.pendingCount--;
     writeOverlapped(this.view, ovPtr, errorCode, continued, resultExt);
+    if (extraBytes && extraBytes.length > 0) {
+      this.getGuestSlice(ovPtr + 24, extraBytes.length).set(extraBytes);
+    }
     return true;
   }
 
@@ -826,16 +829,17 @@ function makeBrowserImports(hostState, fs, params = {}) {
   function finishPipeReads(pipe) {
     while (pipe.readers.length > 0 && (pipe.buffer.length > 0 || pipe.writerClosed || pipe.readerClosed)) {
       const request = pipe.readers.shift();
-      if (!hostState.isOpActive(request.ovPtr, request.opId)) continue;
+      const targetHost = request.hostState || hostState;
+      if (!targetHost.isOpActive(request.ovPtr, request.opId)) continue;
       if (pipe.readerClosed) {
-        hostState.enqueue(() => hostState.completeOp(request.ovPtr, request.opId, wasiEBADF, 0, 0));
+        targetHost.enqueue(() => targetHost.completeOp(request.ovPtr, request.opId, wasiEBADF, 0, 0));
         continue;
       }
       const count = Math.min(request.len, pipe.buffer.length);
       if (count > 0) {
-        hostState.getGuestSlice(request.ptr, count).set(pipe.buffer.splice(0, count));
+        targetHost.getGuestSlice(request.ptr, count).set(pipe.buffer.splice(0, count));
       }
-      hostState.enqueue(() => hostState.completeOp(request.ovPtr, request.opId, 0, 0, count));
+      targetHost.enqueue(() => targetHost.completeOp(request.ovPtr, request.opId, 0, 0, count));
     }
   }
 
@@ -978,6 +982,10 @@ function makeBrowserImports(hostState, fs, params = {}) {
       }
 
       if (h.type === 'stdin') {
+        if (typeof h.onRead === 'function') {
+          h.onRead(ovPtrNum, opId, uPtr, uLen);
+          return;
+        }
         if (hostState.stdinBuffer.length > 0) {
           const toRead = Math.min(uLen, hostState.stdinBuffer.length);
           const chunk = hostState.stdinBuffer.splice(0, toRead);
@@ -995,18 +1003,24 @@ function makeBrowserImports(hostState, fs, params = {}) {
         return;
       }
 
-      if (h.type === 'pipe_r') {
+      if (h.type === 'null') {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, 0, 0, 0));
+        return;
+      }
+
+      if (h.type === 'pipe_r' || h.type === 'pty') {
+        const pipe = h.type === 'pty' ? h.outPipe : h.pipe;
         if (uLen === 0) {
           hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, 0));
           return;
         }
-        const reader = { ovPtr: Number(ovPtr), opId, ptr: uPtr, len: uLen };
-        h.pipe.readers.push(reader);
+        const reader = { hostState, ovPtr: Number(ovPtr), opId, ptr: uPtr, len: uLen };
+        pipe.readers.push(reader);
         hostState.setOpCancel(ovPtrNum, opId, () => {
-          const idx = h.pipe.readers.indexOf(reader);
-          if (idx >= 0) h.pipe.readers.splice(idx, 1);
+          const idx = pipe.readers.indexOf(reader);
+          if (idx >= 0) pipe.readers.splice(idx, 1);
         });
-        finishPipeReads(h.pipe);
+        finishPipeReads(pipe);
         return;
       }
 
@@ -1073,13 +1087,19 @@ function makeBrowserImports(hostState, fs, params = {}) {
         return;
       }
 
-      if (h.type === 'pipe_w') {
-        if (h.pipe.readerClosed) {
+      if (h.type === 'null') {
+        hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, uLen));
+        return;
+      }
+
+      if (h.type === 'pipe_w' || h.type === 'pty') {
+        const pipe = h.type === 'pty' ? h.inPipe : h.pipe;
+        if (pipe.readerClosed) {
           hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEPIPE, 0, 0));
           return;
         }
-        for (const byte of chunk) h.pipe.buffer.push(byte);
-        finishPipeReads(h.pipe);
+        for (const byte of chunk) pipe.buffer.push(byte);
+        finishPipeReads(pipe);
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, uLen));
         return;
       }
@@ -1621,15 +1641,21 @@ function makeBrowserImports(hostState, fs, params = {}) {
       waiters.set(ptr, opId);
     },
 
-    tty_get_size: (ptr) => {
+    tty_get_size: (ptrOrHandle) => {
+      if (typeof ptrOrHandle === 'bigint') {
+        const h = hostState.getHandle(ptrOrHandle);
+        if (h && typeof h.cols === 'number' && typeof h.rows === 'number') {
+          return ((h.cols & 0xffff) << 16) | (h.rows & 0xffff);
+        }
+      }
       const sizeCb = typeof hostState.getTtySizeCb === 'function'
         ? hostState.getTtySizeCb
         : (() => ({ cols: 80, rows: 24 }));
       const { cols, rows } = sizeCb();
-      if (ptr !== 0) {
+      if (typeof ptrOrHandle !== 'bigint' && ptrOrHandle !== 0) {
         const view = hostState.view;
-        view.setUint16(Number(ptr), rows, true);
-        view.setUint16(Number(ptr) + 2, cols, true);
+        view.setUint16(Number(ptrOrHandle), rows, true);
+        view.setUint16(Number(ptrOrHandle) + 2, cols, true);
       }
       return ((cols & 0xffff) << 16) | (rows & 0xffff);
     },
@@ -1657,7 +1683,9 @@ function makeBrowserImports(hostState, fs, params = {}) {
 
     fd_isatty: (handle) => {
       const h = hostState.getHandle(handle);
-      return (h && (h.type === 'stdin' || h.type === 'stdout' || h.type === 'stderr')) ? 1 : 0;
+      if (!h) return 0;
+      if (typeof h.isatty === 'boolean') return h.isatty ? 1 : 0;
+      return (h.type === 'stdin' || h.type === 'stdout' || h.type === 'stderr' || h.type === 'pty') ? 1 : 0;
     },
 
     get_platform_info: (ptr, maxLen) => {
@@ -2027,41 +2055,130 @@ function makeBrowserImports(hostState, fs, params = {}) {
       });
     },
 
-    // ── Process Control Stubs ────────────────────────────────────────────────
-    process_spawn: (ovPtr) => {
-      const opId = hostState.registerOp(Number(ovPtr));
-      hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiENOSYS, 0, 0));
+    // ── Process Control & Kwemu ARM64 ELF Dispatch ───────────────────────────
+    process_spawn: (ovPtr, cfgPtr, cfgLen) => {
+      const ovPtrNum = Number(ovPtr) >>> 0;
+      const opId = hostState.registerOp(ovPtrNum);
+      const uPtr = Number(cfgPtr) >>> 0;
+      const uLen = Number(cfgLen) >>> 0;
+      if (uLen === 0 || uPtr + uLen > hostState.view.byteLength) {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+        return;
+      }
+      const cfgBytes = hostState.getGuestSlice(uPtr, uLen).slice();
+      const parsed = parseProcessSpawnConfig(cfgBytes, decoder);
+      if (!parsed.program) {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+        return;
+      }
+
+      const mergedEnv = mergeProcessEnv(envObj, parsed.envVars);
+      const childCwd = parsed.cwd ? resolvePath(hostState.cwd, parsed.cwd) : hostState.cwd;
+
+      (async () => {
+        const resolved = await resolveExecutableForKwemuBrowser(fs, childCwd, mergedEnv, parsed.program, parsed.args);
+        if (!resolved.isArm64) {
+          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiENOSYS, 0, 0));
+          return;
+        }
+        const kwemuModule = await loadKwemuModule(params);
+        if (!kwemuModule) {
+          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiENOSYS, 0, 0));
+          return;
+        }
+        const spawned = await spawnKwemuProcess({
+          kwemuModule,
+          parentHost: hostState,
+          fs,
+          params,
+          args: [resolved.program, ...resolved.args],
+          env: mergedEnv,
+          cwd: childCwd,
+          stdio: parsed.stdio,
+          finishPipeReads
+        });
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, 0, 0, spawned.extResult, spawned.extra));
+      })().catch((err) => {
+        console.error('[washmhost] process_spawn failed:', err);
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, mapErrno(err), 0, 0));
+      });
     },
     process_pipe: (ovPtr) => {
       const ptr = Number(ovPtr);
       const opId = hostState.registerOp(ptr);
-      const pipe = { buffer: [], readers: [], readerClosed: false, writerClosed: false };
+      const pipe = { buffer: [], readers: [], readerClosed: false, writerClosed: false, readerRefs: 1, writerRefs: 1 };
       const readHandle = hostState.allocHandle({
         type: 'pipe_r',
         pipe,
         close: () => {
-          pipe.readerClosed = true;
-          pipe.buffer.length = 0;
-          finishPipeReads(pipe);
+          pipe.readerRefs = Math.max(0, (pipe.readerRefs || 1) - 1);
+          if (pipe.readerRefs === 0) {
+            pipe.readerClosed = true;
+            pipe.buffer.length = 0;
+            finishPipeReads(pipe);
+          }
         }
       });
       const writeHandle = hostState.allocHandle({
         type: 'pipe_w',
         pipe,
         close: () => {
-          pipe.writerClosed = true;
-          finishPipeReads(pipe);
+          pipe.writerRefs = Math.max(0, (pipe.writerRefs || 1) - 1);
+          if (pipe.writerRefs === 0) {
+            pipe.writerClosed = true;
+            finishPipeReads(pipe);
+          }
         }
       });
       const resultExt = (writeHandle << 32n) | readHandle;
       hostState.enqueue(() => hostState.completeOp(ptr, opId, 0, 0, resultExt));
     },
-    process_wait: (ovPtr) => {
-      const opId = hostState.registerOp(Number(ovPtr));
-      hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiENOSYS, 0, 0));
+    process_wait: (ovPtr, procHandle) => {
+      const ovPtrNum = Number(ovPtr) >>> 0;
+      const opId = hostState.registerOp(ovPtrNum);
+      const proc = hostState.getHandle(procHandle);
+      if (!proc || proc.type !== 'process') {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEBADF, 0, 0));
+        return;
+      }
+      if (proc.exited) {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, 0, 0, proc.exitCode));
+        return;
+      }
+      const waiter = { ovPtr: ovPtrNum, opId };
+      proc.waiters.push(waiter);
+      hostState.setOpCancel(ovPtrNum, opId, () => {
+        const idx = proc.waiters.indexOf(waiter);
+        if (idx >= 0) proc.waiters.splice(idx, 1);
+      });
     },
-    process_signal: () => wasiENOSYS
+    process_signal: (procHandle, signum) => {
+      const proc = hostState.getHandle(procHandle);
+      if (!proc || proc.type !== 'process') return wasiEBADF;
+      const sig = Number(signum);
+      if (sig === 2 || sig === 9 || sig === 15) {
+        if (!proc.exited && proc.childHost) {
+          proc.childHost.forcedExitCode = 128 + sig;
+          proc.childHost.wakeScheduler();
+        }
+      }
+      return 0;
+    }
   };
+
+  if (params.kwemuHost) {
+    const kh = params.kwemuHost;
+    env.kw_host_jit_caps = () => kh.caps();
+    env.kw_host_jit_compile = (ptr, len, slot, flags) => kh.compile(ptr, len, slot, flags);
+    env.kw_host_jit_free = (slot) => kh.free(slot);
+  }
+
+  if (params.kwemuHost) {
+    const kh = params.kwemuHost;
+    env.kw_host_jit_caps = () => kh.caps();
+    env.kw_host_jit_compile = (ptr, len, slot, flags) => kh.compile(ptr, len, slot, flags);
+    env.kw_host_jit_free = (slot) => kh.free(slot);
+  }
 
   // ABI aliases for compatibility across builds
   env.proc_spawn = env.process_spawn;
@@ -2075,9 +2192,432 @@ function makeBrowserImports(hostState, fs, params = {}) {
   return { env };
 }
 
+// ── Kwemu Browser Process Runner ─────────────────────────────────────────────
+let cachedKwemuModule = null;
+let cachedKwemuPromise = null;
+
+function parseProcessSpawnConfig(cfgBytes, decoder) {
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < cfgBytes.length; i++) {
+    if (cfgBytes[i] === 0) {
+      parts.push(decoder.decode(cfgBytes.subarray(start, i)));
+      start = i + 1;
+    }
+  }
+  if (start < cfgBytes.length) {
+    parts.push(decoder.decode(cfgBytes.subarray(start)));
+  }
+  const program = parts[0] || '';
+  const args = [];
+  const envVars = [];
+  let cwd = '';
+  const stdio = [];
+  let section = 0;
+  for (let i = 1; i < parts.length; i++) {
+    if (parts[i] === '') {
+      section++;
+      if (section > 3) break;
+      continue;
+    }
+    if (section === 0) args.push(parts[i]);
+    else if (section === 1) envVars.push(parts[i]);
+    else if (section === 2 && !cwd) cwd = parts[i];
+    else if (section === 3) stdio.push(parts[i]);
+  }
+  return { program, args, envVars, cwd, stdio };
+}
+
+function mergeProcessEnv(baseEnv, overrides) {
+  const out = {};
+  if (Array.isArray(baseEnv)) {
+    for (const kv of baseEnv) {
+      const eq = kv.indexOf('=');
+      if (eq > 0) out[kv.slice(0, eq)] = kv.slice(eq + 1);
+    }
+  } else if (baseEnv && typeof baseEnv === 'object') {
+    Object.assign(out, baseEnv);
+  }
+  for (const kv of overrides) {
+    const eq = kv.indexOf('=');
+    if (eq > 0) out[kv.slice(0, eq)] = kv.slice(eq + 1);
+  }
+  return out;
+}
+
+function isArm64ElfBytes(bytes) {
+  if (!bytes || bytes.length < 20) return false;
+  if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) return false;
+  if (bytes[4] !== 2 || bytes[5] !== 1) return false; // ELF64, little-endian
+  const machine = bytes[18] | (bytes[19] << 8);
+  return machine === 183; // EM_AARCH64
+}
+
+function parseShebangLine(bytes) {
+  if (!bytes || bytes.length < 2 || bytes[0] !== 0x23 || bytes[1] !== 0x21) return null;
+  let end = bytes.length;
+  for (let i = 2; i < Math.min(bytes.length, 256); i++) {
+    if (bytes[i] === 0x0a || bytes[i] === 0x0d) {
+      end = i;
+      break;
+    }
+  }
+  const line = new TextDecoder().decode(bytes.subarray(2, end)).trim();
+  if (!line) return null;
+  const idx = line.search(/\s/);
+  if (idx < 0) return { interp: line, arg: '' };
+  return { interp: line.slice(0, idx), arg: line.slice(idx).trim() };
+}
+
+async function readBrowserExecutable(fs, cwd, envMap, target) {
+  if (!target) return null;
+  const tryPath = async (p) => {
+    try {
+      const resolved = await fs.resolveEntryPath(p, cwd, true);
+      if (resolved && resolved.entry && resolved.entry.type === 'file') {
+        const full = await fs.getEntry(resolved.path);
+        const content = (full && full.content) || resolved.entry.content || new Uint8Array(0);
+        return { path: resolved.path, content };
+      }
+    } catch (_) {}
+    return null;
+  };
+  if (target.includes('/')) {
+    return tryPath(target);
+  }
+  const pathStr = envMap.PATH || '/bin';
+  for (const dir of pathStr.split(':')) {
+    if (!dir) continue;
+    const hit = await tryPath(resolvePath(cwd, `${dir}/${target}`));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function resolveExecutableForKwemuBrowser(fs, cwd, envMap, program, args) {
+  let cur = await readBrowserExecutable(fs, cwd, envMap, program);
+  if (!cur) return { program, args, isArm64: false };
+  let curArgs = [...args];
+  for (let depth = 0; depth < 4; depth++) {
+    if (isArm64ElfBytes(cur.content)) {
+      return { program: cur.path, args: curArgs, isArm64: true };
+    }
+    const sb = parseShebangLine(cur.content);
+    if (!sb) break;
+    let interp = sb.interp;
+    let extra = sb.arg ? [sb.arg] : [];
+    if (interp === '/usr/bin/env' || interp === '/bin/env') {
+      const fields = sb.arg.split(/\s+/).filter(Boolean);
+      if (fields.length === 0) break;
+      interp = fields[0];
+      extra = fields.slice(1);
+    }
+    const next = await readBrowserExecutable(fs, cwd, envMap, interp);
+    if (!next) break;
+    curArgs = [...extra, cur.path, ...curArgs];
+    cur = next;
+  }
+  return { program: cur.path, args: curArgs, isArm64: isArm64ElfBytes(cur.content) };
+}
+
+async function loadKwemuModule(params = {}) {
+  if (params.kwemuModule instanceof WebAssembly.Module) {
+    return params.kwemuModule;
+  }
+  if (cachedKwemuModule) return cachedKwemuModule;
+  if (cachedKwemuPromise) return cachedKwemuPromise;
+
+  cachedKwemuPromise = (async () => {
+    const src = params.kwemu;
+    if (src instanceof ArrayBuffer || ArrayBuffer.isView(src)) {
+      cachedKwemuModule = await WebAssembly.compile(src);
+      return cachedKwemuModule;
+    }
+    const fetchFn = params.fetch || (typeof fetch === 'function' ? fetch : null);
+    if (!fetchFn) return null;
+    const candidates = Array.isArray(src)
+      ? src
+      : (typeof src === 'string' && src ? [src] : ['./kwemu.wasm', './release/dist/kwemu.wasm', './mohabbat/kwemu/zig-out/bin/kwemu.wasm']);
+    for (const url of candidates) {
+      try {
+        const res = await fetchFn(url);
+        if (!res.ok) continue;
+        const buf = await res.arrayBuffer();
+        cachedKwemuModule = await WebAssembly.compile(buf);
+        return cachedKwemuModule;
+      } catch (_) {}
+    }
+    return null;
+  })();
+
+  const mod = await cachedKwemuPromise;
+  if (!mod) cachedKwemuPromise = null;
+  return mod;
+}
+
+async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, env, cwd, stdio, finishPipeReads }) {
+  const childHost = new HostState();
+  childHost.cwd = cwd;
+
+  const closers = [];
+  const pipeHandles = [];
+  let ptySpec = '';
+  for (const spec of stdio) {
+    if (spec === 'pty' || spec.startsWith('pty:')) {
+      ptySpec = spec;
+      break;
+    }
+  }
+
+  let ptyObj = null;
+  let ttyCols = 80;
+  let ttyRows = 24;
+
+  const wirePipeRead = (pipe, isatty) => ({
+    type: 'pipe_r',
+    pipe,
+    isatty,
+    close: () => {
+      pipe.readerRefs = Math.max(0, (pipe.readerRefs || 1) - 1);
+      if (pipe.readerRefs === 0) {
+        pipe.readerClosed = true;
+        pipe.buffer.length = 0;
+        finishPipeReads(pipe);
+      }
+    }
+  });
+  const wirePipeWrite = (pipe, isatty) => ({
+    type: 'pipe_w',
+    pipe,
+    isatty,
+    close: () => {
+      pipe.writerRefs = Math.max(0, (pipe.writerRefs || 1) - 1);
+      if (pipe.writerRefs === 0) {
+        pipe.writerClosed = true;
+        finishPipeReads(pipe);
+      }
+    }
+  });
+
+  if (ptySpec) {
+    if (ptySpec.startsWith('pty:')) {
+      const parts = ptySpec.slice(4).split(',');
+      if (parts.length >= 2) {
+        ttyCols = parseInt(parts[0], 10) || 80;
+        ttyRows = parseInt(parts[1], 10) || 24;
+      }
+      if (parts.length >= 3 && parts[2]) {
+        env = { ...env, TERM: parts[2] };
+      }
+    }
+    const inPipe = { buffer: [], readers: [], readerClosed: false, writerClosed: false, readerRefs: 1, writerRefs: 1 };
+    const outPipe = { buffer: [], readers: [], readerClosed: false, writerClosed: false, readerRefs: 1, writerRefs: 1 };
+    const childIn = wirePipeRead(inPipe, true);
+    const childOut = wirePipeWrite(outPipe, true);
+    childHost.handles.set(0n, childIn);
+    childHost.handles.set(1n, childOut);
+    childHost.handles.set(2n, childOut);
+    closers.push(() => {
+      childIn.close();
+      childOut.close();
+    });
+    ptyObj = {
+      type: 'pty',
+      inPipe,
+      outPipe,
+      cols: ttyCols,
+      rows: ttyRows,
+      resize: (c, r) => {
+        ptyObj.cols = c;
+        ptyObj.rows = r;
+      },
+      close: () => {
+        inPipe.writerRefs = Math.max(0, inPipe.writerRefs - 1);
+        if (inPipe.writerRefs === 0) {
+          inPipe.writerClosed = true;
+          finishPipeReads(inPipe);
+        }
+        outPipe.readerRefs = Math.max(0, outPipe.readerRefs - 1);
+        if (outPipe.readerRefs === 0) {
+          outPipe.readerClosed = true;
+          outPipe.buffer.length = 0;
+          finishPipeReads(outPipe);
+        }
+      }
+    };
+  } else {
+    const inheritStdin = {
+      type: 'stdin',
+      isatty: true,
+      onRead: (ovPtr, opId, ptr, len) => {
+        if (parentHost.stdinBuffer.length > 0) {
+          const toRead = Math.min(len, parentHost.stdinBuffer.length);
+          const chunk = parentHost.stdinBuffer.splice(0, toRead);
+          childHost.getGuestSlice(ptr, toRead).set(chunk);
+          childHost.enqueue(() => childHost.completeOp(ovPtr, opId, 0, 0, toRead));
+        } else {
+          const waiter = { ovPtr, opId, ptr, len };
+          parentHost.pendingStdinReads.push(waiter);
+          // Forward parent stdin push to childHost
+          const origGetSlice = parentHost.getGuestSlice.bind(parentHost);
+          void origGetSlice;
+          childHost.setOpCancel(ovPtr, opId, () => {
+            const idx = parentHost.pendingStdinReads.indexOf(waiter);
+            if (idx >= 0) parentHost.pendingStdinReads.splice(idx, 1);
+          });
+        }
+      }
+    };
+    const inheritOut = (stream) => ({
+      type: stream,
+      isatty: false,
+      fd: stream === 'stderr' ? 2 : 1
+    });
+    childHost.handles.set(0n, inheritStdin);
+    childHost.handles.set(1n, inheritOut('stdout'));
+    childHost.handles.set(2n, inheritOut('stderr'));
+
+    for (let i = 0; i < stdio.length && i < 3; i++) {
+      const spec = stdio[i];
+      if (spec === 'inherit') {
+        continue;
+      } else if (spec === 'null') {
+        childHost.handles.set(BigInt(i), { type: 'null', isatty: false });
+      } else if (spec === 'pipe') {
+        const pipe = { buffer: [], readers: [], readerClosed: false, writerClosed: false, readerRefs: 1, writerRefs: 1 };
+        if (i === 0) {
+          const parentH = parentHost.allocHandle(wirePipeWrite(pipe, false));
+          const childR = wirePipeRead(pipe, false);
+          childHost.handles.set(0n, childR);
+          closers.push(() => childR.close());
+          pipeHandles.push(parentH);
+        } else {
+          const parentH = parentHost.allocHandle(wirePipeRead(pipe, false));
+          const childW = wirePipeWrite(pipe, false);
+          childHost.handles.set(BigInt(i), childW);
+          closers.push(() => childW.close());
+          pipeHandles.push(parentH);
+        }
+      } else if (spec.startsWith('fd:')) {
+        const hNum = BigInt(parseInt(spec.slice(3), 10) || 0);
+        const target = parentHost.getHandle(hNum);
+        if (target) {
+          if (target.type === 'pipe_r' && target.pipe) {
+            target.pipe.readerRefs = (target.pipe.readerRefs || 1) + 1;
+            const cr = wirePipeRead(target.pipe, false);
+            childHost.handles.set(BigInt(i), cr);
+            closers.push(() => cr.close());
+          } else if (target.type === 'pipe_w' && target.pipe) {
+            target.pipe.writerRefs = (target.pipe.writerRefs || 1) + 1;
+            const cw = wirePipeWrite(target.pipe, false);
+            childHost.handles.set(BigInt(i), cw);
+            closers.push(() => cw.close());
+          } else {
+            childHost.handles.set(BigInt(i), target);
+          }
+        }
+      }
+    }
+  }
+
+  let childInstance = null;
+  const jitMods = new Map();
+  const kwemuHost = {
+    caps: () => 1 | 2 | 16 | 32,
+    compile: (ptr, len, slot, flags) => {
+      try {
+        const bytes = childHost.getGuestSlice(Number(ptr) >>> 0, Number(len) >>> 0).slice();
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod, {
+          kwemu: {
+            memory: childHost.memory,
+            __indirect_function_table: childInstance.exports.__indirect_function_table
+          }
+        });
+        jitMods.set(Number(slot), inst);
+        if ((Number(flags) & 1) !== 0 && typeof inst.exports.f === 'function') {
+          inst.exports.f(0n, 0n, 0n, 0n);
+        }
+        return 0;
+      } catch (err) {
+        console.error('[washmhost/kwemu] JIT compile failed:', err);
+        return -1;
+      }
+    },
+    free: (slot) => {
+      jitMods.delete(Number(slot));
+    }
+  };
+
+  const childImports = makeBrowserImports(childHost, fs, {
+    ...params,
+    args,
+    env,
+    kwemuHost,
+    stdout: (bytes) => {
+      if (typeof parentHost.stdoutCb === 'function') parentHost.stdoutCb(bytes);
+      else if (Array.isArray(parentHost.earlyOutput)) parentHost.earlyOutput.push({ stream: 'stdout', bytes });
+    },
+    stderr: (bytes) => {
+      if (typeof parentHost.stderrCb === 'function') parentHost.stderrCb(bytes);
+      else if (Array.isArray(parentHost.earlyOutput)) parentHost.earlyOutput.push({ stream: 'stderr', bytes });
+    },
+    getTtySize: () => ({ cols: ttyCols, rows: ttyRows })
+  });
+
+  childInstance = await WebAssembly.instantiate(kwemuModule, childImports);
+  childHost.memory = childInstance.exports.memory;
+  const childRun = childInstance.exports.run || childInstance.exports._start;
+
+  const procEntry = {
+    type: 'process',
+    childHost,
+    exited: false,
+    exitCode: 0,
+    waiters: []
+  };
+  const childHandle = parentHost.allocHandle(procEntry);
+
+  runEventLoop(childHost, childRun, (code) => {
+    procEntry.exited = true;
+    procEntry.exitCode = Number(code) || 0;
+    jitMods.clear();
+    for (const c of closers) {
+      try { c(); } catch (_) {}
+    }
+    const waiters = procEntry.waiters.splice(0);
+    for (const w of waiters) {
+      parentHost.enqueue(() => parentHost.completeOp(w.ovPtr, w.opId, 0, 0, procEntry.exitCode));
+    }
+  });
+
+  let ptyHandle = 0n;
+  if (ptyObj) {
+    ptyHandle = parentHost.allocHandle(ptyObj);
+  }
+
+  const extra = new Uint8Array(40);
+  const extraView = new DataView(extra.buffer);
+  extraView.setBigUint64(0, childHandle, true);
+  extraView.setBigUint64(8, ptyHandle, true);
+
+  let extResult = childHandle;
+  if (ptyHandle !== 0n) {
+    extResult = childHandle | (ptyHandle << 32n);
+  } else {
+    let packed = 0n;
+    for (let j = 0; j < pipeHandles.length && j < 4; j++) {
+      packed |= (pipeHandles[j] & 0xffffn) << BigInt(j * 16);
+    }
+    extResult = childHandle | (packed << 32n);
+  }
+  return { extResult, extra };
+}
+
 // ── Cooperative Event Loop ───────────────────────────────────────────────────
 async function runEventLoop(hostState, runFunc, onExit) {
   let firstTurn = true;
+  let syncTurns = 0;
   while (true) {
     // 1. Drain pending completions into guest WASM memory
     hostState.drainQueue();
@@ -2109,8 +2649,12 @@ async function runEventLoop(hostState, runFunc, onExit) {
 
     // 4. Synchronously queued completions need an immediate next pass
     if (hostState.completionQueue.length > 0) {
+      if (++syncTurns % 32 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
       continue;
     }
+    syncTurns = 0;
 
     // 5. A parked guest can have no outstanding host operation yet (for
     // example, before its input goroutine starts). Give startup one extra turn,
