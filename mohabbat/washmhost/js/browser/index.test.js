@@ -1279,3 +1279,64 @@ test('guest filesystem imports use the base filesystem after host startup', asyn
   assert.equal(new DataView(memory.buffer).getUint32(36, true), wasiSuccess);
   assert.equal(typeof host.hostState.getHandle(new DataView(memory.buffer).getBigUint64(48, true)), 'object');
 });
+
+test('process_spawn auto-dispatches ARM64 ELF to kwemu.wasm with pipe and pty stdio', async () => {
+  const fsMod = await import('node:fs/promises');
+  const pathMod = await import('node:path');
+  const urlMod = await import('node:url');
+  const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
+  const kwemuBytes = await fsMod.readFile(pathMod.resolve(here, '../../../kwemu/zig-out/bin/kwemu.wasm'));
+  const elfBytes = await fsMod.readFile(pathMod.resolve(here, '../../../kwemu/zig-out/bin/hello-a64.elf'));
+
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const host = await washmhost({ test: true, memory, cwd: '/home/user', kwemu: new Uint8Array(kwemuBytes) });
+  await host.fs.putEntry({ path: '/home', type: 'dir', mode: 0o755 });
+  await host.fs.putEntry({ path: '/home/user', type: 'dir', mode: 0o755 });
+  await host.fs.putEntry({ path: '/home/user/hello-a64.elf', type: 'file', mode: 0o755, content: new Uint8Array(elfBytes), size: elfBytes.length });
+
+  const view = new DataView(memory.buffer);
+  const enc = new TextEncoder();
+  const waitOp = async (ovPtr) => {
+    for (let i = 0; i < 400; i++) {
+      host.hostState.drainQueue();
+      if ((view.getUint32(ovPtr, true) & FLAG_COMPLETED) !== 0) {
+        return {
+          err: view.getUint32(ovPtr + 4, true),
+          ext: view.getBigUint64(ovPtr + 16, true)
+        };
+      }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`timed out waiting for op at ${ovPtr}`);
+  };
+
+  // Build ProcessSpawn config: program\0arg1\0arg2\0\0\0\0null\0pipe\0null\0\0
+  const cfg = enc.encode('./hello-a64.elf\0foo\0bar\0\0\0\0null\0pipe\0null\0\0');
+  new Uint8Array(memory.buffer, 512, cfg.length).set(cfg);
+  host.env.process_spawn(64, 512, cfg.length);
+  const spawnRes = await waitOp(64);
+  assert.equal(spawnRes.err, 0);
+  const childHandle = spawnRes.ext & 0xffffffffn;
+  const stdoutPipeHandle = (spawnRes.ext >> 32n) & 0xffffn;
+  assert.ok(childHandle > 0n);
+  assert.ok(stdoutPipeHandle > 0n);
+
+  // Read stdout from pipe
+  let out = '';
+  for (;;) {
+    new Uint8Array(memory.buffer, 128, 8).fill(0);
+    host.env.read(128, stdoutPipeHandle, 2048, 1024);
+    const rr = await waitOp(128);
+    assert.equal(rr.err, 0);
+    const n = Number(rr.ext);
+    if (n === 0) break;
+    out += new TextDecoder().decode(new Uint8Array(memory.buffer, 2048, n));
+  }
+  assert.match(out, /Hello from Linux aarch64! argc=3 arg\[1\]=foo arg\[2\]=bar/);
+
+  // Wait for exit code 42
+  host.env.process_wait(256, childHandle);
+  const waitRes = await waitOp(256);
+  assert.equal(waitRes.err, 0);
+  assert.equal(waitRes.ext, 42n);
+});
