@@ -40,7 +40,7 @@ func hasRustup() bool {
 // resolveToolchain reads the compiler identity as seen from dir (honoring the
 // per-directory rustup-proxy resolution).
 func resolveToolchain(dir string) (toolchainInfo, error) {
-	vv := exec.Command("rustc", "-vV")
+	vv := rustCommand("rustc", "-vV")
 	vv.Dir = dir
 	out, err := vv.Output()
 	if err != nil {
@@ -69,7 +69,7 @@ func resolveToolchain(dir string) (toolchainInfo, error) {
 		}
 	}
 
-	sr := exec.Command("rustc", "--print", "sysroot")
+	sr := rustCommand("rustc", "--print", "sysroot")
 	sr.Dir = dir
 	sout, err := sr.Output()
 	if err != nil {
@@ -82,7 +82,7 @@ func resolveToolchain(dir string) (toolchainInfo, error) {
 // rustTargetStdPresent reports whether the precompiled std for triple is
 // already available to the compiler resolved from dir.
 func rustTargetStdPresent(dir, triple string) bool {
-	cmd := exec.Command("rustc", "--print", "target-libdir", "--target", triple)
+	cmd := rustCommand("rustc", "--print", "target-libdir", "--target", triple)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {

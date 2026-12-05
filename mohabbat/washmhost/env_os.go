@@ -170,8 +170,8 @@ func (h *HostEnv) sys_tty_get_size(ctx context.Context, apiMod api.Module, stack
 
 func (h *HostEnv) sys_tty_set_size(ctx context.Context, apiMod api.Module, stack []uint64) {
 	handle := stack[0]
-	cols := int(stack[1])
-	rows := int(stack[2])
+	cols := int(int32(stack[1]))
+	rows := int(int32(stack[2]))
 	debugLog("ABI tty_set_size: handle=%d cols=%d rows=%d", handle, cols, rows)
 
 	h.mu.Lock()
@@ -215,10 +215,15 @@ func (h *HostEnv) sys_tty_set_size(ctx context.Context, apiMod api.Module, stack
 // The guest fd is treated as a handle (fds 0/1/2 alias the standard-stream handles).
 // Returns 1 if the underlying OS file is a terminal, 0 otherwise.
 func (h *HostEnv) sys_fd_isatty(ctx context.Context, apiMod api.Module, stack []uint64) {
-	fd := int64(stack[0]) // fd is passed as i32 but wazero sign-extends into uint64
+	fd := int32(stack[0])
+	if fd < 0 {
+		stack[0] = 0
+		debugLog("ABI fd_isatty: fd=%d negative result=false", fd)
+		return
+	}
 
 	h.mu.Lock()
-	fAny, ok := h.handles[uint64(fd)]
+	fAny, ok := h.handles[uint64(uint32(fd))]
 	h.mu.Unlock()
 
 	if !ok {
