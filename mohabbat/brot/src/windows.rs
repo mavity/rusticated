@@ -17,6 +17,16 @@ use crate::win32::Win32::UI::Shell::CommandLineToArgvW;
 
 // Using the rust_eh_personality already provided by rusticated's lib.rs
 
+/// Counts UTF-16 code units before the terminating nul using volatile reads
+/// so LLVM does not lower the loop into a CRT `wcslen` libcall.
+unsafe fn u16_cstr_len(ptr: *const u16) -> usize {
+    let mut len = 0;
+    while unsafe { core::ptr::read_volatile(ptr.add(len)) } != 0 {
+        len += 1;
+    }
+    len
+}
+
 fn parse_u16_u64(ptr: *const u16) -> Option<u64> {
     if ptr.is_null() {
         return None;
@@ -25,10 +35,7 @@ fn parse_u16_u64(ptr: *const u16) -> Option<u64> {
     while unsafe { *ptr.offset(start) } == b' ' as u16 {
         start += 1;
     }
-    let mut end = start;
-    while unsafe { *ptr.offset(end) } != 0 {
-        end += 1;
-    }
+    let mut end = start + unsafe { u16_cstr_len(ptr.offset(start)) } as isize;
     while end > start && unsafe { *ptr.offset(end - 1) } == b' ' as u16 {
         end -= 1;
     }
@@ -54,13 +61,10 @@ pub unsafe fn run() -> ! {
     }
 
     let arg1_ptr = unsafe { *argv.offset(1) };
-    let mut len = 0;
-    while unsafe { *arg1_ptr.offset(len) } != 0 {
-        len += 1;
-    }
-    let mut wide_path = alloc::vec![0u16; (len + 1) as usize];
-    unsafe { core::ptr::copy_nonoverlapping(arg1_ptr, wide_path.as_mut_ptr(), len as usize) };
-    wide_path[len as usize] = 0;
+    let len = unsafe { u16_cstr_len(arg1_ptr) };
+    let mut wide_path = alloc::vec![0u16; len + 1];
+    unsafe { core::ptr::copy_nonoverlapping(arg1_ptr, wide_path.as_mut_ptr(), len) };
+    wide_path[len] = 0;
 
     let pool_len = parse_u16_u64(unsafe { *argv.offset(2) }).unwrap_or_else(|| unsafe { ExitProcess(103) }) as usize;
     let washmhost_offset = parse_u16_u64(unsafe { *argv.offset(3) }).unwrap_or_else(|| unsafe { ExitProcess(103) }) as usize;
@@ -193,12 +197,9 @@ pub unsafe fn run() -> ! {
         if num_args > 7 {
             for i in 7..num_args {
                 let arg_ptr = *argv.offset(i as isize);
-                let mut len = 0;
-                while *arg_ptr.offset(len) != 0 {
-                    len += 1;
-                }
-                let mut arg_wide = alloc::vec![0u16; len as usize];
-                core::ptr::copy_nonoverlapping(arg_ptr, arg_wide.as_mut_ptr(), len as usize);
+                let len = u16_cstr_len(arg_ptr);
+                let mut arg_wide = alloc::vec![0u16; len];
+                core::ptr::copy_nonoverlapping(arg_ptr, arg_wide.as_mut_ptr(), len);
                 let arg_str = String::from_utf16_lossy(&arg_wide);
                 cmd_str.push(' ');
                 if arg_str.contains(' ') {

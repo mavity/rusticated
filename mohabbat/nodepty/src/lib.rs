@@ -437,38 +437,45 @@ pub unsafe extern "C" fn _Unwind_Resume(_: *mut c_void) -> ! {
 pub unsafe extern "C" fn rust_eh_personality() {}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
+    let dst_u8 = dst as *mut u8;
+    let src_u8 = src as *const u8;
     for i in 0..len {
-        unsafe { *dst.add(i) = *src.add(i) };
+        unsafe { *dst_u8.add(i) = *src_u8.add(i) };
     }
     dst
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, len: usize) -> *mut c_void {
+    let dst_u8 = dst as *mut u8;
     for i in 0..len {
-        unsafe { *dst.add(i) = value as u8 };
+        unsafe { *dst_u8.add(i) = value as u8 };
     }
     dst
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn memmove(dst: *mut c_void, src: *const c_void, len: usize) -> *mut c_void {
     if (dst as usize) <= (src as usize) {
         unsafe { memcpy(dst, src, len) }
     } else {
+        let dst_u8 = dst as *mut u8;
+        let src_u8 = src as *const u8;
         for i in (0..len).rev() {
-            unsafe { *dst.add(i) = *src.add(i) };
+            unsafe { *dst_u8.add(i) = *src_u8.add(i) };
         }
         dst
     }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, len: usize) -> i32 {
+    let a_u8 = a as *const u8;
+    let b_u8 = b as *const u8;
     for i in 0..len {
-        let av = unsafe { *a.add(i) };
-        let bv = unsafe { *b.add(i) };
+        let av = unsafe { *a_u8.add(i) };
+        let bv = unsafe { *b_u8.add(i) };
         if av != bv {
             return av as i32 - bv as i32;
         }
@@ -477,9 +484,10 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn strlen(value: *const u8) -> usize {
+pub unsafe extern "C" fn strlen(value: *const c_char) -> usize {
+    let value_u8 = value as *const u8;
     let mut len = 0;
-    while unsafe { *value.add(len) } != 0 {
+    while unsafe { *value_u8.add(len) } != 0 {
         len += 1;
     }
     len
