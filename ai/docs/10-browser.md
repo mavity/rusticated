@@ -62,13 +62,30 @@ Search in priority order (preferring Chrome/Edge stable, then Beta/Canary/Chromi
 
 ### Requirement #5: Mandatory `nickname` & Tab Ownership (Collision-Free Concurrency)
 
-How do we persist `nickname` across separate Kabibi processes so Agent `"researcher"` and Agent `"tester"` never clobber each other even if a page navigates to a new domain?
+Tab ownership across concurrent and restarted Kabibi processes is coordinated through a **profile-scoped registry file** backed by **per-tab in-page identity markers**:
 
-* **Mechanism 1 (`Target.setAutoAttach` + `window.name` + `Page.addScriptToEvaluateOnNewDocument`):**
-When Kabibi claims or creates a tab (`Target.createTarget`) for `nickname: "shopping"`, it evaluates:
-1. `Page.addScriptToEvaluateOnNewDocument` injecting `window.__kabibi_nick = "shopping";` so even cross-origin navigations inside that tab retain the nickname!
-2. Writes a lightweight registry file `<user-data-dir>/kabibi_tabs.json` mapping `{"shopping": "<targetId>"}`.
-3. **Optional Visual Badge in Tab Title:** Inject a tiny title prefix observer (`document.title = "[🤖 shopping] " + document.title`) or favicon badge so the **human user** looking at the browser immediately sees which tab belongs to which Kabibi agent!
+1. **Profile-Scoped Registry File (`<user-data-dir>/kabibi_tabs.json`):**
+   * Stored inside the browser's `--user-data-dir` profile directory so separate browser profiles/instances never share or collide on target IDs.
+   * Maps `nickname -> targetId` (e.g., `{"shopping": "<targetId>"}`) as the shared cross-process index.
+   * Treated as a validated cache: every `targetId` read from disk is verified against live page targets from `Target.getTargets`; stale entries (closed tabs or restarted browser) are pruned or repaired.
+
+2. **In-Memory Cache + Backing Store Reconciliation:**
+   * Each Kabibi process maintains an in-memory `nickname -> TabSession` cache for fast reuse.
+   * On a cache miss (or when the cached `targetId` is no longer present in `Target.getTargets`), Kabibi consults `<user-data-dir>/kabibi_tabs.json` and reconciles against live browser targets.
+
+3. **Short-Term Cross-Process Locking & Atomic Writes:**
+   * Updates to `kabibi_tabs.json` acquire a short-lived cross-process lock (e.g., `<user-data-dir>/kabibi_tabs.json.lock`) with bounded backoff polling when contended and stale-lock recovery (via lock timestamp/PID metadata) so a crashed process cannot wedge other instances.
+   * Writes serialize to a sibling temporary file, flush/sync, and atomically replace `kabibi_tabs.json` via rename so concurrent readers never see partial JSON.
+   * The lock is held strictly for the brief read/merge/write transaction—never across CDP network calls or browser actions.
+
+4. **Per-Tab Identity Markers & Fallback Discovery:**
+   * When claiming or creating a tab (`Target.createTarget`) for `nickname: "shopping"`, Kabibi registers `Page.addScriptToEvaluateOnNewDocument` and evaluates immediately to set `window.__kabibi_nick = "shopping"` and `window.name = "__kabibi_nick:shopping"`, preserving ownership across cross-origin navigations.
+   * Injects a lightweight visual title badge (`document.title = "[🤖 shopping] " + document.title`) so the human user can immediately identify which tab belongs to which agent.
+   * If `kabibi_tabs.json` is missing or its `targetId` is stale, Kabibi falls back to scanning live page targets (checking the `[🤖 <nickname>]` title badge first, then probing `window.__kabibi_nick` / `window.name`), reattaches to the matching tab, and repairs the registry file.
+
+5. **Concurrent Claim / Creation Reconciliation:**
+   * Because file locking does not span CDP tab creation, two processes starting cold for the same unclaimed nickname can race.
+   * On registry commit, if another process has already recorded a live `targetId` for that nickname, the losing process adopts the winning `targetId` and closes its redundant blank tab (or coordinates via a short-lived claim/reservation entry in the locked registry) so at most one tab owns a nickname.
 
 
 
@@ -246,8 +263,6 @@ To keep tool schemas cheap in Gemma 4's context window, we can expose your 10 ca
 | **`browser_eval`** | #6, #5, #7, #8, #9 | `nickname`, `expression` (JS snippet, auto-awaited if Promise) |
 | **`browser_cdp`** | Raw CDP escape hatch | `nickname`, `method` (e.g. `"Network.getCookies"`), `params` (JSON object) |
 
-> I think the tab relationship needs to be stored in browser itself somehow. Look if CDP allows some kind of storage in-browser. If not, consider alternatives, maybe open hidden about:blank or web worker or something of the sort, and use some sort of localStorage in that context? Think!
->
 > Also don't include angle brackets in HTML tags, header is fine no need to make it three times more token as \<header\>.
 >
 > Repetition of structurally identically siblings is completely out of question. The repetition we allow to fold is when parent contains the same name/text as child, or all the children textually are in the parent in their lexical order (that means parent's text is redundant and repeats the children's) - in that case parent simply loses text designation and AI reads the text from individual children. We absolutely need to retain a set of 50 elements inside the parent, because those are actual data entries that matter.
@@ -261,8 +276,6 @@ To keep tool schemas cheap in Gemma 4's context window, we can expose your 10 ca
 > And for any long URLs truncate.
 >
 > The frame renderer - we will not accept clunky frames. Either it should be rendered a-la iPhone 1 skeumorphic plus rounded borders plus blur shadow, or we don't want it. I think HTML already provides a way to generate precise artwork and CSS comes with all tools included. But if it's excessive we can leave it aside for now. Corny MSPaint-like pseudo-screenshots will not be accepted.
-
-I think the tab relationship needs to be stored in browser itself somehow. Look if CDP allows some kind of storage in-browser. If not, consider alternatives, maybe open hidden about:blank or web worker or something of the sort, and use some sort of localStorage in that context? Think!
 
 Also don't include angle brackets in HTML tags, header is fine no need to make it three times more token as <header>.
 
