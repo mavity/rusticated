@@ -2,6 +2,7 @@ package mohabbat
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,7 +30,7 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 	if verbose {
 		args = append(args, "--features", "verbose")
 	}
-	cmd := exec.Command("cargo", args...)
+	cmd := rustCommand("cargo", args...)
 	cmd.Env = env
 	cmd.Dir = ws
 	if err := runCmd(cmd, "cargo build "+projectName+" (wasm)", verbose); err != nil {
@@ -53,7 +54,20 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 	}
 
 	isRusticatedTarget := strings.Contains(targetName, "rusticated")
+	isBrotNoCRT := s.goos == "windows" || s.goos == "linux"
 	absPkgDir := filepath.Join(ws, pkgDir)
+
+	var brotSpecPath string
+	artifactTargetDir := targetName
+	if isBrotNoCRT {
+		specDir := filepath.Join(ws, "target", "brot-spec")
+		var brotName string
+		brotSpecPath, brotName, err = ensureBrotTargetSpec(specDir, targetName, s.goos, s.goarch)
+		if err != nil {
+			return "", err
+		}
+		artifactTargetDir = brotName
+	}
 
 	// buildTarget runs the cargo build. overlaySysroot is empty on the normal
 	// (first) attempt and is only set on a failure-driven retry, where it is
@@ -66,7 +80,14 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 		if verbose {
 			args = append(args, "--features", "verbose")
 		}
-		if isRusticatedTarget {
+		if isBrotNoCRT {
+			targetArg = filepath.ToSlash(cleanWindowsPath(brotSpecPath))
+			args = append(args,
+				"-Z", "build-std=core,alloc",
+				"--config", "unstable.json-target-spec=true",
+				"-Z", "unstable-options",
+			)
+		} else if isRusticatedTarget {
 			targetPath := filepath.Join(ws, "target", "rusticated-spec", name+".json")
 			evalPath, err := filepath.EvalSymlinks(targetPath)
 			if err == nil {
@@ -82,30 +103,6 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 		// `--sysroot` (retry only) is additive to the existing linker flags
 		// rather than overriding them (cargo takes the last rustflags config).
 		var rustflags []string
-		if s.goos == "linux" && !isRusticatedTarget {
-			rustflags = append(rustflags, "'-C'", "'link-self-contained=no'", "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'")
-			// Static-PIE (ET_DYN, no PT_INTERP). Android's linker rejects
-			// ET_EXEC; brot's _start applies the relocations itself.
-			rustflags = append(rustflags,
-				"'-C'", "'relocation-model=pic'",
-				"'-C'", "'target-feature=+crt-static'",
-				"'-C'", "'link-arg=-pie'",
-				"'-C'", "'link-arg=--no-dynamic-linker'")
-		}
-		if s.goos == "windows" && (strings.Contains(name, "windows-gnu") || strings.Contains(name, "windows-gnullvm")) {
-			// Brot is no_std/no_main and uses raw-dylib for all Win32 APIs.
-			// Windows GNU/GNULLVM targets normally inject late-link-args for
-			// MinGW libraries (-lmingw32, -lmsvcrt, etc.) and startup objects.
-			// These don't exist on non-Windows hosts, and on Windows hosts
-			// they might cause "double entry point" conflicts with brot.
-			// We use rust-lld with a stub directory to satisfy the linker
-			// without requiring a real MinGW environment.
-			stubDir := filepath.Join(ws, "target", "brot-stubs")
-			if err := ensureBrotStubs(stubDir); err != nil {
-				return err
-			}
-			rustflags = append(rustflags, "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", stubDir))
-		}
 		if s.goos == "darwin" {
 			// Cross-compile darwin brot using lld in Mach-O mode (darwin-lld).
 			// A minimal libSystem.B.tbd stub is used to satisfy the linker without
@@ -127,7 +124,7 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 		}
 
 		meta := GetBuildMetadata(ws)
-		cmd := exec.Command("cargo", args...)
+		cmd := rustCommand("cargo", args...)
 		env := os.Environ()
 		env = upsertEnv(env, "BUILD_VERSION", meta.Version)
 		env = upsertEnv(env, "BUILD_TIME", meta.Time)
@@ -153,7 +150,7 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 	err = buildTarget(targetName, "")
 	if err != nil {
 		// Classify: is the failure caused by a genuinely missing target std?
-		if !isRusticatedTarget && !rustTargetStdPresent(absPkgDir, targetName) {
+		if !isRusticatedTarget && !isBrotNoCRT && !rustTargetStdPresent(absPkgDir, targetName) {
 			overlaySysroot, remErr := remediateMissingTarget(absPkgDir, targetName)
 			if remErr != nil {
 				return "", fmt.Errorf("%s cargo build failed for %s (target %q missing, fallback failed: %v)", pkgDir, s.name, targetName, remErr)
@@ -174,7 +171,7 @@ copyArtifact:
 	if s.goos == "windows" {
 		srcExt = ".exe"
 	}
-	srcPath := filepath.Join(ws, "target", targetName, "release", "brot"+srcExt)
+	srcPath := filepath.Join(ws, "target", artifactTargetDir, "release", "brot"+srcExt)
 	outPath := brotPath(buildDir, s)
 	bytes, err := os.ReadFile(srcPath)
 	if err != nil {
@@ -184,6 +181,84 @@ copyArtifact:
 		return "", err
 	}
 	return targetName, nil
+}
+
+func brotTargetName(baseName, goos string) string {
+	switch goos {
+	case "windows":
+		return strings.Replace(baseName, "-pc-windows-", "-brot-windows-", 1)
+	case "linux":
+		return strings.Replace(baseName, "-unknown-linux-", "-brot-linux-", 1)
+	default:
+		return baseName
+	}
+}
+
+func transformBrotTargetSpec(baseSpec []byte, baseName, goos, goarch string) ([]byte, string, error) {
+	var spec map[string]interface{}
+	if err := json.Unmarshal(baseSpec, &spec); err != nil {
+		return nil, "", fmt.Errorf("parse target spec %s: %w", baseName, err)
+	}
+
+	brotName := brotTargetName(baseName, goos)
+	spec["panic-strategy"] = "abort"
+	spec["no-default-libraries"] = true
+	spec["crt-objects-fallback"] = "false"
+	delete(spec, "pre-link-objects-fallback")
+	delete(spec, "post-link-objects-fallback")
+	spec["late-link-args"] = map[string]interface{}{}
+	spec["linker"] = "rust-lld"
+	spec["linker-flavor"] = "gnu-lld"
+
+	switch goos {
+	case "windows":
+		archArg := "i386pep"
+		if goarch == "arm64" {
+			archArg = "arm64pe"
+		}
+		spec["crt-static-respected"] = true
+		spec["crt-static-default"] = true
+		spec["pre-link-args"] = map[string]interface{}{
+			"gnu-lld": []string{"-m", archArg, "--entry=mainCRTStartup", "--subsystem=console"},
+		}
+	case "linux":
+		spec["os"] = "linux"
+		spec["position-independent-executables"] = true
+		spec["static-position-independent-executables"] = true
+		spec["relocation-model"] = "pic"
+		spec["pre-link-args"] = map[string]interface{}{
+			"gnu-lld": []string{"-nostdlib", "-pie", "--no-dynamic-linker", "--build-id=none"},
+		}
+	}
+
+	out, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return nil, "", fmt.Errorf("marshal brot target spec %s: %w", brotName, err)
+	}
+	return out, brotName, nil
+}
+
+func ensureBrotTargetSpec(specDir, baseName, goos, goarch string) (string, string, error) {
+	if err := os.MkdirAll(specDir, 0o755); err != nil {
+		return "", "", fmt.Errorf("mkdir brot-spec: %w", err)
+	}
+	specOut, err := rustCommand("rustc", "-Z", "unstable-options", "--print", "target-spec-json", "--target", baseName).Output()
+	if err != nil {
+		return "", "", fmt.Errorf("print target-spec-json for %s: %w", baseName, err)
+	}
+	specBytes, brotName, err := transformBrotTargetSpec(specOut, baseName, goos, goarch)
+	if err != nil {
+		return "", "", err
+	}
+	specPath := filepath.Join(specDir, brotName+".json")
+	if err := writeFileIfChanged(specPath, specBytes); err != nil {
+		return "", "", fmt.Errorf("write brot target spec %s: %w", specPath, err)
+	}
+	evalPath, err := filepath.EvalSymlinks(specPath)
+	if err == nil {
+		specPath = evalPath
+	}
+	return specPath, brotName, nil
 }
 
 func cargoTargetName(s slot) (string, error) {
@@ -249,7 +324,7 @@ func remediateMissingTarget(dir, targetName string) (string, error) {
 }
 
 func rustcHostTriple() (string, error) {
-	cmd := exec.Command("rustc", "-vV")
+	cmd := rustCommand("rustc", "-vV")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = os.Stderr
@@ -265,6 +340,6 @@ func rustcHostTriple() (string, error) {
 }
 
 func rustcTargetSpecAvailable(target string) bool {
-	cmd := exec.Command("rustc", "-Z", "unstable-options", "--print", "target-spec-json", "--target", target)
+	cmd := rustCommand("rustc", "-Z", "unstable-options", "--print", "target-spec-json", "--target", target)
 	return cmd.Run() == nil
 }
