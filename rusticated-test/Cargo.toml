@@ -1,6 +1,6 @@
 [package]
 name = "rusticated-test"
-version = "0.8.45"
+version = "0.8.46"
 edition = "2024"
 publish = false
 
