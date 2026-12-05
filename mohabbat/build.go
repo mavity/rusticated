@@ -3,7 +3,6 @@ package mohabbat
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -270,7 +269,7 @@ func buildBrotliWasm(ws, buildDir string, verbose bool) error {
 		"--config", "unstable.json-target-spec=true",
 		"--target", "wasm32-unknown-unknown"}
 
-	cmd := exec.Command("cargo", args...)
+	cmd := rustCommand("cargo", args...)
 	cmd.Dir = filepath.Join(ws, pkgDir)
 	cmd.Env = env
 
