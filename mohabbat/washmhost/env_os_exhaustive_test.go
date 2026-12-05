@@ -424,3 +424,29 @@ func TestSysGetRandomExhaustive(t *testing.T) {
 		}
 	})
 }
+
+type stubPtySession struct{}
+
+func (stubPtySession) Read(p []byte) (int, error)  { return 0, nil }
+func (stubPtySession) Write(p []byte) (int, error) { return len(p), nil }
+func (stubPtySession) Close() error                { return nil }
+func (stubPtySession) Resize(cols, rows int) error { return nil }
+
+func TestSysFdIsattyIgnoresUpperStackBits(t *testing.T) {
+	env := NewHostEnv()
+	env.handles[0] = stubPtySession{}
+	ctx := context.Background()
+	mod := newMockModule(64)
+
+	stack := []uint64{uint64(0x173) << 32}
+	env.sys_fd_isatty(ctx, mod, stack)
+	if stack[0] != 1 {
+		t.Fatalf("expected fd_isatty to mask i32 argument and return 1, got %d", stack[0])
+	}
+
+	negStack := []uint64{uint64(0xffffffff)}
+	env.sys_fd_isatty(ctx, mod, negStack)
+	if negStack[0] != 0 {
+		t.Fatalf("expected fd_isatty(-1) to return 0, got %d", negStack[0])
+	}
+}

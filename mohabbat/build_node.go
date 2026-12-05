@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -161,7 +160,7 @@ func buildNodePtyArtifactsFor(ws, buildDir string, verbose bool, artifactName st
 			"--target", target.triple,
 			"--config", fmt.Sprintf("target.%s.rustflags=[%s]", target.triple, strings.Join(target.rustflags, ", ")),
 		}
-		cmd := exec.Command("cargo", args...)
+		cmd := rustCommand("cargo", args...)
 		cmd.Dir = ws
 		cmd.Env = os.Environ()
 		if target.sdkRoot != "" {

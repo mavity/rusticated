@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -61,7 +61,7 @@ func runPrebuild(ws string, verbose bool, scope PrebuildScope) error {
 // for each target, and writes target/rusticated-spec/config.toml.
 func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 	// Get host triple from rustc.
-	out, err := exec.Command("rustc", "-vV").Output()
+	out, err := rustCommand("rustc", "-vV").Output()
 	if err != nil {
 		return fmt.Errorf("rustc -vV failed: %w", err)
 	}
@@ -123,7 +123,7 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 			vlogf(verbose, "🍆  Processing target: %s -> %s\n", baseName, customName)
 
 			// Get target spec JSON from rustc.
-			specOut, err := exec.Command("rustc", "-Z", "unstable-options",
+			specOut, err := rustCommand("rustc", "-Z", "unstable-options",
 				"--print", "target-spec-json", "--target", baseName).Output()
 			if err != nil {
 				fmt.Printf("🍆    Skipping %s (rustc error)\n", baseName)
@@ -222,14 +222,7 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 				spec["env"] = ""
 			}
 
-			// Set metadata.std = false.
-			if meta, ok := spec["metadata"]; ok {
-				if metaMap, ok := meta.(map[string]interface{}); ok {
-					metaMap["std"] = false
-				}
-			} else {
-				spec["metadata"] = map[string]interface{}{"std": false}
-			}
+			disableTargetStdMetadata(spec)
 
 			// Write JSON spec.
 			specJSON, err := json.MarshalIndent(spec, "", "  ")
@@ -245,7 +238,7 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 
 			// Build sysroot for this target.
 			existingRustflags := os.Getenv("RUSTFLAGS")
-			rustflags := "-Zunstable-options --cfg backtrace_in_libstd"
+			rustflags := "-Zunstable-options --cfg backtrace_in_libstd -Zembed-metadata=yes"
 			if existingRustflags != "" {
 				rustflags = existingRustflags + " " + rustflags
 			}
@@ -268,7 +261,7 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 			// runBuild constructs a fresh cargo invocation each call (an *exec.Cmd
 			// is single-use).
 			runBuild := func() error {
-				buildCmd := exec.Command("cargo",
+				buildCmd := rustCommand("cargo",
 					"build", "-p", "rusticated", "--release",
 					"-Z", "build-std=core,alloc,compiler_builtins",
 					"-Z", "build-std-features=compiler-builtins-mem",
@@ -287,57 +280,18 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 				return
 			}
 
-			// Collect rlib paths by searching the deps directory (newest per crate).
-			paths := map[string]string{}
-			modTimes := map[string]int64{}
-			depsDir := filepath.Join(targetDir, customName, "release", "deps")
-			entries, err := os.ReadDir(depsDir)
+			// Cargo can place build-std artifacts in nested build/*/out directories.
+			releaseDir := filepath.Join(targetDir, customName, "release")
+			paths, dependencyDirs, err := collectRlibArtifacts(releaseDir)
 			if err != nil {
-				errCh <- fmt.Errorf("read deps dir %s: %w", depsDir, err)
+				errCh <- fmt.Errorf("collect rlib artifacts in %s: %w", releaseDir, err)
 				return
-			}
-
-			for _, entry := range entries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".rlib") {
-					continue
-				}
-				filename := entry.Name()
-				var crateName string
-				if filename == "libstd.rlib" {
-					crateName = "std"
-				} else if strings.HasPrefix(filename, "lib") {
-					stripped := filename[3:]
-					if idx := strings.LastIndex(stripped, "-"); idx >= 0 {
-						crateName = stripped[:idx]
-					} else {
-						crateName = strings.TrimSuffix(stripped, ".rlib")
-					}
-				} else {
-					continue
-				}
-				info, infoErr := entry.Info()
-				var mtime int64
-				if infoErr == nil {
-					mtime = info.ModTime().UnixNano()
-				}
-				if prev, ok := modTimes[crateName]; !ok || mtime >= prev {
-					absPath, _ := filepath.Abs(filepath.Join(depsDir, filename))
-					paths[crateName] = filepath.ToSlash(cleanWindowsPath(absPath))
-					modTimes[crateName] = mtime
-				}
 			}
 
 			if _, ok := paths["std"]; !ok {
-				errCh <- fmt.Errorf("missing built artifact for std in %s", customName)
+				errCh <- fmt.Errorf("missing built artifact for std in %s", releaseDir)
 				return
 			}
-
-			// Build config.toml fragment for this target.
-			absDepsDir, err := filepath.EvalSymlinks(depsDir)
-			if err != nil {
-				absDepsDir = depsDir
-			}
-			absDepsDir = filepath.ToSlash(cleanWindowsPath(absDepsDir))
 
 			// Build rusticated-test (libtest) against the freshly built sysroot.
 			testManifest := filepath.Join(ws, "rusticated-test", "Cargo.toml")
@@ -351,13 +305,15 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 				var testFlags strings.Builder
 				testFlags.WriteString(rustflags)
 				for _, crate := range []string{"std", "core", "alloc", "compiler_builtins"} {
-					if p, ok := paths[crate]; ok {
-						fmt.Fprintf(&testFlags, " --extern %s=%s", crate, p)
+					if path, ok := paths[crate]; ok {
+						fmt.Fprintf(&testFlags, " --extern %s=%s", crate, path)
 					}
 				}
-				fmt.Fprintf(&testFlags, " -L dependency=%s", absDepsDir)
+				for _, dependencyDir := range dependencyDirs {
+					fmt.Fprintf(&testFlags, " -L dependency=%s", dependencyDir)
+				}
 
-				testCmd := exec.Command("cargo",
+				testCmd := rustCommand("cargo",
 					"build", "--manifest-path", testManifest, "--release",
 					"--config", "unstable.json-target-spec=true",
 					"--target", targetArg)
@@ -370,27 +326,15 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 					return
 				}
 
-				testDepsDir := filepath.Join(testTargetDir, customName, "release", "deps")
-				if testEntries, err := os.ReadDir(testDepsDir); err == nil {
-					var bestTestTime int64
-					for _, entry := range testEntries {
-						if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".rlib") {
-							continue
-						}
-						filename := entry.Name()
-						if strings.HasPrefix(filename, "libtest-") || filename == "libtest.rlib" {
-							info, infoErr := entry.Info()
-							var mtime int64
-							if infoErr == nil {
-								mtime = info.ModTime().UnixNano()
-							}
-							if _, ok := paths["test"]; !ok || mtime >= bestTestTime {
-								absPath, _ := filepath.Abs(filepath.Join(testDepsDir, filename))
-								paths["test"] = filepath.ToSlash(cleanWindowsPath(absPath))
-								bestTestTime = mtime
-							}
-						}
-					}
+				testReleaseDir := filepath.Join(testTargetDir, customName, "release")
+				testPaths, _, err := collectRlibArtifacts(testReleaseDir)
+				if err != nil {
+					errCh <- fmt.Errorf("collect rusticated-test rlib artifacts in %s: %w", testReleaseDir, err)
+					return
+				}
+				if testPath, ok := testPaths["test"]; ok {
+					paths["test"] = testPath
+					dependencyDirs = appendSlashDependencyDir(dependencyDirs, testPath)
 				}
 			}
 
@@ -400,11 +344,13 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 			entry.WriteString("    \"-Zunstable-options\",\n")
 			entry.WriteString("    \"--cfg\", \"backtrace_in_libstd\",\n")
 			for _, crate := range []string{"std", "core", "alloc", "compiler_builtins", "test"} {
-				if p, ok := paths[crate]; ok {
-					fmt.Fprintf(&entry, "    \"--extern\", \"%s=%s\",\n", crate, p)
+				if path, ok := paths[crate]; ok {
+					fmt.Fprintf(&entry, "    \"--extern\", \"%s=%s\",\n", crate, path)
 				}
 			}
-			fmt.Fprintf(&entry, "    \"-L\", \"dependency=%s\",\n", absDepsDir)
+			for _, dependencyDir := range dependencyDirs {
+				fmt.Fprintf(&entry, "    \"-L\", \"dependency=%s\",\n", dependencyDir)
+			}
 			if strings.Contains(customName, "-linux") {
 				entry.WriteString("    \"--cfg\", \"rusticated_linux\",\n")
 			}
@@ -447,6 +393,97 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 	return nil
 }
 
+func disableTargetStdMetadata(spec map[string]interface{}) {
+	metadata, ok := spec["metadata"].(map[string]interface{})
+	if !ok || metadata == nil {
+		metadata = map[string]interface{}{}
+		spec["metadata"] = metadata
+	}
+	metadata["std"] = false
+
+	if support, ok := metadata["standard_library_support"].(map[string]interface{}); ok {
+		for _, key := range []string{"default", "supported"} {
+			crates, ok := support[key].([]interface{})
+			if !ok {
+				continue
+			}
+			filtered := make([]interface{}, 0, len(crates))
+			for _, crate := range crates {
+				if crate != "std" {
+					filtered = append(filtered, crate)
+				}
+			}
+			support[key] = filtered
+		}
+	}
+}
+
+func collectRlibArtifacts(releaseDir string) (map[string]string, []string, error) {
+	paths := map[string]string{}
+	modTimes := map[string]int64{}
+
+	err := filepath.WalkDir(releaseDir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".rlib") {
+			return nil
+		}
+		filename := entry.Name()
+		if !strings.HasPrefix(filename, "lib") {
+			return nil
+		}
+		stripped := strings.TrimSuffix(filename[3:], ".rlib")
+		crateName := stripped
+		if idx := strings.LastIndex(stripped, "-"); idx >= 0 {
+			crateName = stripped[:idx]
+		}
+
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		modTime := info.ModTime().UnixNano()
+		if previous, ok := modTimes[crateName]; !ok || modTime >= previous {
+			absPath, err := filepath.Abs(path)
+			if err != nil {
+				return err
+			}
+			paths[crateName] = filepath.ToSlash(cleanWindowsPath(absPath))
+			modTimes[crateName] = modTime
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dependencyDirSet := map[string]struct{}{}
+	for _, path := range paths {
+		dir := filepath.Dir(filepath.FromSlash(path))
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+		}
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		dependencyDirSet[filepath.ToSlash(cleanWindowsPath(absDir))] = struct{}{}
+	}
+
+	dependencyDirs := make([]string, 0, len(dependencyDirSet))
+	for dir := range dependencyDirSet {
+		dependencyDirs = append(dependencyDirs, dir)
+	}
+	sort.Strings(dependencyDirs)
+	return paths, dependencyDirs, nil
+}
+
+func appendSlashDependencyDir(dependencyDirs []string, artifactPath string) []string {
+	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(artifactPath)))
+	return uniqueStrings(append(dependencyDirs, dir))
+}
+
 // selectHostTarget picks the best rusticated target triple for the current host.
 func selectHostTarget(host string, builtTargets []string) string {
 	contains := func(s string) bool {
@@ -472,6 +509,14 @@ func selectHostTarget(host string, builtTargets []string) string {
 		t := strings.Replace(host, "-pc-", "-rusticated-", 1)
 		if contains(t) {
 			return t
+		}
+		for _, c := range []string{
+			arch + "-rusticated-windows-gnullvm",
+			arch + "-rusticated-windows-gnu",
+		} {
+			if contains(c) {
+				return c
+			}
 		}
 	case strings.Contains(host, "-linux-gnu"):
 		t := arch + "-rusticated-linux"
@@ -1133,7 +1178,7 @@ func buildDloadWorkers(ws string, verbose bool) error {
 		if len(wt.rustflags) > 0 {
 			args = append(args, "--config", fmt.Sprintf("target.%s.rustflags=[%s]", wt.target, strings.Join(wt.rustflags, ", ")))
 		}
-		cmd := exec.Command("cargo", args...)
+		cmd := rustCommand("cargo", args...)
 		cmd.Dir = ws
 		if err := runCmd(cmd, fmt.Sprintf("cargo build dload for %s", wt.flavour), verbose); err != nil {
 			return fmt.Errorf("build dload %s: %w", wt.flavour, err)
