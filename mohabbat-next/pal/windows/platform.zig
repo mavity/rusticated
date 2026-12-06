@@ -46,6 +46,49 @@ const ProfileSharedHeader = extern struct {
     slow_ticks_5ms: u64 = 0,
 };
 
+const RuntimeSharedHeader = extern struct {
+    initialized: u8 = 0,
+    guard_fault_ready: u8 = 0,
+    _pad: [2]u8 = @splat(0),
+    phase: u32 = 0,
+    mem_base: ?[*]u8 = null,
+    jit_code_base: u64 = 0,
+    jit_code_len: u64 = 0,
+    func_entities_ptr: u64 = 0,
+    func_entities_count: u64 = 0,
+    func_entity_stride: u32 = 0,
+    func_idx_off: u32 = 0,
+    funcptr_off: u32 = 0,
+    _pad2: u32 = 0,
+    classify_fault_fn: u64 = 0,
+};
+
+const ClassifyFaultFn = *const fn (usize, usize) callconv(win.win_cc) usize;
+
+fn guardVehHandler(info: *std.os.windows.EXCEPTION_POINTERS) callconv(win.win_cc) c_long {
+    const rec = info.ExceptionRecord;
+    // EXCEPTION_ACCESS_VIOLATION = 0xC0000005
+    if (rec.ExceptionCode == 0xC000_0005 and rec.NumberParameters >= 2) {
+        const s = statePtr();
+        const rt_base = s.rt_header_addr;
+        if (rt_base != 0) {
+            const hdr: *const RuntimeSharedHeader = @ptrFromInt(rt_base);
+            const fn_addr = @atomicLoad(u64, &hdr.classify_fault_fn, .acquire);
+            if (fn_addr != 0) {
+                const cb: ClassifyFaultFn = @ptrFromInt(fn_addr);
+                const fault_addr = rec.ExceptionInformation[1];
+                const pc = info.ContextRecord.getRegs().ip;
+                const stub = cb(fault_addr, pc);
+                if (stub != 0) {
+                    info.ContextRecord.setIp(stub);
+                    return -1; // EXCEPTION_CONTINUE_EXECUTION
+                }
+            }
+        }
+    }
+    return 0; // EXCEPTION_CONTINUE_SEARCH
+}
+
 inline fn profileHeader() ?*ProfileSharedHeader {
     if (builtin.is_test) return null;
     return @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET + PROFILE_HEADER_OFFSET));
@@ -1414,6 +1457,16 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     var old_prot: u32 = 0;
     if (vp(code_ptr, code_aligned, 0x20, &old_prot) == 0) return 14; // PAGE_EXECUTE_READ
     abiFlushIcache(code_ptr, runtime_len);
+
+    const rt_hdr: *RuntimeSharedHeader = @ptrCast(@alignCast(code_ptr - 0x0400));
+    s.rt_header_addr = @intFromPtr(rt_hdr);
+    if (mem.resolveKernel32(s, "AddVectoredExceptionHandler")) |p_aveh| {
+        const AddVehFn = *const fn (u32, *const fn (*std.os.windows.EXCEPTION_POINTERS) callconv(win.win_cc) c_long) callconv(win.win_cc) ?*anyopaque;
+        const aveh: AddVehFn = @ptrCast(@alignCast(p_aveh));
+        if (aveh(1, &guardVehHandler) != null) {
+            rt_hdr.guard_fault_ready = 1;
+        }
+    }
 
     const RuntimeEntry = *const fn () callconv(win.win_cc) void;
     const entry: RuntimeEntry = @ptrCast(@alignCast(code_ptr));

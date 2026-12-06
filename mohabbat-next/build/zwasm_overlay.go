@@ -1392,6 +1392,656 @@ const _api_handles = @import("../api/handles.zig");`,
         return @ptrCast(@alignCast(jp));
     }`,
 		},
+		// 14. zwasm.zig: expose setBoundsChecks + classifyGuardFault for runtime/PAL VEH
+		{
+			file: "src/zwasm.zig",
+			old:  `pub const Caller = @import("zwasm/caller.zig").Caller;`,
+			new: `pub const Caller = @import("zwasm/caller.zig").Caller;
+pub const BoundsChecks = @import("engine/compile.zig").BoundsChecks;
+pub fn setBoundsChecks(mode: BoundsChecks) void {
+    @import("engine/compile.zig").setBoundsChecks(mode);
+}
+pub fn classifyGuardFault(fault_addr: usize, pc: usize) ?usize {
+    return @import("platform/trap_registry.zig").classify(fault_addr, pc);
+}`,
+		},
+		// 15. memory_backing.zig: 8 GiB+64 KiB guard-page reservation + trap_registry on freestanding
+		{
+			file: "src/runtime/instance/memory_backing.zig",
+			old: `const guarded_mem = @import("../../platform/guarded_mem.zig");
+
+const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
+    extern fn mohabbat_mem_reserve(size: usize) callconv(.c) ?[*]u8;
+    extern fn mohabbat_mem_commit(ptr: [*]u8, size: usize) callconv(.c) i32;
+    extern fn mohabbat_raw_free(ptr: [*]u8, size: usize) callconv(.c) void;
+    const max_guest_linear_bytes: usize = 4 * 1024 * 1024 * 1024;
+} else struct {};`,
+			new: `const guarded_mem = @import("../../platform/guarded_mem.zig");
+const trap_registry = @import("../../platform/trap_registry.zig");
+
+const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
+    extern fn mohabbat_mem_reserve(size: usize) callconv(.c) ?[*]u8;
+    extern fn mohabbat_mem_commit(ptr: [*]u8, size: usize) callconv(.c) i32;
+    extern fn mohabbat_raw_free(ptr: [*]u8, size: usize) callconv(.c) void;
+    const max_guest_linear_bytes: usize = (1 << 32) + (1 << 32) + (64 * 1024);
+} else struct {};`,
+		},
+		{
+			file: "src/runtime/instance/memory_backing.zig",
+			old: `pub fn qualifies(idx_type: sections.MemoryEntry.IdxType, page_size_log2: u8) bool {
+    return guarded_mem.supported and idx_type == .i32 and page_size_log2 == 16;
+}`,
+			new: `pub fn qualifies(idx_type: sections.MemoryEntry.IdxType, page_size_log2: u8) bool {
+    if (comptime builtin.os.tag == .freestanding) {
+        return idx_type == .i32 and page_size_log2 == 16;
+    }
+    return guarded_mem.supported and idx_type == .i32 and page_size_log2 == 16;
+}`,
+		},
+		{
+			file: "src/runtime/instance/memory_backing.zig",
+			old: `    if (comptime builtin.os.tag == .freestanding) {
+        if (bytes_total > freestanding_fixed_mem.max_guest_linear_bytes) return error.OutOfMemory;
+        const raw = freestanding_fixed_mem.mohabbat_mem_reserve(freestanding_fixed_mem.max_guest_linear_bytes) orelse return error.OutOfMemory;
+        if (bytes_total > 0) {
+            if (freestanding_fixed_mem.mohabbat_mem_commit(raw, bytes_total) != 0) {
+                freestanding_fixed_mem.mohabbat_raw_free(raw, freestanding_fixed_mem.max_guest_linear_bytes);
+                return error.OutOfMemory;
+            }
+            @memset(raw[0..bytes_total], 0);
+        }`,
+			new: `    if (comptime builtin.os.tag == .freestanding) {
+        if (bytes_total > (1 << 32)) return error.OutOfMemory;
+        const raw = freestanding_fixed_mem.mohabbat_mem_reserve(freestanding_fixed_mem.max_guest_linear_bytes) orelse return error.OutOfMemory;
+        if (bytes_total > 0) {
+            if (freestanding_fixed_mem.mohabbat_mem_commit(raw, bytes_total) != 0) {
+                freestanding_fixed_mem.mohabbat_raw_free(raw, freestanding_fixed_mem.max_guest_linear_bytes);
+                return error.OutOfMemory;
+            }
+            @memset(raw[0..bytes_total], 0);
+        }
+        trap_registry.registerGuarded(@intFromPtr(raw), @intFromPtr(raw) + freestanding_fixed_mem.max_guest_linear_bytes) catch {
+            freestanding_fixed_mem.mohabbat_raw_free(raw, freestanding_fixed_mem.max_guest_linear_bytes);
+            return error.OutOfMemory;
+        };`,
+		},
+		{
+			file: "src/runtime/instance/memory_backing.zig",
+			old: `    if (comptime builtin.os.tag == .freestanding) {
+        if (new_bytes > res.reserve_len) return null;`,
+			new: `    if (comptime builtin.os.tag == .freestanding) {
+        if (new_bytes > (1 << 32)) return null;`,
+		},
+		{
+			file: "src/runtime/instance/memory_backing.zig",
+			old: `    if (comptime builtin.os.tag == .freestanding) {
+        if (b.reservation) |res| {
+            freestanding_fixed_mem.mohabbat_raw_free(res.base, res.reserve_len);
+            return;
+        }`,
+			new: `    if (comptime builtin.os.tag == .freestanding) {
+        if (b.reservation) |res| {
+            trap_registry.unregisterGuarded(@intFromPtr(res.base));
+            freestanding_fixed_mem.mohabbat_raw_free(res.base, res.reserve_len);
+            return;
+        }`,
+		},
+		// 16. arm64/inst.zig: LDRSW Xt, [Xn, Xm, LSL #2] for O(1) br_table jump table
+		{
+			file: "src/engine/codegen/arm64/inst.zig",
+			old: `pub fn encLdrswXReg(rt: Xn, rn: Xn, rm: Xn) u32 {
+    return 0xB8A06800 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | @as(u32, rt);
+}`,
+			new: `pub fn encLdrswXReg(rt: Xn, rn: Xn, rm: Xn) u32 {
+    return 0xB8A06800 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | @as(u32, rt);
+}
+pub fn encLdrswXRegLsl2(rt: Xn, rn: Xn, rm: Xn) u32 {
+    return 0xB8A07800 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | @as(u32, rt);
+}`,
+		},
+		// 17. arm64/op_control.zig: comptime fuel/interrupt elision + O(1) br_table jump table
+		{
+			file: "src/engine/codegen/arm64/op_control.zig",
+			old: `const std = @import("std");
+const dbg = @import("../../../support/dbg.zig");`,
+			new: `const std = @import("std");
+const build_options = @import("build_options");
+const dbg = @import("../../../support/dbg.zig");
+const enable_fuel = if (@hasDecl(build_options, "enable_fuel")) build_options.enable_fuel else true;
+const enable_interrupt = if (@hasDecl(build_options, "enable_interrupt")) build_options.enable_interrupt else true;`,
+		},
+		{
+			file: "src/engine/codegen/arm64/op_control.zig",
+			old: `pub fn emitBackEdgeInterruptPoll(ctx: *EmitCtx, read_after: ?inst.Xn) Error!void {
+    if (read_after) |r| {
+        if (pollWrites(r)) {
+            dbg.print("codegen", "arm64/op_control: the back-edge poll would write X{d}, read after it\n", .{r});
+            return Error.UnsupportedOp;
+        }
+    }
+    // Skip disp = 4 words (LDR W17 / CMP W17 / B.NE), or 5 when B.NE expands.
+    const a = poll_scratch[0];
+    const b = poll_scratch[1];
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(a, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+    const interrupt_skip: u32 = @intCast(ctx.buf.items.len);
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbz(a, 4));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(b, a, 0));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(b, 31));
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ne });
+    try ctx.back_edge_interrupt_fixups.append(ctx.allocator, fixup_at);
+    if (fixup_at.is_long) {
+        std.mem.writeInt(u32, ctx.buf.items[interrupt_skip..][0..4], inst.encCbz(a, 5), .little);
+    }
+    // ADR-0179 #3b / D-314 — fuel poll, beside the interrupt poll at every
+    // back-edge (prologue sibling in emit.zig). ` + "`LDR W16 ← fuel_metered;" + `
+    // CBZ W16, +6 (unmetered, +7 when B.MI expands); LDR X17 ← fuel_cell;
+    // SUB X17, #1; STR X17; CMP X17, XZR; B.MI → back_edge_fuel_fixups` + "`" + `
+    // (code 17, POST-frame stub). 7 instrs / 28 bytes (32 when long); total
+    // back-edge poll block = 48 bytes.
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(a, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+    const fuel_skip: u32 = @intCast(ctx.buf.items.len);
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(a, 6));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encSubImm12(b, b, 1));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encStrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(b, 31));
+    const fuel_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .mi });
+    try ctx.back_edge_fuel_fixups.append(ctx.allocator, fuel_fixup_at);
+    if (fuel_fixup_at.is_long) {
+        std.mem.writeInt(u32, ctx.buf.items[fuel_skip..][0..4], inst.encCbzW(a, 7), .little);
+    }
+}`,
+			new: `pub fn emitBackEdgeInterruptPoll(ctx: *EmitCtx, read_after: ?inst.Xn) Error!void {
+    if (comptime !enable_interrupt and !enable_fuel) return;
+    if (read_after) |r| {
+        if (pollWrites(r)) {
+            dbg.print("codegen", "arm64/op_control: the back-edge poll would write X{d}, read after it\n", .{r});
+            return Error.UnsupportedOp;
+        }
+    }
+    const a = poll_scratch[0];
+    const b = poll_scratch[1];
+    if (comptime enable_interrupt) {
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(a, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+        const interrupt_skip: u32 = @intCast(ctx.buf.items.len);
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbz(a, 4));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(b, a, 0));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(b, 31));
+        const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .ne });
+        try ctx.back_edge_interrupt_fixups.append(ctx.allocator, fixup_at);
+        if (fixup_at.is_long) {
+            std.mem.writeInt(u32, ctx.buf.items[interrupt_skip..][0..4], inst.encCbz(a, 5), .little);
+        }
+    }
+    if (comptime enable_fuel) {
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(a, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+        const fuel_skip: u32 = @intCast(ctx.buf.items.len);
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(a, 6));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encSubImm12(b, b, 1));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encStrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(b, 31));
+        const fuel_fixup_at = try ctx.emitBranchRelax(.{ .b_cond = .mi });
+        try ctx.back_edge_fuel_fixups.append(ctx.allocator, fuel_fixup_at);
+        if (fuel_fixup_at.is_long) {
+            std.mem.writeInt(u32, ctx.buf.items[fuel_skip..][0..4], inst.encCbzW(a, 7), .little);
+        }
+    }
+}`,
+		},
+		{
+			file: "src/engine/codegen/arm64/op_control.zig",
+			old: `pub fn emitBrTable(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
+    if (ctx.pushed_vregs.items.len < 1) return Error.AllocationMissing;
+    const idx_vreg = ctx.pushed_vregs.pop().?;
+    const wn = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, idx_vreg, 0);
+    const count = ins.payload;
+    const start = ins.extra;
+    const targets = ctx.func.branch_targets.items;
+    if (start + count >= targets.len) return Error.UnsupportedOp;
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        // D-118: per-case CMP. Cases
+        // i < 4096 fit ` + "`CMP Wn, #imm12`" + ` directly; for the wider
+        // range (Wasm spec §3.4.5 br_table has no upper bound on
+        // case count — br_table.wast ` + "`large`" + ` declares 16149
+        // targets), materialise the imm into W16 via MOVZ + MOVK
+        // and CMP Wn, W16. W16 / X16 is an intra-procedure scratch
+        // outside the regalloc pool, safe to clobber here.
+        if (i < (@as(u32, 1) << 12)) {
+            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(wn, @intCast(i)));
+        } else {
+            const lo16: u16 = @intCast(i & 0xFFFF);
+            const hi16: u16 = @intCast((i >> 16) & 0xFFFF);
+            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encMovzImm16(16, lo16));
+            if (hi16 != 0) {
+                try gpr.writeU32(ctx.allocator, ctx.buf, inst.encMovkImm16(16, hi16, 1));
+            }
+            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(wn, 16));
+        }
+        // D-093: emitBranchToDepth may now emit MOVs +
+        // B (when forward target is ` + "`.block`" + ` with merge
+        // already captured). Patch B.NE-skip's disp after the
+        // case body lands so it covers the actual span. Earlier code
+        // used a fixed disp of 2 words (= skip a single 4-byte
+        // B). Variable disp keeps the skip correct when MOVs
+        // are emitted between B.NE and the per-case B.
+        const bne_at: u32 = @intCast(ctx.buf.items.len);
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
+        try emitBranchToDepth(ctx, targets[start + i]);
+        const after: u32 = @intCast(ctx.buf.items.len);
+        const disp_words = try gpr.rel(i19, bne_at, after);
+        std.mem.writeInt(u32, ctx.buf.items[bne_at..][0..4], inst.encBCond(.ne, disp_words), .little);
+    }
+    try emitBranchToDepth(ctx, targets[start + count]);
+}`,
+			new: `pub fn emitBrTable(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
+    if (ctx.pushed_vregs.items.len < 1) return Error.AllocationMissing;
+    const idx_vreg = ctx.pushed_vregs.pop().?;
+    const wn = try gpr.gprLoadSpilled(ctx.allocator, ctx.buf, ctx.alloc, ctx.spill_base_off, idx_vreg, 0);
+    const count = ins.payload;
+    const start = ins.extra;
+    const targets = ctx.func.branch_targets.items;
+    if (start + count >= targets.len) return Error.UnsupportedOp;
+
+    if (count <= 4) {
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(wn, @intCast(i)));
+            const bne_at: u32 = @intCast(ctx.buf.items.len);
+            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
+            try emitBranchToDepth(ctx, targets[start + i]);
+            const after: u32 = @intCast(ctx.buf.items.len);
+            const disp_words = try gpr.rel(i19, bne_at, after);
+            std.mem.writeInt(u32, ctx.buf.items[bne_at..][0..4], inst.encBCond(.ne, disp_words), .little);
+        }
+        try emitBranchToDepth(ctx, targets[start + count]);
+        return;
+    }
+
+    if (count < (@as(u32, 1) << 12)) {
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpImmW(wn, @intCast(count)));
+    } else {
+        const lo16: u16 = @intCast(count & 0xFFFF);
+        const hi16: u16 = @intCast((count >> 16) & 0xFFFF);
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encMovzImm16(16, lo16));
+        if (hi16 != 0) try gpr.writeU32(ctx.allocator, ctx.buf, inst.encMovkImm16(16, hi16, 1));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(wn, 16));
+    }
+    const default_fixup = try ctx.emitBranchRelax(.{ .b_cond = .hs });
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encOrrRegW(17, 31, wn));
+    const adr_at: u32 = @intCast(ctx.buf.items.len);
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAdr(16, 0));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrswXRegLsl2(17, 16, 17));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encAddReg(16, 16, 17));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBr(16));
+
+    const table_start: u32 = @intCast(ctx.buf.items.len);
+    std.mem.writeInt(u32, ctx.buf.items[adr_at..][0..4], inst.encAdr(16, @intCast(table_start - adr_at)), .little);
+    try ctx.buf.appendNTimes(ctx.allocator, 0, @as(usize, count) * 4);
+
+    var tramp_offs = std.AutoHashMap(u32, u32).init(ctx.allocator);
+    defer tramp_offs.deinit();
+    var k: u32 = 0;
+    while (k <= count) : (k += 1) {
+        const depth = targets[start + k];
+        if (!tramp_offs.contains(depth)) {
+            const off: u32 = @intCast(ctx.buf.items.len);
+            try emitBranchToDepth(ctx, depth);
+            try tramp_offs.put(depth, off);
+        }
+    }
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const off = tramp_offs.get(targets[start + i]).?;
+        const rel_off: i32 = @intCast(@as(i64, off) - @as(i64, table_start));
+        std.mem.writeInt(i32, ctx.buf.items[table_start + i * 4 ..][0..4], rel_off, .little);
+    }
+    try ctx.branch_relaxation.patch(default_fixup, tramp_offs.get(targets[start + count]).?);
+}`,
+		},
+		// 18. arm64/emit.zig: comptime fuel/interrupt/exec_flag elision
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);`,
+			new: `const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);
+const enable_fuel = if (@hasDecl(build_options, "enable_fuel")) build_options.enable_fuel else true;
+const enable_interrupt = if (@hasDecl(build_options, "enable_interrupt")) build_options.enable_interrupt else true;
+const emit_exec_flag = if (@hasDecl(build_options, "emit_exec_flag")) build_options.emit_exec_flag else true;`,
+		},
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `    try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+    const interrupt_skip_byte: u32 = @intCast(buf.items.len);
+    try gpr.writeU32(allocator, &buf, inst.encCbz(16, 4));
+    try gpr.writeU32(allocator, &buf, inst.encLdrImmW(17, 16, 0));
+    try gpr.writeU32(allocator, &buf, inst.encCmpRegW(17, 31));
+    const interrupt_probe_fixup = try branch_relaxation.emit(.{ .b_cond = .ne });
+    if (interrupt_probe_fixup.is_long) {
+        std.mem.writeInt(u32, buf.items[interrupt_skip_byte..][0..4], inst.encCbz(16, 5), .little);
+    }
+    // ADR-0179 #3b / D-314 — fuel poll (prologue crossing). ` + "`LDR W16 ←" + `
+    // fuel_metered; CBZ W16, skip (unmetered → load + not-taken branch only);
+    // LDR X17 ← fuel_cell; SUB X17, #1; STR X17 → fuel_cell; CMP X17, XZR;
+    // B.MI` + "` → the out-of-fuel stub (code 17, fb=0 pre-frame). Plain SUB (not" + `
+    // SUBS) + CMP so the patcher sees the canonical CMP+B.cond pair. Skip
+    // disp = 6 words (over LDR/SUB/STR/CMP/B.MI), or 7 when B.MI expands.
+    try gpr.writeU32(allocator, &buf, inst.encLdrImmW(16, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+    const fuel_skip_byte: u32 = @intCast(buf.items.len);
+    try gpr.writeU32(allocator, &buf, inst.encCbzW(16, 6));
+    try gpr.writeU32(allocator, &buf, inst.encLdrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+    try gpr.writeU32(allocator, &buf, inst.encSubImm12(17, 17, 1));
+    try gpr.writeU32(allocator, &buf, inst.encStrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+    try gpr.writeU32(allocator, &buf, inst.encCmpRegX(17, 31));
+    const fuel_probe_fixup = try branch_relaxation.emit(.{ .b_cond = .mi });
+    if (fuel_probe_fixup.is_long) {
+        std.mem.writeInt(u32, buf.items[fuel_skip_byte..][0..4], inst.encCbzW(16, 7), .little);
+    }
+    // JIT-execution sentinel (ADR-0034): write 1 to
+    // ` + "`JitRuntime.jit_executed_flag`" + ` so post-call readers can
+    // distinguish "JIT body actually ran" from "compile-passed but
+    // never invoked". MOVZ X17, #1 (W17 = 1) + STR W17, [X19,
+    // #flag_off]. X17 = IP1 (Arm IHI 0055 §6.4 caller-saved scratch);
+    // safe to clobber since the body has not started yet. 8 bytes /
+    // 2 insns; runs unconditionally per ROADMAP §A12 (no build-flag
+    // gate; cost amortised below bench noise).
+    try gpr.writeU32(allocator, &buf, inst.encMovzImm16(17, 1));
+    try gpr.writeU32(allocator, &buf, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.jit_executed_flag_off));`,
+			new: `    const interrupt_probe_fixup = if (comptime enable_interrupt) blk: {
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+        const interrupt_skip_byte: u32 = @intCast(buf.items.len);
+        try gpr.writeU32(allocator, &buf, inst.encCbz(16, 4));
+        try gpr.writeU32(allocator, &buf, inst.encLdrImmW(17, 16, 0));
+        try gpr.writeU32(allocator, &buf, inst.encCmpRegW(17, 31));
+        const fx = try branch_relaxation.emit(.{ .b_cond = .ne });
+        if (fx.is_long) {
+            std.mem.writeInt(u32, buf.items[interrupt_skip_byte..][0..4], inst.encCbz(16, 5), .little);
+        }
+        break :blk fx;
+    } else undefined;
+    const fuel_probe_fixup = if (comptime enable_fuel) blk: {
+        try gpr.writeU32(allocator, &buf, inst.encLdrImmW(16, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+        const fuel_skip_byte: u32 = @intCast(buf.items.len);
+        try gpr.writeU32(allocator, &buf, inst.encCbzW(16, 6));
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+        try gpr.writeU32(allocator, &buf, inst.encSubImm12(17, 17, 1));
+        try gpr.writeU32(allocator, &buf, inst.encStrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+        try gpr.writeU32(allocator, &buf, inst.encCmpRegX(17, 31));
+        const fx = try branch_relaxation.emit(.{ .b_cond = .mi });
+        if (fx.is_long) {
+            std.mem.writeInt(u32, buf.items[fuel_skip_byte..][0..4], inst.encCbzW(16, 7), .little);
+        }
+        break :blk fx;
+    } else undefined;
+    if (comptime emit_exec_flag) {
+        try gpr.writeU32(allocator, &buf, inst.encMovzImm16(17, 1));
+        try gpr.writeU32(allocator, &buf, inst.encStrImmW(17, abi.runtime_ptr_save_gpr, jit_abi.jit_executed_flag_off));
+    }`,
+		},
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `                try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{interrupt_probe_fixup}, 16, 0, &branch_relaxation);
+                // ADR-0179 #3b / D-314 — prologue out-of-fuel stub (code 17, fb=0).
+                try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{fuel_probe_fixup}, 17, 0, &branch_relaxation);`,
+			new: `                if (comptime enable_interrupt) {
+                    try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{interrupt_probe_fixup}, 16, 0, &branch_relaxation);
+                }
+                if (comptime enable_fuel) {
+                    try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{fuel_probe_fixup}, 17, 0, &branch_relaxation);
+                }`,
+		},
+		// 19. x86_64/inst_mem.zig & inst.zig: LEA r64, [RIP+disp32] and MOVSXD r64, [base+idx*4]
+		{
+			file: "src/engine/codegen/x86_64/inst.zig",
+			old:  `pub const encMovsxdR64_32MemBaseIdx = inst_mem.encMovsxdR64_32MemBaseIdx;`,
+			new: `pub const encLeaR64RipRel32 = inst_mem.encLeaR64RipRel32;
+pub const encMovsxdR64_32MemBaseIdxLsl2 = inst_mem.encMovsxdR64_32MemBaseIdxLsl2;
+pub const encMovsxdR64_32MemBaseIdx = inst_mem.encMovsxdR64_32MemBaseIdx;`,
+		},
+		{
+			file: "src/engine/codegen/x86_64/inst_mem.zig",
+			old: `pub fn encMovsxdR64_32MemBaseIdx(dst: Gpr, base: Gpr, idx: Gpr) EncodedInsn {`,
+			new: `pub fn encLeaR64RipRel32(dst: Gpr, disp: i32) EncodedInsn {
+    var enc: EncodedInsn = .{};
+    enc.push(encodeRex(true, dst.extBit(), 0, 0));
+    enc.push(0x8D);
+    enc.push(encodeModrm(0b00, dst.low3(), 0b101));
+    const u: u32 = @bitCast(disp);
+    enc.push(@truncate(u));
+    enc.push(@truncate(u >> 8));
+    enc.push(@truncate(u >> 16));
+    enc.push(@truncate(u >> 24));
+    return enc;
+}
+
+pub fn encMovsxdR64_32MemBaseIdxLsl2(dst: Gpr, base: Gpr, idx: Gpr) EncodedInsn {
+    var enc: EncodedInsn = .{};
+    enc.push(encodeRex(true, dst.extBit(), idx.extBit(), base.extBit()));
+    enc.push(0x63);
+    enc.push(encodeModrm(0b00, dst.low3(), 0b100));
+    enc.push(encodeSib(0b10, idx.low3(), base.low3()));
+    return enc;
+}
+
+pub fn encMovsxdR64_32MemBaseIdx(dst: Gpr, base: Gpr, idx: Gpr) EncodedInsn {`,
+		},
+		// 20. x86_64/emit.zig: comptime fuel/interrupt/exec_flag elision
+		{
+			file: "src/engine/codegen/x86_64/emit.zig",
+			old: `const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);`,
+			new: `const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);
+const enable_fuel = if (@hasDecl(build_options, "enable_fuel")) build_options.enable_fuel else true;
+const enable_interrupt = if (@hasDecl(build_options, "enable_interrupt")) build_options.enable_interrupt else true;
+const emit_exec_flag = if (@hasDecl(build_options, "emit_exec_flag")) build_options.emit_exec_flag else true;`,
+		},
+		{
+			file: "src/engine/codegen/x86_64/emit.zig",
+			old: `        try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(.rax, .r15, @intCast(jit_abi.interrupt_ptr_off)).slice());
+        try buf.appendSlice(allocator, inst.encTestRR(.q, .rax, .rax).slice());
+        const interrupt_skip_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+        try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(.rax, .rax, 0).slice());
+        try buf.appendSlice(allocator, inst.encTestRR(.d, .rax, .rax).slice());
+        interrupt_fixup = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.ne, 0).slice());
+        // Patch the JZ skip to land just after the JNE (skip the poll when null).
+        const after_poll: u32 = @intCast(buf.items.len);
+        inst.patchRel32(buf.items, interrupt_skip_at, 6, @as(i32, @intCast(after_poll)) - (@as(i32, @intCast(interrupt_skip_at)) + 6));
+        // ADR-0179 #3b / D-314 — fuel poll (prologue crossing; arm64 sibling
+        // in arm64/emit.zig). MOV R11D←fuel_metered; TEST; JZ skip (unmetered);
+        // SUB QWORD [R15+fuel_cell_off],1 (sets SF); JS → out-of-fuel stub
+        // (kind 17, fb=0 pre-frame). 30 bytes.
+        try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(.r11, .r15, @intCast(jit_abi.fuel_metered_off)).slice());
+        try buf.appendSlice(allocator, inst.encTestRR(.d, .r11, .r11).slice());
+        const fuel_skip_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+        try buf.appendSlice(allocator, inst.encSubMem64Disp32Imm8(.r15, @intCast(jit_abi.fuel_cell_off), 1).slice());
+        fuel_fixup = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.s, 0).slice());
+        const after_fuel_poll: u32 = @intCast(buf.items.len);
+        inst.patchRel32(buf.items, fuel_skip_at, 6, @as(i32, @intCast(after_fuel_poll)) - (@as(i32, @intCast(fuel_skip_at)) + 6));
+        // (ADR-0034) — JIT-execution sentinel: write 1
+        // to ` + "`JitRuntime.jit_executed_flag`" + ` so post-call readers can
+        // distinguish "JIT body actually ran" from "compile-passed
+        // but never invoked". ` + "`MOV DWORD PTR [R15 + flag_off], 1`" + `
+        // is 7 bytes (REX.B + C7 + ModR/M + disp32 + imm32). Gated on
+        // uses_runtime_ptr because the sentinel uses R15. Mirrors
+        // the ARM64 inject at d6e29ac (D-055 close).
+        try buf.appendSlice(allocator, inst.encMovMemDisp32Imm32(.r15, jit_abi.jit_executed_flag_off, 1).slice());`,
+			new: `        if (comptime enable_interrupt) {
+            try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(.rax, .r15, @intCast(jit_abi.interrupt_ptr_off)).slice());
+            try buf.appendSlice(allocator, inst.encTestRR(.q, .rax, .rax).slice());
+            const interrupt_skip_at: u32 = @intCast(buf.items.len);
+            try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+            try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(.rax, .rax, 0).slice());
+            try buf.appendSlice(allocator, inst.encTestRR(.d, .rax, .rax).slice());
+            interrupt_fixup = @intCast(buf.items.len);
+            try buf.appendSlice(allocator, inst.encJccRel32(.ne, 0).slice());
+            const after_poll: u32 = @intCast(buf.items.len);
+            inst.patchRel32(buf.items, interrupt_skip_at, 6, @as(i32, @intCast(after_poll)) - (@as(i32, @intCast(interrupt_skip_at)) + 6));
+        }
+        if (comptime enable_fuel) {
+            try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(.r11, .r15, @intCast(jit_abi.fuel_metered_off)).slice());
+            try buf.appendSlice(allocator, inst.encTestRR(.d, .r11, .r11).slice());
+            const fuel_skip_at: u32 = @intCast(buf.items.len);
+            try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+            try buf.appendSlice(allocator, inst.encSubMem64Disp32Imm8(.r15, @intCast(jit_abi.fuel_cell_off), 1).slice());
+            fuel_fixup = @intCast(buf.items.len);
+            try buf.appendSlice(allocator, inst.encJccRel32(.s, 0).slice());
+            const after_fuel_poll: u32 = @intCast(buf.items.len);
+            inst.patchRel32(buf.items, fuel_skip_at, 6, @as(i32, @intCast(after_fuel_poll)) - (@as(i32, @intCast(fuel_skip_at)) + 6));
+        }
+        if (comptime emit_exec_flag) {
+            try buf.appendSlice(allocator, inst.encMovMemDisp32Imm32(.r15, jit_abi.jit_executed_flag_off, 1).slice());
+        }`,
+		},
+		// 21. x86_64/op_control.zig: comptime fuel/interrupt elision + O(1) br_table jump table
+		{
+			file: "src/engine/codegen/x86_64/op_control.zig",
+			old: `const std = @import("std");
+
+const zir = @import("../../../ir/zir.zig");`,
+			new: `const std = @import("std");
+const build_options = @import("build_options");
+const enable_fuel = if (@hasDecl(build_options, "enable_fuel")) build_options.enable_fuel else true;
+const enable_interrupt = if (@hasDecl(build_options, "enable_interrupt")) build_options.enable_interrupt else true;
+
+const zir = @import("../../../ir/zir.zig");`,
+		},
+		{
+			file: "src/engine/codegen/x86_64/op_control.zig",
+			old: `pub fn emitBackEdgeInterruptPoll(
+    allocator: Allocator,
+    buf: *std.ArrayList(u8),
+    back_edge_interrupt_fixups: *std.ArrayList(u32),
+    back_edge_fuel_fixups: *std.ArrayList(u32),
+    read_after: ?abi.Gpr,
+) Error!void {
+    if (read_after == poll_scratch) return types.rejectUnsupported("src/engine/codegen/x86_64/op_control.zig:poll-writes-read-after", 0);
+    try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(poll_scratch, abi.runtime_ptr_save_gpr, @intCast(jit_abi.interrupt_ptr_off)).slice());
+    try buf.appendSlice(allocator, inst.encTestRR(.q, poll_scratch, poll_scratch).slice());
+    const skip_at: u32 = @intCast(buf.items.len);
+    try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+    try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(poll_scratch, poll_scratch, 0).slice());
+    try buf.appendSlice(allocator, inst.encTestRR(.d, poll_scratch, poll_scratch).slice());
+    const fixup_at: u32 = @intCast(buf.items.len);
+    try buf.appendSlice(allocator, inst.encJccRel32(.ne, 0).slice());
+    try back_edge_interrupt_fixups.append(allocator, fixup_at);
+    // Patch the JZ to land just after the JNE (skip the whole poll when
+    // the host never configured an interrupt pointer).
+    const after_poll: u32 = @intCast(buf.items.len);
+    inst.patchRel32(buf.items, skip_at, 6, @as(i32, @intCast(after_poll)) - (@as(i32, @intCast(skip_at)) + 6));
+    // ADR-0179 #3b / D-314 — fuel poll, beside the interrupt poll at every
+    // back-edge (prologue sibling in emit.zig). ` + "`MOV R11D ← fuel_metered;" + `
+    // TEST; JZ skip (unmetered); SUB QWORD [R15+fuel_cell_off], 1 (sets SF);
+    // JS → back_edge_fuel_fixups` + "`" + ` (code 17, POST-frame emitTrapExitStub).
+    // 30 bytes; total back-edge poll block = 62 bytes.
+    try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(poll_scratch, abi.runtime_ptr_save_gpr, @intCast(jit_abi.fuel_metered_off)).slice());
+    try buf.appendSlice(allocator, inst.encTestRR(.d, poll_scratch, poll_scratch).slice());
+    const fuel_skip_at: u32 = @intCast(buf.items.len);
+    try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+    try buf.appendSlice(allocator, inst.encSubMem64Disp32Imm8(abi.runtime_ptr_save_gpr, @intCast(jit_abi.fuel_cell_off), 1).slice());
+    const fuel_fixup_at: u32 = @intCast(buf.items.len);
+    try buf.appendSlice(allocator, inst.encJccRel32(.s, 0).slice());
+    try back_edge_fuel_fixups.append(allocator, fuel_fixup_at);
+    const after_fuel_poll: u32 = @intCast(buf.items.len);
+    inst.patchRel32(buf.items, fuel_skip_at, 6, @as(i32, @intCast(after_fuel_poll)) - (@as(i32, @intCast(fuel_skip_at)) + 6));
+}`,
+			new: `pub fn emitBackEdgeInterruptPoll(
+    allocator: Allocator,
+    buf: *std.ArrayList(u8),
+    back_edge_interrupt_fixups: *std.ArrayList(u32),
+    back_edge_fuel_fixups: *std.ArrayList(u32),
+    read_after: ?abi.Gpr,
+) Error!void {
+    if (comptime !enable_interrupt and !enable_fuel) return;
+    if (read_after == poll_scratch) return types.rejectUnsupported("src/engine/codegen/x86_64/op_control.zig:poll-writes-read-after", 0);
+    if (comptime enable_interrupt) {
+        try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(poll_scratch, abi.runtime_ptr_save_gpr, @intCast(jit_abi.interrupt_ptr_off)).slice());
+        try buf.appendSlice(allocator, inst.encTestRR(.q, poll_scratch, poll_scratch).slice());
+        const skip_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+        try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(poll_scratch, poll_scratch, 0).slice());
+        try buf.appendSlice(allocator, inst.encTestRR(.d, poll_scratch, poll_scratch).slice());
+        const fixup_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.ne, 0).slice());
+        try back_edge_interrupt_fixups.append(allocator, fixup_at);
+        const after_poll: u32 = @intCast(buf.items.len);
+        inst.patchRel32(buf.items, skip_at, 6, @as(i32, @intCast(after_poll)) - (@as(i32, @intCast(skip_at)) + 6));
+    }
+    if (comptime enable_fuel) {
+        try buf.appendSlice(allocator, inst.encMovR32FromMemDisp32(poll_scratch, abi.runtime_ptr_save_gpr, @intCast(jit_abi.fuel_metered_off)).slice());
+        try buf.appendSlice(allocator, inst.encTestRR(.d, poll_scratch, poll_scratch).slice());
+        const fuel_skip_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.e, 0).slice());
+        try buf.appendSlice(allocator, inst.encSubMem64Disp32Imm8(abi.runtime_ptr_save_gpr, @intCast(jit_abi.fuel_cell_off), 1).slice());
+        const fuel_fixup_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.s, 0).slice());
+        try back_edge_fuel_fixups.append(allocator, fuel_fixup_at);
+        const after_fuel_poll: u32 = @intCast(buf.items.len);
+        inst.patchRel32(buf.items, fuel_skip_at, 6, @as(i32, @intCast(after_fuel_poll)) - (@as(i32, @intCast(fuel_skip_at)) + 6));
+    }
+}`,
+		},
+		{
+			file: "src/engine/codegen/x86_64/op_control.zig",
+			old: `    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        // D-118: per-case CMP. Cases
+        // i ≤ 127 fit ` + "`CMP r32, imm8`" + `; for the wider range
+        // (Wasm spec §3.4.5 br_table has no upper bound — br_table.
+        // wast ` + "`large`" + ` declares 16149 targets), use ` + "`CMP r32, imm32`" + `
+        // + ` + "`Jcc rel32`" + `. The JNE-skip's reach grows from imm8`,
+			new: `    if (count > 4) {
+        try buf.appendSlice(allocator, inst.encCmpRImm32(idx_r, count).slice());
+        const default_fixup_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encJccRel32(.ae, 0).slice());
+        try buf.appendSlice(allocator, inst.encMovRR(.d, .rcx, idx_r).slice());
+        const lea_at: u32 = @intCast(buf.items.len);
+        try buf.appendSlice(allocator, inst.encLeaR64RipRel32(.rax, 0).slice());
+        try buf.appendSlice(allocator, inst.encMovsxdR64_32MemBaseIdxLsl2(.rcx, .rax, .rcx).slice());
+        try buf.appendSlice(allocator, inst.encAddRR(.q, .rax, .rcx).slice());
+        try buf.appendSlice(allocator, inst.encJmpReg(.rax).slice());
+
+        const table_start: u32 = @intCast(buf.items.len);
+        inst.patchRel32(buf.items, lea_at, 7, @as(i32, @intCast(table_start)) - @as(i32, @intCast(lea_at + 7)));
+        try buf.appendNTimes(allocator, 0, @as(usize, count) * 4);
+
+        var tramp_offs = std.AutoHashMap(u32, u32).init(allocator);
+        defer tramp_offs.deinit();
+        var k: u32 = 0;
+        while (k <= count) : (k += 1) {
+            const depth = targets[start + k];
+            if (!tramp_offs.contains(depth)) {
+                const off: u32 = @intCast(buf.items.len);
+                try emitBrTableJmp(allocator, buf, alloc, pushed_vregs, labels, spill_base_off, func, frame_bytes, uses_runtime_ptr, return_is_memory_class, indirect_result_slot_neg_off, homing, home_save_base_disp, back_edge_interrupt_fixups, back_edge_fuel_fixups, depth);
+                try tramp_offs.put(depth, off);
+            }
+        }
+        var ci: u32 = 0;
+        while (ci < count) : (ci += 1) {
+            const off = tramp_offs.get(targets[start + ci]).?;
+            const rel_off: i32 = @intCast(@as(i64, off) - @as(i64, table_start));
+            std.mem.writeInt(i32, buf.items[table_start + ci * 4 ..][0..4], rel_off, .little);
+        }
+        const def_off = tramp_offs.get(targets[start + count]).?;
+        inst.patchRel32(buf.items, default_fixup_at, 6, @as(i32, @intCast(def_off)) - @as(i32, @intCast(default_fixup_at + 6)));
+        return;
+    }
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        // D-118: per-case CMP. Cases
+        // i ≤ 127 fit ` + "`CMP r32, imm8`" + `; for the wider range
+        // (Wasm spec §3.4.5 br_table has no upper bound — br_table.
+        // wast ` + "`large`" + ` declares 16149 targets), use ` + "`CMP r32, imm32`" + `
+        // + ` + "`Jcc rel32`" + `. The JNE-skip's reach grows from imm8`,
+		},
 	}
 }
 
