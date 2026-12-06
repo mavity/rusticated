@@ -82,6 +82,10 @@ internal static class Runner
     {
         AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
 
+        string profileDir;
+        args = ProfilerSession.ExtractProfileDir(args, out profileDir);
+        ProfilerSession profiler = profileDir != null ? new ProfilerSession(profileDir) : null;
+
         if (args.Length == 0 || string.IsNullOrWhiteSpace(args[0]))
         {
             Console.Error.WriteLine("Usage: mohabbat-runner <module.wasm> [guest args...]");
@@ -159,16 +163,29 @@ internal static class Runner
             };
             Marshal.StructureToPtr(host, platformAlloc, false);
 
+            if (profiler != null)
+            {
+                profiler.Attach(platformAlloc, platformCode, platform.Length, architecture);
+            }
+
             PlatformEntry entry =
                 Marshal.GetDelegateForFunctionPointer<PlatformEntry>(platformCode);
             int status = 0;
             var worker = new System.Threading.Thread(() =>
             {
                 PrecommitStack();
+                if (profiler != null)
+                {
+                    profiler.BeginWorkerThread();
+                }
                 status = entry();
             }, 16 * 1024 * 1024);
             worker.Start();
             worker.Join();
+            if (profiler != null)
+            {
+                profiler.StopAndFlush(status);
+            }
             return status;
         }
         catch (InvalidOperationException exception)
@@ -203,6 +220,10 @@ internal static class Runner
         }
         finally
         {
+            if (profiler != null)
+            {
+                profiler.Dispose();
+            }
             if (platformAlloc != IntPtr.Zero)
             {
                 VirtualFree(platformAlloc, UIntPtr.Zero, MemRelease);
