@@ -12,4 +12,4 @@ pub const trace_ringbuffer: bool = false;
 pub const trace_stackprobe: bool = false;
 pub const enable_component: bool = false;
 pub const enable_wasi_p3: bool = false;
-pub const version: []const u8 = "2.12.0";
+pub const version: []const u8 = "2.12.2";
