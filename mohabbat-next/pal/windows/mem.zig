@@ -186,6 +186,7 @@ pub const PalState = struct {
     p_create_symbolic_link_w: ?*const fn ([*:0]const u16, [*:0]const u16, u32) callconv(win.win_cc) u8 = null,
     p_get_file_info_by_handle: ?*const anyopaque = null,
     p_set_file_time: ?*const anyopaque = null,
+    rt_header_addr: usize = 0,
 };
 
 pub fn resolveKernel32(s: *PalState, name: [*:0]const u8) ?*anyopaque {
