@@ -1486,7 +1486,7 @@ const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
             return;
         }`,
 		},
-		// 16. arm64/inst.zig: LDRSW Xt, [Xn, Xm, LSL #2] for O(1) br_table jump table
+		// 16. arm64/inst.zig: LDRSW Xt, [Xn, Xm, LSL #2] + 32-bit ADD/SUB imm12
 		{
 			file: "src/engine/codegen/arm64/inst.zig",
 			old: `pub fn encLdrswXReg(rt: Xn, rn: Xn, rm: Xn) u32 {
@@ -1497,6 +1497,12 @@ const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
 }
 pub fn encLdrswXRegLsl2(rt: Xn, rn: Xn, rm: Xn) u32 {
     return 0xB8A07800 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | @as(u32, rt);
+}
+pub fn encAddImm12W(rd: Xn, rn: Xn, imm12: u12) u32 {
+    return 0x11000000 | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | @as(u32, rd);
+}
+pub fn encSubImm12W(rd: Xn, rn: Xn, imm12: u12) u32 {
+    return 0x51000000 | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | @as(u32, rd);
 }`,
 		},
 		// 17. arm64/op_control.zig: comptime fuel/interrupt elision + O(1) br_table jump table
@@ -1699,6 +1705,55 @@ const enable_interrupt = if (@hasDecl(build_options, "enable_interrupt")) build_
         std.mem.writeInt(i32, ctx.buf.items[table_start + i * 4 ..][0..4], rel_off, .little);
     }
     try ctx.branch_relaxation.patch(default_fixup, tramp_offs.get(targets[start + count]).?);
+}
+
+pub fn canFuseBrIf(ctx: *const EmitCtx, ins: *const ZirInstr) bool {
+    if (ins.payload >= ctx.labels.items.len) return false;
+    const tgt_idx = ctx.labels.items.len - 1 - ins.payload;
+    const lbl = ctx.labels.items[tgt_idx];
+    if (lbl.kind == .loop) {
+        return !enable_interrupt and !enable_fuel and lbl.param_arity == 0;
+    }
+    return lbl.result_arity == 0;
+}
+
+pub fn emitBrIfCond(ctx: *EmitCtx, ins: *const ZirInstr, cond: inst.Cond) Error!void {
+    const tgt_idx = ctx.labels.items.len - 1 - ins.payload;
+    const fixup_at = try ctx.emitBranchRelax(.{ .b_cond = cond });
+    if (ctx.labels.items[tgt_idx].kind == .loop) {
+        try ctx.branch_relaxation.patch(fixup_at, ctx.labels.items[tgt_idx].target_byte_offset);
+    } else {
+        try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .cbnz_w = fixup_at });
+    }
+}
+
+pub fn emitIfCond(ctx: *EmitCtx, ins: *const ZirInstr, cond: inst.Cond) Error!void {
+    const ar = merge_mov.unpackBlockArity(ins.extra);
+    if (ar.results > merge_top_vregs_cap) return Error.UnsupportedOp;
+    if (ar.params > merge_top_vregs_cap) return Error.UnsupportedOp;
+    const skip_fixup = try ctx.emitBranchRelax(.{ .b_cond = inst.invertCond(cond) });
+    var param_top_vregs: [merge_top_vregs_cap]u32 = undefined;
+    if (ar.params > 0) {
+        if (ctx.pushed_vregs.items.len < ar.params) return Error.AllocationMissing;
+        const base = ctx.pushed_vregs.items.len - ar.params;
+        var i: u32 = 0;
+        while (i < ar.params) : (i += 1) {
+            param_top_vregs[i] = ctx.pushed_vregs.items[base + i];
+        }
+    }
+    const params_are_merge = zir.ifParamsAreMerge(ctx.func, ins.*);
+    try ctx.labels.append(ctx.allocator, .{
+        .kind = .if_then,
+        .target_byte_offset = 0,
+        .pending = .empty,
+        .if_skip_fixup = skip_fixup,
+        .merge_top_vregs = if (params_are_merge) param_top_vregs else undefined,
+        .merge_captured = params_are_merge,
+        .result_arity = ar.results,
+        .param_arity = ar.params,
+        .entry_stack_depth = @intCast(ctx.pushed_vregs.items.len),
+        .param_top_vregs = param_top_vregs,
+    });
 }`,
 		},
 		// 18. arm64/emit.zig: comptime fuel/interrupt/exec_flag elision
@@ -1793,7 +1848,240 @@ const emit_exec_flag = if (@hasDecl(build_options, "emit_exec_flag")) build_opti
                     try EmitCindStub.emit(allocator, &buf, &[_]ctx_mod.BranchFixup{fuel_probe_fixup}, 17, 0, &branch_relaxation);
                 }`,
 		},
-		// 19. x86_64/inst_mem.zig & inst.zig: LEA r64, [RIP+disp32] and MOVSXD r64, [base+idx*4]
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `    try gpr.writeU32(allocator, &buf, inst.encLdrImm(28, 0, jit_abi.vm_base_off));
+    try gpr.writeU32(allocator, &buf, inst.encLdrImm(27, 0, jit_abi.mem_limit_off));
+    try gpr.writeU32(allocator, &buf, inst.encLdrImm(26, 0, jit_abi.funcptr_base_off));
+    try gpr.writeU32(allocator, &buf, inst.encLdrImm(25, 0, jit_abi.table_size_off));
+    try gpr.writeU32(allocator, &buf, inst.encLdrImm(24, 0, jit_abi.typeidx_base_off));`,
+			new: `    var uses_mem = false;
+    var uses_mem_limit = false;
+    var uses_table = false;
+    for (func.instrs.items) |scan_ins| {
+			    switch (scan_ins.op) {
+			        .@"i32.load", .@"i64.load", .@"f32.load", .@"f64.load",
+			        .@"i32.load8_s", .@"i32.load8_u", .@"i32.load16_s", .@"i32.load16_u",
+			        .@"i64.load8_s", .@"i64.load8_u", .@"i64.load16_s", .@"i64.load16_u",
+			        .@"i64.load32_s", .@"i64.load32_u",
+			        .@"i32.store", .@"i64.store", .@"f32.store", .@"f64.store",
+			        .@"i32.store8", .@"i32.store16", .@"i64.store8", .@"i64.store16", .@"i64.store32",
+			        => {
+			            uses_mem = true;
+			            if (!bounds_elided or memory0_idx_type == .i64) uses_mem_limit = true;
+			        },
+			        .@"v128.load", .@"v128.store",
+			        .@"v128.load8x8_s", .@"v128.load8x8_u", .@"v128.load16x4_s", .@"v128.load16x4_u",
+			        .@"v128.load32x2_s", .@"v128.load32x2_u",
+			        .@"v128.load8_splat", .@"v128.load16_splat", .@"v128.load32_splat", .@"v128.load64_splat",
+			        .@"v128.load32_zero", .@"v128.load64_zero",
+			        .@"v128.load8_lane", .@"v128.load16_lane", .@"v128.load32_lane", .@"v128.load64_lane",
+			        .@"v128.store8_lane", .@"v128.store16_lane", .@"v128.store32_lane", .@"v128.store64_lane",
+			        .@"memory.size", .@"memory.grow", .@"memory.copy", .@"memory.fill", .@"memory.init",
+			        .@"i32.atomic.load", .@"i64.atomic.load", .@"i32.atomic.load8_u", .@"i32.atomic.load16_u",
+			        .@"i64.atomic.load8_u", .@"i64.atomic.load16_u", .@"i64.atomic.load32_u",
+			        .@"i32.atomic.store", .@"i64.atomic.store", .@"i32.atomic.store8", .@"i32.atomic.store16",
+			        .@"i64.atomic.store8", .@"i64.atomic.store16", .@"i64.atomic.store32",
+			        .@"i32.atomic.rmw.add", .@"i64.atomic.rmw.add", .@"i32.atomic.rmw8.add_u", .@"i32.atomic.rmw16.add_u",
+			        .@"i64.atomic.rmw8.add_u", .@"i64.atomic.rmw16.add_u", .@"i64.atomic.rmw32.add_u",
+			        .@"i32.atomic.rmw.sub", .@"i64.atomic.rmw.sub", .@"i32.atomic.rmw8.sub_u", .@"i32.atomic.rmw16.sub_u",
+			        .@"i64.atomic.rmw8.sub_u", .@"i64.atomic.rmw16.sub_u", .@"i64.atomic.rmw32.sub_u",
+			        .@"i32.atomic.rmw.and", .@"i64.atomic.rmw.and", .@"i32.atomic.rmw8.and_u", .@"i32.atomic.rmw16.and_u",
+			        .@"i64.atomic.rmw8.and_u", .@"i64.atomic.rmw16.and_u", .@"i64.atomic.rmw32.and_u",
+			        .@"i32.atomic.rmw.or", .@"i64.atomic.rmw.or", .@"i32.atomic.rmw8.or_u", .@"i32.atomic.rmw16.or_u",
+			        .@"i64.atomic.rmw8.or_u", .@"i64.atomic.rmw16.or_u", .@"i64.atomic.rmw32.or_u",
+			        .@"i32.atomic.rmw.xor", .@"i64.atomic.rmw.xor", .@"i32.atomic.rmw8.xor_u", .@"i32.atomic.rmw16.xor_u",
+			        .@"i64.atomic.rmw8.xor_u", .@"i64.atomic.rmw16.xor_u", .@"i64.atomic.rmw32.xor_u",
+			        .@"i32.atomic.rmw.xchg", .@"i64.atomic.rmw.xchg", .@"i32.atomic.rmw8.xchg_u", .@"i32.atomic.rmw16.xchg_u",
+			        .@"i64.atomic.rmw8.xchg_u", .@"i64.atomic.rmw16.xchg_u", .@"i64.atomic.rmw32.xchg_u",
+			        .@"i32.atomic.rmw.cmpxchg", .@"i64.atomic.rmw.cmpxchg", .@"i32.atomic.rmw8.cmpxchg_u", .@"i32.atomic.rmw16.cmpxchg_u",
+			        .@"i64.atomic.rmw8.cmpxchg_u", .@"i64.atomic.rmw16.cmpxchg_u", .@"i64.atomic.rmw32.cmpxchg_u",
+			        .@"memory.atomic.wait32", .@"memory.atomic.wait64", .@"memory.atomic.notify",
+			        => {
+			            uses_mem = true;
+                uses_mem_limit = true;
+			        },
+			        .call_indirect, .return_call_indirect,
+			        .@"table.get", .@"table.set", .@"table.size", .@"table.grow", .@"table.fill", .@"table.copy", .@"table.init",
+			        => uses_table = true,
+			        else => {},
+        }
+    }
+    if (uses_mem) {
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(28, 0, jit_abi.vm_base_off));
+    }
+    if (uses_mem_limit) {
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(27, 0, jit_abi.mem_limit_off));
+    }
+    if (uses_table) {
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(26, 0, jit_abi.funcptr_base_off));
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(25, 0, jit_abi.table_size_off));
+        try gpr.writeU32(allocator, &buf, inst.encLdrImm(24, 0, jit_abi.typeidx_base_off));
+    }`,
+		},
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `    var dead_code: bool = false;
+    const parity_on = liveness_parity.on();
+    for (func.instrs.items, 0..) |ins, pc| {`,
+			new: `    var dead_code: bool = false;
+    const parity_on = liveness_parity.on();
+    var pc: usize = 0;
+    while (pc < func.instrs.items.len) : (pc += 1) {
+        const ins = func.instrs.items[pc];`,
+		},
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `        if (try dispatch_collector.dispatch(.arm64, ins.op, .{ &ctx, &ins })) {
+            continue;
+        }`,
+			new: `        if (!dead_code and !parity_on and pc + 1 < func.instrs.items.len) {
+            const next_ins = func.instrs.items[pc + 1];
+            // 1. i32.wrap_i64 + scalar load: emitMemOp already reads low 32 bits via ORR W16, WZR, W_addr.
+            if (ins.op == .@"i32.wrap_i64") {
+                const is_scalar_load = switch (next_ins.op) {
+                    .@"i32.load", .@"i64.load", .@"f32.load", .@"f64.load",
+                    .@"i32.load8_s", .@"i32.load8_u", .@"i32.load16_s", .@"i32.load16_u",
+                    .@"i64.load8_s", .@"i64.load8_u", .@"i64.load16_s", .@"i64.load16_u",
+                    .@"i64.load32_s", .@"i64.load32_u", => true,
+                    else => false,
+                };
+                if (is_scalar_load and next_vreg < alloc.slots.len) {
+                    next_vreg += 1;
+                    continue;
+                }
+            }
+            // 2. Small const (0..4095) + add/sub/cmp (+ optional br_if/if)
+            if (ins.op == .@"i32.const" or ins.op == .@"i64.const") {
+                const is64 = ins.op == .@"i64.const";
+                const imm_u64: u64 = if (is64) (@as(u64, ins.extra) << 32) | @as(u64, ins.payload) else @as(u64, @as(u32, @truncate(ins.payload)));
+                if (imm_u64 <= 4095 and pushed_vregs.items.len >= 1 and next_vreg + 1 < alloc.slots.len) {
+                    const imm12: u12 = @intCast(imm_u64);
+                    const is_add = (!is64 and next_ins.op == .@"i32.add") or (is64 and next_ins.op == .@"i64.add");
+                    const is_sub = (!is64 and next_ins.op == .@"i32.sub") or (is64 and next_ins.op == .@"i64.sub");
+                    if (is_add or is_sub) {
+                        const lhs = pushed_vregs.pop().?;
+                        const v_res = next_vreg + 1;
+                        next_vreg += 2;
+                        const rn = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, lhs, 0);
+                        const rd = try gpr.gprDefSpilled(alloc, v_res, 0);
+                        const word = if (is64)
+                            (if (is_add) inst.encAddImm12(rd, rn, imm12) else inst.encSubImm12(rd, rn, imm12))
+                        else
+                            (if (is_add) inst.encAddImm12W(rd, rn, imm12) else inst.encSubImm12W(rd, rn, imm12));
+                        try gpr.writeU32(allocator, &buf, word);
+                        try gpr.gprStoreSpilled(allocator, &buf, alloc, spill_base_off, v_res, 0);
+                        try pushed_vregs.append(allocator, v_res);
+                        pc += 1;
+                        continue;
+                    }
+                    const cmp_cond: ?inst.Cond = if (!is64) switch (next_ins.op) {
+                        .@"i32.eq" => .eq, .@"i32.ne" => .ne,
+                        .@"i32.lt_s" => .lt, .@"i32.lt_u" => .lo,
+                        .@"i32.gt_s" => .gt, .@"i32.gt_u" => .hi,
+                        .@"i32.le_s" => .le, .@"i32.le_u" => .ls,
+                        .@"i32.ge_s" => .ge, .@"i32.ge_u" => .hs,
+                        else => null,
+                    } else switch (next_ins.op) {
+                        .@"i64.eq" => .eq, .@"i64.ne" => .ne,
+                        .@"i64.lt_s" => .lt, .@"i64.lt_u" => .lo,
+                        .@"i64.gt_s" => .gt, .@"i64.gt_u" => .hi,
+                        .@"i64.le_s" => .le, .@"i64.le_u" => .ls,
+                        .@"i64.ge_s" => .ge, .@"i64.ge_u" => .hs,
+                        else => null,
+                    };
+                    if (cmp_cond) |cond| {
+                        const lhs = pushed_vregs.pop().?;
+                        const rn = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, lhs, 0);
+                        try gpr.writeU32(allocator, &buf, if (is64) inst.encCmpImmX(rn, imm12) else inst.encCmpImmW(rn, imm12));
+                        if (pc + 2 < func.instrs.items.len) {
+                            const br_ins = func.instrs.items[pc + 2];
+                            if (br_ins.op == .br_if and op_control.canFuseBrIf(&ctx, &br_ins)) {
+                                next_vreg += 2;
+                                try op_control.emitBrIfCond(&ctx, &br_ins, cond);
+                                pc += 2;
+                                continue;
+                            } else if (br_ins.op == .@"if") {
+                                const ar_check = @import("op_control_merge_mov.zig").unpackBlockArity(br_ins.extra);
+                                if (ar_check.results <= 8 and ar_check.params <= 8) {
+                                    next_vreg += 2;
+                                    try op_control.emitIfCond(&ctx, &br_ins, cond);
+                                    pc += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        const v_res = next_vreg + 1;
+                        next_vreg += 2;
+                        const wd = try gpr.gprDefSpilled(alloc, v_res, 0);
+                        try gpr.writeU32(allocator, &buf, inst.encCsetW(wd, cond));
+                        try gpr.gprStoreSpilled(allocator, &buf, alloc, spill_base_off, v_res, 0);
+                        try pushed_vregs.append(allocator, v_res);
+                        pc += 1;
+                        continue;
+                    }
+                }
+            }
+            // 3. Compare / eqz + br_if / if
+            const cmp2: ?struct { is64: bool, is_eqz: bool, cond: inst.Cond } = switch (ins.op) {
+                .@"i32.eqz" => .{ .is64 = false, .is_eqz = true, .cond = .eq },
+                .@"i32.eq" => .{ .is64 = false, .is_eqz = false, .cond = .eq },
+                .@"i32.ne" => .{ .is64 = false, .is_eqz = false, .cond = .ne },
+                .@"i32.lt_s" => .{ .is64 = false, .is_eqz = false, .cond = .lt },
+                .@"i32.lt_u" => .{ .is64 = false, .is_eqz = false, .cond = .lo },
+                .@"i32.gt_s" => .{ .is64 = false, .is_eqz = false, .cond = .gt },
+                .@"i32.gt_u" => .{ .is64 = false, .is_eqz = false, .cond = .hi },
+                .@"i32.le_s" => .{ .is64 = false, .is_eqz = false, .cond = .le },
+                .@"i32.le_u" => .{ .is64 = false, .is_eqz = false, .cond = .ls },
+                .@"i32.ge_s" => .{ .is64 = false, .is_eqz = false, .cond = .ge },
+                .@"i32.ge_u" => .{ .is64 = false, .is_eqz = false, .cond = .hs },
+                .@"i64.eqz" => .{ .is64 = true, .is_eqz = true, .cond = .eq },
+                .@"i64.eq" => .{ .is64 = true, .is_eqz = false, .cond = .eq },
+                .@"i64.ne" => .{ .is64 = true, .is_eqz = false, .cond = .ne },
+                .@"i64.lt_s" => .{ .is64 = true, .is_eqz = false, .cond = .lt },
+                .@"i64.lt_u" => .{ .is64 = true, .is_eqz = false, .cond = .lo },
+                .@"i64.gt_s" => .{ .is64 = true, .is_eqz = false, .cond = .gt },
+                .@"i64.gt_u" => .{ .is64 = true, .is_eqz = false, .cond = .hi },
+                .@"i64.le_s" => .{ .is64 = true, .is_eqz = false, .cond = .le },
+                .@"i64.le_u" => .{ .is64 = true, .is_eqz = false, .cond = .ls },
+                .@"i64.ge_s" => .{ .is64 = true, .is_eqz = false, .cond = .ge },
+                .@"i64.ge_u" => .{ .is64 = true, .is_eqz = false, .cond = .hs },
+                else => null,
+            };
+            if (cmp2) |c| {
+                const need_ops: usize = if (c.is_eqz) 1 else 2;
+                const fuse_br_if = next_ins.op == .br_if and op_control.canFuseBrIf(&ctx, &next_ins);
+                const fuse_if = next_ins.op == .@"if" and blk_if: {
+                    const ar_check = @import("op_control_merge_mov.zig").unpackBlockArity(next_ins.extra);
+                    break :blk_if ar_check.results <= 8 and ar_check.params <= 8;
+                };
+                if ((fuse_br_if or fuse_if) and pushed_vregs.items.len >= need_ops and next_vreg < alloc.slots.len) {
+                    if (c.is_eqz) {
+                        const src = pushed_vregs.pop().?;
+                        const rn = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, src, 0);
+                        try gpr.writeU32(allocator, &buf, if (c.is64) inst.encCmpImmX(rn, 0) else inst.encCmpImmW(rn, 0));
+                    } else {
+                        const rhs = pushed_vregs.pop().?;
+                        const lhs = pushed_vregs.pop().?;
+                        const rn = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, lhs, 0);
+                        const rm = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, rhs, 1);
+                        try gpr.writeU32(allocator, &buf, if (c.is64) inst.encCmpRegX(rn, rm) else inst.encCmpRegW(rn, rm));
+                    }
+                    next_vreg += 1;
+                    if (fuse_br_if) {
+                        try op_control.emitBrIfCond(&ctx, &next_ins, c.cond);
+                    } else {
+                        try op_control.emitIfCond(&ctx, &next_ins, c.cond);
+                    }
+                    pc += 1;
+                    continue;
+                }
+            }
+        }
+        if (try dispatch_collector.dispatch(.arm64, ins.op, .{ &ctx, &ins })) {
+            continue;
+        }`,
+		},
 		{
 			file: "src/engine/codegen/x86_64/inst.zig",
 			old:  `pub const encMovsxdR64_32MemBaseIdx = inst_mem.encMovsxdR64_32MemBaseIdx;`,
@@ -2041,6 +2329,87 @@ const zir = @import("../../../ir/zir.zig");`,
         // (Wasm spec §3.4.5 br_table has no upper bound — br_table.
         // wast ` + "`large`" + ` declares 16149 targets), use ` + "`CMP r32, imm32`" + `
         // + ` + "`Jcc rel32`" + `. The JNE-skip's reach grows from imm8`,
+		},
+		// 22. local_homing.zig: reserve 4 GPRs for temporaries on ARM64 (max_homed = 4) to prevent operand-stack spills
+		{
+			file: "src/ir/analysis/local_homing.zig",
+			old:  `const temp_reserve: u32 = 2;`,
+			new:  `const temp_reserve: u32 = 4;`,
+		},
+		// 23. arm64/emit.zig: zero-copy local.get for homed locals when consumed before any local.set/call/branch
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `                if (homing.pseudoVreg(local_idx, n_temp)) |home_vreg| {
+                    const rs = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, home_vreg, 0);
+                    const rd = try gpr.gprDefSpilled(alloc, vreg, 1);
+                    // MOV Xd, Xs (= ORR Xd, XZR(31), Xs). i32/i64 share the
+                    // X-form; an i32 home holds a zero-extended value (LDR W at
+                    // prologue + W-form set MOV below), so the full X copy is
+                    // correct.
+                    try gpr.writeU32(allocator, &buf, inst.encOrrReg(rd, 31, rs));
+                    try gpr.gprStoreSpilled(allocator, &buf, alloc, ctx.spill_base_off, vreg, 1);
+                    try pushed_vregs.append(allocator, vreg);
+                    continue;
+                }`,
+			new: `                if (homing.pseudoVreg(local_idx, n_temp)) |home_vreg| {
+                    const can_alias = if (!parity_on and pc + 1 < func.instrs.items.len) blk_alias: {
+                        const nop = func.instrs.items[pc + 1].op;
+                        const is_direct_consumer = switch (nop) {
+                            .@"i32.load", .@"i64.load", .@"f32.load", .@"f64.load",
+                            .@"i32.load8_s", .@"i32.load8_u", .@"i32.load16_s", .@"i32.load16_u",
+                            .@"i64.load8_s", .@"i64.load8_u", .@"i64.load16_s", .@"i64.load16_u",
+                            .@"i64.load32_s", .@"i64.load32_u",
+                            .@"i32.store", .@"i64.store", .@"f32.store", .@"f64.store",
+                            .@"i32.store8", .@"i32.store16", .@"i64.store8", .@"i64.store16", .@"i64.store32",
+                            .@"i32.wrap_i64", .@"i64.extend_i32_s", .@"i64.extend_i32_u",
+                            .@"i32.eqz", .@"i64.eqz",
+                            .@"i32.add", .@"i32.sub", .@"i32.mul", .@"i32.and", .@"i32.or", .@"i32.xor",
+                            .@"i32.shl", .@"i32.shr_s", .@"i32.shr_u",
+                            .@"i32.eq", .@"i32.ne", .@"i32.lt_s", .@"i32.lt_u", .@"i32.gt_s", .@"i32.gt_u",
+                            .@"i32.le_s", .@"i32.le_u", .@"i32.ge_s", .@"i32.ge_u",
+                            .@"i64.add", .@"i64.sub", .@"i64.mul", .@"i64.and", .@"i64.or", .@"i64.xor",
+                            .@"i64.shl", .@"i64.shr_s", .@"i64.shr_u",
+                            .@"i64.eq", .@"i64.ne", .@"i64.lt_s", .@"i64.lt_u", .@"i64.gt_s", .@"i64.gt_u",
+                            .@"i64.le_s", .@"i64.le_u", .@"i64.ge_s", .@"i64.ge_u",
+                            .drop,
+                            => true,
+                            else => false,
+                        };
+                        if (is_direct_consumer) break :blk_alias true;
+                        if ((nop == .@"i32.const" or nop == .@"i64.const") and pc + 2 < func.instrs.items.len) {
+                            const nop2 = func.instrs.items[pc + 2].op;
+                            break :blk_alias switch (nop2) {
+                                .@"i32.add", .@"i32.sub", .@"i32.mul", .@"i32.and", .@"i32.or", .@"i32.xor",
+                                .@"i32.shl", .@"i32.shr_s", .@"i32.shr_u",
+                                .@"i32.eq", .@"i32.ne", .@"i32.lt_s", .@"i32.lt_u", .@"i32.gt_s", .@"i32.gt_u",
+                                .@"i32.le_s", .@"i32.le_u", .@"i32.ge_s", .@"i32.ge_u",
+                                .@"i64.add", .@"i64.sub", .@"i64.mul", .@"i64.and", .@"i64.or", .@"i64.xor",
+                                .@"i64.shl", .@"i64.shr_s", .@"i64.shr_u",
+                                .@"i64.eq", .@"i64.ne", .@"i64.lt_s", .@"i64.lt_u", .@"i64.gt_s", .@"i64.gt_u",
+                                .@"i64.le_s", .@"i64.le_u", .@"i64.ge_s", .@"i64.ge_u",
+                                .@"i32.store", .@"i64.store", .@"f32.store", .@"f64.store",
+                                .@"i32.store8", .@"i32.store16", .@"i64.store8", .@"i64.store16", .@"i64.store32",
+                                => true,
+                                else => false,
+                            };
+                        }
+                        break :blk_alias false;
+                    } else false;
+                    if (can_alias) {
+                        try pushed_vregs.append(allocator, home_vreg);
+                        continue;
+                    }
+                    const rs = try gpr.gprLoadSpilled(allocator, &buf, alloc, spill_base_off, home_vreg, 0);
+                    const rd = try gpr.gprDefSpilled(alloc, vreg, 1);
+                    // MOV Xd, Xs (= ORR Xd, XZR(31), Xs). i32/i64 share the
+                    // X-form; an i32 home holds a zero-extended value (LDR W at
+                    // prologue + W-form set MOV below), so the full X copy is
+                    // correct.
+                    try gpr.writeU32(allocator, &buf, inst.encOrrReg(rd, 31, rs));
+                    try gpr.gprStoreSpilled(allocator, &buf, alloc, ctx.spill_base_off, vreg, 1);
+                    try pushed_vregs.append(allocator, vreg);
+                    continue;
+                }`,
 		},
 	}
 }
