@@ -1,5 +1,5 @@
 // Package browser implements a pure-Go Chrome DevTools Protocol (CDP) client,
-// in-browser nickname-to-tab persistence, heuristically trimmed AX tree & diffing,
+// profile-scoped nickname-to-tab persistence, heuristically trimmed AX tree & diffing,
 // biomimetic mouse/keyboard physics, dual-signal settling, and token-frugal
 // network activity summarization.
 package browser
