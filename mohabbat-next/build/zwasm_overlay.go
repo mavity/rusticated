@@ -1355,6 +1355,43 @@ const _api_handles = @import("../api/handles.zig");`,
 			old: `        const inst_ptr = _api_instance.instantiateInternal(mod.c_store, mod.c_handle, pre.asBuilder(), null, limits, .interp) orelse return error.InstantiateFailed;`,
 			new: `        const inst_ptr = _api_instance.instantiateInternal(mod.c_store, mod.c_handle, pre.asBuilder(), null, limits, opts.engine) orelse return error.InstantiateFailed;`,
 		},
+		// 13. zwasm/instance.zig: read-only JIT code slab + func_entities accessor for profiler symbolization
+		{
+			file: "src/zwasm/instance.zig",
+			old: `    fn jitHandle(self: *Instance) ?*_runner.JitInstance {
+        const jp = self.handle.jit orelse return null;
+        return @ptrCast(@alignCast(jp));
+    }`,
+			new: `    pub const JitCodeInfo = struct {
+        code_base: usize,
+        code_len: usize,
+        func_entities_ptr: usize,
+        func_entities_count: usize,
+        func_entity_stride: usize,
+        func_idx_off: usize,
+        funcptr_off: usize,
+    };
+
+    pub fn jitCodeInfo(self: *Instance) ?JitCodeInfo {
+        const jit = self.jitHandle() orelse return null;
+        const fe = jit.owned.func_entities;
+        const FE = @TypeOf(fe[0]);
+        return .{
+            .code_base = @intFromPtr(jit.compiled.module.block.bytes.ptr),
+            .code_len = jit.compiled.module.block.bytes.len,
+            .func_entities_ptr = if (fe.len > 0) @intFromPtr(fe.ptr) else 0,
+            .func_entities_count = fe.len,
+            .func_entity_stride = @sizeOf(FE),
+            .func_idx_off = @offsetOf(FE, "func_idx"),
+            .funcptr_off = @offsetOf(FE, "funcptr"),
+        };
+    }
+
+    fn jitHandle(self: *Instance) ?*_runner.JitInstance {
+        const jp = self.handle.jit orelse return null;
+        return @ptrCast(@alignCast(jp));
+    }`,
+		},
 	}
 }
 
