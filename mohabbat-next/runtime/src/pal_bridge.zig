@@ -144,6 +144,12 @@ pub fn exportJitHooks() void {
         fn rawFree(ptr: [*]u8, size: usize) callconv(.c) void {
             abi().free_mem(ptr, size);
         }
+        fn memReserve(size: usize) callconv(.c) ?[*]u8 {
+            return abi().alloc_mem(size, 65536, pal_abi.MEM_RESERVE_ONLY);
+        }
+        fn memCommit(ptr: [*]u8, size: usize) callconv(.c) i32 {
+            return abi().protect_mem(ptr, size, pal_abi.MEM_READWRITE);
+        }
     };
     @export(&Hooks.jitAlloc, .{ .name = "mohabbat_jit_alloc" });
     @export(&Hooks.jitFree, .{ .name = "mohabbat_jit_free" });
@@ -151,6 +157,8 @@ pub fn exportJitHooks() void {
     @export(&Hooks.jitSetWrite, .{ .name = "mohabbat_jit_set_writable" });
     @export(&Hooks.rawAlloc, .{ .name = "mohabbat_raw_alloc" });
     @export(&Hooks.rawFree, .{ .name = "mohabbat_raw_free" });
+    @export(&Hooks.memReserve, .{ .name = "mohabbat_mem_reserve" });
+    @export(&Hooks.memCommit, .{ .name = "mohabbat_mem_commit" });
 }
 
 // ─── Word-Width Freestanding Memory Intrinsics ───────────────────────────────
