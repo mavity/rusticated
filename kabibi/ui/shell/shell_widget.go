@@ -89,7 +89,7 @@ func Version() string {
 }
 
 func getVer() string {
-	ver := "0.8.46"
+	ver := "0.8.47"
 	if info, ok := debug.ReadBuildInfo(); ok {
 		if info.Main.Version != "devel" && info.Main.Version != "(devel)" {
 			ver = info.Main.Version
