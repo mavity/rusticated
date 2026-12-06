@@ -230,12 +230,11 @@ type mockTarget struct {
 	URL      string
 	Title    string
 	Nickname string
-	RegMap   map[string]string
 	Clicked  bool
 	Typed    string
 }
 
-func startMockCDPServer(t *testing.T, emitEventBeforeResponse ...bool) string {
+func startMockCDPServer(t *testing.T, emitEventBeforeResponse ...bool) (*mockCDPBrowser, string) {
 	t.Helper()
 	emitPageEventBeforeResponse := len(emitEventBeforeResponse) > 0 && emitEventBeforeResponse[0]
 	b := &mockCDPBrowser{
@@ -247,7 +246,6 @@ func startMockCDPServer(t *testing.T, emitEventBeforeResponse ...bool) string {
 		Session: "sess_1",
 		URL:     "about:blank",
 		Title:   "",
-		RegMap:  make(map[string]string),
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +299,7 @@ func startMockCDPServer(t *testing.T, emitEventBeforeResponse ...bool) string {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http")
+	return b, "ws" + strings.TrimPrefix(srv.URL, "http")
 }
 
 func (b *mockCDPBrowser) targetBySession(sid string) *mockTarget {
@@ -341,7 +339,6 @@ func (b *mockCDPBrowser) handleRPC(req rpcRequest) any {
 			ID:      id,
 			Session: sid,
 			URL:     u,
-			RegMap:  make(map[string]string),
 		}
 		return map[string]any{"targetId": id}
 
@@ -375,15 +372,6 @@ func (b *mockCDPBrowser) handleRPC(req rpcRequest) any {
 		tgt := b.targetBySession(req.SessionID)
 		expr, _ := paramsMap["expression"].(string)
 		switch {
-		case strings.Contains(expr, "window.__kabibi_tab_map = m"):
-			// Registry save
-			for _, other := range b.targets {
-				if other.Nickname != "" {
-					tgt.RegMap[other.Nickname] = other.ID
-				}
-			}
-			return map[string]any{"result": map[string]any{"type": "undefined"}}
-
 		case strings.Contains(expr, "const nick ="):
 			// Stamp nickname in tab
 			start := strings.Index(expr, `const nick = "`)
@@ -393,23 +381,9 @@ func (b *mockCDPBrowser) handleRPC(req rpcRequest) any {
 					nick := rest[:end]
 					tgt.Nickname = nick
 					tgt.Title = "[🤖 " + nick + "] " + tgt.Title
-					for _, reg := range b.targets {
-						if reg.URL == registryURLMarker {
-							reg.RegMap[nick] = tgt.ID
-						}
-					}
 				}
 			}
 			return map[string]any{"result": map[string]any{"type": "undefined"}}
-
-		case strings.Contains(expr, "window.__kabibi_tab_map ||"):
-			// Registry lookup
-			for k, v := range tgt.RegMap {
-				if strings.Contains(expr, `"`+k+`"`) {
-					return map[string]any{"result": map[string]any{"type": "string", "value": v}}
-				}
-			}
-			return map[string]any{"result": map[string]any{"type": "string", "value": ""}}
 
 		case strings.Contains(expr, "window.__kabibi_nick ==="):
 			return map[string]any{"result": map[string]any{"type": "string", "value": tgt.Nickname}}
@@ -566,7 +540,7 @@ func writeMockWSFrame(w net.Conn, payload []byte) error {
 }
 
 func TestEnsureTabDoesNotDeadlockOnEventsDuringSetup(t *testing.T) {
-	wsURL := startMockCDPServer(t, true)
+	_, wsURL := startMockCDPServer(t, true)
 	mgr := NewManager(t.TempDir())
 	mgr.SetWebSocketURL(wsURL)
 	defer mgr.Close()
@@ -590,7 +564,7 @@ func TestNavigateActionRequiresURLBeforeBrowserLaunch(t *testing.T) {
 }
 
 func TestNavigateActionReportsNavigationError(t *testing.T) {
-	wsURL := startMockCDPServer(t)
+	_, wsURL := startMockCDPServer(t)
 	mgr := NewManager(t.TempDir())
 	mgr.SetWebSocketURL(wsURL)
 	defer mgr.Close()
@@ -601,13 +575,22 @@ func TestNavigateActionReportsNavigationError(t *testing.T) {
 	}
 }
 
-func TestManager_InBrowserNicknamePersistence_AndFullActions(t *testing.T) {
-	wsURL := startMockCDPServer(t)
+func TestManager_ProfileRegistryNicknamePersistence_AndFullActions(t *testing.T) {
+	mock, wsURL := startMockCDPServer(t)
 	ctx := context.Background()
 
-	mgr1 := NewManager(t.TempDir())
+	profileDir := t.TempDir()
+	mgr1 := NewManager(profileDir)
 	mgr1.SetWebSocketURL(wsURL)
 	defer mgr1.Close()
+	mock.mu.Lock()
+	mock.targets["old_registry"] = &mockTarget{
+		ID:      "old_registry",
+		Session: "sess_old_registry",
+		URL:     "about:blank#__kabibi_registry__",
+		Title:   "__kabibi_registry__",
+	}
+	mock.mu.Unlock()
 
 	// 1. Navigate with nickname "shopper"
 	navOut, err := mgr1.NavigateAction(ctx, "shopper", "https://example.com/store", false, false, false)
@@ -636,9 +619,25 @@ func TestManager_InBrowserNicknamePersistence_AndFullActions(t *testing.T) {
 		t.Fatalf("expected TypeAction to reflect typed text 'Hi!':\n%s", typeOut)
 	}
 
-	// 4. Simulate a second separate Kabibi instance attaching to the SAME browser without any local file state!
-	// It must recover the "shopper" tab purely from in-browser storage (`about:blank#__kabibi_registry__` / `window.__kabibi_nick`).
-	mgr2 := NewManager(t.TempDir())
+	registryPath := filepath.Join(profileDir, tabRegistryFilename)
+	registryData, err := os.ReadFile(registryPath)
+	if err != nil {
+		t.Fatalf("read profile tab registry: %v", err)
+	}
+	var registry map[string]string
+	if err := json.Unmarshal(registryData, &registry); err != nil {
+		t.Fatalf("decode profile tab registry: %v", err)
+	}
+	if registry["shopper"] != "tab_1" {
+		t.Fatalf("registry shopper target = %q, want tab_1", registry["shopper"])
+	}
+
+	// With the page marker unavailable, a second manager recovers ownership from the shared file.
+	mock.mu.Lock()
+	mock.targets["tab_1"].Nickname = ""
+	mock.targets["tab_1"].Title = "Kabibi Test Page"
+	mock.mu.Unlock()
+	mgr2 := NewManager(profileDir)
 	mgr2.SetWebSocketURL(wsURL)
 	defer mgr2.Close()
 
@@ -647,7 +646,17 @@ func TestManager_InBrowserNicknamePersistence_AndFullActions(t *testing.T) {
 		t.Fatalf("mgr2 AXAction failed: %v", err)
 	}
 	if !strings.Contains(axOut, "Welcome User (Hi!)") {
-		t.Fatalf("expected second Manager instance to reattach to 'shopper' tab via in-browser storage, got:\n%s", axOut)
+		t.Fatalf("expected second Manager instance to reattach to 'shopper' tab via profile registry, got:\n%s", axOut)
+	}
+	mock.mu.Lock()
+	_, oldRegistryTabRemains := mock.targets["old_registry"]
+	targetCount := len(mock.targets)
+	mock.mu.Unlock()
+	if !oldRegistryTabRemains {
+		t.Fatal("expected unrelated old registry page to remain untouched")
+	}
+	if targetCount != 2 {
+		t.Fatalf("expected no additional registry page to be created; got %d targets", targetCount)
 	}
 
 	// 5. Screenshot with skeuomorphic HTML/CSS frame adornment
@@ -661,5 +670,38 @@ func TestManager_InBrowserNicknamePersistence_AndFullActions(t *testing.T) {
 	}
 	if _, err := os.Stat(shotPath); err != nil {
 		t.Fatalf("expected screenshot file on disk: %v", err)
+	}
+}
+
+func TestManager_CorruptRegistryDoesNotBlockAndRewrites(t *testing.T) {
+	_, wsURL := startMockCDPServer(t)
+	profileDir := t.TempDir()
+	registryPath := filepath.Join(profileDir, tabRegistryFilename)
+	if err := os.WriteFile(registryPath, []byte("{corrupt json"), 0o600); err != nil {
+		t.Fatalf("write corrupt registry: %v", err)
+	}
+
+	mgr := NewManager(profileDir)
+	mgr.SetWebSocketURL(wsURL)
+	defer mgr.Close()
+
+	_, tab, err := mgr.EnsureTab(context.Background(), "shopper")
+	if err != nil {
+		t.Fatalf("EnsureTab() failed with corrupt registry: %v", err)
+	}
+	if tab.TargetID != "tab_1" {
+		t.Fatalf("tab.TargetID = %q, want tab_1", tab.TargetID)
+	}
+
+	data, err := os.ReadFile(registryPath)
+	if err != nil {
+		t.Fatalf("read rewritten registry: %v", err)
+	}
+	var registry map[string]string
+	if err := json.Unmarshal(data, &registry); err != nil {
+		t.Fatalf("decode rewritten registry: %v", err)
+	}
+	if registry["shopper"] != "tab_1" {
+		t.Fatalf("rewritten registry[shopper] = %q, want tab_1", registry["shopper"])
 	}
 }

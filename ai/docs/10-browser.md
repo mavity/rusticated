@@ -60,9 +60,9 @@ Search in priority order (preferring Chrome/Edge stable, then Beta/Canary/Chromi
 
 ## 3. Reviewing & Refining Your 10 Browser Tools
 
-### Requirement #5: Mandatory `nickname` & Tab Ownership (Collision-Free Concurrency)
+### Requirement #5: Mandatory `nickname` & Tab Ownership
 
-Tab ownership across concurrent and restarted Kabibi processes is coordinated through a **profile-scoped registry file** backed by **per-tab in-page identity markers**:
+Tab ownership across Kabibi processes is indexed by a **profile-scoped registry file** and recovered through **per-tab in-page identity markers**:
 
 1. **Profile-Scoped Registry File (`<user-data-dir>/kabibi_tabs.json`):**
    * Stored inside the browser's `--user-data-dir` profile directory so separate browser profiles/instances never share or collide on target IDs.
@@ -73,10 +73,10 @@ Tab ownership across concurrent and restarted Kabibi processes is coordinated th
    * Each Kabibi process maintains an in-memory `nickname -> TabSession` cache for fast reuse.
    * On a cache miss (or when the cached `targetId` is no longer present in `Target.getTargets`), Kabibi consults `<user-data-dir>/kabibi_tabs.json` and reconciles against live browser targets.
 
-3. **Short-Term Cross-Process Locking & Atomic Writes:**
-   * Updates to `kabibi_tabs.json` acquire a short-lived cross-process lock (e.g., `<user-data-dir>/kabibi_tabs.json.lock`) with bounded backoff polling when contended and stale-lock recovery (via lock timestamp/PID metadata) so a crashed process cannot wedge other instances.
-   * Writes serialize to a sibling temporary file, flush/sync, and atomically replace `kabibi_tabs.json` via rename so concurrent readers never see partial JSON.
-   * The lock is held strictly for the brief read/merge/write transaction—never across CDP network calls or browser actions.
+3. **Reconciliation & Rename-Based Replacement:**
+   * On a registry update, Kabibi snapshots live page targets, reads the registry file, reconciles the two, writes a sibling temporary file, and renames it over `kabibi_tabs.json`. Whether replacement is atomic depends on the host filesystem implementation.
+   * Entries for targets no longer present in the live page list are pruned. A discovered page identity, this process's active sessions, and the tab being saved override conflicting file entries; when a mapping is missing, page identity markers provide fallback recovery.
+   * There is no cross-process lock. Concurrent replacements may overwrite one another's snapshots; a later lookup can recover a missing nickname by scanning live tabs for its identity marker. The registry is a cache, not the authority for tab ownership.
 
 4. **Per-Tab Identity Markers & Fallback Discovery:**
    * When claiming or creating a tab (`Target.createTarget`) for `nickname: "shopping"`, Kabibi registers `Page.addScriptToEvaluateOnNewDocument` and evaluates immediately to set `window.__kabibi_nick = "shopping"` and `window.name = "__kabibi_nick:shopping"`, preserving ownership across cross-origin navigations.
@@ -84,8 +84,9 @@ Tab ownership across concurrent and restarted Kabibi processes is coordinated th
    * If `kabibi_tabs.json` is missing or its `targetId` is stale, Kabibi falls back to scanning live page targets (checking the `[🤖 <nickname>]` title badge first, then probing `window.__kabibi_nick` / `window.name`), reattaches to the matching tab, and repairs the registry file.
 
 5. **Concurrent Claim / Creation Reconciliation:**
-   * Because file locking does not span CDP tab creation, two processes starting cold for the same unclaimed nickname can race.
-   * On registry commit, if another process has already recorded a live `targetId` for that nickname, the losing process adopts the winning `targetId` and closes its redundant blank tab (or coordinates via a short-lived claim/reservation entry in the locked registry) so at most one tab owns a nickname.
+   * Two processes starting cold for the same unclaimed nickname can still race while creating a tab.
+   * Each process reconciles its registry snapshot with the live tabs before selecting a target and again after stamping a new or claimed tab. A later operation can recover mappings from the page identity markers if a concurrent file replacement overwrote them.
+   * This does not serialize simultaneous claims; duplicate tabs may exist temporarily when processes race to create the same nickname.
 
 
 
