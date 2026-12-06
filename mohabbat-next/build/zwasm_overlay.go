@@ -10,7 +10,9 @@ import (
 )
 
 const (
-	zwasmRepoURL     = "https://github.com/zwasm/zwasm.git"
+	zwasmRepoURL     = "https://github.com/mavity/zwasm.git"
+	zwasmRepoBranch  = "feature/over128-mod"
+	zwasmRepoCommit  = "b30864bd889392a26f30597be29d40be0dda9d03"
 	zwasmUpstreamDir = "zwasm-upstream"
 	zwasmOverlayDir  = "zwasm-overlay"
 )
@@ -1344,226 +1346,43 @@ const _api_handles = @import("../api/handles.zig");`,
 			old: `        const inst_ptr = _api_instance.instantiateInternal(mod.c_store, mod.c_handle, pre.asBuilder(), null, limits, .interp) orelse return error.InstantiateFailed;`,
 			new: `        const inst_ptr = _api_instance.instantiateInternal(mod.c_store, mod.c_handle, pre.asBuilder(), null, limits, opts.engine) orelse return error.InstantiateFailed;`,
 		},
-		// 13. Periodic AArch64 veneer islands in codegen/shared/linker.zig for >128 MiB JIT modules
-		{
-			file: "src/engine/codegen/shared/linker.zig",
-			old: `    var total_size: usize = 0;
-    var offsets = try allocator.alloc(u32, total_funcs);
-    errdefer allocator.free(offsets);
-    // Imports occupy slots [0..num_imports); fill with sentinel.
-    @memset(offsets[0..num_imports], IMPORT_SENTINEL_OFFSET);
-    for (func_bodies, 0..) |body, i| {
-        offsets[num_imports + i] = @intCast(total_size);
-        total_size += body.bytes.len;
-        // Bodies emit only word-aligned content; no padding needed.
-    }
-    if (total_size == 0) return Error.AllocationFailed;
-
-    var block = try jit_mem.alloc(total_size);
-    errdefer jit_mem.free(block);
-
-    try jit_mem.setWritable(block);
-    for (func_bodies, 0..) |body, i| {
-        const off = offsets[num_imports + i];
-        @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
-    }
-
-    // Patch every CALL/BL placeholder. Each fixup's byte_offset
-    // is function-local; add the function's own base offset to
-    // get its absolute byte position. The encoding differs per
-    // arch (BL imm26 on ARM64; CALL rel32 on x86_64) — comptime
-    // switch picks the right path with no runtime cost.
-    for (func_bodies, 0..) |body, i| {
-        const base = offsets[num_imports + i];
-        for (body.call_fixups) |fx| {
-            // CallFixups carry wasm-space indices. Imports are
-            // routed via the trap stub by the emit pass — they
-            // must never appear here. A sentinel target is a
-            // structural emit-pass bug (post-chunk-b invariant).
-            if (fx.target_func_idx >= total_funcs) return Error.UnknownCallTarget;
-            if (fx.target_func_idx < num_imports) return Error.UnknownCallTarget;
-            const fixup_abs: i64 = @as(i64, base) + @as(i64, fx.byte_offset);
-            const target_abs: i64 = offsets[fx.target_func_idx];
-            switch (builtin_arch.target.cpu.arch) {
-                .aarch64 => {
-                    const disp_bytes = target_abs - fixup_abs;
-                    if (@rem(disp_bytes, 4) != 0) return Error.DisplacementOverflow;
-                    const disp_words = @divExact(disp_bytes, 4);
-                    // imm26 signed range: ±2^25 words = ±128 MiB.
-                    if (disp_words < -(1 << 25) or disp_words >= (1 << 25)) {
-                        return Error.DisplacementOverflow;
-                    }
-                    // ADR-0112 D4: ` + "`is_tail = true`" + ` → B (0x14...);
-                    // otherwise BL (0x94...). Same imm26 layout.
-                    const new_word = if (fx.is_tail)
-                        inst.encB(@intCast(disp_words))
-                    else
-                        inst.encBL(@intCast(disp_words));
-                    std.mem.writeInt(u32, block.bytes[@intCast(fixup_abs)..][0..4], new_word, .little);
-                },
-                .x86_64 => {
-                    // CALL rel32: 5-byte instruction (0xE8 +
-                    // disp32). disp = target - (at + 5). i32
-                    // signed range = ±2 GiB; flag overflow.
-                    const disp_bytes = target_abs - fixup_abs - 5;
-                    if (disp_bytes < std.math.minInt(i32) or disp_bytes > std.math.maxInt(i32)) {
-                        return Error.DisplacementOverflow;
-                    }
-                    inst.patchRel32(block.bytes, @intCast(fixup_abs), 5, @intCast(disp_bytes));
-                },
-                else => @compileError("unsupported host arch for linker patch loop"),
-            }
-        }
-    }`,
-			new: `    var total_size: usize = 0;
-    var offsets = try allocator.alloc(u32, total_funcs);
-    errdefer allocator.free(offsets);
-    // Imports occupy slots [0..num_imports); fill with sentinel.
-    @memset(offsets[0..num_imports], IMPORT_SENTINEL_OFFSET);
-    for (func_bodies, 0..) |body, i| {
-        offsets[num_imports + i] = @intCast(total_size);
-        total_size += body.bytes.len;
-    }
-    if (total_size == 0) return Error.AllocationFailed;
-
-    const island_stride: usize = 64 * 1024 * 1024;
-    const veneer_thresh: i64 = 48 * 1024 * 1024;
-    const veneer_size: usize = 16;
-    const use_islands = builtin_arch.target.cpu.arch == .aarch64 and total_size > 120 * 1024 * 1024;
-
-    var island_cursors: []usize = &.{};
-    var island_ends: []usize = &.{};
-    var func_chunk: []u32 = &.{};
-    defer if (use_islands) {
-        allocator.free(island_cursors);
-        allocator.free(island_ends);
-        allocator.free(func_chunk);
-    };
-
-    if (use_islands) {
-        const num_chunks = (total_size / island_stride) + 1;
-        const island_caps = try allocator.alloc(usize, num_chunks);
-        defer allocator.free(island_caps);
-        @memset(island_caps, 0);
-
-        island_cursors = try allocator.alloc(usize, num_chunks);
-        island_ends = try allocator.alloc(usize, num_chunks);
-        func_chunk = try allocator.alloc(u32, func_bodies.len);
-
-        for (func_bodies, 0..) |body, i| {
-            const raw_base = offsets[num_imports + i];
-            const c: usize = @intCast(raw_base / island_stride);
-            func_chunk[i] = @intCast(c);
-            for (body.call_fixups) |fx| {
-                if (fx.target_func_idx >= total_funcs or fx.target_func_idx < num_imports) return Error.UnknownCallTarget;
-                const raw_fixup: i64 = @as(i64, raw_base) + @as(i64, fx.byte_offset);
-                const raw_target: i64 = offsets[fx.target_func_idx];
-                const dist = if (raw_target >= raw_fixup) raw_target - raw_fixup else raw_fixup - raw_target;
-                if (dist > veneer_thresh) {
-                    island_caps[c] += 1;
-                }
-            }
-        }
-
-        total_size = 0;
-        var cur_chunk: usize = 0;
-        for (func_bodies, 0..) |body, i| {
-            const c: usize = func_chunk[i];
-            if (c > cur_chunk) {
-                while (cur_chunk < c) : (cur_chunk += 1) {
-                    total_size = (total_size + 7) & ~@as(usize, 7);
-                    island_cursors[cur_chunk] = total_size;
-                    total_size += island_caps[cur_chunk] * veneer_size;
-                    island_ends[cur_chunk] = total_size;
-                }
-            }
-            offsets[num_imports + i] = @intCast(total_size);
-            total_size += body.bytes.len;
-        }
-        while (cur_chunk < num_chunks) : (cur_chunk += 1) {
-            total_size = (total_size + 7) & ~@as(usize, 7);
-            island_cursors[cur_chunk] = total_size;
-            total_size += island_caps[cur_chunk] * veneer_size;
-            island_ends[cur_chunk] = total_size;
-        }
-    }
-
-    var block = try jit_mem.alloc(total_size);
-    errdefer jit_mem.free(block);
-
-    try jit_mem.setWritable(block);
-    for (func_bodies, 0..) |body, i| {
-        const off = offsets[num_imports + i];
-        @memcpy(block.bytes[off..][0..body.bytes.len], body.bytes);
-    }
-
-    for (func_bodies, 0..) |body, i| {
-        const base = offsets[num_imports + i];
-        for (body.call_fixups) |fx| {
-            if (fx.target_func_idx >= total_funcs) return Error.UnknownCallTarget;
-            if (fx.target_func_idx < num_imports) return Error.UnknownCallTarget;
-            const fixup_abs: i64 = @as(i64, base) + @as(i64, fx.byte_offset);
-            const target_abs: i64 = offsets[fx.target_func_idx];
-            switch (builtin_arch.target.cpu.arch) {
-                .aarch64 => {
-                    var disp_bytes = target_abs - fixup_abs;
-                    if (@rem(disp_bytes, 4) != 0) return Error.DisplacementOverflow;
-                    var disp_words = @divExact(disp_bytes, 4);
-                    if (disp_words < -(1 << 25) or disp_words >= (1 << 25)) {
-                        if (!use_islands) return Error.DisplacementOverflow;
-                        const c: usize = func_chunk[i];
-                        const v_off = island_cursors[c];
-                        if (v_off + veneer_size > island_ends[c]) return Error.DisplacementOverflow;
-                        island_cursors[c] = v_off + veneer_size;
-
-                        const target_addr: u64 = @intFromPtr(block.bytes.ptr) + @as(u64, @intCast(target_abs));
-                        std.mem.writeInt(u32, block.bytes[v_off..][0..4], 0x58000050, .little); // LDR X16, #8
-                        std.mem.writeInt(u32, block.bytes[v_off + 4 ..][0..4], inst.encBr(16), .little); // BR X16
-                        std.mem.writeInt(u64, block.bytes[v_off + 8 ..][0..8], target_addr, .little);
-
-                        disp_bytes = @as(i64, @intCast(v_off)) - fixup_abs;
-                        if (@rem(disp_bytes, 4) != 0) return Error.DisplacementOverflow;
-                        disp_words = @divExact(disp_bytes, 4);
-                        if (disp_words < -(1 << 25) or disp_words >= (1 << 25)) {
-                            return Error.DisplacementOverflow;
-                        }
-                    }
-                    const new_word = if (fx.is_tail)
-                        inst.encB(@intCast(disp_words))
-                    else
-                        inst.encBL(@intCast(disp_words));
-                    std.mem.writeInt(u32, block.bytes[@intCast(fixup_abs)..][0..4], new_word, .little);
-                },
-                .x86_64 => {
-                    const disp_bytes = target_abs - fixup_abs - 5;
-                    if (disp_bytes < std.math.minInt(i32) or disp_bytes > std.math.maxInt(i32)) {
-                        return Error.DisplacementOverflow;
-                    }
-                    inst.patchRel32(block.bytes, @intCast(fixup_abs), 5, @intCast(disp_bytes));
-                },
-                else => @compileError("unsupported host arch for linker patch loop"),
-            }
-        }
-    }`,
-		},
 	}
 }
 
 func prepareZwasmOverlay(zigBuildDir string, verbose bool) (string, error) {
 	upstreamDir := filepath.Join(zigBuildDir, zwasmUpstreamDir)
 	overlayDir := filepath.Join(zigBuildDir, zwasmOverlayDir)
+	stampPath := filepath.Join(upstreamDir, ".source-stamp")
+	expectedStamp := zwasmRepoURL + "@" + zwasmRepoBranch + "@" + zwasmRepoCommit
 
-	if _, err := os.Stat(filepath.Join(upstreamDir, "src", "zwasm.zig")); err != nil {
+	stampBytes, stampErr := os.ReadFile(stampPath)
+	_, rootErr := os.Stat(filepath.Join(upstreamDir, "src", "zwasm.zig"))
+	if stampErr != nil || strings.TrimSpace(string(stampBytes)) != expectedStamp || rootErr != nil {
 		_ = os.RemoveAll(upstreamDir)
-		cmd := exec.Command("git", "clone", "--depth", "1", zwasmRepoURL, upstreamDir)
-		if verbose {
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
+		_ = os.RemoveAll(overlayDir)
+		if err := os.MkdirAll(upstreamDir, 0o755); err != nil {
+			return "", fmt.Errorf("create zwasm upstream dir %s: %w", upstreamDir, err)
 		}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("fetch zwasm into %s: %w\n%s", upstreamDir, err, string(out))
+		gitSteps := [][]string{
+			{"init", "-q"},
+			{"fetch", "--depth", "1", zwasmRepoURL, zwasmRepoCommit},
+			{"checkout", "-q", "FETCH_HEAD"},
+		}
+		for _, args := range gitSteps {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = upstreamDir
+			if verbose {
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return "", fmt.Errorf("fetch zwasm (%v) into %s: %w\n%s", args, upstreamDir, err, string(out))
+			}
 		}
 		_ = os.RemoveAll(filepath.Join(upstreamDir, ".git"))
+		if err := os.WriteFile(stampPath, []byte(expectedStamp+"\n"), 0o644); err != nil {
+			return "", fmt.Errorf("write zwasm source stamp %s: %w", stampPath, err)
+		}
 	}
 
 	patchesByFile := make(map[string][]zwasmPatch)
