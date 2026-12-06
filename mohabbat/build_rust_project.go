@@ -74,9 +74,13 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 	// appended as an additive `--sysroot` to the target's rustflags.
 	buildTarget := func(name, overlaySysroot string) error {
 		targetArg := name
-		// --bin brot selects the binary target; the lib is built as rlib only
-		// since the Windows cdylib symbols are now provided by lib.rs.
-		args := []string{"build", "--release", "--bin", "brot"}
+		// --bin brot selects the binary target; use `cargo rustc` when passing
+		// binary-only linker flags so Cargo doesn't apply them to the cdylib.
+		cargoSubcmd := "build"
+		if isBrotNoCRT && s.goos == "windows" {
+			cargoSubcmd = "rustc"
+		}
+		args := []string{cargoSubcmd, "--release", "--bin", "brot"}
 		if verbose {
 			args = append(args, "--features", "verbose")
 		}
@@ -138,6 +142,9 @@ func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (strin
 
 		if isRusticatedTarget {
 			cmd.Args = append(cmd.Args, "-Z", "unstable-options")
+		}
+		if isBrotNoCRT && s.goos == "windows" {
+			cmd.Args = append(cmd.Args, "--", "-C", "link-arg=--entry=mainCRTStartup", "-C", "link-arg=--subsystem=console")
 		}
 
 		cmd.Dir = absPkgDir
@@ -219,7 +226,7 @@ func transformBrotTargetSpec(baseSpec []byte, baseName, goos, goarch string) ([]
 		spec["crt-static-respected"] = true
 		spec["crt-static-default"] = true
 		spec["pre-link-args"] = map[string]interface{}{
-			"gnu-lld": []string{"-m", archArg, "--entry=mainCRTStartup", "--subsystem=console"},
+			"gnu-lld": []string{"-m", archArg},
 		}
 	case "linux":
 		spec["os"] = "linux"
