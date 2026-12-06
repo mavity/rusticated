@@ -47,13 +47,22 @@ fn pageAlign(n: usize) usize {
 fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(win.win_cc) ?[*]u8 {
     const s = statePtr();
     const va = s.p_virtual_alloc orelse return null;
-    const prot: u32 = if (flags == pal_abi.MEM_CODE_EXEC_RX) 0x20 else if (flags == pal_abi.MEM_CODE_JIT_RW) 0x04 else 0x04;
+    if (flags == pal_abi.MEM_RESERVE_ONLY) {
+        // MEM_RESERVE = 0x2000, PAGE_NOACCESS = 0x01
+        return va(null, pageAlign(@max(size, 1)), 0x2000, 0x01);
+    }
+    const prot: u32 = if (flags == pal_abi.MEM_CODE_EXEC_RX) 0x20 else 0x04;
     // MEM_COMMIT | MEM_RESERVE = 0x3000
     return va(null, pageAlign(@max(size, 1)), 0x3000, prot);
 }
 
 fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(win.win_cc) i32 {
     const s = statePtr();
+    if (flags == pal_abi.MEM_READWRITE) {
+        const va = s.p_virtual_alloc orelse return -1;
+        // MEM_COMMIT = 0x1000, PAGE_READWRITE = 0x04
+        return if (va(ptr, pageAlign(@max(size, 1)), 0x1000, 0x04) != null) 0 else -1;
+    }
     const vp = s.p_virtual_protect orelse return -1;
     const prot: u32 = if (flags == pal_abi.MEM_CODE_EXEC_RX) 0x20 else 0x04;
     var old: u32 = 0;
@@ -181,6 +190,10 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
             {
                 if (s.p_cancel_sync_io) |cancel| _ = cancel(op.worker_handle);
                 if (s.p_wait_single) |wait| _ = wait(op.worker_handle, 0xffff_ffff);
+            } else if (op.kind == .read and op.handle_token == 0 and s.stdin_thread != null and
+                @atomicLoad(?*mem.PendingOp, &s.stdin_op, .acquire) == op)
+            {
+                if (s.p_cancel_sync_io) |cancel| _ = cancel(s.stdin_thread);
             }
             return;
         }
@@ -188,15 +201,17 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
     }
 }
 
-fn stdHandleReadWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
-    const op: *mem.PendingOp = @ptrCast(@alignCast(ctx.?));
-    const s = statePtr();
+fn stdHandleReadOnce(s: *PalState, op: *mem.PendingOp, clear_stdin_op: bool) void {
     const rf = s.p_read_file orelse {
         op.win_error = pal_abi.ERROR_UNSUPPORTED;
+        if (clear_stdin_op) @atomicStore(?*mem.PendingOp, &s.stdin_op, null, .release);
         if (s.p_post_queued) |pq| _ = pq(s.iocp, 0, @intFromPtr(op), &op.win_ov);
-        return 0;
+        return;
     };
-    const pq = s.p_post_queued orelse return 0;
+    const pq = s.p_post_queued orelse {
+        if (clear_stdin_op) @atomicStore(?*mem.PendingOp, &s.stdin_op, null, .release);
+        return;
+    };
     var n: u32 = 0;
     const ok = rf(s.stdin_h, op.buf, @intCast(@min(op.len, 0x7fff_ffff)), &n, null);
     if (ok == 0) {
@@ -210,8 +225,52 @@ fn stdHandleReadWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
     } else {
         op.win_error = 0;
     }
+    if (clear_stdin_op) @atomicStore(?*mem.PendingOp, &s.stdin_op, null, .release);
     _ = pq(s.iocp, n, @intFromPtr(op), &op.win_ov);
+}
+
+fn stdHandleReadWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
+    const op: *mem.PendingOp = @ptrCast(@alignCast(ctx.?));
+    stdHandleReadOnce(statePtr(), op, false);
     return 0;
+}
+
+fn stdHandleReadLoop(_: ?*anyopaque) callconv(win.win_cc) u32 {
+    const s = statePtr();
+    const wait = s.p_wait_single orelse return 0;
+    const ev = s.stdin_req_event orelse return 0;
+    while (true) {
+        if (wait(ev, 0xffff_ffff) != 0) break;
+        const op = @atomicLoad(?*mem.PendingOp, &s.stdin_op, .acquire) orelse continue;
+        stdHandleReadOnce(s, op, true);
+    }
+    return 0;
+}
+
+fn dispatchStdinRead(s: *PalState, op: *mem.PendingOp) bool {
+    if (s.stdin_thread == null) {
+        const ce = s.p_create_event_w orelse return false;
+        const ct = s.p_create_thread orelse return false;
+        if (s.p_set_event == null or s.p_wait_single == null) return false;
+        const ev = ce(null, 0, 0, null);
+        if (ev == null) return false;
+        s.stdin_req_event = ev;
+        const th = ct(null, 0, stdHandleReadLoop, null, 0, null);
+        if (th == null) {
+            if (s.p_close_handle) |ch| _ = ch(ev);
+            s.stdin_req_event = null;
+            return false;
+        }
+        s.stdin_thread = th;
+    }
+    if (@cmpxchgStrong(?*mem.PendingOp, &s.stdin_op, null, op, .acq_rel, .acquire) != null) {
+        return false;
+    }
+    if (s.p_set_event.?(s.stdin_req_event) == 0) {
+        @atomicStore(?*mem.PendingOp, &s.stdin_op, null, .release);
+        return false;
+    }
+    return true;
 }
 
 fn stdHandleWriteWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
@@ -378,6 +437,9 @@ fn abiRead(ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) callcon
         op.handle_token = handle;
         op.buf = buf;
         op.len = len;
+        if (dispatchStdinRead(s, op)) {
+            return;
+        }
         if (s.p_create_thread) |ct| {
             const th = ct(null, 0, stdHandleReadWorker, op, 0, null);
             if (th != null) {
@@ -1226,6 +1288,8 @@ fn initKernel32(s: *PalState) bool {
     s.p_get_queued_ex = @ptrCast(@alignCast(mem.resolveKernel32(s, "GetQueuedCompletionStatusEx") orelse return false));
     s.p_post_queued = @ptrCast(@alignCast(mem.resolveKernel32(s, "PostQueuedCompletionStatus") orelse return false));
     s.p_create_thread = @ptrCast(@alignCast(mem.resolveKernel32(s, "CreateThread") orelse return false));
+    s.p_create_event_w = @ptrCast(@alignCast(mem.resolveKernel32(s, "CreateEventW")));
+    s.p_set_event = @ptrCast(@alignCast(mem.resolveKernel32(s, "SetEvent")));
     s.p_get_file_type = @ptrCast(@alignCast(mem.resolveKernel32(s, "GetFileType") orelse return false));
     s.p_acquire_srw = @ptrCast(@alignCast(mem.resolveKernel32(s, "AcquireSRWLockExclusive")));
     s.p_release_srw = @ptrCast(@alignCast(mem.resolveKernel32(s, "ReleaseSRWLockExclusive")));
