@@ -62,7 +62,7 @@ const ChildPipe = struct {
 fn createChildPipe(s: *PalState, direction: u32, client_access: u32, parent_access: u8) ?ChildPipe {
     var name_buf: [96]u8 = undefined;
     const name = createPipeName(s, &name_buf) orelse return null;
-    defer if (s.host.free) |free| free(@ptrCast(@constCast(name)));
+    defer mem.freeWideAlloc(s, @ptrCast(@constCast(name)));
 
     const server = createPipeServer(s, name, direction, false) orelse return null;
     if (!associateWithIocp(s, server)) {
@@ -148,7 +148,7 @@ pub fn processPipe(s: *PalState, ov: *pal_abi.Overlapped) void {
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
         return;
     };
-    defer if (s.host.free) |free| free(@ptrCast(@constCast(name)));
+    defer mem.freeWideAlloc(s, @ptrCast(@constCast(name)));
 
     const r_h = createPipeServer(s, name, 1, false) orelse {
         const err = if (s.p_get_last_error) |get_error| get_error() else 0;
