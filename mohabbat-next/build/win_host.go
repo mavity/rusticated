@@ -131,16 +131,19 @@ func buildWindowsHostExeWithSource(windowsHostDir, sourceFileName, workDir, outE
 
 	manifest := filepath.Join(windowsHostDir, "WindowsHost.manifest")
 	programCs := filepath.Join(windowsHostDir, sourceFileName)
+	profilerCs := filepath.Join(windowsHostDir, "Profiler.cs")
 
 	isWindowsBinary := strings.HasSuffix(compiler, ".exe") && runtime.GOOS != "windows"
 
 	targetOut := outExePath
 	targetManifest := manifest
 	targetProgramCs := programCs
+	targetProfilerCs := profilerCs
 	if isWindowsBinary {
 		targetOut = toWindowsPath(outExePath)
 		targetManifest = toWindowsPath(manifest)
 		targetProgramCs = toWindowsPath(programCs)
+		targetProfilerCs = toWindowsPath(profilerCs)
 	}
 
 	if platform == "" {
@@ -149,7 +152,7 @@ func buildWindowsHostExeWithSource(windowsHostDir, sourceFileName, workDir, outE
 
 	if outInfo, err := os.Stat(outExePath); err == nil && outInfo.Size() > 0 {
 		upToDate := true
-		for _, dep := range []string{programCs, manifest, filepath.Join(depsDir, "ZstdSharp.dll")} {
+		for _, dep := range []string{programCs, profilerCs, manifest, filepath.Join(depsDir, "ZstdSharp.dll")} {
 			if depInfo, depErr := os.Stat(dep); depErr != nil || depInfo.ModTime().After(outInfo.ModTime()) {
 				upToDate = false
 				break
@@ -195,7 +198,7 @@ func buildWindowsHostExeWithSource(windowsHostDir, sourceFileName, workDir, outE
 		return fmt.Errorf("no managed runtime dependencies found in %s", depsDir)
 	}
 
-	args = append(args, targetProgramCs)
+	args = append(args, targetProgramCs, targetProfilerCs)
 
 	cmd := exec.Command(compiler, args...)
 	cmd.Dir = windowsHostDir
