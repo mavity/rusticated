@@ -117,22 +117,45 @@ fn applyRwPrefixRelocs() void {
 
 const RuntimeHeader = extern struct {
     initialized: u8 = 0,
-    _pad: [7]u8 = @splat(0),
+    _pad: [3]u8 = @splat(0),
+    phase: u32 = 0, // 0=init, 1=compile, 2=instantiate, 3=first_tick, 4=interactive
     mem_base: ?[*]u8 = null,
+    jit_code_base: u64 = 0,
+    jit_code_len: u64 = 0,
+    func_entities_ptr: u64 = 0,
+    func_entities_count: u64 = 0,
+    func_entity_stride: u32 = 0,
+    func_idx_off: u32 = 0,
+    funcptr_off: u32 = 0,
+    _pad2: u32 = 0,
 };
 
+inline fn runtimeHeader() *RuntimeHeader {
+    return @ptrCast(@alignCast(pal_bridge.sliceOrigin() - 0x0400));
+}
+
 fn publishRuntimeHeader(g: *RuntimeGlobals) void {
-    const hdr: *RuntimeHeader = @ptrCast(@alignCast(pal_bridge.sliceOrigin() - 0x0400));
+    const hdr = runtimeHeader();
     hdr.initialized = 1;
     if (g.instance.memory()) |m| {
         hdr.mem_base = m.slice().ptr;
     } else {
         hdr.mem_base = null;
     }
+    if (g.instance.jitCodeInfo()) |ji| {
+        hdr.jit_code_base = ji.code_base;
+        hdr.jit_code_len = ji.code_len;
+        hdr.func_entities_ptr = ji.func_entities_ptr;
+        hdr.func_entities_count = ji.func_entities_count;
+        hdr.func_entity_stride = @intCast(ji.func_entity_stride);
+        hdr.func_idx_off = @intCast(ji.func_idx_off);
+        hdr.funcptr_off = @intCast(ji.funcptr_off);
+    }
 }
 
 pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
     const g = globals();
+    const hdr = runtimeHeader();
     if (!g.initialized) {
         applyRwPrefixRelocs();
         g.* = .{};
@@ -143,14 +166,20 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         if (wasm_len == 0) panicMsg("zwasm: wasm_len is 0");
 
         const alloc = pal_bridge.makePalAllocator(&g.arena);
+        @atomicStore(u32, &hdr.phase, 1, .release);
         g.engine = zwasm.Engine.init(alloc, .{}) catch panicMsg("zwasm: Engine.init failed");
         g.module = g.engine.compile(wasm_ptr[0..wasm_len]) catch panicMsg("zwasm: Module.compile failed");
         validateImports(&g.module, alloc);
         g.entry_kind = findEntryKind(&g.module, alloc);
 
+        @atomicStore(u32, &hdr.phase, 2, .release);
         g.linker = zwasm.Linker.init(&g.engine);
         wasm_env.registerAll(&g.linker) catch panicMsg("zwasm: Linker.registerAll failed");
         g.instance = g.linker.instantiate(&g.module, .{ .fuel = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
+        publishRuntimeHeader(g);
+        @atomicStore(u32, &hdr.phase, 3, .release);
+    } else {
+        @atomicStore(u32, &hdr.phase, 4, .release);
     }
 
     invokeEntry(g);

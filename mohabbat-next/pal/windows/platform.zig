@@ -30,6 +30,31 @@ inline fn hostPtr() *const win.WindowsPlatformHost {
     return @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET));
 }
 
+const PROFILE_MAGIC: u32 = 0x50524F46; // 'PROF'
+const PROFILE_HEADER_OFFSET: usize = 0x0800;
+
+const ProfileSharedHeader = extern struct {
+    magic: u32 = 0,
+    _pad: u32 = 0,
+    on_exit_fn: u64 = 0,
+    runtime_code_base: u64 = 0,
+    runtime_code_size: u64 = 0,
+    tick_count: u64 = 0,
+    first_entry_us: u64 = 0,
+    total_entry_us: u64 = 0,
+    max_tick_us: u64 = 0,
+    slow_ticks_5ms: u64 = 0,
+};
+
+inline fn profileHeader() ?*ProfileSharedHeader {
+    if (builtin.is_test) return null;
+    return @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET + PROFILE_HEADER_OFFSET));
+}
+
+fn fileTimeNowUs(s: *PalState) u64 {
+    return env_time.getTime(s) / 1000;
+}
+
 inline fn statePtr() *PalState {
     if (builtin.is_test) {
         return test_state orelse unreachable;
@@ -113,6 +138,12 @@ fn prepareProcessExit(s: *PalState, code: i32) i32 {
 fn abiProcessExit(code: i32) callconv(win.win_cc) noreturn {
     const s = statePtr();
     const exit_code = prepareProcessExit(s, code);
+    if (profileHeader()) |prof| {
+        if (prof.magic == PROFILE_MAGIC and prof.on_exit_fn != 0) {
+            const cb: *const fn (i32) callconv(win.win_cc) void = @ptrFromInt(prof.on_exit_fn);
+            cb(exit_code);
+        }
+    }
     if (s.p_exit_process) |ep| ep(exit_code);
     while (true) {}
 }
@@ -1387,8 +1418,33 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     const RuntimeEntry = *const fn () callconv(win.win_cc) void;
     const entry: RuntimeEntry = @ptrCast(@alignCast(code_ptr));
 
+    const prof_opt = profileHeader();
+    const prof_enabled = if (prof_opt) |p| p.magic == PROFILE_MAGIC else false;
+    if (prof_enabled) {
+        const p = prof_opt.?;
+        @atomicStore(u64, &p.runtime_code_base, @intFromPtr(code_ptr), .release);
+        @atomicStore(u64, &p.runtime_code_size, runtime_len, .release);
+    }
+
     while (true) {
-        entry();
+        if (prof_enabled) {
+            const p = prof_opt.?;
+            const t0 = fileTimeNowUs(s);
+            entry();
+            const t1 = fileTimeNowUs(s);
+            const dt_us: u64 = if (t1 > t0) t1 - t0 else 0;
+            const tc = p.tick_count + 1;
+            @atomicStore(u64, &p.tick_count, tc, .release);
+            if (tc == 1) {
+                p.first_entry_us = dt_us;
+            } else {
+                p.total_entry_us += dt_us;
+                if (dt_us > p.max_tick_us) p.max_tick_us = dt_us;
+                if (dt_us >= 5000) p.slow_ticks_5ms += 1;
+            }
+        } else {
+            entry();
+        }
         if (s.pending_count == 0) break;
 
         // Compute earliest timer / system-info poll deadline

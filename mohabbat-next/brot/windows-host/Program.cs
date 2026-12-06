@@ -82,6 +82,10 @@ internal static class Program
     {
         AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
 
+        string profileDir;
+        args = ProfilerSession.ExtractProfileDir(args, out profileDir);
+        ProfilerSession profiler = profileDir != null ? new ProfilerSession(profileDir) : null;
+
         IntPtr platformAlloc = IntPtr.Zero;
         IntPtr argumentVector = IntPtr.Zero;
         UIntPtr argumentCount = UIntPtr.Zero;
@@ -164,16 +168,29 @@ internal static class Program
             };
             Marshal.StructureToPtr(host, platformAlloc, false);
 
+            if (profiler != null)
+            {
+                profiler.Attach(platformAlloc, platformCode, platform.Length, architecture);
+            }
+
             PlatformEntry entry =
                 Marshal.GetDelegateForFunctionPointer<PlatformEntry>(platformCode);
             int status = 0;
             var worker = new System.Threading.Thread(() =>
             {
                 PrecommitStack();
+                if (profiler != null)
+                {
+                    profiler.BeginWorkerThread();
+                }
                 status = entry();
             }, 16 * 1024 * 1024);
             worker.Start();
             worker.Join();
+            if (profiler != null)
+            {
+                profiler.StopAndFlush(status);
+            }
             Console.Error.WriteLine(
                 "Windows platform abstraction returned unexpectedly (status {0}).",
                 status);
@@ -196,6 +213,10 @@ internal static class Program
         }
         finally
         {
+            if (profiler != null)
+            {
+                profiler.Dispose();
+            }
             if (platformAlloc != IntPtr.Zero)
             {
                 VirtualFree(platformAlloc, UIntPtr.Zero, MemRelease);
