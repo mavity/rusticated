@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mavity/rusticated/kabibi/internal/privatefile"
 )
 
 // TargetInfo represents a CDP Target.TargetInfo descriptor.
@@ -68,17 +72,7 @@ func (t *TabSession) ConsoleSnapshot() []ConsoleEntry {
 	return out
 }
 
-// Manager manages the browser WebSocket connection and in-browser nickname-to-tab persistence.
-//
-// In-Browser Nickname Storage Architecture:
-// Instead of storing tab mappings in external local files, Kabibi stores the nickname directly
-// inside the browser using two complementary in-browser mechanisms:
-//  1. A hidden in-browser registry target (`about:blank#__kabibi_registry__`) holding `window.__kabibi_tab_map = {nickname: targetId}`
-//     and `window.name = "__kabibi_registry__:" + JSON.stringify(map)`.
-//  2. Every claimed page target also gets `Page.addScriptToEvaluateOnNewDocument` + immediate evaluation setting
-//     `window.__kabibi_nick = nickname` and `window.name = "__kabibi_nick:" + nickname`, plus a visual title badge
-//     `[🤖 nickname]` so both CDP discovery and the human user can immediately identify tab ownership across
-//     processes and cross-origin navigations.
+// Manager manages the browser WebSocket connection and profile-scoped nickname-to-tab persistence.
 type Manager struct {
 	mu sync.Mutex
 	// Serialize tab setup while leaving mu free during CDP calls; event callbacks need mu.
@@ -263,9 +257,9 @@ func (m *Manager) handleCDPEvent(evt Event) {
 	}
 }
 
-const registryURLMarker = "about:blank#__kabibi_registry__"
+const tabRegistryFilename = "kabibi_tabs.json"
 
-// EnsureTab resolves or creates the browser tab owned by `nickname` using in-browser storage.
+// EnsureTab resolves or creates the browser tab owned by nickname.
 func (m *Manager) EnsureTab(ctx context.Context, nickname string) (*Conn, *TabSession, error) {
 	nickname = strings.TrimSpace(nickname)
 	if nickname == "" {
@@ -311,7 +305,7 @@ func (m *Manager) EnsureTab(ctx context.Context, nickname string) (*Conn, *TabSe
 		m.mu.Unlock()
 	}
 
-	// 2. Query in-browser registry target (`about:blank#__kabibi_registry__`) and page targets' `window.__kabibi_nick`
+	// 2. Find an existing target in the profile registry or by its page identity marker.
 	targetID := m.findTargetInBrowser(ctx, conn, targets, nickname)
 
 	// 3. If not found in browser, claim an initial blank unowned tab or create a fresh tab
@@ -355,8 +349,7 @@ func (m *Manager) EnsureTab(ctx context.Context, nickname string) (*Conn, *TabSe
 		_ = conn.Call(ctx, sid, domain, nil, nil)
 	}
 
-	// 5. Stamp nickname inside the tab via Page.addScriptToEvaluateOnNewDocument + immediate Runtime.evaluate,
-	// and update the in-browser registry target (`about:blank#__kabibi_registry__`).
+	// 5. Stamp nickname inside the tab and persist its target ID in the profile registry.
 	stampScript := buildNicknameStampScript(nickname)
 	_ = conn.Call(ctx, sid, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": stampScript,
@@ -366,7 +359,7 @@ func (m *Manager) EnsureTab(ctx context.Context, nickname string) (*Conn, *TabSe
 		"returnByValue": true,
 	}, nil)
 
-	m.saveTargetToBrowserRegistry(ctx, conn, targets, nickname, targetID)
+	m.saveTargetToBrowserRegistry(targets, nickname, targetID)
 
 	curURL := "about:blank"
 	if ti, ok := targetExists[targetID]; ok && ti.URL != "" {
@@ -425,31 +418,24 @@ func buildNicknameStampScript(nickname string) string {
 
 func (m *Manager) findTargetInBrowser(ctx context.Context, conn *Conn, targets []TargetInfo, nickname string) string {
 	pageSet := make(map[string]bool, len(targets))
-	var regTargetID string
 	for _, ti := range targets {
 		if ti.Type == "page" {
-			if ti.URL == registryURLMarker {
-				regTargetID = ti.TargetID
-				continue
-			}
 			pageSet[ti.TargetID] = true
-			// Fast title badge check
 			if strings.HasPrefix(ti.Title, "[🤖 "+nickname+"]") {
 				return ti.TargetID
 			}
 		}
 	}
 
-	// Check the in-browser registry page if present
-	if regTargetID != "" {
-		if mappedID := readFromBrowserRegistry(ctx, conn, regTargetID, nickname); mappedID != "" && pageSet[mappedID] {
-			return mappedID
+	if targetID := m.readFromBrowserRegistry(nickname, pageSet); targetID != "" {
+		if owner := probeTargetNickname(ctx, conn, targetID); owner == "" || owner == nickname {
+			return targetID
 		}
 	}
 
 	// Probe page targets for window.__kabibi_nick or window.name
 	for _, ti := range targets {
-		if ti.Type != "page" || ti.URL == registryURLMarker {
+		if ti.Type != "page" {
 			continue
 		}
 		if owner := probeTargetNickname(ctx, conn, ti.TargetID); owner == nickname {
@@ -489,82 +475,88 @@ func probeTargetNickname(ctx context.Context, conn *Conn, targetID string) strin
 	return evalRes.Result.Value
 }
 
-func readFromBrowserRegistry(ctx context.Context, conn *Conn, regTargetID, nickname string) string {
-	var attachRes struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := conn.Call(ctx, "", "Target.attachToTarget", map[string]any{
-		"targetId": regTargetID,
-		"flatten":  true,
-	}, &attachRes); err != nil || attachRes.SessionID == "" {
+func (m *Manager) readFromBrowserRegistry(nickname string, liveTargets map[string]bool) string {
+	data, err := os.ReadFile(filepath.Join(m.profileDir, tabRegistryFilename))
+	if err != nil {
 		return ""
 	}
-	nickJSON, _ := json.Marshal(nickname)
-	expr := fmt.Sprintf(`(() => {
-		try {
-			const m = window.__kabibi_tab_map || (window.name ? JSON.parse(window.name) : {});
-			return m[%s] || "";
-		} catch (e) { return ""; }
-	})()`, string(nickJSON))
-	var evalRes struct {
-		Result struct {
-			Value string `json:"value"`
-		} `json:"result"`
+	registry := make(map[string]string)
+	if err := json.Unmarshal(data, &registry); err != nil || registry == nil {
+		return ""
 	}
-	_ = conn.Call(ctx, attachRes.SessionID, "Runtime.evaluate", map[string]any{
-		"expression":    expr,
-		"returnByValue": true,
-	}, &evalRes)
-	return evalRes.Result.Value
+	targetID := registry[nickname]
+	if liveTargets[targetID] {
+		return targetID
+	}
+	return ""
 }
 
-func (m *Manager) saveTargetToBrowserRegistry(ctx context.Context, conn *Conn, targets []TargetInfo, nickname, targetID string) {
-	var regTargetID string
+func (m *Manager) saveTargetToBrowserRegistry(targets []TargetInfo, nickname, targetID string) {
+	liveTargets := make(map[string]bool, len(targets)+1)
 	for _, ti := range targets {
-		if ti.Type == "page" && ti.URL == registryURLMarker {
-			regTargetID = ti.TargetID
-			break
+		if ti.Type == "page" {
+			liveTargets[ti.TargetID] = true
 		}
 	}
-	if regTargetID == "" {
-		var createRes struct {
-			TargetID string `json:"targetId"`
+	liveTargets[targetID] = true
+
+	path := filepath.Join(m.profileDir, tabRegistryFilename)
+	registry := make(map[string]string)
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &registry); err != nil || registry == nil {
+			registry = make(map[string]string)
 		}
-		if err := conn.Call(ctx, "", "Target.createTarget", map[string]any{
-			"url": registryURLMarker,
-		}, &createRes); err != nil {
-			return
+	}
+	for name, id := range registry {
+		if !liveTargets[id] {
+			delete(registry, name)
 		}
-		regTargetID = createRes.TargetID
 	}
 
-	var attachRes struct {
-		SessionID string `json:"sessionId"`
+	m.mu.Lock()
+	for name, tab := range m.tabs {
+		if liveTargets[tab.TargetID] {
+			for oldName, oldID := range registry {
+				if oldName == name || oldID == tab.TargetID {
+					delete(registry, oldName)
+				}
+			}
+			registry[name] = tab.TargetID
+		}
 	}
-	if err := conn.Call(ctx, "", "Target.attachToTarget", map[string]any{
-		"targetId": regTargetID,
-		"flatten":  true,
-	}, &attachRes); err != nil || attachRes.SessionID == "" {
+	m.mu.Unlock()
+	for name, id := range registry {
+		if name == nickname || id == targetID {
+			delete(registry, name)
+		}
+	}
+	registry[nickname] = targetID
+
+	data, err := json.MarshalIndent(registry, "", "  ")
+	if err != nil {
 		return
 	}
-
-	nickJSON, _ := json.Marshal(nickname)
-	tidJSON, _ := json.Marshal(targetID)
-	expr := fmt.Sprintf(`(() => {
-		try {
-			let m = window.__kabibi_tab_map;
-			if (!m) {
-				try { m = window.name ? JSON.parse(window.name) : {}; } catch (e) { m = {}; }
-			}
-			m[%s] = %s;
-			window.__kabibi_tab_map = m;
-			window.name = JSON.stringify(m);
-			document.title = "__kabibi_registry__";
-		} catch (e) {}
-	})()`, string(nickJSON), string(tidJSON))
-
-	_ = conn.Call(ctx, attachRes.SessionID, "Runtime.evaluate", map[string]any{
-		"expression":    expr,
-		"returnByValue": true,
-	}, nil)
+	if err := os.MkdirAll(m.profileDir, 0o700); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(m.profileDir, ".kabibi_tabs-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+	if err := privatefile.Restrict(tmpPath); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(tmpPath, path)
 }
