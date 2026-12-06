@@ -935,7 +935,7 @@ const c_alloc: std.mem.Allocator = if (@import("builtin").os.tag == .freestandin
 			old:  `std.debug.print(`,
 			new:  `if (comptime @import("builtin").os.tag != .freestanding) std.debug.print(`,
 		},
-		// 10. runtime/instance/memory_backing.zig: fixed-base linear memory on freestanding
+		// 10. runtime/instance/memory_backing.zig: fixed-base lazy-committed linear memory on freestanding
 		{
 			file: "src/runtime/instance/memory_backing.zig",
 			old: `const std = @import("std");
@@ -945,9 +945,10 @@ const builtin = @import("builtin");
 const guarded_mem = @import("../../platform/guarded_mem.zig");
 
 const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
-    extern fn mohabbat_raw_alloc(size: usize, align_bytes: usize) callconv(.c) ?[*]u8;
+    extern fn mohabbat_mem_reserve(size: usize) callconv(.c) ?[*]u8;
+    extern fn mohabbat_mem_commit(ptr: [*]u8, size: usize) callconv(.c) i32;
     extern fn mohabbat_raw_free(ptr: [*]u8, size: usize) callconv(.c) void;
-    const max_guest_linear_bytes: usize = 128 * 1024 * 1024;
+    const max_guest_linear_bytes: usize = 4 * 1024 * 1024 * 1024;
 } else struct {};`,
 		},
 		{
@@ -966,8 +967,14 @@ const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
 ) error{OutOfMemory}!Backing {
     if (comptime builtin.os.tag == .freestanding) {
         if (bytes_total > freestanding_fixed_mem.max_guest_linear_bytes) return error.OutOfMemory;
-        const raw = freestanding_fixed_mem.mohabbat_raw_alloc(freestanding_fixed_mem.max_guest_linear_bytes, 65536) orelse return error.OutOfMemory;
-        if (bytes_total > 0) @memset(raw[0..bytes_total], 0);
+        const raw = freestanding_fixed_mem.mohabbat_mem_reserve(freestanding_fixed_mem.max_guest_linear_bytes) orelse return error.OutOfMemory;
+        if (bytes_total > 0) {
+            if (freestanding_fixed_mem.mohabbat_mem_commit(raw, bytes_total) != 0) {
+                freestanding_fixed_mem.mohabbat_raw_free(raw, freestanding_fixed_mem.max_guest_linear_bytes);
+                return error.OutOfMemory;
+            }
+            @memset(raw[0..bytes_total], 0);
+        }
         const aligned: [*]align(guarded_mem.page_size) u8 = @ptrCast(@alignCast(raw));
         return .{
             .bytes = raw[0..bytes_total],
@@ -987,6 +994,8 @@ const freestanding_fixed_mem = if (builtin.os.tag == .freestanding) struct {
     if (comptime builtin.os.tag == .freestanding) {
         if (new_bytes > res.reserve_len) return null;
         if (new_bytes > res.committed) {
+            const delta = new_bytes - res.committed;
+            if (freestanding_fixed_mem.mohabbat_mem_commit(res.base + res.committed, delta) != 0) return null;
             @memset(res.base[res.committed..new_bytes], 0);
             res.committed = new_bytes;
         }

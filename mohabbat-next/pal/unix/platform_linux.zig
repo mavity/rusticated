@@ -206,7 +206,9 @@ fn monotonicNs() u64 {
 // ─── PalAbiTable Implementations ─────────────────────────────────────────────
 
 fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(pal_abi.pal_cc) ?[*]u8 {
-    const prot: usize = if (flags == pal_abi.MEM_CODE_EXEC_RX)
+    const prot: usize = if (flags == pal_abi.MEM_RESERVE_ONLY)
+        0
+    else if (flags == pal_abi.MEM_CODE_EXEC_RX)
         sys.PROT_READ | sys.PROT_EXEC
     else
         sys.PROT_READ | sys.PROT_WRITE;
