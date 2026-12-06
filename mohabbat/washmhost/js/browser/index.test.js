@@ -3,18 +3,23 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
 import path from 'node:path';
+import tls from 'node:tls';
+import { Duplex } from 'node:stream';
 
 const washmhostSource = fs.readFileSync(new URL('./index.js', import.meta.url), 'utf8');
 const browserHostContext = vm.createContext({
   AbortController: globalThis.AbortController,
   ArrayBuffer,
   Blob: globalThis.Blob,
+  crypto: globalThis.crypto,
   DataView,
   fetch: globalThis.fetch,
+  Headers: globalThis.Headers,
   indexedDB: globalThis.indexedDB,
   IDBKeyRange: globalThis.IDBKeyRange,
   Map,
   Promise,
+  ReadableStream: globalThis.ReadableStream,
   Response: globalThis.Response,
   setTimeout,
   clearTimeout,
@@ -52,6 +57,11 @@ const {
   wasiEPIPE,
   wasiENOTTY,
   wasiERANGE,
+  wasiEADDRINUSE,
+  wasiEADDRNOTAVAIL,
+  wasiECONNABORTED,
+  wasiECONNREFUSED,
+  wasiEHOSTUNREACH,
   runEventLoop,
   unpackVegetable,
 } = browserHostContext.washmhostExports;
@@ -1339,4 +1349,538 @@ test('process_spawn auto-dispatches ARM64 ELF to kwemu.wasm with pipe and pty st
   const waitRes = await waitOp(256);
   assert.equal(waitRes.err, 0);
   assert.equal(waitRes.ext, 42n);
+});
+
+// ── Virtual Network (Loopback + Own-IP TCP & HTTP/TLS-MITM Proxy) Tests ──────
+function makeAsyncOpHelpers(memory, hostState) {
+  const view = new DataView(memory.buffer);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  const waitOp = async (ovPtr, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      hostState.drainQueue();
+      if ((view.getUint32(ovPtr, true) & FLAG_COMPLETED) !== 0) {
+        return {
+          err: view.getUint32(ovPtr + 4, true),
+          cont: view.getBigUint64(ovPtr + 8, true),
+          ext: view.getBigUint64(ovPtr + 16, true)
+        };
+      }
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    throw new Error(`timed out waiting for overlapped op at ${ovPtr}`);
+  };
+
+  const resetOv = (ovPtr) => {
+    new Uint8Array(memory.buffer, ovPtr, 24).fill(0);
+  };
+
+  const writeStr = (ptr, text) => {
+    const bytes = enc.encode(text);
+    new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+    return bytes.length;
+  };
+
+  const readBytes = (ptr, len) => new Uint8Array(memory.buffer, ptr, len).slice();
+
+  return { view, enc, dec, waitOp, resetOv, writeStr, readBytes };
+}
+
+test('net_lookup emits binary Rusticated wire format and default env sets HTTP_PROXY/HTTPS_PROXY/NO_PROXY', async () => {
+  const memory = new WebAssembly.Memory({ initial: 2 });
+  const host = await washmhost({ test: true, memory });
+  const { env, hostState } = host;
+  const { view, dec, waitOp, resetOv, writeStr, readBytes } = makeAsyncOpHelpers(memory, hostState);
+
+  // Check default env contains proxy defaults
+  const packed = env.get_env(0, 0);
+  const envLen = Number(packed & 0xffffffffn);
+  env.get_env(4096, envLen);
+  const envEntries = dec.decode(readBytes(4096, envLen)).split('\0').filter(Boolean);
+  assert.ok(envEntries.includes('HTTP_PROXY=http://10.0.0.2:8080'));
+  assert.ok(envEntries.includes('HTTPS_PROXY=http://10.0.0.2:8080'));
+  assert.ok(envEntries.includes('NO_PROXY=localhost,127.0.0.1,::1,10.0.0.1,rusticated-browser'));
+
+  // Explicit empty HTTP_PROXY is preserved when caller overrides it
+  const customHost = await washmhost({ test: true, memory, env: { HTTP_PROXY: '', FOO: 'bar' } });
+  const packed2 = customHost.env.get_env(0, 0);
+  const envLen2 = Number(packed2 & 0xffffffffn);
+  customHost.env.get_env(8192, envLen2);
+  const envEntries2 = dec.decode(readBytes(8192, envLen2)).split('\0').filter(Boolean);
+  assert.ok(envEntries2.includes('HTTP_PROXY='));
+  assert.ok(envEntries2.includes('HTTPS_PROXY=http://10.0.0.2:8080'));
+
+  const lookup = async (name, outLen = 256) => {
+    resetOv(64);
+    const nLen = writeStr(256, name);
+    env.net_lookup(64, 256, nLen, 512, outLen);
+    return waitOp(64);
+  };
+
+  // localhost -> [totalSize=13][count=1][af=4][127,0,0,1]
+  let res = await lookup('localhost');
+  assert.equal(res.err, wasiSuccess);
+  assert.equal(Number(res.ext), 13);
+  assert.equal(view.getUint32(512, true), 13);
+  assert.equal(view.getUint32(516, true), 1);
+  assert.equal(view.getUint8(520), 4);
+  assert.deepEqual(Array.from(readBytes(521, 4)), [127, 0, 0, 1]);
+
+  // rusticated-browser (own IP) -> 10.0.0.1
+  res = await lookup('rusticated-browser');
+  assert.equal(res.err, wasiSuccess);
+  assert.deepEqual(Array.from(readBytes(521, 4)), [10, 0, 0, 1]);
+
+  // proxy -> 10.0.0.2
+  res = await lookup('proxy');
+  assert.equal(res.err, wasiSuccess);
+  assert.deepEqual(Array.from(readBytes(521, 4)), [10, 0, 0, 2]);
+
+  // ::1 -> IPv6 af=6, totalSize=25
+  res = await lookup('::1');
+  assert.equal(res.err, wasiSuccess);
+  assert.equal(Number(res.ext), 25);
+  assert.equal(view.getUint8(520), 6);
+  assert.equal(readBytes(521, 16)[15], 1);
+
+  // Small buffer still reports required totalSize in resultExt without overflowing
+  res = await lookup('proxy', 4);
+  assert.equal(res.err, wasiSuccess);
+  assert.equal(Number(res.ext), 13);
+  assert.equal(view.getUint32(512, true), 13);
+
+  // Unknown external host -> EHOSTUNREACH
+  res = await lookup('example.com');
+  assert.equal(res.err, wasiEHOSTUNREACH);
+});
+
+test('virtual TCP supports servers and clients on wildcard, loopback, and own address', async () => {
+  const memory = new WebAssembly.Memory({ initial: 2 });
+  const host = await washmhost({ test: true, memory });
+  const { env, hostState } = host;
+  const { enc, dec, waitOp, resetOv, writeStr, readBytes } = makeAsyncOpHelpers(memory, hostState);
+
+  const openNet = async (ovPtr, addr, port, flags) => {
+    resetOv(ovPtr);
+    const len = writeStr(256, addr);
+    env.net_open(ovPtr, 256, len, port, flags);
+    return waitOp(ovPtr);
+  };
+
+  // 1. Wildcard listen on ephemeral port 0 -> returns boundPort in continued
+  const lnRes = await openNet(64, '', 0, 0);
+  assert.equal(lnRes.err, wasiSuccess);
+  const listenHandle = lnRes.ext;
+  const boundPort = Number(lnRes.cont);
+  assert.ok(boundPort >= 49152 && boundPort <= 65535);
+
+  // Connect via own IP (10.0.0.1), loopback IPv4 (127.0.0.1), and uncompressed IPv6 ::1
+  for (const targetAddr of ['10.0.0.1', '127.0.0.1', '0000:0000:0000:0000:0000:0000:0000:0001']) {
+    resetOv(96);
+    env.net_accept(96, listenHandle);
+
+    const connRes = await openNet(128, targetAddr, boundPort, 1);
+    assert.equal(connRes.err, wasiSuccess, `connect to ${targetAddr}:${boundPort} should succeed`);
+    const clientHandle = connRes.ext;
+
+    const accRes = await waitOp(96);
+    assert.equal(accRes.err, wasiSuccess);
+    const serverHandle = accRes.ext;
+
+    // Client writes "hello world", server reads in 5-byte chunks (verifies leftover buffering)
+    const msg = enc.encode('hello world');
+    new Uint8Array(memory.buffer, 512, msg.length).set(msg);
+    resetOv(160);
+    env.write(160, clientHandle, 512, msg.length);
+    assert.equal((await waitOp(160)).err, wasiSuccess);
+
+    resetOv(192);
+    env.read(192, serverHandle, 600, 5);
+    const r1 = await waitOp(192);
+    assert.equal(r1.err, wasiSuccess);
+    assert.equal(dec.decode(readBytes(600, Number(r1.ext))), 'hello');
+
+    resetOv(192);
+    env.read(192, serverHandle, 600, 32);
+    const r2 = await waitOp(192);
+    assert.equal(r2.err, wasiSuccess);
+    assert.equal(dec.decode(readBytes(600, Number(r2.ext))), ' world');
+
+    // Cancel a pending read, then verify subsequent data is NOT lost
+    resetOv(224);
+    env.read(224, clientHandle, 700, 32);
+    env.cancel(224);
+    assert.equal((await waitOp(224)).err, wasiECANCELED);
+
+    const reply = enc.encode('pong!');
+    new Uint8Array(memory.buffer, 512, reply.length).set(reply);
+    resetOv(160);
+    env.write(160, serverHandle, 512, reply.length);
+    assert.equal((await waitOp(160)).err, wasiSuccess);
+
+    resetOv(224);
+    env.read(224, clientHandle, 700, 32);
+    const r3 = await waitOp(224);
+    assert.equal(r3.err, wasiSuccess);
+    assert.equal(dec.decode(readBytes(700, Number(r3.ext))), 'pong!');
+
+    // Closing server produces EOF (0 bytes) on client, and write fails with EPIPE
+    env.handle_close(serverHandle);
+    resetOv(224);
+    env.read(224, clientHandle, 700, 32);
+    const eof = await waitOp(224);
+    assert.equal(eof.err, wasiSuccess);
+    assert.equal(Number(eof.ext), 0);
+
+    resetOv(160);
+    env.write(160, clientHandle, 512, reply.length);
+    assert.equal((await waitOp(160)).err, wasiEPIPE);
+    env.handle_close(clientHandle);
+  }
+  env.handle_close(listenHandle);
+
+  // 2. Scope isolation: own-IP listener (10.0.0.1:9100) vs loopback (127.0.0.1:9100)
+  const ownLn = await openNet(64, '10.0.0.1', 9100, 0);
+  assert.equal(ownLn.err, wasiSuccess);
+  // Duplicate own-IP bind -> EADDRINUSE
+  assert.equal((await openNet(96, '10.0.0.1', 9100, 0)).err, wasiEADDRINUSE);
+  // Wildcard bind on same port -> EADDRINUSE
+  assert.equal((await openNet(96, '0.0.0.0', 9100, 0)).err, wasiEADDRINUSE);
+  // Loopback connect fails when only own-IP is listening -> ECONNREFUSED
+  assert.equal((await openNet(96, '127.0.0.1', 9100, 1)).err, wasiECONNREFUSED);
+  // Separate loopback listener on same port succeeds
+  const loLn = await openNet(96, '127.0.0.1', 9100, 0);
+  assert.equal(loLn.err, wasiSuccess);
+  // Binding proxy IP -> EADDRNOTAVAIL
+  assert.equal((await openNet(128, '10.0.0.2', 9100, 0)).err, wasiEADDRNOTAVAIL);
+  // Connecting to arbitrary external IP -> EHOSTUNREACH
+  assert.equal((await openNet(128, '93.184.216.34', 80, 1)).err, wasiEHOSTUNREACH);
+  // UDP -> ENOTSUP
+  assert.equal((await openNet(128, '127.0.0.1', 9100, 5)).err, wasiENOTSUP);
+
+  // Closing listener wakes pending accept with ECONNABORTED
+  resetOv(160);
+  env.net_accept(160, ownLn.ext);
+  env.handle_close(ownLn.ext);
+  assert.equal((await waitOp(160)).err, wasiECONNABORTED);
+  env.handle_close(loLn.ext);
+});
+
+test('virtual HTTP proxy forwards plain HTTP/1.1 requests to fetch(), strips Content-Encoding, handles keep-alive, 502, and abort on close', async () => {
+  const seen = [];
+  let abortedInFlight = false;
+  const fakeFetch = async (url, init) => {
+    seen.push({
+      url,
+      method: init.method,
+      headers: Object.fromEntries(init.headers.entries()),
+      body: init.body ? new TextDecoder().decode(init.body) : ''
+    });
+
+    if (url === 'http://example.com/stream') {
+      const bodyStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('chunk-one-'));
+          controller.enqueue(new TextEncoder().encode('chunk-two'));
+          controller.close();
+        }
+      });
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers({
+          'Content-Type': 'text/plain',
+          'Content-Encoding': 'gzip',
+          'Content-Length': '9999',
+          'X-Upstream': 'yes'
+        }),
+        body: bodyStream
+      };
+    }
+
+    if (url === 'http://example.com/upload') {
+      const text = new TextDecoder().decode(init.body);
+      return new Response(`echo:${text}`, { status: 201, statusText: 'Created', headers: { 'X-Method': init.method } });
+    }
+
+    if (url === 'http://blocked.example/cors') {
+      throw new TypeError('Failed to fetch (CORS)');
+    }
+
+    if (url === 'http://slow.example/hang') {
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          abortedInFlight = true;
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        });
+      });
+    }
+
+    throw new Error(`unexpected URL ${url}`);
+  };
+
+  const memory = new WebAssembly.Memory({ initial: 2 });
+  const host = await washmhost({ test: true, memory, fetch: fakeFetch });
+  const { env, hostState } = host;
+  const { enc, dec, waitOp, resetOv, writeStr, readBytes } = makeAsyncOpHelpers(memory, hostState);
+
+  const connectProxy = async () => {
+    resetOv(64);
+    const len = writeStr(256, '10.0.0.2');
+    env.net_open(64, 256, len, 8080, 1);
+    const res = await waitOp(64);
+    assert.equal(res.err, wasiSuccess);
+    return res.ext;
+  };
+
+  const sendAll = async (handle, str) => {
+    const bytes = enc.encode(str);
+    new Uint8Array(memory.buffer, 1024, bytes.length).set(bytes);
+    resetOv(96);
+    env.write(96, handle, 1024, bytes.length);
+    assert.equal((await waitOp(96)).err, wasiSuccess);
+  };
+
+  const readUntilMatch = async (handle, marker) => {
+    let acc = '';
+    for (let i = 0; i < 64 && !acc.includes(marker); i++) {
+      resetOv(128);
+      env.read(128, handle, 4096, 4096);
+      const r = await waitOp(128);
+      assert.equal(r.err, wasiSuccess);
+      const n = Number(r.ext);
+      if (n === 0) break;
+      acc += dec.decode(readBytes(4096, n));
+    }
+    return acc;
+  };
+
+  // 1. Keep-alive connection: GET (streaming, stripped Content-Encoding/Length) then chunked POST
+  const h1 = await connectProxy();
+  await sendAll(
+    h1,
+    'GET http://example.com/stream HTTP/1.1\r\n' +
+    'Host: example.com\r\n' +
+    'Proxy-Connection: keep-alive\r\n' +
+    'X-Custom: abc\r\n\r\n'
+  );
+  const resp1 = await readUntilMatch(h1, '0\r\n\r\n');
+  assert.match(resp1, /^HTTP\/1\.1 200 OK\r\n/);
+  assert.match(resp1, /x-upstream: yes\r\n/i);
+  assert.match(resp1, /Transfer-Encoding: chunked\r\n/i);
+  assert.doesNotMatch(resp1, /content-encoding:/i);
+  assert.doesNotMatch(resp1, /content-length:/i);
+  assert.ok(resp1.includes('a\r\nchunk-one-\r\n9\r\nchunk-two\r\n0\r\n\r\n'));
+
+  await sendAll(
+    h1,
+    'POST http://example.com/upload HTTP/1.1\r\n' +
+    'Host: example.com\r\n' +
+    'Transfer-Encoding: chunked\r\n' +
+    'Connection: close\r\n\r\n' +
+    '5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n'
+  );
+  const resp2 = await readUntilMatch(h1, '0\r\n\r\n');
+  assert.match(resp2, /^HTTP\/1\.1 201 Created\r\n/);
+  assert.ok(resp2.includes('echo:hello world'));
+  assert.equal(seen[0].headers['x-custom'], 'abc');
+  assert.equal(seen[0].headers['proxy-connection'], undefined);
+  assert.equal(seen[1].body, 'hello world');
+  env.handle_close(h1);
+
+  // 2. fetch() failure -> 502 Bad Gateway
+  const h2 = await connectProxy();
+  await sendAll(h2, 'GET http://blocked.example/cors HTTP/1.1\r\nHost: blocked.example\r\n\r\n');
+  const resp502 = await readUntilMatch(h2, 'Failed to fetch (CORS)');
+  assert.match(resp502, /^HTTP\/1\.1 502 Bad Gateway\r\n/);
+  env.handle_close(h2);
+
+  // 3. handle_close aborts in-flight fetch()
+  const h3 = await connectProxy();
+  await sendAll(h3, 'GET http://slow.example/hang HTTP/1.1\r\nHost: slow.example\r\n\r\n');
+  await new Promise((r) => setTimeout(r, 20));
+  env.handle_close(h3);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(abortedInFlight, true);
+});
+
+test('virtual HTTP proxy supports CONNECT + TLS 1.3 MITM (X25519 and P-256 HRR) with net_cert_verify', async () => {
+  const requested = [];
+  const fakeFetch = async (url, init) => {
+    requested.push({ url, method: init.method, auth: init.headers.get('authorization') });
+    return new Response(JSON.stringify({ ok: true, url }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  };
+
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const host = await washmhost({ test: true, memory, fetch: fakeFetch });
+  const { env, hostState } = host;
+  const { view, enc, dec, waitOp, resetOv, writeStr, readBytes } = makeAsyncOpHelpers(memory, hostState);
+
+  const runMitmRoundtrip = async (tlsExtraOpts, pathSuffix) => {
+    // Connect to proxy 10.0.0.2:8080
+    resetOv(64);
+    const addrLen = writeStr(256, '10.0.0.2');
+    env.net_open(64, 256, addrLen, 8080, 1);
+    const openRes = await waitOp(64);
+    assert.equal(openRes.err, wasiSuccess);
+    const handle = openRes.ext;
+
+    // Send CONNECT
+    const connectReq = enc.encode('CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n');
+    new Uint8Array(memory.buffer, 512, connectReq.length).set(connectReq);
+    resetOv(96);
+    env.write(96, handle, 512, connectReq.length);
+    assert.equal((await waitOp(96)).err, wasiSuccess);
+
+    // Read 200 Connection Established
+    resetOv(128);
+    env.read(128, handle, 1024, 512);
+    const connResp = await waitOp(128);
+    assert.equal(connResp.err, wasiSuccess);
+    assert.equal(dec.decode(readBytes(1024, Number(connResp.ext))), 'HTTP/1.1 200 Connection Established\r\n\r\n');
+
+    // Bridge WASM handle <-> Node Duplex so real OpenSSL tls.connect drives the handshake
+    let pumping = false;
+    let duplexClosed = false;
+    const duplex = new Duplex({
+      read() {
+        if (pumping || duplexClosed) return;
+        pumping = true;
+        (async () => {
+          try {
+            while (!duplexClosed) {
+              resetOv(160);
+              env.read(160, handle, 8192, 16384);
+              const r = await waitOp(160, 5000);
+              if (r.err !== wasiSuccess || Number(r.ext) === 0) {
+                duplex.push(null);
+                break;
+              }
+              const chunk = Buffer.from(readBytes(8192, Number(r.ext)));
+              if (!duplex.push(chunk)) break;
+            }
+          } finally {
+            pumping = false;
+          }
+        })();
+      },
+      write(chunk, _encoding, cb) {
+        (async () => {
+          try {
+            const bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            let off = 0;
+            while (off < bytes.length) {
+              const take = Math.min(16384, bytes.length - off);
+              new Uint8Array(memory.buffer, 32768, take).set(bytes.subarray(off, off + take));
+              resetOv(192);
+              env.write(192, handle, 32768, take);
+              const w = await waitOp(192, 5000);
+              if (w.err !== wasiSuccess) throw new Error(`write errno ${w.err}`);
+              off += take;
+            }
+            cb();
+          } catch (err) {
+            cb(err);
+          }
+        })();
+      },
+      final(cb) {
+        duplexClosed = true;
+        env.handle_close(handle);
+        cb();
+      }
+    });
+
+    const tlsSocket = tls.connect({
+      socket: duplex,
+      servername: 'api.example.com',
+      ALPNProtocols: ['h2', 'http/1.1'],
+      rejectUnauthorized: false,
+      minVersion: 'TLSv1.3',
+      maxVersion: 'TLSv1.3',
+      ...tlsExtraOpts
+    });
+
+    await new Promise((resolve, reject) => {
+      tlsSocket.once('secureConnect', resolve);
+      tlsSocket.once('error', reject);
+    });
+
+    assert.equal(tlsSocket.getProtocol(), 'TLSv1.3');
+    assert.equal(tlsSocket.alpnProtocol, 'http/1.1');
+
+    // Verify net_cert_verify approves the presented MITM cert DER and rejects unrelated DER
+    const peerCert = tlsSocket.getPeerCertificate(true);
+    assert.ok(peerCert && peerCert.raw && peerCert.raw.length > 0);
+    const certDer = new Uint8Array(peerCert.raw);
+
+    const callVerify = async (der) => {
+      const nameLen = writeStr(256, 'api.example.com');
+      const chainBuf = new Uint8Array(8 + der.length);
+      const cv = new DataView(chainBuf.buffer);
+      cv.setUint32(0, 1, true);
+      cv.setUint32(4, der.length, true);
+      chainBuf.set(der, 8);
+      new Uint8Array(memory.buffer, 50000, chainBuf.length).set(chainBuf);
+      resetOv(224);
+      env.net_cert_verify(224, 256, nameLen, 50000, chainBuf.length);
+      return waitOp(224);
+    };
+
+    const okVerify = await callVerify(certDer);
+    assert.equal(okVerify.err, wasiSuccess);
+    assert.equal(okVerify.ext, 1n);
+
+    const bogusDer = certDer.slice();
+    bogusDer[bogusDer.length - 1] ^= 0xff;
+    const badVerify = await callVerify(bogusDer);
+    assert.equal(badVerify.err, wasiSuccess);
+    assert.equal(badVerify.ext, 0n);
+
+    // Send encrypted HTTP/1.1 request over TLS and read response
+    tlsSocket.write(
+      `GET ${pathSuffix} HTTP/1.1\r\n` +
+      `Host: api.example.com\r\n` +
+      `Authorization: Bearer tok123\r\n` +
+      `Connection: close\r\n\r\n`
+    );
+
+    const chunks = [];
+    await new Promise((resolve, reject) => {
+      tlsSocket.on('data', (d) => chunks.push(d));
+      tlsSocket.once('end', resolve);
+      tlsSocket.once('error', reject);
+    });
+    tlsSocket.destroy();
+    duplexClosed = true;
+    env.handle_close(handle);
+
+    return Buffer.concat(chunks).toString('utf8');
+  };
+
+  // Test 1: Default X25519 key share
+  const respX25519 = await runMitmRoundtrip({ ecdhCurve: 'X25519' }, '/v1/ping');
+  assert.match(respX25519, /^HTTP\/1\.1 200 OK\r\n/);
+  assert.ok(respX25519.includes('"url":"https://api.example.com/v1/ping"'));
+
+  // Test 2: Direct P-256 key share
+  const respP256 = await runMitmRoundtrip({ ecdhCurve: 'prime256v1' }, '/v1/p256');
+  assert.match(respP256, /^HTTP\/1\.1 200 OK\r\n/);
+  assert.ok(respP256.includes('"url":"https://api.example.com/v1/p256"'));
+
+  // Test 3: HelloRetryRequest path (client initially offers secp384r1, server retries to P-256)
+  const respHrr = await runMitmRoundtrip({ ecdhCurve: 'secp384r1:prime256v1' }, '/v1/hrr');
+  assert.match(respHrr, /^HTTP\/1\.1 200 OK\r\n/);
+  assert.ok(respHrr.includes('"url":"https://api.example.com/v1/hrr"'));
+
+  assert.deepEqual(requested, [
+    { url: 'https://api.example.com/v1/ping', method: 'GET', auth: 'Bearer tok123' },
+    { url: 'https://api.example.com/v1/p256', method: 'GET', auth: 'Bearer tok123' },
+    { url: 'https://api.example.com/v1/hrr', method: 'GET', auth: 'Bearer tok123' }
+  ]);
 });
