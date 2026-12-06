@@ -126,7 +126,13 @@ function mapErrno(e) {
     case 'ERANGE':            return wasiERANGE;
     case 'ENOTEMPTY':         return wasiENOTEMPTY;
     case 'ECONNREFUSED':      return wasiECONNREFUSED;
+    case 'ECONNABORTED':      return wasiECONNABORTED;
+    case 'ECONNRESET':        return wasiECONNRESET;
     case 'EADDRINUSE':        return wasiEADDRINUSE;
+    case 'EADDRNOTAVAIL':     return wasiEADDRNOTAVAIL;
+    case 'EAFNOSUPPORT':      return wasiEAFNOSUPPORT;
+    case 'EHOSTUNREACH':      return wasiEHOSTUNREACH;
+    case 'ENOTCONN':          return wasiENOTCONN;
     case 'ECANCELED':
     case 'AbortError':        return wasiECANCELED;
     default:
@@ -347,7 +353,7 @@ class AsyncIndexedDBFS {
       { path: '/', type: 'dir', mode: 0o755, mtime: now },
       { path: '/bin', type: 'dir', mode: 0o755, mtime: now },
       { path: '/etc', type: 'dir', mode: 0o755, mtime: now },
-      { path: '/etc/hosts', type: 'file', content: encoder.encode('127.0.0.1 localhost\n'), size: 20, mode: 0o644, mtime: now },
+      { path: '/etc/hosts', type: 'file', content: encoder.encode('127.0.0.1 localhost\n::1 localhost\n10.0.0.1 rusticated-browser\n10.0.0.2 proxy\n'), mode: 0o644, mtime: now },
       { path: '/etc/hostname', type: 'file', content: encoder.encode('rusticated-browser\n'), size: 19, mode: 0o644, mtime: now },
       { path: '/etc/passwd', type: 'file', content: encoder.encode('root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:user:/home/user:/bin/sh\n'), size: 73, mode: 0o644, mtime: now },
       { path: '/etc/motd', type: 'file', content: encoder.encode('Welcome to the Rusticated Browser Environment!\n'), size: 47, mode: 0o644, mtime: now },
@@ -729,6 +735,1394 @@ class HostState {
   }
 }
 
+// ── Virtual Browser Network (Loopback + Own-IP TCP & HTTP/TLS-MITM Proxy) ───
+const VIRTUAL_LOCAL_IP = '10.0.0.1';
+const VIRTUAL_LOCAL_HOST = 'rusticated-browser';
+const VIRTUAL_PROXY_IP = '10.0.0.2';
+const VIRTUAL_PROXY_HOST = 'proxy';
+const VIRTUAL_PROXY_PORT = 8080;
+const DEFAULT_PROXY_URL = `http://${VIRTUAL_PROXY_IP}:${VIRTUAL_PROXY_PORT}`;
+const DEFAULT_NO_PROXY = `localhost,127.0.0.1,::1,${VIRTUAL_LOCAL_IP},${VIRTUAL_LOCAL_HOST}`;
+
+function netError(code, message) {
+  return Object.assign(new Error(message || code), { code });
+}
+
+function parseIPv4(text) {
+  const parts = text.split('.');
+  if (parts.length !== 4) return null;
+  const out = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    if (!/^\d+$/.test(parts[i])) return null;
+    const n = Number(parts[i]);
+    if (n < 0 || n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+function parseIPv6(raw) {
+  const text = raw.replace(/^\[|\]$/g, '');
+  if (!text.includes(':')) return null;
+  const dbl = text.split('::');
+  if (dbl.length > 2) return null;
+  const parseSide = (side) => {
+    if (!side) return [];
+    const groups = [];
+    const parts = side.split(':');
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (i === parts.length - 1 && p.includes('.')) {
+        const v4 = parseIPv4(p);
+        if (!v4) return null;
+        groups.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(p)) return null;
+        groups.push(parseInt(p, 16));
+      }
+    }
+    return groups;
+  };
+  const left = parseSide(dbl[0]);
+  const right = dbl.length === 2 ? parseSide(dbl[1]) : [];
+  if (!left || !right) return null;
+  let groups;
+  if (dbl.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array(missing).fill(0), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groups = left;
+  }
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    out[i * 2] = (groups[i] >> 8) & 0xff;
+    out[i * 2 + 1] = groups[i] & 0xff;
+  }
+  return out;
+}
+
+function normalizeVirtualAddr(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (s === '' || s === '0.0.0.0') return '';
+  if (s === 'localhost' || s === '127.0.0.1') return '127.0.0.1';
+  if (s === VIRTUAL_LOCAL_HOST || s === VIRTUAL_LOCAL_IP) return VIRTUAL_LOCAL_IP;
+  if (s === VIRTUAL_PROXY_HOST || s === VIRTUAL_PROXY_IP) return VIRTUAL_PROXY_IP;
+  const v6 = parseIPv6(s);
+  if (v6) {
+    let allZero = true;
+    for (let i = 0; i < 16; i++) {
+      if (v6[i] !== 0) { allZero = false; break; }
+    }
+    if (allZero) return '';
+    let isLoopback = true;
+    for (let i = 0; i < 15; i++) {
+      if (v6[i] !== 0) { isLoopback = false; break; }
+    }
+    if (isLoopback && v6[15] === 1) return '::1';
+    let isMappedV4 = true;
+    for (let i = 0; i < 10; i++) {
+      if (v6[i] !== 0) { isMappedV4 = false; break; }
+    }
+    if (isMappedV4 && v6[10] === 0xff && v6[11] === 0xff) {
+      return `${v6[12]}.${v6[13]}.${v6[14]}.${v6[15]}`;
+    }
+  }
+  return s;
+}
+
+function classifyVirtualAddr(raw) {
+  const norm = normalizeVirtualAddr(raw);
+  if (norm === '') return 'any';
+  if (norm === '127.0.0.1' || norm === '::1') return 'loopback';
+  if (norm === VIRTUAL_LOCAL_IP) return 'own';
+  if (norm === VIRTUAL_PROXY_IP) return 'proxy';
+  return 'other';
+}
+
+function encodeNetLookupPayload(ips) {
+  const entries = [];
+  let dataBytes = 0;
+  for (const ip of ips) {
+    const v4 = parseIPv4(ip);
+    if (v4) {
+      entries.push({ af: 4, data: v4 });
+      dataBytes += 4;
+      continue;
+    }
+    const v6 = parseIPv6(ip);
+    if (v6) {
+      entries.push({ af: 6, data: v6 });
+      dataBytes += 16;
+    }
+  }
+  const totalSize = 8 + entries.length + dataBytes;
+  const payload = new Uint8Array(totalSize);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, totalSize, true);
+  view.setUint32(4, entries.length, true);
+  let off = 8;
+  for (const e of entries) payload[off++] = e.af;
+  for (const e of entries) {
+    payload.set(e.data, off);
+    off += e.data.length;
+  }
+  return payload;
+}
+
+function parseCertChainLeaf(chainBytes) {
+  if (!chainBytes || chainBytes.length < 8) return null;
+  const view = new DataView(chainBytes.buffer, chainBytes.byteOffset, chainBytes.byteLength);
+  const count = view.getUint32(0, true);
+  if (count === 0) return null;
+  const headerLen = 4 + 4 * count;
+  if (chainBytes.length < headerLen) return null;
+  const leafLen = view.getUint32(4, true);
+  if (headerLen + leafLen > chainBytes.length) return null;
+  return chainBytes.subarray(headerLen, headerLen + leafLen);
+}
+
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function concatBytes(...parts) {
+  let total = 0;
+  for (const p of parts) {
+    if (p) total += p.length;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    if (!p || p.length === 0) continue;
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function createByteChannel() {
+  const chunks = [];
+  let headOffset = 0;
+  let buffered = 0;
+  let closed = false;
+  let failError = null;
+  const waiters = [];
+
+  const pull = (maxLen) => {
+    if (buffered === 0 || maxLen <= 0) return new Uint8Array(0);
+    const want = Math.min(maxLen, buffered);
+    const out = new Uint8Array(want);
+    let written = 0;
+    while (written < want) {
+      const head = chunks[0];
+      const avail = head.length - headOffset;
+      const take = Math.min(want - written, avail);
+      out.set(head.subarray(headOffset, headOffset + take), written);
+      written += take;
+      headOffset += take;
+      buffered -= take;
+      if (headOffset >= head.length) {
+        chunks.shift();
+        headOffset = 0;
+      }
+    }
+    return out;
+  };
+
+  const flushWaiters = () => {
+    while (waiters.length > 0) {
+      if (buffered > 0) {
+        const w = waiters.shift();
+        w.resolve(pull(w.maxLen));
+      } else if (failError) {
+        const w = waiters.shift();
+        w.reject(failError);
+      } else if (closed) {
+        const w = waiters.shift();
+        w.resolve(new Uint8Array(0));
+      } else {
+        break;
+      }
+    }
+  };
+
+  return {
+    get isClosed() { return closed; },
+    push(data) {
+      if (closed) return false;
+      if (!data || data.length === 0) return true;
+      chunks.push(ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+        : new Uint8Array(data));
+      buffered += data.length;
+      flushWaiters();
+      return true;
+    },
+    read(maxLen) {
+      const cap = Math.max(0, Number(maxLen) || 0);
+      if (cap === 0) return Promise.resolve(new Uint8Array(0));
+      if (buffered > 0) return Promise.resolve(pull(cap));
+      if (failError) return Promise.reject(failError);
+      if (closed) return Promise.resolve(new Uint8Array(0));
+      let waiter = null;
+      const promise = new Promise((resolve, reject) => {
+        waiter = { maxLen: cap, resolve, reject };
+        waiters.push(waiter);
+      });
+      promise.cancel = () => {
+        const idx = waiters.indexOf(waiter);
+        if (idx !== -1) waiters.splice(idx, 1);
+      };
+      return promise;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      flushWaiters();
+    },
+    fail(err) {
+      failError = err;
+      closed = true;
+      flushWaiters();
+    }
+  };
+}
+
+function createVirtualStreamPair() {
+  const aToB = createByteChannel();
+  const bToA = createByteChannel();
+  const makeEnd = (rx, tx) => ({
+    read(maxLen) {
+      return rx.read(maxLen);
+    },
+    write(chunk) {
+      if (!tx.push(chunk)) {
+        throw netError('EPIPE', 'peer closed');
+      }
+    },
+    close() {
+      rx.close();
+      tx.close();
+    }
+  });
+  return [makeEnd(bToA, aToB), makeEnd(aToB, bToA)];
+}
+
+// ── Minimal ASN.1 DER + Ephemeral P-256 Self-Signed Cert for MITM ────────────
+function derLen(n) {
+  if (n < 0x80) return new Uint8Array([n]);
+  const bytes = [];
+  let v = n;
+  while (v > 0) {
+    bytes.unshift(v & 0xff);
+    v >>>= 8;
+  }
+  return new Uint8Array([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag, content) {
+  return concatBytes(new Uint8Array([tag]), derLen(content.length), content);
+}
+
+function derInteger(bytes) {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  const trimmed = bytes.subarray(start);
+  if (trimmed[0] & 0x80) {
+    return derTag(0x02, concatBytes(new Uint8Array([0x00]), trimmed));
+  }
+  return derTag(0x02, trimmed);
+}
+
+function p1363ToDerEcdsa(sigBytes) {
+  const half = sigBytes.length >>> 1;
+  const r = derInteger(sigBytes.subarray(0, half));
+  const s = derInteger(sigBytes.subarray(half));
+  return derTag(0x30, concatBytes(r, s));
+}
+
+async function createMitmIdentity() {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw netError('ENOTSUP', 'WebCrypto crypto.subtle is unavailable for TLS MITM');
+  }
+  const kp = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
+  const enc = new TextEncoder();
+
+  // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
+  const oidEcdsaSha256 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+  const sigAlg = derTag(0x30, oidEcdsaSha256);
+
+  // CN=washmhost-proxy (OID 2.5.4.3)
+  const oidCN = new Uint8Array([0x06, 0x03, 0x55, 0x04, 0x03]);
+  const cnAttr = derTag(0x30, concatBytes(oidCN, derTag(0x0c, enc.encode('washmhost-proxy'))));
+  const name = derTag(0x30, derTag(0x31, cnAttr));
+
+  const serialBytes = new Uint8Array(8);
+  crypto.getRandomValues(serialBytes);
+  serialBytes[0] = (serialBytes[0] & 0x7f) || 0x01;
+
+  // Validity: UTCTime 2020-01-01 .. GeneralizedTime 2099-12-31 (RFC 5280)
+  const notBefore = derTag(0x17, enc.encode('200101000000Z'));
+  const notAfter = derTag(0x18, enc.encode('20991231235959Z'));
+  const validity = derTag(0x30, concatBytes(notBefore, notAfter));
+
+  const version = derTag(0xa0, derInteger(new Uint8Array([2]))); // v3
+  const tbsCert = derTag(0x30, concatBytes(
+    version,
+    derInteger(serialBytes),
+    sigAlg,
+    name,
+    validity,
+    name,
+    spki
+  ));
+
+  const rawSig = new Uint8Array(
+    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, tbsCert)
+  );
+  const derSig = p1363ToDerEcdsa(rawSig);
+  const bitStringSig = derTag(0x03, concatBytes(new Uint8Array([0x00]), derSig));
+  const certDer = derTag(0x30, concatBytes(tbsCert, sigAlg, bitStringSig));
+
+  return { privateKey: kp.privateKey, certDer };
+}
+
+// ── Minimal RFC 8446 TLS 1.3 Server (TLS_AES_128_GCM_SHA256) ─────────────────
+const TLS13_HRR_RANDOM = new Uint8Array([
+  0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+  0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+  0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+  0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
+]);
+
+function u16be(n) { return new Uint8Array([(n >> 8) & 0xff, n & 0xff]); }
+function u24be(n) { return new Uint8Array([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]); }
+
+function tlsRecord(contentType, payload) {
+  return concatBytes(
+    new Uint8Array([contentType, 0x03, 0x03]),
+    u16be(payload.length),
+    payload
+  );
+}
+
+function tlsHandshakeMsg(msgType, body) {
+  return concatBytes(new Uint8Array([msgType]), u24be(body.length), body);
+}
+
+async function tlsSha256(data) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+}
+
+async function tlsHmacSha256(keyBytes, data) {
+  const key = await crypto.subtle.importKey(
+    'raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, data));
+}
+
+async function tlsHkdfExpandLabel(secret, label, context, length) {
+  const labelBytes = new TextEncoder().encode('tls13 ' + label);
+  const hkdfLabel = concatBytes(
+    u16be(length),
+    new Uint8Array([labelBytes.length]),
+    labelBytes,
+    new Uint8Array([context.length]),
+    context,
+    new Uint8Array([0x01])
+  );
+  const block = await tlsHmacSha256(secret, hkdfLabel);
+  return block.subarray(0, length);
+}
+
+async function tlsDeriveSecret(secret, label, transcriptHash) {
+  return tlsHkdfExpandLabel(secret, label, transcriptHash, 32);
+}
+
+async function tlsMakeTrafficKeys(trafficSecret) {
+  const rawKey = await tlsHkdfExpandLabel(trafficSecret, 'key', new Uint8Array(0), 16);
+  const iv = await tlsHkdfExpandLabel(trafficSecret, 'iv', new Uint8Array(0), 12);
+  const aesKey = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  return { aesKey, iv, seq: 0n };
+}
+
+function tlsBuildNonce(iv, seq) {
+  const nonce = iv.slice();
+  let s = seq;
+  for (let i = 11; i >= 4; i--) {
+    nonce[i] ^= Number(s & 0xffn);
+    s >>= 8n;
+  }
+  return nonce;
+}
+
+async function tlsEncryptRecord(keys, innerType, plaintext) {
+  const inner = concatBytes(plaintext, new Uint8Array([innerType]));
+  const ciphertextLen = inner.length + 16;
+  const aad = new Uint8Array([0x17, 0x03, 0x03, (ciphertextLen >> 8) & 0xff, ciphertextLen & 0xff]);
+  const nonce = tlsBuildNonce(keys.iv, keys.seq++);
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, keys.aesKey, inner)
+  );
+  return concatBytes(aad, ct);
+}
+
+async function tlsDecryptRecord(keys, recordHeader, ciphertext) {
+  const nonce = tlsBuildNonce(keys.iv, keys.seq++);
+  const plain = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: recordHeader, tagLength: 128 },
+      keys.aesKey,
+      ciphertext
+    )
+  );
+  let i = plain.length - 1;
+  while (i >= 0 && plain[i] === 0) i--;
+  if (i < 0) throw new Error('TLS record missing inner content type');
+  return { innerType: plain[i], payload: plain.subarray(0, i) };
+}
+
+function parseTlsClientHello(msgBytes) {
+  if (msgBytes.length < 4 + 34 || msgBytes[0] !== 0x01) {
+    throw new Error('Expected TLS ClientHello');
+  }
+  const view = new DataView(msgBytes.buffer, msgBytes.byteOffset, msgBytes.byteLength);
+  let off = 4 + 2 + 32; // msgType+len24 + legacy_version + random
+  const sidLen = msgBytes[off++];
+  const sessionId = msgBytes.subarray(off, off + sidLen);
+  off += sidLen;
+  const csLen = view.getUint16(off, false);
+  off += 2;
+  let hasAes128Gcm = false;
+  for (let i = 0; i < csLen; i += 2) {
+    if (view.getUint16(off + i, false) === 0x1301) hasAes128Gcm = true;
+  }
+  off += csLen;
+  const compLen = msgBytes[off++];
+  off += compLen;
+
+  let supportsTls13 = false;
+  const keyShares = new Map();
+  const supportedGroups = [];
+  const alpn = [];
+
+  if (off + 2 <= msgBytes.length) {
+    const extTotalLen = view.getUint16(off, false);
+    off += 2;
+    const extEnd = Math.min(msgBytes.length, off + extTotalLen);
+    while (off + 4 <= extEnd) {
+      const extType = view.getUint16(off, false);
+      const extLen = view.getUint16(off + 2, false);
+      off += 4;
+      const extData = msgBytes.subarray(off, off + extLen);
+      const extView = new DataView(extData.buffer, extData.byteOffset, extData.byteLength);
+      off += extLen;
+
+      if (extType === 0x002b && extData.length >= 1) {
+        const listLen = extData[0];
+        for (let i = 1; i + 1 < 1 + listLen && i + 1 < extData.length; i += 2) {
+          if (extView.getUint16(i, false) === 0x0304) supportsTls13 = true;
+        }
+      } else if (extType === 0x0033 && extData.length >= 2) {
+        const ksLen = extView.getUint16(0, false);
+        let k = 2;
+        const ksEnd = Math.min(extData.length, 2 + ksLen);
+        while (k + 4 <= ksEnd) {
+          const group = extView.getUint16(k, false);
+          const keyLen = extView.getUint16(k + 2, false);
+          k += 4;
+          if (k + keyLen <= ksEnd) {
+            keyShares.set(group, extData.subarray(k, k + keyLen).slice());
+          }
+          k += keyLen;
+        }
+      } else if (extType === 0x000a && extData.length >= 2) {
+        const gLen = extView.getUint16(0, false);
+        for (let i = 2; i + 1 < 2 + gLen && i + 1 < extData.length; i += 2) {
+          supportedGroups.push(extView.getUint16(i, false));
+        }
+      } else if (extType === 0x0010 && extData.length >= 2) {
+        const aLen = extView.getUint16(0, false);
+        let a = 2;
+        const aEnd = Math.min(extData.length, 2 + aLen);
+        const dec = new TextDecoder();
+        while (a < aEnd) {
+          const pLen = extData[a++];
+          if (a + pLen <= aEnd) {
+            alpn.push(dec.decode(extData.subarray(a, a + pLen)));
+          }
+          a += pLen;
+        }
+      }
+    }
+  }
+
+  return { sessionId, hasAes128Gcm, supportsTls13, keyShares, supportedGroups, alpn };
+}
+
+function createBufferedReader(readFn) {
+  let buf = new Uint8Array(0);
+  let eof = false;
+
+  const ensure = async (n) => {
+    while (buf.length < n && !eof) {
+      const chunk = await readFn(Math.max(4096, n - buf.length));
+      if (!chunk || chunk.length === 0) {
+        eof = true;
+        break;
+      }
+      buf = buf.length === 0 ? chunk : concatBytes(buf, chunk);
+    }
+    return buf.length >= n;
+  };
+
+  return {
+    async readExact(n) {
+      if (!(await ensure(n))) return null;
+      const out = buf.subarray(0, n);
+      buf = buf.subarray(n);
+      return out;
+    },
+    async readUntil(delimiterBytes, maxBytes) {
+      let searchFrom = 0;
+      for (;;) {
+        const idx = indexOfBytes(buf, delimiterBytes, searchFrom);
+        if (idx !== -1) {
+          const end = idx + delimiterBytes.length;
+          const out = buf.subarray(0, end);
+          buf = buf.subarray(end);
+          return out;
+        }
+        if (buf.length > maxBytes) {
+          throw new Error('Header exceeds maximum allowed size');
+        }
+        searchFrom = Math.max(0, buf.length - delimiterBytes.length + 1);
+        if (eof) return null;
+        const chunk = await readFn(4096);
+        if (!chunk || chunk.length === 0) {
+          eof = true;
+          return null;
+        }
+        buf = buf.length === 0 ? chunk : concatBytes(buf, chunk);
+      }
+    },
+    async readSome(maxLen) {
+      if (buf.length > 0) {
+        const take = Math.min(maxLen, buf.length);
+        const out = buf.subarray(0, take);
+        buf = buf.subarray(take);
+        return out;
+      }
+      if (eof) return new Uint8Array(0);
+      const chunk = await readFn(maxLen);
+      if (!chunk || chunk.length === 0) {
+        eof = true;
+        return new Uint8Array(0);
+      }
+      return chunk;
+    }
+  };
+}
+
+function indexOfBytes(haystack, needle, start = 0) {
+  if (needle.length === 0) return start;
+  const limit = haystack.length - needle.length;
+  outer: for (let i = start; i <= limit; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+async function performTls13MitmHandshake(rawReader, writeRaw, mitmIdentity) {
+  let hsBuf = new Uint8Array(0);
+
+  const readRecord = async () => {
+    const header = await rawReader.readExact(5);
+    if (!header) return null;
+    const contentType = header[0];
+    const len = (header[3] << 8) | header[4];
+    const body = len > 0 ? await rawReader.readExact(len) : new Uint8Array(0);
+    if (!body) return null;
+    return { header, contentType, body };
+  };
+
+  const readPlaintextHandshakeMsg = async () => {
+    for (;;) {
+      if (hsBuf.length >= 4) {
+        const msgLen = (hsBuf[1] << 16) | (hsBuf[2] << 8) | hsBuf[3];
+        if (hsBuf.length >= 4 + msgLen) {
+          const msg = hsBuf.subarray(0, 4 + msgLen);
+          hsBuf = hsBuf.subarray(4 + msgLen);
+          return msg;
+        }
+      }
+      const rec = await readRecord();
+      if (!rec) throw new Error('EOF during TLS handshake');
+      if (rec.contentType === 0x14) continue; // ignore ChangeCipherSpec
+      if (rec.contentType === 0x15) throw new Error('TLS alert during handshake');
+      if (rec.contentType !== 0x16) throw new Error(`Unexpected TLS record type ${rec.contentType}`);
+      hsBuf = hsBuf.length === 0 ? rec.body : concatBytes(hsBuf, rec.body);
+    }
+  };
+
+  const tryKeyExchange = async (ch) => {
+    if (ch.keyShares.has(0x001d)) {
+      try {
+        const clientPub = ch.keyShares.get(0x001d);
+        const serverKp = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+        const clientKey = await crypto.subtle.importKey('raw', clientPub, { name: 'X25519' }, false, []);
+        const sharedSecret = new Uint8Array(
+          await crypto.subtle.deriveBits({ name: 'X25519', public: clientKey }, serverKp.privateKey, 256)
+        );
+        const serverPubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', serverKp.publicKey));
+        return { group: 0x001d, sharedSecret, serverPubRaw };
+      } catch (_) {
+        // Fall through to P-256 if X25519 is unavailable in this runtime
+      }
+    }
+    if (ch.keyShares.has(0x0017)) {
+      const clientPub = ch.keyShares.get(0x0017);
+      const serverKp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+      const clientKey = await crypto.subtle.importKey('raw', clientPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+      const sharedSecret = new Uint8Array(
+        await crypto.subtle.deriveBits({ name: 'ECDH', public: clientKey }, serverKp.privateKey, 256)
+      );
+      const serverPubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', serverKp.publicKey));
+      return { group: 0x0017, sharedSecret, serverPubRaw };
+    }
+    return null;
+  };
+
+  let chBytes = await readPlaintextHandshakeMsg();
+  let ch = parseTlsClientHello(chBytes);
+  if (!ch.supportsTls13 || !ch.hasAes128Gcm) {
+    throw new Error('TLS client does not support TLS 1.3 + TLS_AES_128_GCM_SHA256');
+  }
+
+  let transcript = [chBytes];
+  let kex = await tryKeyExchange(ch);
+  let sentCCS = false;
+
+  if (!kex) {
+    if (!ch.supportedGroups.includes(0x0017)) {
+      throw new Error('TLS client supports neither X25519 nor P-256');
+    }
+    const ch1Hash = await tlsSha256(chBytes);
+    const msgHash = concatBytes(new Uint8Array([0xfe, 0x00, 0x00, 0x20]), ch1Hash);
+    const hrrExtSupportedVersions = new Uint8Array([0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+    const hrrExtKeyShare = new Uint8Array([0x00, 0x33, 0x00, 0x02, 0x00, 0x17]);
+    const hrrExts = concatBytes(hrrExtSupportedVersions, hrrExtKeyShare);
+    const hrrBody = concatBytes(
+      new Uint8Array([0x03, 0x03]),
+      TLS13_HRR_RANDOM,
+      new Uint8Array([ch.sessionId.length]),
+      ch.sessionId,
+      new Uint8Array([0x13, 0x01, 0x00]),
+      u16be(hrrExts.length),
+      hrrExts
+    );
+    const hrrMsg = tlsHandshakeMsg(0x02, hrrBody);
+    transcript = [msgHash, hrrMsg];
+    writeRaw(concatBytes(
+      tlsRecord(0x16, hrrMsg),
+      new Uint8Array([0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
+    ));
+    sentCCS = true;
+
+    chBytes = await readPlaintextHandshakeMsg();
+    ch = parseTlsClientHello(chBytes);
+    transcript.push(chBytes);
+    kex = await tryKeyExchange(ch);
+    if (!kex) throw new Error('TLS client failed to supply P-256 key_share after HRR');
+  }
+
+  // ServerHello
+  const serverRandom = new Uint8Array(32);
+  crypto.getRandomValues(serverRandom);
+  const shExtSupportedVersions = new Uint8Array([0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+  const ksEntry = concatBytes(u16be(kex.group), u16be(kex.serverPubRaw.length), kex.serverPubRaw);
+  const shExtKeyShare = concatBytes(new Uint8Array([0x00, 0x33]), u16be(ksEntry.length), ksEntry);
+  const shExts = concatBytes(shExtSupportedVersions, shExtKeyShare);
+  const shBody = concatBytes(
+    new Uint8Array([0x03, 0x03]),
+    serverRandom,
+    new Uint8Array([ch.sessionId.length]),
+    ch.sessionId,
+    new Uint8Array([0x13, 0x01, 0x00]),
+    u16be(shExts.length),
+    shExts
+  );
+  const shMsg = tlsHandshakeMsg(0x02, shBody);
+  transcript.push(shMsg);
+
+  // Handshake key schedule
+  const zero32 = new Uint8Array(32);
+  const emptyHash = await tlsSha256(new Uint8Array(0));
+  const earlySecret = await tlsHmacSha256(zero32, zero32);
+  const derivedEarly = await tlsDeriveSecret(earlySecret, 'derived', emptyHash);
+  const handshakeSecret = await tlsHmacSha256(derivedEarly, kex.sharedSecret);
+  const chShHash = await tlsSha256(concatBytes(...transcript));
+  const clientHsTraffic = await tlsDeriveSecret(handshakeSecret, 'c hs traffic', chShHash);
+  const serverHsTraffic = await tlsDeriveSecret(handshakeSecret, 's hs traffic', chShHash);
+  const clientHsKeys = await tlsMakeTrafficKeys(clientHsTraffic);
+  const serverHsKeys = await tlsMakeTrafficKeys(serverHsTraffic);
+
+  // EncryptedExtensions (select http/1.1 ALPN if client offered it)
+  let eeExts = new Uint8Array(0);
+  if (ch.alpn.includes('http/1.1')) {
+    const proto = new TextEncoder().encode('http/1.1');
+    const protoList = concatBytes(new Uint8Array([proto.length]), proto);
+    const alpnBody = concatBytes(u16be(protoList.length), protoList);
+    eeExts = concatBytes(new Uint8Array([0x00, 0x10]), u16be(alpnBody.length), alpnBody);
+  }
+  const eeMsg = tlsHandshakeMsg(0x08, concatBytes(u16be(eeExts.length), eeExts));
+  transcript.push(eeMsg);
+
+  // Certificate
+  const certEntry = concatBytes(u24be(mitmIdentity.certDer.length), mitmIdentity.certDer, new Uint8Array([0x00, 0x00]));
+  const certMsg = tlsHandshakeMsg(0x0b, concatBytes(new Uint8Array([0x00]), u24be(certEntry.length), certEntry));
+  transcript.push(certMsg);
+
+  // CertificateVerify (ecdsa_secp256r1_sha256 = 0x0403)
+  const cvTranscriptHash = await tlsSha256(concatBytes(...transcript));
+  const cvSpaces = new Uint8Array(64).fill(0x20);
+  const cvContext = new TextEncoder().encode('TLS 1.3, server CertificateVerify');
+  const cvInput = concatBytes(cvSpaces, cvContext, new Uint8Array([0x00]), cvTranscriptHash);
+  const cvRawSig = new Uint8Array(
+    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, mitmIdentity.privateKey, cvInput)
+  );
+  const cvDerSig = p1363ToDerEcdsa(cvRawSig);
+  const cvMsg = tlsHandshakeMsg(0x0f, concatBytes(new Uint8Array([0x04, 0x03]), u16be(cvDerSig.length), cvDerSig));
+  transcript.push(cvMsg);
+
+  // Server Finished
+  const sfTranscriptHash = await tlsSha256(concatBytes(...transcript));
+  const serverFinishedKey = await tlsHkdfExpandLabel(serverHsTraffic, 'finished', new Uint8Array(0), 32);
+  const serverVerifyData = await tlsHmacSha256(serverFinishedKey, sfTranscriptHash);
+  const sfMsg = tlsHandshakeMsg(0x14, serverVerifyData);
+  transcript.push(sfMsg);
+
+  // Application traffic keys (derived from transcript through server Finished)
+  const apTranscriptHash = await tlsSha256(concatBytes(...transcript));
+  const derivedHs = await tlsDeriveSecret(handshakeSecret, 'derived', emptyHash);
+  const masterSecret = await tlsHmacSha256(derivedHs, zero32);
+  const clientApTraffic = await tlsDeriveSecret(masterSecret, 'c ap traffic', apTranscriptHash);
+  const serverApTraffic = await tlsDeriveSecret(masterSecret, 's ap traffic', apTranscriptHash);
+  const clientApKeys = await tlsMakeTrafficKeys(clientApTraffic);
+  const serverApKeys = await tlsMakeTrafficKeys(serverApTraffic);
+
+  // Send server flight
+  const encFlight = await tlsEncryptRecord(serverHsKeys, 0x16, concatBytes(eeMsg, certMsg, cvMsg, sfMsg));
+  const flightParts = [tlsRecord(0x16, shMsg)];
+  if (!sentCCS) flightParts.push(new Uint8Array([0x14, 0x03, 0x03, 0x00, 0x01, 0x01]));
+  flightParts.push(encFlight);
+  writeRaw(concatBytes(...flightParts));
+
+  // Read & verify client Finished
+  const clientFinishedKey = await tlsHkdfExpandLabel(clientHsTraffic, 'finished', new Uint8Array(0), 32);
+  const expectedClientVerify = await tlsHmacSha256(clientFinishedKey, apTranscriptHash);
+  let encHsBuf = new Uint8Array(0);
+  for (;;) {
+    if (encHsBuf.length >= 4) {
+      const mLen = (encHsBuf[1] << 16) | (encHsBuf[2] << 8) | encHsBuf[3];
+      if (encHsBuf.length >= 4 + mLen) {
+        const msg = encHsBuf.subarray(0, 4 + mLen);
+        encHsBuf = encHsBuf.subarray(4 + mLen);
+        if (msg[0] !== 0x14 || mLen !== 32 || !bytesEqual(msg.subarray(4), expectedClientVerify)) {
+          throw new Error('Invalid TLS client Finished');
+        }
+        break;
+      }
+    }
+    const rec = await readRecord();
+    if (!rec) throw new Error('EOF waiting for TLS client Finished');
+    if (rec.contentType === 0x14) continue;
+    if (rec.contentType === 0x15) throw new Error('TLS alert waiting for client Finished');
+    if (rec.contentType !== 0x17) throw new Error(`Expected encrypted TLS record, got ${rec.contentType}`);
+    const dec = await tlsDecryptRecord(clientHsKeys, rec.header, rec.body);
+    if (dec.innerType === 0x15) throw new Error('TLS encrypted alert during handshake');
+    if (dec.innerType !== 0x16) throw new Error(`Expected handshake inner type, got ${dec.innerType}`);
+    encHsBuf = encHsBuf.length === 0 ? dec.payload : concatBytes(encHsBuf, dec.payload);
+  }
+
+  let closed = false;
+  return {
+    async readAppChunk() {
+      while (!closed) {
+        const rec = await readRecord();
+        if (!rec) {
+          closed = true;
+          return new Uint8Array(0);
+        }
+        if (rec.contentType === 0x14) continue;
+        if (rec.contentType === 0x15) {
+          closed = true;
+          return new Uint8Array(0);
+        }
+        if (rec.contentType !== 0x17) {
+          closed = true;
+          return new Uint8Array(0);
+        }
+        const dec = await tlsDecryptRecord(clientApKeys, rec.header, rec.body);
+        if (dec.innerType === 0x17) {
+          if (dec.payload.length > 0) return dec.payload;
+          continue;
+        }
+        if (dec.innerType === 0x15) {
+          // close_notify or fatal alert
+          closed = true;
+          return new Uint8Array(0);
+        }
+        // Ignore post-handshake messages (e.g. NewSessionTicket/KeyUpdate)
+      }
+      return new Uint8Array(0);
+    },
+    async writeAppData(bytes) {
+      if (closed || !bytes || bytes.length === 0) return;
+      const MAX_FRAG = 16384;
+      for (let off = 0; off < bytes.length; off += MAX_FRAG) {
+        const slice = bytes.subarray(off, Math.min(bytes.length, off + MAX_FRAG));
+        const rec = await tlsEncryptRecord(serverApKeys, 0x17, slice);
+        writeRaw(rec);
+      }
+    },
+    async sendCloseNotify() {
+      if (closed) return;
+      closed = true;
+      try {
+        const rec = await tlsEncryptRecord(serverApKeys, 0x15, new Uint8Array([0x01, 0x00]));
+        writeRaw(rec);
+      } catch (_) {}
+    }
+  };
+}
+
+// ── HTTP/1.1 + CONNECT MITM Proxy over Browser fetch() ───────────────────────
+const HTTP_CRLF = new Uint8Array([0x0d, 0x0a]);
+const HTTP_HEADER_END = new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a]);
+const HTTP_FORBIDDEN_REQ_HEADERS = new Set([
+  'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate',
+  'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+  'host', 'content-length', 'accept-encoding'
+]);
+const HTTP_STRIP_RESP_HEADERS = new Set([
+  'connection', 'keep-alive', 'transfer-encoding', 'content-encoding',
+  'content-length', 'proxy-connection'
+]);
+
+function httpDefaultReason(status) {
+  switch (status) {
+    case 200: return 'OK';
+    case 201: return 'Created';
+    case 204: return 'No Content';
+    case 301: return 'Moved Permanently';
+    case 302: return 'Found';
+    case 304: return 'Not Modified';
+    case 400: return 'Bad Request';
+    case 401: return 'Unauthorized';
+    case 403: return 'Forbidden';
+    case 404: return 'Not Found';
+    case 405: return 'Method Not Allowed';
+    case 500: return 'Internal Server Error';
+    case 502: return 'Bad Gateway';
+    case 503: return 'Service Unavailable';
+    default:  return 'OK';
+  }
+}
+
+async function readChunkedBody(reader) {
+  const dec = new TextDecoder();
+  const pieces = [];
+  for (;;) {
+    const lineBytes = await reader.readUntil(HTTP_CRLF, 8192);
+    if (!lineBytes) throw new Error('Unexpected EOF in chunked request body');
+    const line = dec.decode(lineBytes.subarray(0, lineBytes.length - 2)).split(';')[0].trim();
+    const chunkSize = parseInt(line, 16);
+    if (!Number.isFinite(chunkSize) || chunkSize < 0) {
+      throw new Error(`Invalid chunk size: ${line}`);
+    }
+    if (chunkSize === 0) {
+      // Drain optional trailers until empty CRLF
+      for (;;) {
+        const trailer = await reader.readUntil(HTTP_CRLF, 8192);
+        if (!trailer || trailer.length === 2) break;
+      }
+      break;
+    }
+    const chunk = await reader.readExact(chunkSize);
+    if (!chunk) throw new Error('Unexpected EOF reading chunk data');
+    pieces.push(chunk);
+    const crlf = await reader.readExact(2);
+    if (!crlf) throw new Error('Unexpected EOF after chunk data');
+  }
+  return concatBytes(...pieces);
+}
+
+function createHttpProxyConnection(fetchImpl, getMitmIdentity) {
+  const guestToProxy = createByteChannel();
+  const proxyToGuest = createByteChannel();
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  let closed = false;
+  let activeAbort = null;
+
+  const closeAll = () => {
+    if (closed) return;
+    closed = true;
+    if (activeAbort) {
+      try { activeAbort.abort(); } catch (_) {}
+      activeAbort = null;
+    }
+    guestToProxy.close();
+    proxyToGuest.close();
+  };
+
+  const pump = async () => {
+    let reader = createBufferedReader((maxLen) => guestToProxy.read(maxLen));
+    let writeOut = async (bytes) => {
+      if (!closed) proxyToGuest.push(bytes);
+    };
+    let tlsConn = null;
+    let tunnelOrigin = null;
+
+    const sendSimpleError = async (status, reason, message) => {
+      const body = enc.encode(String(message || reason));
+      const resp =
+        `HTTP/1.1 ${status} ${reason}\r\n` +
+        `Content-Type: text/plain; charset=utf-8\r\n` +
+        `Content-Length: ${body.length}\r\n` +
+        `Connection: close\r\n\r\n`;
+      await writeOut(concatBytes(enc.encode(resp), body));
+    };
+
+    try {
+      while (!closed) {
+        const headerBytes = await reader.readUntil(HTTP_HEADER_END, 65536);
+        if (!headerBytes) break;
+
+        const headerText = dec.decode(headerBytes.subarray(0, headerBytes.length - 4));
+        const lines = headerText.split('\r\n');
+        const reqLine = lines[0] || '';
+        const sp1 = reqLine.indexOf(' ');
+        const sp2 = reqLine.lastIndexOf(' ');
+        if (sp1 <= 0 || sp2 <= sp1) {
+          await sendSimpleError(400, 'Bad Request', 'Malformed HTTP request line');
+          break;
+        }
+        const method = reqLine.slice(0, sp1).toUpperCase();
+        const target = reqLine.slice(sp1 + 1, sp2);
+        const httpVersion = reqLine.slice(sp2 + 1).toUpperCase();
+
+        const rawHeaders = [];
+        const headerMap = new Map();
+        for (let i = 1; i < lines.length; i++) {
+          const colon = lines[i].indexOf(':');
+          if (colon <= 0) continue;
+          const k = lines[i].slice(0, colon).trim();
+          const v = lines[i].slice(colon + 1).trim();
+          rawHeaders.push([k, v]);
+          const lk = k.toLowerCase();
+          if (headerMap.has(lk)) headerMap.set(lk, headerMap.get(lk) + ', ' + v);
+          else headerMap.set(lk, v);
+        }
+
+        // CONNECT tunnel -> TLS 1.3 MITM upgrade
+        if (method === 'CONNECT') {
+          if (tlsConn) {
+            await sendSimpleError(400, 'Bad Request', 'Nested CONNECT not supported');
+            break;
+          }
+          const authority = target.replace(/:443$/, '');
+          tunnelOrigin = `https://${authority}`;
+          await writeOut(enc.encode('HTTP/1.1 200 Connection Established\r\n\r\n'));
+
+          const mitmIdentity = await getMitmIdentity();
+          tlsConn = await performTls13MitmHandshake(
+            reader,
+            (rawBytes) => { if (!closed) proxyToGuest.push(rawBytes); },
+            mitmIdentity
+          );
+          reader = createBufferedReader(() => tlsConn.readAppChunk());
+          writeOut = (plainBytes) => tlsConn.writeAppData(plainBytes);
+          continue;
+        }
+
+        // Parse request body if present
+        let reqBody = undefined;
+        const te = (headerMap.get('transfer-encoding') || '').toLowerCase();
+        const clHeader = headerMap.get('content-length');
+        if (te.includes('chunked')) {
+          reqBody = await readChunkedBody(reader);
+        } else if (clHeader !== undefined) {
+          const cl = parseInt(clHeader, 10);
+          if (!Number.isFinite(cl) || cl < 0) {
+            await sendSimpleError(400, 'Bad Request', 'Invalid Content-Length');
+            break;
+          }
+          if (cl > 0) {
+            reqBody = await reader.readExact(cl);
+            if (!reqBody) break;
+          }
+        }
+
+        // Build target URL
+        let url;
+        if (/^https?:\/\//i.test(target)) {
+          url = target;
+        } else if (tunnelOrigin) {
+          url = target.startsWith('/') ? `${tunnelOrigin}${target}` : `${tunnelOrigin}/${target}`;
+        } else if (headerMap.has('host')) {
+          const pathPart = target.startsWith('/') ? target : `/${target}`;
+          url = `http://${headerMap.get('host')}${pathPart}`;
+        } else {
+          await sendSimpleError(400, 'Bad Request', 'Missing target URL or Host header');
+          break;
+        }
+
+        const connHeader = (headerMap.get('connection') || headerMap.get('proxy-connection') || '').toLowerCase();
+        const shouldClose = connHeader.includes('close') || httpVersion === 'HTTP/1.0';
+
+        // Build fetch headers
+        const fetchHeaders = typeof Headers !== 'undefined' ? new Headers() : {};
+        for (const [k, v] of rawHeaders) {
+          const lk = k.toLowerCase();
+          if (HTTP_FORBIDDEN_REQ_HEADERS.has(lk)) continue;
+          if (typeof Headers !== 'undefined' && fetchHeaders instanceof Headers) {
+            try { fetchHeaders.append(k, v); } catch (_) {}
+          } else {
+            fetchHeaders[k] = v;
+          }
+        }
+
+        const init = {
+          method,
+          headers: fetchHeaders,
+          redirect: 'follow'
+        };
+        if (typeof AbortController !== 'undefined') {
+          activeAbort = new AbortController();
+          init.signal = activeAbort.signal;
+        }
+        if (reqBody && reqBody.length > 0 && method !== 'GET' && method !== 'HEAD') {
+          init.body = reqBody;
+        }
+
+        let res;
+        try {
+          res = await fetchImpl(url, init);
+        } catch (err) {
+          if (closed) break;
+          await sendSimpleError(502, 'Bad Gateway', err && err.message ? err.message : String(err));
+          break;
+        } finally {
+          activeAbort = null;
+        }
+        if (closed) break;
+
+        const status = Number(res.status) || 200;
+        const reason = res.statusText || httpDefaultReason(status);
+        const noBody = method === 'HEAD' || status === 204 || status === 304 || (status >= 100 && status < 200);
+
+        let headStr = `HTTP/1.1 ${status} ${reason}\r\n`;
+        if (res.headers) {
+          if (typeof res.headers.forEach === 'function') {
+            res.headers.forEach((val, key) => {
+              if (!HTTP_STRIP_RESP_HEADERS.has(key.toLowerCase())) {
+                headStr += `${key}: ${val}\r\n`;
+              }
+            });
+          } else if (typeof res.headers === 'object') {
+            for (const [key, val] of Object.entries(res.headers)) {
+              if (!HTTP_STRIP_RESP_HEADERS.has(key.toLowerCase())) {
+                headStr += `${key}: ${val}\r\n`;
+              }
+            }
+          }
+        }
+        headStr += shouldClose ? 'Connection: close\r\n' : 'Connection: keep-alive\r\n';
+        if (noBody) {
+          headStr += 'Content-Length: 0\r\n\r\n';
+          await writeOut(enc.encode(headStr));
+        } else {
+          headStr += 'Transfer-Encoding: chunked\r\n\r\n';
+          await writeOut(enc.encode(headStr));
+
+          if (res.body && typeof res.body.getReader === 'function') {
+            const bodyReader = res.body.getReader();
+            try {
+              for (;;) {
+                const { done, value } = await bodyReader.read();
+                if (done || closed) break;
+                if (value && value.length > 0) {
+                  const chunk = ArrayBuffer.isView(value)
+                    ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+                    : new Uint8Array(value);
+                  await writeOut(concatBytes(enc.encode(`${chunk.length.toString(16)}\r\n`), chunk, HTTP_CRLF));
+                }
+              }
+            } finally {
+              try { bodyReader.releaseLock(); } catch (_) {}
+            }
+          } else if (typeof res.arrayBuffer === 'function') {
+            const ab = await res.arrayBuffer();
+            const chunk = new Uint8Array(ab);
+            if (chunk.length > 0) {
+              await writeOut(concatBytes(enc.encode(`${chunk.length.toString(16)}\r\n`), chunk, HTTP_CRLF));
+            }
+          } else if (typeof res.text === 'function') {
+            const chunk = enc.encode(await res.text());
+            if (chunk.length > 0) {
+              await writeOut(concatBytes(enc.encode(`${chunk.length.toString(16)}\r\n`), chunk, HTTP_CRLF));
+            }
+          }
+          if (!closed) {
+            await writeOut(enc.encode('0\r\n\r\n'));
+          }
+        }
+
+        if (shouldClose) break;
+      }
+    } catch (_) {
+      // Connection error or TLS handshake error -> close cleanly
+    } finally {
+      if (tlsConn && !closed) {
+        await tlsConn.sendCloseNotify();
+      }
+      closeAll();
+    }
+  };
+
+  pump();
+
+  return {
+    read(maxLen) {
+      return proxyToGuest.read(maxLen);
+    },
+    write(chunk) {
+      if (!guestToProxy.push(chunk)) {
+        throw netError('EPIPE', 'proxy connection closed');
+      }
+    },
+    close: closeAll
+  };
+}
+
+function createBrowserVirtualNet(fetchImpl) {
+  const listenersByPort = new Map(); // port -> Set<listener>
+  let nextEphemeralPort = 49152;
+  let mitmIdentityPromise = null;
+  let mitmCertDer = null;
+
+  const getMitmIdentity = () => {
+    if (!mitmIdentityPromise) {
+      mitmIdentityPromise = createMitmIdentity().then((id) => {
+        mitmCertDer = id.certDer;
+        return id;
+      });
+    }
+    return mitmIdentityPromise;
+  };
+
+  const hasBindConflict = (port, scope) => {
+    const set = listenersByPort.get(port);
+    if (!set || set.size === 0) return false;
+    for (const ln of set) {
+      if (ln.scope === 'any' || scope === 'any' || ln.scope === scope) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const allocatePort = (requestedPort, scope) => {
+    if (requestedPort > 0) {
+      if (hasBindConflict(requestedPort, scope)) {
+        throw netError('EADDRINUSE', `address already in use on port ${requestedPort}`);
+      }
+      return requestedPort;
+    }
+    for (let tried = 0; tried < 16384; tried++) {
+      const candidate = nextEphemeralPort;
+      nextEphemeralPort = candidate >= 65535 ? 49152 : candidate + 1;
+      if (!hasBindConflict(candidate, scope)) return candidate;
+    }
+    throw netError('EADDRINUSE', 'no ephemeral ports available');
+  };
+
+  const findListener = (port, scope) => {
+    const set = listenersByPort.get(port);
+    if (!set || set.size === 0) return null;
+    let wildcard = null;
+    for (const ln of set) {
+      if (ln.scope === scope) return ln;
+      if (ln.scope === 'any') wildcard = ln;
+    }
+    return wildcard;
+  };
+
+  return {
+    open(addr, port, flags) {
+      const isConnect = (flags & 1) !== 0;
+      const isUDP = (flags & (1 << 2)) !== 0;
+      if (isUDP) {
+        throw netError('ENOTSUP', 'UDP sockets are not supported in browser virtual network');
+      }
+      const scope = classifyVirtualAddr(addr);
+
+      if (!isConnect) {
+        if (scope !== 'any' && scope !== 'loopback' && scope !== 'own') {
+          throw netError('EADDRNOTAVAIL', `cannot bind non-local address ${addr}`);
+        }
+        const boundPort = allocatePort(port, scope);
+        const queue = [];
+        const waiters = [];
+        let closed = false;
+
+        const listener = {
+          scope,
+          boundPort,
+          enqueueClient(serverEnd) {
+            if (closed) {
+              serverEnd.close();
+              return false;
+            }
+            if (waiters.length > 0) {
+              const w = waiters.shift();
+              w.resolve(serverEnd);
+            } else {
+              queue.push(serverEnd);
+            }
+            return true;
+          },
+          accept() {
+            if (queue.length > 0) {
+              return Promise.resolve(queue.shift());
+            }
+            if (closed) {
+              return Promise.reject(netError('ECONNABORTED', 'listener closed'));
+            }
+            let waiter = null;
+            const promise = new Promise((resolve, reject) => {
+              waiter = { resolve, reject };
+              waiters.push(waiter);
+            });
+            promise.cancel = () => {
+              const idx = waiters.indexOf(waiter);
+              if (idx !== -1) waiters.splice(idx, 1);
+            };
+            return promise;
+          },
+          close() {
+            if (closed) return;
+            closed = true;
+            const set = listenersByPort.get(boundPort);
+            if (set) {
+              set.delete(listener);
+              if (set.size === 0) listenersByPort.delete(boundPort);
+            }
+            while (waiters.length > 0) {
+              waiters.shift().reject(netError('ECONNABORTED', 'listener closed'));
+            }
+            while (queue.length > 0) {
+              queue.shift().close();
+            }
+          }
+        };
+
+        let set = listenersByPort.get(boundPort);
+        if (!set) {
+          set = new Set();
+          listenersByPort.set(boundPort, set);
+        }
+        set.add(listener);
+        return listener;
+      }
+
+      // Connect
+      if (scope === 'proxy') {
+        if (port !== VIRTUAL_PROXY_PORT) {
+          throw netError('ECONNREFUSED', `connection refused to ${addr}:${port}`);
+        }
+        return createHttpProxyConnection(fetchImpl, getMitmIdentity);
+      }
+
+      if (scope === 'loopback' || scope === 'own') {
+        const listener = findListener(port, scope);
+        if (!listener) {
+          throw netError('ECONNREFUSED', `connection refused to ${addr}:${port}`);
+        }
+        const [clientEnd, serverEnd] = createVirtualStreamPair();
+        if (!listener.enqueueClient(serverEnd)) {
+          clientEnd.close();
+          throw netError('ECONNREFUSED', `listener closed on ${addr}:${port}`);
+        }
+        return clientEnd;
+      }
+
+      throw netError('EHOSTUNREACH', `host unreachable: ${addr}:${port}`);
+    },
+
+    lookup(hostname) {
+      const norm = normalizeVirtualAddr(hostname);
+      if (norm === '127.0.0.1') return ['127.0.0.1'];
+      if (norm === '::1') return ['::1'];
+      if (norm === VIRTUAL_LOCAL_IP) return [VIRTUAL_LOCAL_IP];
+      if (norm === VIRTUAL_PROXY_IP) return [VIRTUAL_PROXY_IP];
+      return null;
+    },
+
+    verifyCertificate(_name, chainBytes) {
+      if (!mitmCertDer) return false;
+      const leaf = parseCertChainLeaf(chainBytes);
+      return leaf !== null && bytesEqual(leaf, mitmCertDer);
+    }
+  };
+}
+
+function withDefaultProxyEnv(rawEnv) {
+  if (!rawEnv) {
+    return {
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+      PATH: '/bin',
+      HOME: '/home/user',
+      HTTP_PROXY: DEFAULT_PROXY_URL,
+      HTTPS_PROXY: DEFAULT_PROXY_URL,
+      NO_PROXY: DEFAULT_NO_PROXY
+    };
+  }
+  if (Array.isArray(rawEnv)) {
+    const out = rawEnv.slice();
+    const hasKey = (name) => {
+      const prefix = name.toLowerCase() + '=';
+      return out.some((entry) => String(entry).toLowerCase().startsWith(prefix));
+    };
+    if (!hasKey('HTTP_PROXY')) out.push(`HTTP_PROXY=${DEFAULT_PROXY_URL}`);
+    if (!hasKey('HTTPS_PROXY')) out.push(`HTTPS_PROXY=${DEFAULT_PROXY_URL}`);
+    if (!hasKey('NO_PROXY')) out.push(`NO_PROXY=${DEFAULT_NO_PROXY}`);
+    return out;
+  }
+  const out = { ...rawEnv };
+  const lowerKeys = new Set(Object.keys(out).map((k) => k.toLowerCase()));
+  if (!lowerKeys.has('http_proxy')) out.HTTP_PROXY = DEFAULT_PROXY_URL;
+  if (!lowerKeys.has('https_proxy')) out.HTTPS_PROXY = DEFAULT_PROXY_URL;
+  if (!lowerKeys.has('no_proxy')) out.NO_PROXY = DEFAULT_NO_PROXY;
+  return out;
+}
+
 // ── ABI Import Constructor ───────────────────────────────────────────────────
 function makeBrowserImports(hostState, fs, params = {}) {
   const encoder = new TextEncoder();
@@ -809,13 +2203,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
     hostState.onExitCb = params.onExit;
   }
   const args = params.args || ['vegetable'];
-  const envObj = params.env || {
-    TERM: 'xterm-256color',
-    COLORTERM: 'truecolor',
-    PATH: '/bin',
-    HOME: '/home/user'
-  };
+  const envObj = withDefaultProxyEnv(params.env);
   const extensions = params.extensions || {};
+  const virtualNet = createBrowserVirtualNet(
+    params.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : () => Promise.reject(new Error('fetch unavailable')))
+  );
 
   function pathStr(ptr, len) {
     const raw = decoder.decode(hostState.getGuestSlice(Number(ptr), Number(len)));
@@ -1038,7 +2430,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
       }
 
       if (h.type === 'proxy') {
-        Promise.resolve(h.proxy.read(uLen)).then((chunk) => {
+        const readOp = h.proxy.read(uLen);
+        if (readOp && typeof readOp.cancel === 'function') {
+          hostState.setOpCancel(ovPtrNum, opId, () => readOp.cancel());
+        }
+        Promise.resolve(readOp).then((chunk) => {
           hostState.enqueue(() => {
             if (!hostState.isOpActive(ovPtrNum, opId)) return;
             const n = Math.min(uLen, chunk ? chunk.length : 0);
@@ -1972,42 +3368,72 @@ function makeBrowserImports(hostState, fs, params = {}) {
     // ── Network Hooks ────────────────────────────────────────────────────────
     net_open: (ovPtr, addrPtr, addrLen, port, flags) => {
       const addr = decoder.decode(hostState.getGuestSlice(Number(addrPtr), Number(addrLen)));
-      const opId = hostState.registerOp(Number(ovPtr));
-      if (!extensions.net || !extensions.net.open) {
-        hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiENOTSUP, 0, 0));
-        return;
-      }
+      const ptr = Number(ovPtr);
+      const opId = hostState.registerOp(ptr);
+      const openFn = (extensions.net && typeof extensions.net.open === 'function')
+        ? extensions.net.open
+        : virtualNet.open;
       try {
-        const proxy = extensions.net.open(addr, Number(port), Number(flags));
-        if (!proxy) {
-          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiECONNREFUSED, 0, 0));
-          return;
-        }
-        hostState.enqueue(() => {
-          if (!hostState.isOpActive(Number(ovPtr), opId)) {
-            if (typeof proxy.close === 'function') {
-              Promise.resolve().then(() => proxy.close()).catch((error) => {
-                console.error('failed to close cancelled network connection:', error);
-              });
-            }
+        const proxyOrPromise = openFn(addr, Number(port), Number(flags));
+        const finishOpen = (proxy) => {
+          if (!proxy) {
+            hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiECONNREFUSED, 0, 0));
             return;
           }
-          const handle = hostState.allocHandle({ type: 'proxy', proxy });
-          hostState.completeOp(Number(ovPtr), opId, 0, 0, Number(handle));
-        });
+          hostState.enqueue(() => {
+            if (!hostState.isOpActive(ptr, opId)) {
+              if (typeof proxy.close === 'function') {
+                Promise.resolve().then(() => proxy.close()).catch((error) => {
+                  console.error('failed to close cancelled network connection:', error);
+                });
+              }
+              return;
+            }
+            const handle = hostState.allocHandle({
+              type: 'proxy',
+              proxy,
+              close: () => {
+                if (typeof proxy.close === 'function') proxy.close();
+              }
+            });
+            const boundPort = Number(proxy.boundPort || 0);
+            hostState.completeOp(ptr, opId, 0, boundPort, Number(handle));
+          });
+        };
+        if (proxyOrPromise && typeof proxyOrPromise.then === 'function') {
+          proxyOrPromise.then(finishOpen, (err) => {
+            hostState.enqueue(() => hostState.completeOp(ptr, opId, mapErrno(err), 0, 0));
+          });
+        } else {
+          finishOpen(proxyOrPromise);
+        }
       } catch (err) {
-        hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, mapErrno(err), 0, 0));
+        hostState.enqueue(() => hostState.completeOp(ptr, opId, mapErrno(err), 0, 0));
       }
     },
 
     net_accept: (ovPtr, handle) => {
       const ptr = Number(ovPtr);
       const opId = hostState.registerOp(ptr);
-      if (!extensions.net || !extensions.net.accept) {
-        hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiENOTSUP, 0, 0));
-        return;
+      let acceptOp;
+      if (extensions.net && typeof extensions.net.accept === 'function') {
+        acceptOp = Promise.resolve().then(() => extensions.net.accept(BigInt(handle)));
+      } else {
+        const h = hostState.getHandle(handle);
+        if (!h) {
+          hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEBADF, 0, 0));
+          return;
+        }
+        if (h.type !== 'proxy' || !h.proxy || typeof h.proxy.accept !== 'function') {
+          hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEINVAL, 0, 0));
+          return;
+        }
+        acceptOp = h.proxy.accept();
+        if (acceptOp && typeof acceptOp.cancel === 'function') {
+          hostState.setOpCancel(ptr, opId, () => acceptOp.cancel());
+        }
       }
-      Promise.resolve().then(() => extensions.net.accept(BigInt(handle))).then((proxy) => {
+      Promise.resolve(acceptOp).then((proxy) => {
         if (!hostState.isOpActive(ptr, opId)) {
           if (proxy && typeof proxy.close === 'function') {
             Promise.resolve().then(() => proxy.close()).catch((error) => {
@@ -2020,7 +3446,13 @@ function makeBrowserImports(hostState, fs, params = {}) {
           hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiECONNABORTED, 0, 0));
           return;
         }
-        const clientHandle = hostState.allocHandle({ type: 'proxy', proxy });
+        const clientHandle = hostState.allocHandle({
+          type: 'proxy',
+          proxy,
+          close: () => {
+            if (typeof proxy.close === 'function') proxy.close();
+          }
+        });
         hostState.enqueue(() => hostState.completeOp(ptr, opId, 0, 0, Number(clientHandle)));
       }).catch((err) => {
         hostState.enqueue(() => hostState.completeOp(ptr, opId, mapErrno(err), 0, 0));
@@ -2029,26 +3461,41 @@ function makeBrowserImports(hostState, fs, params = {}) {
 
     net_lookup: (ovPtr, hostPtr, hostLen, outPtr, outLen) => {
       const hostname = decoder.decode(hostState.getGuestSlice(Number(hostPtr), Number(hostLen)));
-      const opId = hostState.registerOp(Number(ovPtr));
-      if (hostname === '127.0.0.1' || hostname === 'localhost') {
-        const ip = new Uint8Array([127, 0, 0, 1]);
-        hostState.getGuestSlice(Number(outPtr), Math.min(4, Number(outLen))).set(ip);
-        hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, 4));
-        return;
-      }
-      hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEHOSTUNREACH, 0, 0));
+      const ptr = Number(ovPtr);
+      const uOutPtr = Number(outPtr);
+      const uOutLen = Number(outLen);
+      const opId = hostState.registerOp(ptr);
+      const lookupFn = (extensions.net && typeof extensions.net.lookup === 'function')
+        ? extensions.net.lookup
+        : virtualNet.lookup;
+      Promise.resolve().then(() => lookupFn(hostname)).then((ips) => {
+        hostState.enqueue(() => {
+          if (!hostState.isOpActive(ptr, opId)) return;
+          if (!ips || ips.length === 0) {
+            hostState.completeOp(ptr, opId, wasiEHOSTUNREACH, 0, 0);
+            return;
+          }
+          const payload = encodeNetLookupPayload(ips);
+          const toWrite = Math.min(uOutLen, payload.length);
+          if (toWrite > 0 && uOutPtr !== 0) {
+            hostState.getGuestSlice(uOutPtr, toWrite).set(payload.subarray(0, toWrite));
+          }
+          hostState.completeOp(ptr, opId, 0, 0, payload.length);
+        });
+      }).catch((err) => {
+        hostState.enqueue(() => hostState.completeOp(ptr, opId, mapErrno(err), 0, 0));
+      });
     },
 
     net_cert_verify: (ovPtr, namePtr, nameLen, chainPtr, chainLen) => {
       const ptr = Number(ovPtr);
       const opId = hostState.registerOp(ptr);
-      if (!extensions.net || !extensions.net.verifyCertificate) {
-        hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiENOSYS, 0, 0));
-        return;
-      }
       const name = decoder.decode(hostState.getGuestSlice(Number(namePtr), Number(nameLen)));
       const chain = hostState.getGuestSlice(Number(chainPtr), Number(chainLen)).slice();
-      Promise.resolve().then(() => extensions.net.verifyCertificate(name, chain)).then((verified) => {
+      const verifyFn = (extensions.net && typeof extensions.net.verifyCertificate === 'function')
+        ? extensions.net.verifyCertificate
+        : virtualNet.verifyCertificate;
+      Promise.resolve().then(() => verifyFn(name, chain)).then((verified) => {
         hostState.enqueue(() => hostState.completeOp(ptr, opId, 0, 0, verified ? 1 : 0));
       }).catch((err) => {
         hostState.enqueue(() => hostState.completeOp(ptr, opId, mapErrno(err), 0, 0));
@@ -2991,6 +4438,11 @@ globalThis.washmhostExports = {
     wasiEPIPE,
     wasiENOTTY,
     wasiERANGE,
+    wasiEADDRINUSE,
+    wasiEADDRNOTAVAIL,
+    wasiECONNABORTED,
+    wasiECONNREFUSED,
+    wasiEHOSTUNREACH,
     mapErrno,
     unpackVegetable,
     makeBrowserImports,
