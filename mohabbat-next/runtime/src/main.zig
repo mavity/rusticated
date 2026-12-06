@@ -117,7 +117,8 @@ fn applyRwPrefixRelocs() void {
 
 const RuntimeHeader = extern struct {
     initialized: u8 = 0,
-    _pad: [3]u8 = @splat(0),
+    guard_fault_ready: u8 = 0,
+    _pad: [2]u8 = @splat(0),
     phase: u32 = 0, // 0=init, 1=compile, 2=instantiate, 3=first_tick, 4=interactive
     mem_base: ?[*]u8 = null,
     jit_code_base: u64 = 0,
@@ -128,7 +129,12 @@ const RuntimeHeader = extern struct {
     func_idx_off: u32 = 0,
     funcptr_off: u32 = 0,
     _pad2: u32 = 0,
+    classify_fault_fn: u64 = 0,
 };
+
+fn classifyGuardFault(fault_addr: usize, pc: usize) callconv(pal_abi.pal_cc) usize {
+    return zwasm.classifyGuardFault(fault_addr, pc) orelse 0;
+}
 
 inline fn runtimeHeader() *RuntimeHeader {
     return @ptrCast(@alignCast(pal_bridge.sliceOrigin() - 0x0400));
@@ -166,6 +172,12 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         if (wasm_len == 0) panicMsg("zwasm: wasm_len is 0");
 
         const alloc = pal_bridge.makePalAllocator(&g.arena);
+        if (hdr.guard_fault_ready != 0) {
+            @atomicStore(u64, &hdr.classify_fault_fn, @intFromPtr(&classifyGuardFault), .release);
+            zwasm.setBoundsChecks(.auto);
+        } else {
+            zwasm.setBoundsChecks(.explicit);
+        }
         @atomicStore(u32, &hdr.phase, 1, .release);
         g.engine = zwasm.Engine.init(alloc, .{}) catch panicMsg("zwasm: Engine.init failed");
         g.module = g.engine.compile(wasm_ptr[0..wasm_len]) catch panicMsg("zwasm: Module.compile failed");
