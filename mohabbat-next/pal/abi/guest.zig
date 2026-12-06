@@ -17,6 +17,7 @@ pub const WRITE_FLAG_POSITIONAL: u32 = 1 << 25;
 pub const MEM_READWRITE: u32 = 1;
 pub const MEM_CODE_JIT_RW: u32 = 2;
 pub const MEM_CODE_EXEC_RX: u32 = 3;
+pub const MEM_RESERVE_ONLY: u32 = 4;
 
 pub const ERROR_ACCES: u32 = 2;
 pub const ERROR_AGAIN: u32 = 6;
