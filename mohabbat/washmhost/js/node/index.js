@@ -12,9 +12,7 @@ import process from 'node:process';
 import os from 'node:os';
 import path from 'node:path';
 
-// Patched by buildNodeSlot:
-const VERBOSE = false; // {{VERBOSE}}
-const L = (...args) => VERBOSE && console.error(...args);
+const L = (...args) => process.env.MOHABBAT_VERBOSE === '1' && console.error(...args);
 
 // Overlapped.flags: bit 0 is completion, bits 1-23 are shared-reserved, and
 // bits 24-31 are operation-specific.
@@ -230,7 +228,7 @@ function guestRuntimeEnvForWasm(env) {
 
 function createPtyAddonLoader(addon) {
   return () => {
-    if (!addon) {
+    if (!addon || typeof addon.spawn !== 'function') {
       throw new Error(`PTY addon is unavailable for ${process.platform}-${process.arch}`);
     }
     return addon;
@@ -919,11 +917,13 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         stream.removeListener('data', onData);
         stream.removeListener('end', onEnd);
         stream.removeListener('error', onError);
+        if (stream.listenerCount('data') === 0) stream.pause();
       };
       hs.setOpCanceler(ovPtrNum, opId, cleanup);
       stream.once('data', onData);
       stream.once('end', onEnd);
       stream.once('error', onError);
+      stream.resume();
       return;
     }
 

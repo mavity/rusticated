@@ -102,8 +102,7 @@ func TestAssembleVegetableProducesValidNodeStarter(t *testing.T) {
 	for _, s := range slots {
 		brot := []byte("brot-" + s.name)
 		if s.name == "node" {
-			starter := strings.ReplaceAll(jsStarterTemplate, "{{VERBOSE}}", "false")
-			brot = append([]byte(starter), 0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)
+			brot = append([]byte(jsStarterTemplate), 0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)
 		}
 		if err := os.WriteFile(brotPath(buildDir, s), brot, 0o600); err != nil {
 			t.Fatalf("write brot for %s: %v", s.name, err)
@@ -138,7 +137,7 @@ func TestAssembleVegetableProducesValidNodeStarter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read assembled vegetable: %v", err)
 	}
-	start := bytes.Index(output, []byte("import { readlinkSync"))
+	start := bytes.Index(output, []byte("import crypto from 'node:crypto';"))
 	if start < 0 {
 		t.Fatal("assembled vegetable is missing the Node starter")
 	}
@@ -150,6 +149,17 @@ func TestAssembleVegetableProducesValidNodeStarter(t *testing.T) {
 	if bytes.Contains(starter, []byte("{{")) ||
 		!bytes.Contains(starter, []byte("const uncompressedLen = payloadOff + payloadLen;")) {
 		t.Fatal("assembled Node starter contains an unresolved or invalid payload placeholder")
+	}
+	if !bytes.Contains(starter, []byte("process.env.MOHABBAT_VERBOSE === '1'")) ||
+		!bytes.Contains(starter, []byte("import.meta.url === process.argv[1]")) {
+		t.Fatal("assembled Node starter does not use runtime verbosity and data-URL entry detection")
+	}
+	if !bytes.Contains(starter, []byte("createRequire(process.execPath)(addonPath)")) {
+		t.Fatal("assembled Node starter does not load the native PTY addon module")
+	}
+	if !bytes.Contains(output, []byte("await import(process.argv[1])")) ||
+		!bytes.Contains(output, []byte("data:text/javascript;base64,")) {
+		t.Fatal("assembled Node launcher still consumes stdin for its starter")
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {

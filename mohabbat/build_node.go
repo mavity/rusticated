@@ -1,7 +1,6 @@
 package mohabbat
 
 import (
-	"bytes"
 	_ "embed"
 	"fmt"
 	"os"
@@ -20,12 +19,6 @@ func buildNodeSlot(ws, buildDir string, verbose bool) error {
 		return fmt.Errorf("read washmhost js: %w", err)
 	}
 
-	vStr := "false"
-	if verbose {
-		vStr = "true"
-	}
-	hostBytes = bytes.ReplaceAll(hostBytes, []byte("// {{VERBOSE}}"), []byte(vStr))
-
 	// Write washmhost-node.js to buildDir
 	outHostPath := filepath.Join(buildDir, "washmhost-node.js")
 	if err := writeFileIfChanged(outHostPath, hostBytes); err != nil {
@@ -40,7 +33,7 @@ func buildNodeSlot(ws, buildDir string, verbose bool) error {
 	}
 
 	outStarterPath := filepath.Join(buildDir, "brot-node.js")
-	starterBytes := []byte(strings.ReplaceAll(jsStarterTemplate, "{{VERBOSE}}", vStr))
+	starterBytes := []byte(jsStarterTemplate)
 
 	// We must separate the text length to communicate it to package.go
 	// But package.go constructs `slot` from a fixed array.

@@ -9,6 +9,27 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import tls from 'node:tls';
 
+test('rusticated_debug follows the runtime verbosity setting', () => {
+    const previousVerbose = process.env.MOHABBAT_VERBOSE;
+    const previousError = console.error;
+    const messages = [];
+    const { env } = makeBrainImports(new HostState(), []);
+    try {
+        console.error = (...args) => messages.push(args);
+        process.env.MOHABBAT_VERBOSE = '0';
+        env.rusticated_debug(1);
+        assert.equal(messages.length, 0);
+
+        process.env.MOHABBAT_VERBOSE = '1';
+        env.rusticated_debug(1);
+        assert.equal(messages.length, 1);
+    } finally {
+        console.error = previousError;
+        if (previousVerbose === undefined) delete process.env.MOHABBAT_VERBOSE;
+        else process.env.MOHABBAT_VERBOSE = previousVerbose;
+    }
+});
+
 async function waitForHostResult(host, memory, ovPtr) {
     for (let attempt = 0; attempt < 100 && host.completionQueue.length === 0; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 1));
@@ -225,6 +246,33 @@ test('cancel removes listeners for a pending pipe read and marks ECANCELED', () 
       assert.equal(view.getUint32(ovPtr + 4, true), 11);
       assert.deepEqual(Array.from(new Uint8Array(memory.buffer, 256, 4)), [0, 0, 0, 0]);
       stream.destroy();
+});
+
+test('cancel pauses stdin and a later read resumes it', async () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const stream = new PassThrough();
+    const host = new HostState({
+        stdin: stream,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+    });
+    host.memory = memory;
+    const { env } = makeBrainImports(host, []);
+    const view = new DataView(memory.buffer);
+
+    env.read(32, 0n, 256, 4);
+    assert.equal(stream.readableFlowing, true);
+    env.cancel(32);
+    assert.equal(stream.listenerCount('data'), 0);
+    assert.equal(stream.readableFlowing, false);
+
+    env.read(64, 0n, 260, 4);
+    assert.equal(stream.readableFlowing, true);
+    stream.write(Buffer.from('data'));
+    assert.equal(await waitForHostResult(host, memory, 64), 0);
+    assert.equal(view.getUint32(64, true), 1);
+    assert.deepEqual(Array.from(new Uint8Array(memory.buffer, 260, 4)), Array.from(Buffer.from('data')));
+    stream.destroy();
 });
 
 test('cancel removes listeners for a pending network accept', () => {
@@ -803,6 +851,8 @@ test('path_set_times sets requested timestamps and preserves omitted values', as
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'washmhost-times-'));
     const file = path.join(dir, 'times.txt');
     fs.writeFileSync(file, 'timestamps');
+    const requestedAtimeNs = 1_700_000_000_123_000_000n;
+    let fd;
 
     const callAndWait = async (ovPtr, flags, atimeSec, atimeNsec, mtimeSec, mtimeNsec) => {
         const encodedPath = new TextEncoder().encode(file);
@@ -816,25 +866,40 @@ test('path_set_times sets requested timestamps and preserves omitted values', as
     };
 
     try {
-        assert.equal(await callAndWait(32, 0x01 | 0x04, 1_700_000_000n, 123_000_000, 1_700_000_100n, 456_000_000), 0);
-        let stat = fs.statSync(file, { bigint: true });
-        assert.ok(Math.abs(Number(stat.atimeNs - 1_700_000_000_123_000_000n)) < 10_000_000n);
+        fd = fs.openSync(file, 'r+');
+        assert.equal(await callAndWait(
+            32,
+            0x01 | 0x04,
+            requestedAtimeNs / 1_000_000_000n,
+            Number(requestedAtimeNs % 1_000_000_000n),
+            1_700_000_100n,
+            456_000_000,
+        ), 0);
+        let stat = fs.fstatSync(fd, { bigint: true });
+        assert.ok(
+            Math.abs(Number(stat.atimeNs - requestedAtimeNs)) < 10_000_000n,
+            `expected requested atime ${requestedAtimeNs}, got ${stat.atimeNs}`,
+        );
         assert.ok(Math.abs(Number(stat.mtimeNs - 1_700_000_100_456_000_000n)) < 10_000_000n);
 
         const priorAtime = stat.atimeNs;
         assert.equal(await callAndWait(64, 0x04, 0n, 0, 1_700_000_200n, 789_000_000), 0);
-        stat = fs.statSync(file, { bigint: true });
-        assert.ok(Math.abs(Number(stat.atimeNs - priorAtime)) < 10_000_000n);
+        stat = fs.fstatSync(fd, { bigint: true });
+        assert.ok(
+            Math.abs(Number(stat.atimeNs - priorAtime)) < 10_000_000n,
+            `expected omitted atime ${priorAtime}, got ${stat.atimeNs}`,
+        );
         assert.ok(Math.abs(Number(stat.mtimeNs - 1_700_000_200_789_000_000n)) < 10_000_000n);
 
         const beforeNowNs = BigInt(Date.now()) * 1_000_000n;
         assert.equal(await callAndWait(80, 0x02 | 0x08, 0n, 0, 0n, 0), 0);
-        stat = fs.statSync(file, { bigint: true });
+        stat = fs.fstatSync(fd, { bigint: true });
         assert.ok(Math.abs(Number(stat.atimeNs - beforeNowNs)) < 5_000_000_000);
         assert.ok(Math.abs(Number(stat.mtimeNs - beforeNowNs)) < 5_000_000_000);
 
         assert.equal(await callAndWait(96, 0x01, 1n, 1_000_000_000, 0n, 0), 28);
     } finally {
+        if (fd !== undefined) fs.closeSync(fd);
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -1181,6 +1246,18 @@ test('net_cert_verify maps malformed later DER entries to EINVAL', async () => {
 
     env.net_cert_verify(32, 128, nameLen, 1024, chain.length);
     assert.equal(await waitForHostResult(host, memory, 32), 28);
+});
+
+test('process_spawn rejects a raw Buffer passed as ptyAddon with EIO', async () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const host = new HostState({ listenProcessSignals: false });
+    host.memory = memory;
+    const { env } = makeBrainImports(host, [], Buffer.from('not-a-loaded-addon'));
+    const cfg = Buffer.from(['cmd.exe', '', '', '', 'pty:80,24', ''].join('\0'));
+    new Uint8Array(memory.buffer, 256, cfg.length).set(cfg);
+
+    env.process_spawn(32, 256, cfg.length);
+    assert.equal(await waitForHostResult(host, memory, 32), 29); // WASI EIO
 });
 
 test('path_remove removes an empty directory with flag 0x200', async () => {
