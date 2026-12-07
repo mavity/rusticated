@@ -15,6 +15,7 @@ pub const HandleEntry = struct {
     is_pty: bool = false,
     pty_read: win.HANDLE = null,
     pty_write: win.HANDLE = null,
+    pty_token: u64 = 0,
     is_process: bool = false,
     is_dir: bool = false,
     is_pipe: bool = false,

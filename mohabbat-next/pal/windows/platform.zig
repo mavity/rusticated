@@ -259,11 +259,14 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
                         _ = get_result(he.handle, &op.win_ov, &transferred, 1);
                     }
                 }
-            } else if (op.worker_handle != null and op.sock_fd == 0 and
+            } else if (op.worker_handle != null and
                 (op.kind == .read or op.kind == .write))
             {
-                if (s.p_cancel_sync_io) |cancel| _ = cancel(op.worker_handle);
-                if (s.p_wait_single) |wait| _ = wait(op.worker_handle, 0xffff_ffff);
+                const is_pty_op = if (mem.findHandle(s, op.handle_token)) |he| he.is_pty else false;
+                if (op.sock_fd == 0 or is_pty_op) {
+                    if (s.p_cancel_sync_io) |cancel| _ = cancel(op.worker_handle);
+                    if (s.p_wait_single) |wait| _ = wait(op.worker_handle, 0xffff_ffff);
+                }
             } else if (op.kind == .read and op.handle_token == 0 and s.stdin_thread != null and
                 @atomicLoad(?*mem.PendingOp, &s.stdin_op, .acquire) == op)
             {
@@ -941,6 +944,13 @@ fn abiHandleClose(handle: u64) callconv(win.win_cc) void {
     mem.unlockHandles(s);
 
     if (is_pty) {
+        if (raw_handle != null) {
+            if (mem.resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
+                const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
+                const cpc: ClosePconFn = @ptrCast(@alignCast(p_cpc));
+                cpc(raw_handle);
+            }
+        }
         if (s.p_close_handle) |ch| {
             if (pty_read != null) _ = ch(pty_read);
             if (pty_write != null) _ = ch(pty_write);
