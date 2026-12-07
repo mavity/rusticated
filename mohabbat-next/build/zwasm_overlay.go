@@ -2411,6 +2411,242 @@ const zir = @import("../../../ir/zir.zig");`,
                     continue;
                 }`,
 		},
+		// 24. ir/hoist/pass.zig: cost-model filter + per-loop deduplication + reuse threshold + cap
+		{
+			file: "src/ir/hoist/pass.zig",
+			old: `    // Per-loop list of in-loop const PCs to hoist.
+    var hoists_per_loop = try std.ArrayList(std.ArrayList(u32)).initCapacity(allocator, li.loop_headers.len);
+    defer {
+        for (hoists_per_loop.items) |*list| list.deinit(allocator);
+        hoists_per_loop.deinit(allocator);
+    }
+    for (0..li.loop_headers.len) |_| {
+        try hoists_per_loop.append(allocator, .empty);
+    }
+
+    var total_hoists: u32 = 0;
+    for (func.instrs.items, 0..) |instr, pc_usize| {
+        const pc: u32 = @intCast(pc_usize);
+        if (!isConstOp(instr.op)) continue;
+        const loop_idx = outermostLoopContaining(li, pc) orelse continue;
+        try hoists_per_loop.items[loop_idx].append(allocator, pc);
+        total_hoists += 1;
+    }
+
+    if (total_hoists == 0) return;
+    // §9.8a / 8a.5-c: max_hoists_per_func cap REMOVED (D-053
+    // discharged). The cap was masking a hoist bug in
+    // ` + "`branch_targets[]`" + ` shift logic — depth values were being
+    // PC-shifted, inflating beyond labels.items.len for funcs with
+    // many hoists. Cap=4 happened to keep the inflation small
+    // enough that depths often landed on valid block-stack
+    // entries by coincidence. Cap=1000 confirmed the bug;
+    // removing the spurious branch_targets shift (above)
+    // restores the baseline AND removes the cap need.
+
+    // Allocate one synthetic local per hoist. local_idx_at[orig_pc] gives
+    // the absolute Wasm-space local index assigned to the const at orig_pc.
+    var synthetic_types = try std.ArrayList(ValType).initCapacity(allocator, total_hoists);
+    errdefer synthetic_types.deinit(allocator);
+    var local_idx_at = try allocator.alloc(u32, func.instrs.items.len);
+    defer allocator.free(local_idx_at);
+    @memset(local_idx_at, std.math.maxInt(u32));
+
+    const num_params: u32 = @intCast(func.sig.params.len);
+    const orig_locals_len: u32 = @intCast(func.locals.len);
+    const synthetic_base: u32 = num_params + orig_locals_len;
+
+    for (hoists_per_loop.items) |loop_list| {
+        for (loop_list.items) |orig_pc| {
+            const instr = func.instrs.items[orig_pc];
+            const vtype = valTypeOfConst(instr.op);
+            const new_local_idx: u32 = synthetic_base + @as(u32, @intCast(synthetic_types.items.len));
+            try synthetic_types.append(allocator, vtype);
+            local_idx_at[orig_pc] = new_local_idx;
+        }
+    }`,
+			new: `    const max_hoisted_slots: u32 = 16;
+    const ConstKey = struct { loop_idx: u32, op: ZirOp, payload: u64, extra: u32 };
+    const ConstStats = struct { count: u32, nested: bool, first_pc: u32, local_idx: u32 };
+
+    var key_stats = std.AutoHashMap(ConstKey, ConstStats).init(allocator);
+    defer key_stats.deinit();
+
+    for (func.instrs.items, 0..) |instr, pc_usize| {
+        const pc: u32 = @intCast(pc_usize);
+        if (!isExpensiveConst(func, pc, instr)) continue;
+        const loop_idx = outermostLoopContaining(li, pc) orelse continue;
+        var loop_depth: u32 = 0;
+        for (li.loop_headers, li.loop_end) |hdr, end_pc| {
+            if (pc > hdr and pc < end_pc) loop_depth += 1;
+        }
+        const key: ConstKey = .{ .loop_idx = @intCast(loop_idx), .op = instr.op, .payload = instr.payload, .extra = instr.extra };
+        const gop = try key_stats.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{ .count = 1, .nested = loop_depth > 1, .first_pc = pc, .local_idx = std.math.maxInt(u32) };
+        } else {
+            gop.value_ptr.count += 1;
+            if (loop_depth > 1) gop.value_ptr.nested = true;
+        }
+    }
+    if (key_stats.count() == 0) return;
+
+    var hoists_per_loop = try std.ArrayList(std.ArrayList(u32)).initCapacity(allocator, li.loop_headers.len);
+    defer {
+        for (hoists_per_loop.items) |*list| list.deinit(allocator);
+        hoists_per_loop.deinit(allocator);
+    }
+    for (0..li.loop_headers.len) |_| {
+        try hoists_per_loop.append(allocator, .empty);
+    }
+
+    var synthetic_types = try std.ArrayList(ValType).initCapacity(allocator, max_hoisted_slots);
+    errdefer synthetic_types.deinit(allocator);
+    var local_idx_at = try allocator.alloc(u32, func.instrs.items.len);
+    defer allocator.free(local_idx_at);
+    @memset(local_idx_at, std.math.maxInt(u32));
+
+    const num_params: u32 = @intCast(func.sig.params.len);
+    const orig_locals_len: u32 = @intCast(func.locals.len);
+    const synthetic_base: u32 = num_params + orig_locals_len;
+
+    var total_hoists: u32 = 0;
+    for (func.instrs.items, 0..) |instr, pc_usize| {
+        const pc: u32 = @intCast(pc_usize);
+        if (!isExpensiveConst(func, pc, instr)) continue;
+        const loop_idx = outermostLoopContaining(li, pc) orelse continue;
+        const key: ConstKey = .{ .loop_idx = @intCast(loop_idx), .op = instr.op, .payload = instr.payload, .extra = instr.extra };
+        const st = key_stats.getPtr(key) orelse continue;
+        if (st.count < 2 and !st.nested) continue;
+        if (st.local_idx == std.math.maxInt(u32)) {
+            if (total_hoists >= max_hoisted_slots) continue;
+            const new_local_idx: u32 = synthetic_base + @as(u32, @intCast(synthetic_types.items.len));
+            try synthetic_types.append(allocator, valTypeOfConst(instr.op));
+            st.local_idx = new_local_idx;
+            try hoists_per_loop.items[loop_idx].append(allocator, pc);
+            total_hoists += 1;
+        }
+        local_idx_at[pc] = st.local_idx;
+    }
+
+    if (total_hoists == 0) {
+        synthetic_types.deinit(allocator);
+        return;
+    }`,
+		},
+		{
+			file: "src/ir/hoist/pass.zig",
+			old: `fn isConstOp(op: ZirOp) bool {
+    return switch (op) {
+        .@"i32.const", .@"i64.const", .@"f32.const", .@"f64.const" => true,
+        else => false,
+    };
+}`,
+			new: `fn isConstOp(op: ZirOp) bool {
+    return switch (op) {
+        .@"i32.const", .@"i64.const", .@"f32.const", .@"f64.const" => true,
+        else => false,
+    };
+}
+
+fn isExpensiveConst(func: *const ZirFunc, pc: u32, instr: ZirInstr) bool {
+    switch (instr.op) {
+        .@"i32.const" => {
+            const v: i32 = @bitCast(@as(u32, @truncate(instr.payload)));
+            if (v >= -65536 and v <= 65535) return false;
+            return true;
+        },
+        .@"i64.const" => {
+            const v: i64 = @bitCast((@as(u64, instr.extra) << 32) | @as(u64, instr.payload));
+            if (v >= -65536 and v <= 65535) return false;
+            return true;
+        },
+        .@"f32.const", .@"f64.const" => return true,
+        else => return false,
+    }
+    _ = func;
+    _ = pc;
+}`,
+		},
+		// 25. arm64/emit.zig: skip prologue zero-init for synthetic hoisted locals, and zero homed locals in-register
+		{
+			file: "src/engine/codegen/arm64/emit.zig",
+			old: `    var loc_idx: u32 = num_params;
+    while (loc_idx < total_locals) : (loc_idx += 1) {
+        const loc_off_u: u32 = local_base_off + layout.offsets[loc_idx];
+        const ty = func.localValType(loc_idx);
+        if (ty == .v128) {
+            // D-289/D-331(B): v128 slot zero-init = two STR XZR (8B each). Both
+            // large-offset-safe via X16 — ` + "`frameStrGpr`" + ` emits the identical
+            // ` + "`encStrImm(31,31,off)`" + ` for off<=32760 and routes through the X16
+            // scratch base past the imm cap, so a frame with enough v128 locals
+            // (offset >32760) no longer returns UnsupportedOp. X16 is dead during
+            // prologue zero-init (same scratch the scalar branch below uses).
+            try gpr.frameStrGpr(allocator, &buf, 31, loc_off_u, false, 16);
+            try gpr.frameStrGpr(allocator, &buf, 31, loc_off_u + 8, false, 16);
+        } else {
+            // D-289: scalar slot zero-init (STR XZR), large-off-safe via X16.
+            try gpr.frameStrGpr(allocator, &buf, 31, loc_off_u, false, 16);
+        }
+    }
+
+    // ADR-0155 stage 1 — prologue-load each register-homed local's initial
+    // value from its stack slot into its pinned home register. The slot already
+    // holds the correct initial value (param marshalled above, or zero-inited
+    // for declared locals), so a single LDR seeds the register. From here the
+    // slot is dormant; the register is the home (local.get/set are reg ops).
+    // Width: i32 → LDR W (low 32, zero-extended), i64 → LDR X.
+    if (homing.count > 0) {
+        var hr: u32 = 0;
+        while (hr < homing.count) : (hr += 1) {
+            const lidx = homing.local_idx[hr];
+            const home_vreg = n_temp + hr;
+            const xd = try gpr.gprDefSpilled(alloc, home_vreg, 0);
+            const off_u: u32 = local_base_off + layout.offsets[lidx];
+            const ty = localValType(func, num_params, lidx);
+            switch (ty) {
+                // D-289: home-seed LDR, large-off-safe (self-computes into xd).
+                .i32 => try gpr.frameLdrGpr(allocator, &buf, xd, off_u, true),
+                .i64 => try gpr.frameLdrGpr(allocator, &buf, xd, off_u, false),
+                // local_homing.isHomeableType only returns true for i32/i64.
+                .f32, .f64, .v128, .ref => unreachable,
+            }
+        }
+    }`,
+			new: `    const declared_end: u32 = num_params + @as(u32, @intCast(func.locals.len));
+    var loc_idx: u32 = num_params;
+    while (loc_idx < declared_end) : (loc_idx += 1) {
+        if (homing.pseudoVreg(loc_idx, n_temp) != null) continue;
+        const loc_off_u: u32 = local_base_off + layout.offsets[loc_idx];
+        const ty = func.localValType(loc_idx);
+        if (ty == .v128) {
+            try gpr.frameStrGpr(allocator, &buf, 31, loc_off_u, false, 16);
+            try gpr.frameStrGpr(allocator, &buf, 31, loc_off_u + 8, false, 16);
+        } else {
+            try gpr.frameStrGpr(allocator, &buf, 31, loc_off_u, false, 16);
+        }
+    }
+
+    if (homing.count > 0) {
+        var hr: u32 = 0;
+        while (hr < homing.count) : (hr += 1) {
+            const lidx = homing.local_idx[hr];
+            const home_vreg = n_temp + hr;
+            const xd = try gpr.gprDefSpilled(alloc, home_vreg, 0);
+            if (lidx >= num_params) {
+                try gpr.writeU32(allocator, &buf, inst.encOrrReg(xd, 31, 31));
+                continue;
+            }
+            const off_u: u32 = local_base_off + layout.offsets[lidx];
+            const ty = localValType(func, num_params, lidx);
+            switch (ty) {
+                .i32 => try gpr.frameLdrGpr(allocator, &buf, xd, off_u, true),
+                .i64 => try gpr.frameLdrGpr(allocator, &buf, xd, off_u, false),
+                .f32, .f64, .v128, .ref => unreachable,
+            }
+        }
+    }`,
+		},
 	}
 }
 
