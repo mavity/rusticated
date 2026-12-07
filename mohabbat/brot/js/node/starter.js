@@ -1,16 +1,48 @@
-import { readlinkSync, realpathSync } from 'node:fs';
-import fs from 'node:fs';
+import crypto from 'node:crypto';
+import fs, { readlinkSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 
-// Patched by buildNodeSlot:
-const VERBOSE = false; // {{VERBOSE}}
-const L = (...args) => (VERBOSE || process.env.MOHABBAT_VERBOSE) && console.error(...args);
+const L = (...args) => process.env.MOHABBAT_VERBOSE === '1' && console.error(...args);
 const NODE_PTY_ARTIFACTS = {{NODE_PTY_ARTIFACTS}};
+
+function loadPtyAddon(addonBytes) {
+  if (!addonBytes || addonBytes.length === 0) return null;
+  const digest = crypto.createHash('sha256').update(addonBytes).digest('hex');
+  const addonPath = path.join(os.tmpdir(), `mohabbat-nodepty-${digest}.node`);
+  try {
+    const fd = fs.openSync(addonPath, 'wx', 0o700);
+    try {
+      fs.writeFileSync(fd, addonBytes);
+    } catch (error) {
+      fs.closeSync(fd);
+      fs.rmSync(addonPath, { force: true });
+      throw error;
+    }
+    fs.closeSync(fd);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const stat = fs.lstatSync(addonPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(`PTY addon cache path is not a regular file: ${addonPath}`);
+    }
+    const cachedBytes = fs.readFileSync(addonPath);
+    if (!crypto.timingSafeEqual(
+      crypto.createHash('sha256').update(cachedBytes).digest(),
+      Buffer.from(digest, 'hex'),
+    )) {
+      throw new Error(`PTY addon cache integrity check failed: ${addonPath}`);
+    }
+  }
+  return createRequire(process.execPath)(addonPath);
+}
 
 async function run() {
   L("[starter] run starting");
-  const isMain = process.argv[1] && (process.argv[1] === '-' || (import.meta.url.startsWith('file:') && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])));
+  const isMain = process.argv[1] && (process.argv[1] === '-' || import.meta.url === process.argv[1] || (import.meta.url.startsWith('file:') && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])));
   if (!isMain) {
     L("[starter] not main");
     return;
@@ -84,9 +116,15 @@ async function run() {
   L("[starter] payloadOff:", payloadOff, "payloadLen:", payloadLen);
   const brainWasm = pool.subarray(payloadOff, payloadOff + payloadLen);
   const ptyLocation = NODE_PTY_ARTIFACTS[`${process.platform}-${process.arch}`];
-  const ptyAddon = ptyLocation && ptyLocation[1] > 0
+  const ptyAddonBytes = ptyLocation && ptyLocation[1] > 0
     ? Buffer.from(pool.subarray(ptyLocation[0], ptyLocation[0] + ptyLocation[1]))
     : null;
+  let ptyAddon = null;
+  try {
+    ptyAddon = loadPtyAddon(ptyAddonBytes);
+  } catch (error) {
+    L("[starter] pty addon load failed:", error);
+  }
 
   const hostCode = new TextDecoder().decode(washmhostJs);
   L("[starter] hostCode starts with:", hostCode.substring(0, 50));

@@ -69,6 +69,9 @@ func runUnderWashmhost(ws, wasmPath string, extraArgs []string, platform string,
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		cmd.Stdin = os.Stdin
+		if verbose {
+			cmd.Env = upsertEnv(os.Environ(), "MOHABBAT_VERBOSE", "1")
+		}
 		if err := cmd.Run(); err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("guest test exceeded -test.timeout=%s: %w", testTimeout, ctx.Err())
