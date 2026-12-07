@@ -308,7 +308,9 @@ func buildZoneA(offsets, lengths []int, nodeJsLen int, poolLen uint64, whOffsets
 :;     return 1
 :;   }
 :;   if find_node; then
-:;     dd if="$ME" bs=1 skip="{{NODE_OFF}}" count="{{NODE_JS_LEN}}" 2>/dev/null | "$NODE_BIN" - "$ME" "$@"
+:;     NODE_JS_B64="$(dd if="$ME" bs=1 skip="{{NODE_OFF}}" count="{{NODE_JS_LEN}}" 2>/dev/null | base64 | tr -d '\r\n')"
+:;     [ -n "$NODE_JS_B64" ] || { echo "[mohabbat] failed to extract Node starter" >&2; exit 1; }
+:;     "$NODE_BIN" --input-type=module -e 'await import(process.argv[1])' -- "data:text/javascript;base64,$NODE_JS_B64" "$ME" "$@"
 :;     exit $?
 :;   fi
 :; fi
@@ -464,7 +466,7 @@ if "!USE_NODE!"=="1" (
   if not "!NODE_BIN!"=="" (
     "!NODE_BIN!" -v >nul 2>&1
     if !errorlevel! equ 0 (
-      powershell -NoProfile -ExecutionPolicy Bypass -Command "& { $a=[IO.File]::ReadAllBytes($env:ME); $b=[Text.Encoding]::UTF8.GetString($a, {{NODE_OFF}}, {{NODE_JS_LEN}}); $n=$env:NODE_BIN; $m=$env:ME; $b | & $n - $env:ME $args; exit $LASTEXITCODE }" --!FWD_ARGS!
+      powershell -NoProfile -ExecutionPolicy Bypass -Command "& { $a=[IO.File]::ReadAllBytes($env:ME); $u='data:text/javascript;base64,'+[Convert]::ToBase64String($a, {{NODE_OFF}}, {{NODE_JS_LEN}}); $n=$env:NODE_BIN; & $n --input-type=module -e 'await import(process.argv[1])' -- $u $env:ME $args; exit $LASTEXITCODE }" --!FWD_ARGS!
       exit /b !errorlevel!
     )
   )
