@@ -124,6 +124,18 @@ fn processWaitWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
     }
 
     if (op.win_error == 0) {
+        if (he.pty_token != 0) {
+            if (mem.findHandle(s, he.pty_token)) |pty_he| {
+                if (pty_he.is_pty and pty_he.handle != null) {
+                    if (mem.resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
+                        const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
+                        @as(ClosePconFn, @ptrCast(@alignCast(p_cpc)))(pty_he.handle);
+                    }
+                    pty_he.handle = null;
+                }
+            }
+            he.pty_token = 0;
+        }
         const get_exit = mem.resolveKernel32(s, "GetExitCodeProcess") orelse {
             op.win_error = pal_abi.ERROR_UNSUPPORTED;
             if (s.p_post_queued) |post| _ = post(s.iocp, 0, @intFromPtr(op), &op.win_ov);
@@ -285,29 +297,116 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
         appendCmdArg(&cmd_buf, &cmd_len, arg);
     }
 
-    // Skip env section (until empty string)
+    // Collect env items (null-terminated strings until empty string)
+    const env_start = pos;
+    var env_count: usize = 0;
+    var has_term_env = false;
     while (nextNullStr(cfg, &pos)) |env_item| {
         if (env_item.len == 0) break;
+        env_count += 1;
+        if (std.mem.startsWith(u8, env_item, "TERM=")) has_term_env = true;
     }
+    const env_end = pos;
 
-    // Optional cwd (single null-terminated string; empty if none)
+    // Optional cwd (null-terminated string; may have an extra trailing NUL terminator)
     var cwd_slice: []const u8 = "";
     if (nextNullStr(cfg, &pos)) |c| {
         cwd_slice = c;
+        if (c.len > 0 and pos < cfg.len and cfg[pos] == 0) {
+            pos += 1;
+        }
     }
 
-    // Optional stdio section: up to 3 specs ("inherit", "null", "fd:<token>")
+    // Optional stdio section: up to 3 specs ("inherit", "null", "fd:<token>", "pty[:cols,rows[,term]]")
     var stdio_specs: [3][]const u8 = .{ "", "", "" };
     var has_stdio = false;
+    var pty_spec: ?[]const u8 = null;
     var si_idx: usize = 0;
     while (nextNullStr(cfg, &pos)) |spec| {
         if (spec.len == 0) break;
         has_stdio = true;
+        if (std.mem.eql(u8, spec, "pty") or std.mem.startsWith(u8, spec, "pty:")) {
+            if (pty_spec == null) pty_spec = spec;
+        }
         if (si_idx < 3) {
             stdio_specs[si_idx] = spec;
             si_idx += 1;
         }
     }
+
+    var pty_cols: i16 = 80;
+    var pty_rows: i16 = 24;
+    var pty_term: []const u8 = "";
+    if (pty_spec) |ps| {
+        if (std.mem.startsWith(u8, ps, "pty:")) {
+            var it = std.mem.splitScalar(u8, ps[4..], ',');
+            if (it.next()) |c_str| {
+                const parsed = std.fmt.parseInt(i16, c_str, 10) catch 80;
+                if (parsed > 0) pty_cols = parsed;
+            }
+            if (it.next()) |r_str| {
+                const parsed = std.fmt.parseInt(i16, r_str, 10) catch 24;
+                if (parsed > 0) pty_rows = parsed;
+            }
+            if (it.next()) |t_str| {
+                if (t_str.len > 0) pty_term = t_str;
+            }
+        }
+    }
+
+    // Build UTF-16 environment block if guest provided env vars (or TERM from pty spec)
+    var env_block_u16: ?[*]u16 = null;
+    var env_block_bytes: usize = 0;
+    if (env_count > 0 or (pty_term.len > 0 and !has_term_env)) {
+        const extra_term_bytes: usize = if (pty_term.len > 0 and !has_term_env) ("TERM=".len + pty_term.len + 1) else 0;
+        const max_u16 = (env_end - env_start) + extra_term_bytes + 4;
+        env_block_bytes = max_u16 * @sizeOf(u16);
+        if (s.p_heap_alloc) |ha| {
+            if (ha(s.pal_heap, 0, env_block_bytes)) |raw_env| {
+                const u16_buf: [*]u16 = @ptrCast(@alignCast(raw_env));
+                var u16_pos: usize = 0;
+                var ep = env_start;
+                while (ep < env_end) {
+                    const item = nextNullStr(cfg, &ep) orelse break;
+                    if (item.len == 0) break;
+                    if (s.p_mb_to_wide) |m2w| {
+                        const rem: i32 = @intCast(max_u16 - u16_pos - 2);
+                        if (rem > 0) {
+                            const n = m2w(65001, 0, item.ptr, @intCast(item.len), u16_buf + u16_pos, rem);
+                            if (n > 0) {
+                                u16_pos += @intCast(n);
+                                u16_buf[u16_pos] = 0;
+                                u16_pos += 1;
+                            }
+                        }
+                    }
+                }
+                if (pty_term.len > 0 and !has_term_env and s.p_mb_to_wide != null) {
+                    var term_kv: [128]u8 = undefined;
+                    if (std.fmt.bufPrint(&term_kv, "TERM={s}", .{pty_term})) |kv| {
+                        const rem: i32 = @intCast(max_u16 - u16_pos - 2);
+                        if (rem > 0) {
+                            const n = s.p_mb_to_wide.?(65001, 0, kv.ptr, @intCast(kv.len), u16_buf + u16_pos, rem);
+                            if (n > 0) {
+                                u16_pos += @intCast(n);
+                                u16_buf[u16_pos] = 0;
+                                u16_pos += 1;
+                            }
+                        }
+                    } else |_| {}
+                }
+                if (u16_pos > 0) {
+                    u16_buf[u16_pos] = 0;
+                    env_block_u16 = u16_buf;
+                } else {
+                    mem.freeWideAlloc(s, raw_env);
+                }
+            }
+        }
+    }
+    defer if (env_block_u16) |eb| {
+        mem.freeWideAlloc(s, @ptrCast(eb));
+    };
 
     const wcmd = mem.utf8ToWideAlloc(s, &cmd_buf, cmd_len) orelse {
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -339,7 +438,165 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
     var dup_to_close: [3]win.HANDLE = .{ null, null, null };
     var pty_read_handle: win.HANDLE = null;
     var pty_write_handle: win.HANDLE = null;
+    var hpcon: win.HANDLE = null;
     var pty_enabled = false;
+
+    if (pty_spec != null) {
+        const p_cp_fn = mem.resolveKernel32(s, "CreatePipe") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        const p_cpcon = mem.resolveKernel32(s, "CreatePseudoConsole") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        const p_init_al = mem.resolveKernel32(s, "InitializeProcThreadAttributeList") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        const p_upd_al = mem.resolveKernel32(s, "UpdateProcThreadAttribute") orelse {
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        const p_del_al = mem.resolveKernel32(s, "DeleteProcThreadAttributeList");
+        const p_close_pcon = mem.resolveKernel32(s, "ClosePseudoConsole");
+
+        const CreatePipeFn = *const fn (*win.HANDLE, *win.HANDLE, *win.SecurityAttributes, u32) callconv(win.win_cc) i32;
+        const CreatePconFn = *const fn (win.Coord, win.HANDLE, win.HANDLE, u32, *win.HANDLE) callconv(win.win_cc) i32;
+        const InitAlFn = *const fn (?*anyopaque, u32, u32, *usize) callconv(win.win_cc) i32;
+        const UpdAlFn = *const fn (?*anyopaque, u32, usize, ?*anyopaque, usize, ?*anyopaque, ?*usize) callconv(win.win_cc) i32;
+        const DelAlFn = *const fn (?*anyopaque) callconv(win.win_cc) void;
+        const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
+
+        const create_pipe: CreatePipeFn = @ptrCast(@alignCast(p_cp_fn));
+        const create_pcon: CreatePconFn = @ptrCast(@alignCast(p_cpcon));
+        const init_al: InitAlFn = @ptrCast(@alignCast(p_init_al));
+        const upd_al: UpdAlFn = @ptrCast(@alignCast(p_upd_al));
+
+        var in_r: win.HANDLE = null;
+        var in_w: win.HANDLE = null;
+        var out_r: win.HANDLE = null;
+        var out_w: win.HANDLE = null;
+        if (create_pipe(&in_r, &in_w, &pipe_sa, 0) == 0 or create_pipe(&out_r, &out_w, &pipe_sa, 0) == 0) {
+            if (s.p_close_handle) |ch| {
+                if (in_r != null) _ = ch(in_r);
+                if (in_w != null) _ = ch(in_w);
+                if (out_r != null) _ = ch(out_r);
+                if (out_w != null) _ = ch(out_w);
+            }
+            mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
+            return;
+        }
+        const hr = create_pcon(.{ .x = pty_cols, .y = pty_rows }, in_r, out_w, 0, &hpcon);
+        if (s.p_close_handle) |ch| {
+            _ = ch(in_r);
+            _ = ch(out_w);
+        }
+        if (hr != 0 or hpcon == null) {
+            if (s.p_close_handle) |ch| {
+                _ = ch(in_w);
+                _ = ch(out_r);
+            }
+            mem.completeInline(ov, pal_abi.ERROR_IO, @as(u32, @bitCast(hr)), 0);
+            return;
+        }
+
+        var al_size: usize = 0;
+        _ = init_al(null, 1, 0, &al_size);
+        const al_raw = if (s.p_heap_alloc) |ha| ha(s.pal_heap, 0, @max(al_size, 64)) else null;
+        if (al_raw == null) {
+            if (p_close_pcon) |cpc| @as(ClosePconFn, @ptrCast(@alignCast(cpc)))(hpcon);
+            if (s.p_close_handle) |ch| {
+                _ = ch(in_w);
+                _ = ch(out_r);
+            }
+            mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        }
+        defer mem.freeWideAlloc(s, al_raw.?);
+
+        if (init_al(al_raw.?, 1, 0, &al_size) == 0 or
+            upd_al(al_raw.?, 0, 0x0002_0016, hpcon, @sizeOf(win.HANDLE), null, null) == 0)
+        {
+            if (p_del_al) |dal| @as(DelAlFn, @ptrCast(@alignCast(dal)))(al_raw);
+            if (p_close_pcon) |cpc| @as(ClosePconFn, @ptrCast(@alignCast(cpc)))(hpcon);
+            if (s.p_close_handle) |ch| {
+                _ = ch(in_w);
+                _ = ch(out_r);
+            }
+            mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
+            return;
+        }
+
+        pty_enabled = true;
+        pty_read_handle = out_r;
+        pty_write_handle = in_w;
+
+        var si_ex: win.StartupInfoExW = .{
+            .startup_info = .{
+                .cb = @sizeOf(win.StartupInfoExW),
+                .flags = 0x100, // STARTF_USESTDHANDLES
+            },
+            .attribute_list = al_raw,
+        };
+        var pi: win.ProcessInformation = .{};
+        // EXTENDED_STARTUPINFO_PRESENT (0x00080000) | CREATE_UNICODE_ENVIRONMENT (0x00000400)
+        const cflags: u32 = 0x0008_0000 | if (env_block_u16 != null) @as(u32, 0x0000_0400) else 0;
+        var ok = create_proc(null, @constCast(wcmd), null, null, 0, cflags, env_block_u16, wcwd, &si_ex.startup_info, &pi);
+        if (ok == 0) {
+            @memset(std.mem.asBytes(&pi), 0);
+            ok = create_proc(wprog, @constCast(wcmd), null, null, 0, cflags, env_block_u16, wcwd, &si_ex.startup_info, &pi);
+        }
+        if (p_del_al) |dal| @as(DelAlFn, @ptrCast(@alignCast(dal)))(al_raw);
+
+        if (ok == 0) {
+            if (p_close_pcon) |cpc| @as(ClosePconFn, @ptrCast(@alignCast(cpc)))(hpcon);
+            if (s.p_close_handle) |ch| {
+                _ = ch(in_w);
+                _ = ch(out_r);
+            }
+            const gle = s.p_get_last_error orelse {
+                mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
+                return;
+            };
+            const raw = gle();
+            mem.completeInline(ov, win.mapWinError(raw), raw, 0);
+            return;
+        }
+        if (s.p_close_handle) |ch| _ = ch(pi.thread);
+
+        const proc_he = mem.allocHandle(s) orelse {
+            if (s.p_close_handle) |ch| _ = ch(pi.process);
+            if (p_close_pcon) |cpc| @as(ClosePconFn, @ptrCast(@alignCast(cpc)))(hpcon);
+            if (s.p_close_handle) |ch| {
+                _ = ch(in_w);
+                _ = ch(out_r);
+            }
+            mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        proc_he.handle = pi.process;
+        proc_he.is_process = true;
+
+        const pty_he = mem.allocHandle(s) orelse {
+            mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        pty_he.handle = hpcon;
+        pty_he.is_pty = true;
+        pty_he.pty_read = pty_read_handle;
+        pty_he.pty_write = pty_write_handle;
+        proc_he.pty_token = pty_he.token;
+
+        const pso: *pal_abi.ProcessSpawnOverlapped = @ptrCast(@alignCast(ov));
+        pso.child_handle = proc_he.token;
+        pso.pty_handle = pty_he.token;
+        pso.in_handle = 0;
+        pso.out_handle = pty_he.token;
+        pso.err_handle = 0;
+        mem.completeInline(ov, 0, 0, proc_he.token);
+        return;
+    }
 
     if (has_stdio) {
         const p_dup = mem.resolveKernel32(s, "DuplicateHandle");
@@ -352,25 +609,6 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
         for (0..3) |idx| {
             const spec = stdio_specs[idx];
             var src: win.HANDLE = defaults[idx];
-            if (std.mem.startsWith(u8, spec, "pty:")) {
-                pty_enabled = true;
-                if (mem.resolveKernel32(s, "CreatePipe")) |p_create_pipe| {
-                    const CreatePipeFn = *const fn (*win.HANDLE, *win.HANDLE, *win.SecurityAttributes, u32) callconv(win.win_cc) i32;
-                    const create_pipe: CreatePipeFn = @ptrCast(@alignCast(p_create_pipe));
-                    var in_r: win.HANDLE = null;
-                    var in_w: win.HANDLE = null;
-                    var out_r: win.HANDLE = null;
-                    var out_w: win.HANDLE = null;
-                    if (create_pipe(&in_r, &in_w, &pipe_sa, 4096) != 0 and create_pipe(&out_r, &out_w, &pipe_sa, 4096) != 0) {
-                        pty_read_handle = out_r;
-                        pty_write_handle = in_w;
-                        child_in = in_r;
-                        child_out = out_w;
-                        child_err = out_w;
-                        continue;
-                    }
-                }
-            }
             if (std.mem.eql(u8, spec, "null")) {
                 if (s.p_create_file_w) |cf| {
                     const access: u32 = if (idx == 0) 0x8000_0000 else 0x4000_0000;
@@ -520,6 +758,18 @@ pub fn processWait(s: *PalState, ov: *pal_abi.Overlapped, proc_handle: u64) void
             var code: u32 = 0;
             const result = wait_fn(he.handle, 100);
             if (result == 0) {
+                if (he.pty_token != 0) {
+                    if (mem.findHandle(s, he.pty_token)) |pty_he| {
+                        if (pty_he.is_pty and pty_he.handle != null) {
+                            if (mem.resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
+                                const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
+                                @as(ClosePconFn, @ptrCast(@alignCast(p_cpc)))(pty_he.handle);
+                            }
+                            pty_he.handle = null;
+                        }
+                    }
+                    he.pty_token = 0;
+                }
                 if (get_exit(he.handle, &code) != 0) {
                     mem.completeInline(ov, 0, 0, code);
                     return;

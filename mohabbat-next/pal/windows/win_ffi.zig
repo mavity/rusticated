@@ -94,6 +94,11 @@ pub const StartupInfoW = extern struct {
     std_error: HANDLE = null,
 };
 
+pub const StartupInfoExW = extern struct {
+    startup_info: StartupInfoW = .{ .cb = @sizeOf(StartupInfoExW) },
+    attribute_list: ?*anyopaque = null,
+};
+
 pub const ProcessInformation = extern struct {
     process: HANDLE = null,
     thread: HANDLE = null,
