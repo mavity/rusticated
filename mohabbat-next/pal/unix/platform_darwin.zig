@@ -158,6 +158,9 @@ const PalState = struct {
     p_freeaddrinfo: ?*const fn (?*sys.AddrInfo) callconv(.c) void = null,
     p_fork: ?*const fn () callconv(.c) i32 = null,
     p_execvp: ?*const fn ([*:0]const u8, [*]?[*:0]const u8) callconv(.c) c_int = null,
+    p_mmap: ?*const fn (?*anyopaque, usize, c_int, c_int, c_int, i64) callconv(.c) ?*anyopaque = null,
+    p_mprotect: ?*const fn (?*anyopaque, usize, c_int) callconv(.c) c_int = null,
+    p_munmap: ?*const fn (?*anyopaque, usize) callconv(.c) c_int = null,
     p_dup2: ?*const fn (i32, i32) callconv(.c) c_int = null,
     p_setsid: ?*const fn () callconv(.c) i32 = null,
     p_waitpid: ?*const fn (i32, *c_int, c_int) callconv(.c) i32 = null,
@@ -321,17 +324,41 @@ fn opIndex(s: *PalState, op: *PendingOp) u16 {
 
 // ─── PalAbiTable Implementations ─────────────────────────────────────────────
 
+fn darwinPageAlign(n: usize) usize {
+    const ps: usize = if (builtin.cpu.arch == .aarch64) 16384 else 4096;
+    return (@max(n, 1) + ps - 1) & ~(ps - 1);
+}
+
 fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(pal_abi.pal_cc) ?[*]u8 {
     const s = statePtr();
+    const aligned = darwinPageAlign(size);
+    if (flags == pal_abi.MEM_RESERVE_ONLY) {
+        const mm = s.p_mmap orelse return null;
+        // PROT_NONE (0), MAP_PRIVATE | MAP_ANON (0x1002)
+        const p = mm(null, aligned, 0, 0x1002, -1, 0);
+        if (p == null or @intFromPtr(p) == std.math.maxInt(usize)) return null;
+        return @ptrCast(p.?);
+    }
+    if (flags == pal_abi.MEM_READWRITE) {
+        const mm = s.p_mmap orelse return null;
+        // PROT_READ | PROT_WRITE (3), MAP_PRIVATE | MAP_ANON (0x1002)
+        const p = mm(null, aligned, 3, 0x1002, -1, 0);
+        if (p == null or @intFromPtr(p) == std.math.maxInt(usize)) return null;
+        return @ptrCast(p.?);
+    }
     if (flags == pal_abi.MEM_CODE_JIT_RW) {
         if (s.host.set_jit_write_protect) |jp| jp(0);
     }
     const alloc = s.host.alloc orelse return null;
-    return @ptrCast(alloc(@max(size, 1)));
+    return @ptrCast(alloc(aligned));
 }
 
 fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(pal_abi.pal_cc) i32 {
     const s = statePtr();
+    if (flags == pal_abi.MEM_READWRITE) {
+        const mp = s.p_mprotect orelse return -1;
+        return if (mp(ptr, darwinPageAlign(size), 3) == 0) 0 else -1;
+    }
     if (s.host.set_jit_write_protect) |jp| {
         jp(if (flags == pal_abi.MEM_CODE_EXEC_RX) 1 else 0);
     }
@@ -343,6 +370,10 @@ fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(pal_abi.pal_cc) i
 
 fn abiFreeMem(ptr: [*]u8, size: usize) callconv(pal_abi.pal_cc) void {
     const s = statePtr();
+    if (s.p_munmap) |mu| {
+        _ = mu(ptr, darwinPageAlign(size));
+        return;
+    }
     if (s.host.free) |f| f(ptr, size);
 }
 
@@ -1577,7 +1608,15 @@ fn abiProcessSpawn(ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8, cfg_len: usize
     if (argc == 0) {
         argv_buf[0] = prog_z;
     }
+    // Skip env section (until empty string)
+    while (nextNullStr(cfg, &pos)) |env_item| {
+        if (env_item.len == 0) break;
+    }
+
     const cwd = nextNullStr(cfg, &pos) orelse "";
+    if (cwd.len > 0 and pos < cfg.len and cfg[pos] == 0) {
+        pos += 1;
+    }
     var cwd_buf: [1024]u8 = undefined;
     var cwd_z: ?[*:0]const u8 = null;
     if (cwd.len > 0 and cwd.len < cwd_buf.len) {
@@ -1586,37 +1625,99 @@ fn abiProcessSpawn(ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8, cfg_len: usize
         cwd_z = @ptrCast(&cwd_buf);
     }
 
+    var stdio_specs: [3][]const u8 = .{ "", "", "" };
+    var has_stdio = false;
+    var pty_spec: ?[]const u8 = null;
+    var si_idx: usize = 0;
+    while (nextNullStr(cfg, &pos)) |spec| {
+        if (spec.len == 0) break;
+        has_stdio = true;
+        if (std.mem.eql(u8, spec, "pty") or std.mem.startsWith(u8, spec, "pty:")) {
+            if (pty_spec == null) pty_spec = spec;
+        }
+        if (si_idx < 3) {
+            stdio_specs[si_idx] = spec;
+            si_idx += 1;
+        }
+    }
+
+    var pty_cols: u16 = 80;
+    var pty_rows: u16 = 24;
+    if (pty_spec) |ps| {
+        if (std.mem.startsWith(u8, ps, "pty:")) {
+            var it = std.mem.splitScalar(u8, ps[4..], ',');
+            if (it.next()) |c_str| {
+                const parsed = std.fmt.parseInt(u16, c_str, 10) catch 80;
+                if (parsed > 0) pty_cols = parsed;
+            }
+            if (it.next()) |r_str| {
+                const parsed = std.fmt.parseInt(u16, r_str, 10) catch 24;
+                if (parsed > 0) pty_rows = parsed;
+            }
+        }
+    }
+
     var master_fd: i32 = -1;
     var slave_fd: i32 = -1;
-    const op_pty = s.p_openpty orelse {
-        completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
-        return;
-    };
-    if (op_pty(&master_fd, &slave_fd, null, null, null) != 0) {
-        completeInline(ov, mapDarwinErrno(s), 0, 0);
-        return;
+    if (pty_spec != null) {
+        const op_pty = s.p_openpty orelse {
+            completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        var ws: sys.Winsize = .{ .ws_row = pty_rows, .ws_col = pty_cols };
+        if (op_pty(&master_fd, &slave_fd, null, null, &ws) != 0) {
+            completeInline(ov, mapDarwinErrno(s), 0, 0);
+            return;
+        }
+    }
+
+    var child_fds: [3]i32 = .{ 0, 1, 2 };
+    if (pty_spec == null and has_stdio) {
+        for (0..3) |idx| {
+            const spec = stdio_specs[idx];
+            if (std.mem.startsWith(u8, spec, "fd:")) {
+                const tok = std.fmt.parseInt(u64, spec[3..], 10) catch 0;
+                if (tok <= 2) {
+                    child_fds[idx] = @intCast(tok);
+                } else if (findHandle(s, tok)) |fhe| {
+                    child_fds[idx] = fhe.fd;
+                }
+            }
+        }
     }
 
     const pid = fork_fn();
     if (pid < 0) {
-        if (s.p_close) |c| {
-            _ = c(master_fd);
-            _ = c(slave_fd);
+        if (pty_spec != null) {
+            if (s.p_close) |c| {
+                _ = c(master_fd);
+                _ = c(slave_fd);
+            }
         }
         completeInline(ov, mapDarwinErrno(s), 0, 0);
         return;
     }
     if (pid == 0) {
-        if (s.p_close) |c| _ = c(master_fd);
-        if (s.p_setsid) |ss| _ = ss();
-        if (s.p_ioctl) |io| _ = io(slave_fd, sys.TIOCSCTTY, @as(c_int, 0));
-        if (s.p_dup2) |d2| {
-            _ = d2(slave_fd, 0);
-            _ = d2(slave_fd, 1);
-            _ = d2(slave_fd, 2);
-        }
-        if (slave_fd > 2) {
-            if (s.p_close) |c| _ = c(slave_fd);
+        if (pty_spec != null) {
+            if (s.p_close) |c| _ = c(master_fd);
+            if (s.p_setsid) |ss| _ = ss();
+            if (s.p_ioctl) |io| _ = io(slave_fd, sys.TIOCSCTTY, @as(c_int, 0));
+            if (s.p_dup2) |d2| {
+                _ = d2(slave_fd, 0);
+                _ = d2(slave_fd, 1);
+                _ = d2(slave_fd, 2);
+            }
+            if (slave_fd > 2) {
+                if (s.p_close) |c| _ = c(slave_fd);
+            }
+        } else if (has_stdio) {
+            if (s.p_dup2) |d2| {
+                for (0..3) |idx| {
+                    if (child_fds[idx] != @as(i32, @intCast(idx))) {
+                        _ = d2(child_fds[idx], @intCast(idx));
+                    }
+                }
+            }
         }
         if (cwd_z) |cz| {
             if (s.p_chdir) |cd| _ = cd(cz);
@@ -1625,26 +1726,41 @@ fn abiProcessSpawn(ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8, cfg_len: usize
         if (s.p_exit) |ex| ex(127);
         while (true) {}
     }
-    if (s.p_close) |c| _ = c(slave_fd);
-    setNonBlock(s, master_fd);
+    if (pty_spec != null) {
+        if (s.p_close) |c| _ = c(slave_fd);
+        setNonBlock(s, master_fd);
+    }
 
     const p_he = allocHandle(s) orelse {
-        if (s.p_close) |c| _ = c(master_fd);
-        completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
-        return;
-    };
-    const tty_he = allocHandle(s) orelse {
-        p_he.used = false;
-        if (s.p_close) |c| _ = c(master_fd);
+        if (pty_spec != null) {
+            if (s.p_close) |c| _ = c(master_fd);
+        }
         completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
         return;
     };
     p_he.is_process = true;
     p_he.pid = pid;
-    tty_he.is_pty = true;
-    tty_he.pty_read_fd = master_fd;
-    tty_he.pty_write_fd = master_fd;
-    completeInline(ov, 0, 0, (tty_he.token << 32) | (p_he.token & 0xffff_ffff));
+
+    const pso: *pal_abi.ProcessSpawnOverlapped = @ptrCast(@alignCast(ov));
+    pso.child_handle = p_he.token;
+    pso.pty_handle = 0;
+    pso.in_handle = 0;
+    pso.out_handle = 0;
+    pso.err_handle = 0;
+    if (pty_spec != null) {
+        const tty_he = allocHandle(s) orelse {
+            p_he.used = false;
+            if (s.p_close) |c| _ = c(master_fd);
+            completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        tty_he.is_pty = true;
+        tty_he.pty_read_fd = master_fd;
+        tty_he.pty_write_fd = master_fd;
+        pso.pty_handle = tty_he.token;
+        pso.out_handle = tty_he.token;
+    }
+    completeInline(ov, 0, 0, p_he.token);
 }
 
 fn abiProcessPipe(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
@@ -1878,6 +1994,9 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     s.p_freeaddrinfo = @ptrCast(@alignCast(sym(s, "freeaddrinfo")));
     s.p_fork = @ptrCast(@alignCast(sym(s, "fork")));
     s.p_execvp = @ptrCast(@alignCast(sym(s, "execvp")));
+    s.p_mmap = @ptrCast(@alignCast(sym(s, "mmap")));
+    s.p_mprotect = @ptrCast(@alignCast(sym(s, "mprotect")));
+    s.p_munmap = @ptrCast(@alignCast(sym(s, "munmap")));
     s.p_dup2 = @ptrCast(@alignCast(sym(s, "dup2")));
     s.p_setsid = @ptrCast(@alignCast(sym(s, "setsid")));
     s.p_waitpid = @ptrCast(@alignCast(sym(s, "waitpid")));
@@ -1908,9 +2027,10 @@ pub fn unixPlatformMain() callconv(.c) i32 {
             kqUpdate(s, @intCast(wfds[0]), sys.EVFILT_READ, sys.EV_ADD | sys.EV_CLEAR, null);
         }
     }
-    if (s.host.alloc) |alloc_fn| {
-        if (alloc_fn(@sizeOf(pool_mod.DarwinWorkerPool))) |pmem| {
-            const pool: *pool_mod.DarwinWorkerPool = @ptrCast(@alignCast(pmem));
+    if (s.p_mmap) |mm| {
+        const pmem = mm(null, darwinPageAlign(@sizeOf(pool_mod.DarwinWorkerPool)), 3, 0x1002, -1, 0);
+        if (pmem != null and @intFromPtr(pmem) != std.math.maxInt(usize)) {
+            const pool: *pool_mod.DarwinWorkerPool = @ptrCast(@alignCast(pmem.?));
             pool.* = .{};
             pool.wake_wr_fd = s.wake_wr_fd;
             pool.ctx = s;
@@ -1937,10 +2057,12 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     const runtime_len = s.host.runtime_slice_size;
     if (runtime_len == 0 or s.host.wasm_bytes == null or s.host.wasm_len == 0) return 13;
 
-    const alloc = s.host.alloc orelse return 14;
-    if (s.host.set_jit_write_protect) |jp| jp(0);
-    const mem_raw = alloc(pal_abi.PREFIX_ABI_OFFSET + runtime_len) orelse return 15;
-    const mem_base: [*]u8 = @ptrCast(mem_raw);
+    const mm = s.p_mmap orelse return 14;
+    const mp = s.p_mprotect orelse return 14;
+    const runtime_aligned = darwinPageAlign(runtime_len);
+    const mem_raw = mm(null, pal_abi.PREFIX_ABI_OFFSET + runtime_aligned, 3, 0x1002, -1, 0);
+    if (mem_raw == null or @intFromPtr(mem_raw) == std.math.maxInt(usize)) return 15;
+    const mem_base: [*]u8 = @ptrCast(mem_raw.?);
 
     const table: *pal_abi.PalAbiTable = @ptrCast(@alignCast(mem_base));
     table.* = .{
@@ -1996,7 +2118,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
 
     const code_ptr = mem_base + pal_abi.PREFIX_ABI_OFFSET;
     @memcpy(code_ptr[0..runtime_len], s.host.runtime_slice[0..runtime_len]);
-    if (s.host.set_jit_write_protect) |jp| jp(1);
+    if (mp(code_ptr, runtime_aligned, 5) != 0) return 16;
     if (s.host.flush_cache) |fc| fc(code_ptr, runtime_len);
 
     const RuntimeEntry = *const fn () callconv(pal_abi.pal_cc) void;

@@ -130,19 +130,14 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
     const runtime_slice = pool.findEntry(raw_pool, runtime_name) orelse die("brot: runtime not found in pool\n", 22);
     const wasm_slice = pool.findEntry(raw_pool, "brain.wasm") orelse die("brot: application brain not found in pool\n", 28);
 
-    const prefix_raw = mmap(null, PREFIX_ABI_OFFSET, 0x3, 0x1002, -1, 0);
-    if (prefix_raw == null or @intFromPtr(prefix_raw) == std.math.maxInt(usize)) die("brot: mmap prefix failed\n", 23);
-
-    // Map contiguous prefix + code via single MAP_JIT or separate prefix/code;
-    // since PAL uses PC-relative addressing from code_base - 0x20000, allocate one contiguous region.
-    _ = munmap(prefix_raw.?, PREFIX_ABI_OFFSET);
     const code_aligned = (pal_slice.len + 16383) & ~@as(usize, 16383);
     const total_map = PREFIX_ABI_OFFSET + code_aligned;
-    const pal_raw = mmap(null, total_map, 0x7, 0x1802, -1, 0);
+    // Map PAL prefix RW and code RX (not MAP_JIT) so PAL globals remain writable
+    // while ZWASM toggles pthread_jit_write_protect_np for its own JIT slab.
+    const pal_raw = mmap(null, total_map, 0x3, 0x1002, -1, 0);
     if (pal_raw == null or @intFromPtr(pal_raw) == std.math.maxInt(usize)) die("brot: mmap PAL failed\n", 24);
     const pal_base: [*]u8 = @ptrCast(pal_raw.?);
 
-    pthread_jit_write_protect_np(0);
     const host: *UnixPlatformHost = @ptrCast(@alignCast(pal_base));
     host.* = .{
         .load_library = loadLibCb,
@@ -160,7 +155,7 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
     };
     const code_ptr = pal_base + PREFIX_ABI_OFFSET;
     @memcpy(code_ptr[0..pal_slice.len], pal_slice);
-    pthread_jit_write_protect_np(1);
+    if (mprotect(code_ptr, code_aligned, 0x5) != 0) die("brot: mprotect PAL failed\n", 25);
     sys_icache_invalidate(code_ptr, pal_slice.len);
 
     const EntryFn = *const fn () callconv(.c) i32;
