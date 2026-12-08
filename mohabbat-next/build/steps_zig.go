@@ -271,6 +271,7 @@ func buildZigBrotRunner(nextDir, outDir string, cfg ZigBrotConfig, verbose bool)
 		"-O", "ReleaseSmall",
 		"-fno-stack-protector",
 		"-fPIE",
+		"-fsingle-threaded",
 		"-femit-bin=" + outPath,
 		mainZig,
 	}
@@ -286,6 +287,23 @@ func buildZigBrotRunner(nextDir, outDir string, cfg ZigBrotConfig, verbose bool)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("zig build-exe %s (%s): %w\n%s", cfg.Name, cfg.ZigTarget, err, string(out))
+	}
+
+	if cfg.DarwinStub == "" {
+		tlsOut, err := exec.Command("llvm-readobj", "--program-headers", "--sections", outPath).Output()
+		if err != nil {
+			return "", fmt.Errorf("llvm-readobj on %s: %w", outPath, err)
+		}
+		if regexp.MustCompile(`PT_TLS|\.(tdata|tbss)\b`).Match(tlsOut) {
+			return "", fmt.Errorf("brot runner %s contains TLS segment/section (breaks ARM64 Bionic)", cfg.Name)
+		}
+		relocOut, err := exec.Command("llvm-readobj", "--relocations", outPath).Output()
+		if err != nil {
+			return "", fmt.Errorf("llvm-readobj --relocations on %s: %w", outPath, err)
+		}
+		if regexp.MustCompile(`(?m)^\s*0x[0-9a-fA-F]+\s+`).Match(relocOut) {
+			return "", fmt.Errorf("brot runner %s contains relocations:\n%s", cfg.Name, string(relocOut))
+		}
 	}
 	return outPath, nil
 }

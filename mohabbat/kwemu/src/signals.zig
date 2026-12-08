@@ -3,7 +3,8 @@
 const std = @import("std");
 const kw = @import("kw_h");
 const mmu_mod = @import("mmu.zig");
-const Mmu = mmu_mod.Mmu;
+const PhysAlloc = mmu_mod.PhysAlloc;
+const AddressSpace = mmu_mod.AddressSpace;
 
 pub const NSIG: usize = 64;
 
@@ -76,7 +77,8 @@ const SC_RESERVED_OFF: usize = UC_MCONTEXT_OFF + 288;
 const RT_SIGFRAME_SIZE: usize = SIGINFO_SIZE + UC_MCONTEXT_OFF + 288 + 544; // aligned to 16
 
 pub fn deliverSignal(
-    m: *Mmu,
+    as: *AddressSpace,
+    phys: *PhysAlloc,
     regs: *kw.struct_kw_regs,
     sig: u32,
     sa: *const SigAction,
@@ -131,7 +133,7 @@ pub fn deliverSignal(
         std.mem.writeInt(u64, frame[fp + 16 + i * 16 + 8 ..][0..8], regs.v[i][1], .little);
     }
 
-    if (!m.copyToUser(frame_va, &frame)) return false;
+    if (!as.copyToUser(phys, frame_va, &frame)) return false;
 
     // Block sa_mask (and self unless SA_NODEFER)
     sigmask.* |= sa.mask;
@@ -148,10 +150,10 @@ pub fn deliverSignal(
     return true;
 }
 
-pub fn restoreSigframe(m: *Mmu, regs: *kw.struct_kw_regs, sigmask: *u64) bool {
+pub fn restoreSigframe(as: *AddressSpace, phys: *PhysAlloc, regs: *kw.struct_kw_regs, sigmask: *u64) bool {
     const frame_va = regs.sp;
     var frame: [RT_SIGFRAME_SIZE]u8 = undefined;
-    if (!m.copyFromUser(&frame, frame_va)) return false;
+    if (!as.copyFromUser(phys, &frame, frame_va)) return false;
 
     const uc = SIGINFO_SIZE;
     const restored_mask = std.mem.readInt(u64, frame[uc + UC_SIGMASK_OFF ..][0..8], .little);

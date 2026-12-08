@@ -52,14 +52,28 @@ fn writeErr(msg: []const u8) void {
     _ = linux.write(2, msg.ptr, msg.len);
 }
 
+fn writeErrUsize(val: usize) void {
+    var buf: [24]u8 = undefined;
+    var v = val;
+    var i: usize = buf.len;
+    if (v == 0) {
+        writeErr("0");
+        return;
+    }
+    while (v > 0) {
+        i -= 1;
+        buf[i] = @intCast('0' + (v % 10));
+        v /= 10;
+    }
+    writeErr(buf[i..]);
+}
+
 fn die(msg: []const u8, code: u8) noreturn {
     writeErr(msg);
     linux.exit_group(code);
 }
 
 pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noreturn {
-    const allocator = alloc_mod.os_allocator;
-
     var self_buf: [4096]u8 = undefined;
     const rl_res = linux.readlinkat(linux.AT.FDCWD, "/proc/self/exe", &self_buf, self_buf.len - 1);
     const rl_signed: isize = @bitCast(rl_res);
@@ -71,21 +85,50 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
     // Unlink temporary launcher immediately.
     _ = linux.unlinkat(linux.AT.FDCWD, self_path_z, 0);
 
+    const marker_prefix = "🐚︎";
     const own_base = pool.getBasename(self_buf[0..self_len]);
+    const marker_base = if (std.mem.startsWith(u8, own_base, marker_prefix))
+        own_base
+    else if (argv.len > 0)
+        pool.getBasename(cstrSlice(argv[0]))
+    else
+        own_base;
+
     var match_idx: ?usize = null;
     for (argv, 0..) |arg, i| {
-        if (std.mem.eql(u8, pool.getBasename(cstrSlice(arg)), own_base)) {
+        if (std.mem.eql(u8, pool.getBasename(cstrSlice(arg)), marker_base)) {
             match_idx = i;
         }
     }
-    const base_idx = match_idx orelse die("brot: argv demarcation failed\n", 11);
+    const base_idx = match_idx orelse {
+        writeErr("brot: argv demarcation failed\n  exe=");
+        writeErr(self_buf[0..self_len]);
+        writeErr("\n  own_base=");
+        writeErr(own_base);
+        writeErr("\n  marker=");
+        writeErr(marker_base);
+        writeErr("\n  argc=");
+        writeErrUsize(argv.len);
+        writeErr("\n");
+        for (argv, 0..) |arg, i| {
+            writeErr("  argv[");
+            writeErrUsize(i);
+            writeErr("]=");
+            writeErr(cstrSlice(arg));
+            writeErr("\n");
+        }
+        linux.exit_group(11);
+    };
+    if (!std.mem.startsWith(u8, own_base, marker_prefix)) {
+        _ = linux.unlinkat(linux.AT.FDCWD, argv[base_idx], 0);
+    }
     if (base_idx + 3 >= argv.len) die("brot: missing bundle arguments\n", 12);
 
     const me_path_z = argv[base_idx + 1];
     const pool_off = pool.parseU64(cstrSlice(argv[base_idx + 2])) orelse die("brot: bad pool_off\n", 13);
     const pool_len_u64 = pool.parseU64(cstrSlice(argv[base_idx + 3])) orelse die("brot: bad pool_len\n", 14);
     const tail_argv = argv[base_idx + 4 ..];
-    const user_argv = allocator.alloc([*:0]const u8, 1 + tail_argv.len) catch die("brot: alloc argv failed\n", 18);
+    const user_argv = alloc_mod.allocSlice([*:0]const u8, 1 + tail_argv.len) orelse die("brot: alloc argv failed\n", 18);
     user_argv[0] = me_path_z;
     @memcpy(user_argv[1..], tail_argv);
 
@@ -101,7 +144,7 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
     const seek_signed: isize = @bitCast(seek_res);
     if (seek_signed < 0) die("brot: lseek failed\n", 17);
 
-    const comp_buf = allocator.alloc(u8, pool_len) catch die("brot: alloc compressed failed\n", 18);
+    const comp_buf = alloc_mod.allocBytes(pool_len) orelse die("brot: alloc compressed failed\n", 18);
     var total_read: usize = 0;
     while (total_read < pool_len) {
         const r_res = linux.read(fd, comp_buf.ptr + total_read, pool_len - total_read);
@@ -111,8 +154,8 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
     }
     _ = linux.close(fd);
 
-    const raw_pool = decompress.decompressZstd(allocator, comp_buf) catch die("brot: zstd decompress failed\n", 20);
-    allocator.free(comp_buf);
+    const raw_pool = decompress.decompressZstd(alloc_mod.OsAlloc{}, comp_buf) catch die("brot: zstd decompress failed\n", 20);
+    alloc_mod.freeBytes(comp_buf);
 
     const pal_name = if (builtin.cpu.arch == .x86_64) "platform-linux-x86_64" else "platform-linux-aarch64";
     const pal_slice = pool.findEntry(raw_pool, pal_name) orelse die("brot: PAL not found in pool\n", 21);
