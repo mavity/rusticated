@@ -49,6 +49,8 @@ internal static class Program
         public UIntPtr Argc;
         public IntPtr WasmPayload;
         public UIntPtr WasmPayloadSize;
+        public IntPtr KwemuPayload;
+        public UIntPtr KwemuPayloadSize;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -92,6 +94,7 @@ internal static class Program
         GCHandle platformPin = new GCHandle();
         GCHandle runtimePin = new GCHandle();
         GCHandle wasmPin = new GCHandle();
+        GCHandle kwemuPin = new GCHandle();
         LoadLibraryCallback loadLibrary = LoadLibrary;
         GetProcAddressCallback getProcAddress = GetProcAddress;
         AllocCallback alloc = Allocate;
@@ -125,10 +128,12 @@ internal static class Program
             byte[] platform = ReadComponent("platform-windows-" + architecture);
             byte[] runtime = ReadComponent("runtime-" + architecture);
             byte[] wasm = ReadComponent("brain.wasm");
+            byte[] kwemu = ReadComponent("kwemu.wasm");
 
             platformPin = GCHandle.Alloc(platform, GCHandleType.Pinned);
             runtimePin = GCHandle.Alloc(runtime, GCHandleType.Pinned);
             wasmPin = GCHandle.Alloc(wasm, GCHandleType.Pinned);
+            kwemuPin = GCHandle.Alloc(kwemu, GCHandleType.Pinned);
             int totalPlatformSize = PrefixAbiOffset + platform.Length;
             platformAlloc = VirtualAlloc(
                 IntPtr.Zero,
@@ -165,6 +170,8 @@ internal static class Program
                 Argc = argumentCount,
                 WasmPayload = wasmPin.AddrOfPinnedObject(),
                 WasmPayloadSize = new UIntPtr((uint)wasm.Length),
+                KwemuPayload = kwemuPin.AddrOfPinnedObject(),
+                KwemuPayloadSize = new UIntPtr((uint)kwemu.Length),
             };
             Marshal.StructureToPtr(host, platformAlloc, false);
 
@@ -236,6 +243,10 @@ internal static class Program
             if (wasmPin.IsAllocated)
             {
                 wasmPin.Free();
+            }
+            if (kwemuPin.IsAllocated)
+            {
+                kwemuPin.Free();
             }
             if (previousInputCodePage != 0)
             {

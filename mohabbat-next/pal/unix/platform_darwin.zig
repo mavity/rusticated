@@ -17,6 +17,8 @@ const UnixPlatformHost = extern struct {
     argc: usize,
     wasm_bytes: ?[*]const u8,
     wasm_len: usize,
+    kwemu_bytes: ?[*]const u8 = null,
+    kwemu_len: usize = 0,
 };
 
 const MAX_HANDLES = 64;
@@ -2068,6 +2070,8 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     table.* = .{
         .wasm_bytes = s.host.wasm_bytes,
         .wasm_len = s.host.wasm_len,
+        .kwemu_bytes = s.host.kwemu_bytes,
+        .kwemu_len = s.host.kwemu_len,
         .alloc_mem = abiAllocMem,
         .protect_mem = abiProtectMem,
         .free_mem = abiFreeMem,

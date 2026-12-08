@@ -17,6 +17,8 @@ pub const UnixPlatformHost = extern struct {
     pid: u32,
     wasm_bytes: [*]const u8,
     wasm_len: usize,
+    kwemu_bytes: [*]const u8,
+    kwemu_len: usize,
 };
 
 fn flushIcache(ptr: [*]const u8, len: usize) void {
@@ -117,6 +119,7 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
     const runtime_name = if (builtin.cpu.arch == .x86_64) "runtime-x86_64" else "runtime-aarch64";
     const runtime_slice = pool.findEntry(raw_pool, runtime_name) orelse die("brot: runtime not found in pool\n", 22);
     const wasm_slice = pool.findEntry(raw_pool, "brain.wasm") orelse die("brot: application brain not found in pool\n", 28);
+    const kwemu_slice = pool.findEntry(raw_pool, "kwemu.wasm") orelse die("brot: kwemu.wasm not found in pool\n", 29);
 
     const code_aligned = (pal_slice.len + 4095) & ~@as(usize, 4095);
     const total_map = PREFIX_ABI_OFFSET + code_aligned;
@@ -137,6 +140,8 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
         .pid = @intCast(pid_res),
         .wasm_bytes = wasm_slice.ptr,
         .wasm_len = wasm_slice.len,
+        .kwemu_bytes = kwemu_slice.ptr,
+        .kwemu_len = kwemu_slice.len,
     };
 
     const code_ptr = pal_base + PREFIX_ABI_OFFSET;
