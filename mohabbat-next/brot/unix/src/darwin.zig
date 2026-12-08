@@ -80,8 +80,6 @@ fn die(msg: []const u8, code: c_int) noreturn {
 }
 
 pub fn runMain(argv: []const [*:0]const u8) noreturn {
-    const allocator = alloc_mod.os_allocator;
-
     var self_buf: [4096]u8 = undefined;
     var buf_len: u32 = self_buf.len - 1;
     if (_NSGetExecutablePath(&self_buf, &buf_len) != 0) die("brot: _NSGetExecutablePath failed\n", 10);
@@ -102,7 +100,7 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
     const pool_off = pool.parseU64(cstrSlice(argv[base_idx + 2])) orelse die("brot: bad pool_off\n", 13);
     const pool_len_u64 = pool.parseU64(cstrSlice(argv[base_idx + 3])) orelse die("brot: bad pool_len\n", 14);
     const tail_argv = argv[base_idx + 4 ..];
-    const user_argv = allocator.alloc([*:0]const u8, 1 + tail_argv.len) catch die("brot: alloc argv failed\n", 18);
+    const user_argv = alloc_mod.allocSlice([*:0]const u8, 1 + tail_argv.len) orelse die("brot: alloc argv failed\n", 18);
     user_argv[0] = me_path_z;
     @memcpy(user_argv[1..], tail_argv);
 
@@ -113,7 +111,7 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
     if (fd < 0) die("brot: open bundle failed\n", 16);
     if (lseek(fd, @intCast(pool_off), 0) < 0) die("brot: lseek failed\n", 17);
 
-    const comp_buf = allocator.alloc(u8, pool_len) catch die("brot: alloc compressed failed\n", 18);
+    const comp_buf = alloc_mod.allocBytes(pool_len) orelse die("brot: alloc compressed failed\n", 18);
     var total_read: usize = 0;
     while (total_read < pool_len) {
         const r = read(fd, comp_buf.ptr + total_read, pool_len - total_read);
@@ -122,8 +120,8 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
     }
     _ = close(fd);
 
-    const raw_pool = decompress.decompressZstd(allocator, comp_buf) catch die("brot: zstd decompress failed\n", 20);
-    allocator.free(comp_buf);
+    const raw_pool = decompress.decompressZstd(alloc_mod.OsAlloc{}, comp_buf) catch die("brot: zstd decompress failed\n", 20);
+    alloc_mod.freeBytes(comp_buf);
 
     const pal_name = if (builtin.cpu.arch == .x86_64) "platform-darwin-x86_64" else "platform-darwin-aarch64";
     const pal_slice = pool.findEntry(raw_pool, pal_name) orelse die("brot: PAL not found in pool\n", 21);
