@@ -855,6 +855,8 @@ fn initNetTestState(s: *PalState) void {
         .argc = 0,
         .wasm_payload = null,
         .wasm_payload_size = 0,
+        .kwemu_payload = null,
+        .kwemu_payload_size = 0,
     };
     s.iocp = @ptrFromInt(0x60);
     s.p_post_queued = netTestPostQueued;

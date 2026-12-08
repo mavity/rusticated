@@ -40,6 +40,30 @@ func findMohabbatNextDir() (string, error) {
 	return "", fmt.Errorf("could not locate mohabbat-next directory from %s", cwd)
 }
 
+func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
+	kwemuDir := filepath.Join(repoRoot, "mohabbat", "kwemu")
+	cmd := exec.Command("zig", "build")
+	cmd.Dir = kwemuDir
+	if verbose {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
+	if output, err := cmd.CombinedOutput(); err != nil && !verbose {
+		return "", fmt.Errorf("zig build in %s: %w\n%s", kwemuDir, err, string(output))
+	} else if err != nil {
+		return "", fmt.Errorf("zig build in %s: %w", kwemuDir, err)
+	}
+	outPath := filepath.Join(kwemuDir, "zig-out", "bin", "kwemu.wasm")
+	info, err := os.Stat(outPath)
+	if err != nil {
+		return "", fmt.Errorf("locate built kwemu.wasm (%s): %w", outPath, err)
+	}
+	if info.Size() == 0 {
+		return "", fmt.Errorf("built kwemu.wasm is empty: %s", outPath)
+	}
+	return outPath, nil
+}
+
 func checkTools() error {
 	tools := []string{
 		"zig",
@@ -330,7 +354,20 @@ func main() {
 		}
 	}
 
+	var (
+		kwemuWasmPath string
+		kwemuErr      error
+	)
+	compileWg.Add(1)
+	go func() {
+		defer compileWg.Done()
+		kwemuWasmPath, kwemuErr = buildKwemuWasm(repoRoot, verbose)
+	}()
+
 	compileWg.Wait()
+	if kwemuErr != nil {
+		errs = append(errs, fmt.Errorf("kwemu.wasm: %w", kwemuErr))
+	}
 	if len(errs) > 0 {
 		for _, e := range errs {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", e)
@@ -355,6 +392,7 @@ func main() {
 			PlatformWindowsAarch64: builtBins["platform-windows-aarch64"],
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
+			KwemuWasm:              kwemuWasmPath,
 		}
 		if err := assembleRunner(windowsRunnerExe, runnerAssets, outputPath); err != nil {
 			fmt.Fprintf(os.Stderr, "Error during runner assembly: %v\n", err)
@@ -405,6 +443,7 @@ func main() {
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			BrainWasm:              brainWasmPath,
+			KwemuWasm:              kwemuWasmPath,
 		}
 
 		if err := assembleVegetable(windowsHostExe, assemblyAssets, templatesDir, outputPath); err != nil {

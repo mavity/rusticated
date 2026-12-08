@@ -654,6 +654,8 @@ var zigTestSources = []zigTestSource{
 	{Path: "mohabbat-next/pal/unix/platform_linux.zig", NativeGOOS: "linux", UsesPalABI: true},
 	{Path: "mohabbat-next/runtime/src/pal_bridge.zig"},
 	{Path: "mohabbat-next/runtime/src/guest_memory.zig"},
+	{Path: "mohabbat-next/runtime/src/virtual_io.zig", UsesPalABI: true},
+	{Path: "mohabbat-next/runtime/src/kwemu_spawn.zig", UsesPalABI: true},
 	{Path: "mohabbat-next/runtime/src/wasm_env.zig", UsesPalABI: true, UsesZwasm: true},
 	{Path: "mohabbat-next/runtime/src/main.zig", UsesPalABI: true, UsesZwasm: true},
 	{Path: "mohabbat-next/brot/unix/src/decompress.zig"},

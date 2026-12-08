@@ -141,6 +141,46 @@ pub fn setExecutable(block: JitBlock) Error!void {
         return;
     }`,
 		},
+		{
+			file: "src/platform/jit_mem.zig",
+			old: `    if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
+        // D-045 chunk 12: Windows x86_64 RWX page via`,
+			new: `    if (builtin.os.tag == .windows and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64)) {
+        // D-045 chunk 12: Windows x86_64/aarch64 RWX page via`,
+		},
+		{
+			file: "src/platform/jit_mem.zig",
+			old: `    if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
+        // MEM.FREE.RELEASE requires size = 0 and addr = the`,
+			new: `    if (builtin.os.tag == .windows and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64)) {
+        // MEM.FREE.RELEASE requires size = 0 and addr = the`,
+		},
+		{
+			file: "src/platform/jit_mem.zig",
+			old: `    if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
+        // Same as Linux: PAGE_EXECUTE_READWRITE means the page is
+        // already executable; x86_64 I/D coherency holds.
+        return;
+    }`,
+			new: `    if (builtin.os.tag == .windows and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64)) {
+        if (builtin.cpu.arch == .aarch64) {
+            const k32 = struct {
+                extern "kernel32" fn FlushInstructionCache(hProcess: std.os.windows.HANDLE, lpBaseAddress: ?*const anyopaque, dwSize: std.os.windows.SIZE_T) callconv(.winapi) std.os.windows.BOOL;
+            };
+            _ = k32.FlushInstructionCache(std.os.windows.GetCurrentProcess(), block.bytes.ptr, block.bytes.len);
+        }
+        return;
+    }`,
+		},
+		{
+			file: "src/platform/jit_mem.zig",
+			old: `    if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
+        return;
+    }`,
+			new: `    if (builtin.os.tag == .windows and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64)) {
+        return;
+    }`,
+		},
 		// 3. platform/signal.zig & trap_registry.zig
 		{
 			file: "src/platform/signal.zig",
@@ -158,10 +198,206 @@ pub fn setExecutable(block: JitBlock) Error!void {
 		{
 			file: "src/platform/trap_registry.zig",
 			old: `const max_code_regions = 1024;
-const max_guarded_regions = 4096;`,
+const max_guarded_regions = 4096;
+
+var code_regions: [max_code_regions]CodeRegion = undefined;
+var code_regions_len: usize = 0;
+var guarded_regions: [max_guarded_regions]GuardedRegion = undefined;
+var guarded_regions_len: usize = 0;
+
+/// Register a published JIT code region. ` + "`funcs`" + ` must be sorted
+/// ascending by ` + "`code_off`" + ` and outlive the registration.
+pub fn registerCodeRegion(start: usize, end: usize, funcs: []const FuncEntry) Error!void {
+    std.debug.assert(start < end);
+    if (code_regions_len == max_code_regions) return Error.RegistryFull;
+    code_regions[code_regions_len] = .{ .start = start, .end = end, .funcs = funcs };
+    code_regions_len += 1;
+}
+
+/// Unregister by region start (swap-remove). No-op when absent —
+/// teardown paths may run after a failed/partial publish.
+pub fn unregisterCodeRegion(start: usize) void {
+    var i: usize = 0;
+    while (i < code_regions_len) : (i += 1) {
+        if (code_regions[i].start == start) {
+            code_regions_len -= 1;
+            code_regions[i] = code_regions[code_regions_len];
+            return;
+        }
+    }
+}`,
 			new: `const is_freestanding = @import("builtin").os.tag == .freestanding;
-const max_code_regions = if (is_freestanding) 4 else 1024;
-const max_guarded_regions = if (is_freestanding) 4 else 4096;`,
+const max_code_regions = 4096;
+const max_guarded_regions = 4096;
+
+const freestanding_trap_alloc = if (is_freestanding) struct {
+    extern fn mohabbat_raw_alloc(size: usize, align_bytes: usize) callconv(.c) ?[*]u8;
+    extern fn mohabbat_raw_free(ptr: [*]u8, size: usize) callconv(.c) void;
+} else struct {};
+
+var code_regions_inline: [if (is_freestanding) 4 else max_code_regions]CodeRegion = undefined;
+var code_regions_heap: ?[*]CodeRegion = null;
+var code_regions_heap_cap: usize = 0;
+var code_regions_len: usize = 0;
+var guarded_regions_inline: [if (is_freestanding) 4 else max_guarded_regions]GuardedRegion = undefined;
+var guarded_regions_heap: ?[*]GuardedRegion = null;
+var guarded_regions_heap_cap: usize = 0;
+var guarded_regions_len: usize = 0;
+
+inline fn codeRegionsCap() usize {
+    return if (is_freestanding and code_regions_heap != null) code_regions_heap_cap else code_regions_inline.len;
+}
+
+inline fn codeRegionsSlice() []CodeRegion {
+    const ptr: [*]CodeRegion = if (is_freestanding)
+        (code_regions_heap orelse &code_regions_inline)
+    else
+        &code_regions_inline;
+    return ptr[0..codeRegionsCap()];
+}
+
+inline fn guardedRegionsCap() usize {
+    return if (is_freestanding and guarded_regions_heap != null) guarded_regions_heap_cap else guarded_regions_inline.len;
+}
+
+inline fn guardedRegionsSlice() []GuardedRegion {
+    const ptr: [*]GuardedRegion = if (is_freestanding)
+        (guarded_regions_heap orelse &guarded_regions_inline)
+    else
+        &guarded_regions_inline;
+    return ptr[0..guardedRegionsCap()];
+}
+
+/// Register a published JIT code region. ` + "`funcs`" + ` must be sorted
+/// ascending by ` + "`code_off`" + ` and outlive the registration.
+pub fn registerCodeRegion(start: usize, end: usize, funcs: []const FuncEntry) Error!void {
+    std.debug.assert(start < end);
+    const cur_cap = codeRegionsCap();
+    if (code_regions_len == cur_cap) {
+        if (!is_freestanding or cur_cap >= max_code_regions) return Error.RegistryFull;
+        const new_cap = @min(max_code_regions, @max(@as(usize, 64), cur_cap * 2));
+        const raw = freestanding_trap_alloc.mohabbat_raw_alloc(new_cap * @sizeOf(CodeRegion), @alignOf(CodeRegion)) orelse return Error.RegistryFull;
+        const new_ptr: [*]CodeRegion = @ptrCast(@alignCast(raw));
+        const old_slice = codeRegionsSlice();
+        @memcpy(new_ptr[0..code_regions_len], old_slice[0..code_regions_len]);
+        const old_heap = code_regions_heap;
+        const old_cap = code_regions_heap_cap;
+        code_regions_heap = new_ptr;
+        code_regions_heap_cap = new_cap;
+        if (old_heap) |oh| {
+            freestanding_trap_alloc.mohabbat_raw_free(@ptrCast(oh), old_cap * @sizeOf(CodeRegion));
+        }
+    }
+    const regions = codeRegionsSlice();
+    regions[code_regions_len] = .{ .start = start, .end = end, .funcs = funcs };
+    code_regions_len += 1;
+}
+
+/// Unregister by region start (swap-remove). No-op when absent —
+/// teardown paths may run after a failed/partial publish.
+pub fn unregisterCodeRegion(start: usize) void {
+    const regions = codeRegionsSlice();
+    var i: usize = 0;
+    while (i < code_regions_len) : (i += 1) {
+        if (regions[i].start == start) {
+            code_regions_len -= 1;
+            regions[i] = regions[code_regions_len];
+            return;
+        }
+    }
+}`,
+		},
+		{
+			file: "src/platform/trap_registry.zig",
+			old: `/// Register a guarded reservation ` + "`[base, end)`" + `. Called by
+/// ` + "`guarded_mem.reserve`" + ` — not by feature code.
+pub fn registerGuarded(base: usize, end: usize) Error!void {
+    std.debug.assert(base < end);
+    if (guarded_regions_len == max_guarded_regions) return Error.RegistryFull;
+    guarded_regions[guarded_regions_len] = .{ .base = base, .end = end };
+    guarded_regions_len += 1;
+}
+
+/// Unregister by reservation base (swap-remove). No-op when absent.
+pub fn unregisterGuarded(base: usize) void {
+    var i: usize = 0;
+    while (i < guarded_regions_len) : (i += 1) {
+        if (guarded_regions[i].base == base) {
+            guarded_regions_len -= 1;
+            guarded_regions[i] = guarded_regions[guarded_regions_len];
+            return;
+        }
+    }
+}`,
+			new: `/// Register a guarded reservation ` + "`[base, end)`" + `. Called by
+/// ` + "`guarded_mem.reserve`" + ` — not by feature code.
+pub fn registerGuarded(base: usize, end: usize) Error!void {
+    std.debug.assert(base < end);
+    const cur_cap = guardedRegionsCap();
+    if (guarded_regions_len == cur_cap) {
+        if (!is_freestanding or cur_cap >= max_guarded_regions) return Error.RegistryFull;
+        const new_cap = @min(max_guarded_regions, @max(@as(usize, 64), cur_cap * 2));
+        const raw = freestanding_trap_alloc.mohabbat_raw_alloc(new_cap * @sizeOf(GuardedRegion), @alignOf(GuardedRegion)) orelse return Error.RegistryFull;
+        const new_ptr: [*]GuardedRegion = @ptrCast(@alignCast(raw));
+        const old_slice = guardedRegionsSlice();
+        @memcpy(new_ptr[0..guarded_regions_len], old_slice[0..guarded_regions_len]);
+        const old_heap = guarded_regions_heap;
+        const old_cap = guarded_regions_heap_cap;
+        guarded_regions_heap = new_ptr;
+        guarded_regions_heap_cap = new_cap;
+        if (old_heap) |oh| {
+            freestanding_trap_alloc.mohabbat_raw_free(@ptrCast(oh), old_cap * @sizeOf(GuardedRegion));
+        }
+    }
+    const regions = guardedRegionsSlice();
+    regions[guarded_regions_len] = .{ .base = base, .end = end };
+    guarded_regions_len += 1;
+}
+
+/// Unregister by reservation base (swap-remove). No-op when absent.
+pub fn unregisterGuarded(base: usize) void {
+    const regions = guardedRegionsSlice();
+    var i: usize = 0;
+    while (i < guarded_regions_len) : (i += 1) {
+        if (regions[i].base == base) {
+            guarded_regions_len -= 1;
+            regions[i] = regions[guarded_regions_len];
+            return;
+        }
+    }
+}`,
+		},
+		{
+			file: "src/platform/trap_registry.zig",
+			old: `fn isGuardedAddr(addr: usize) bool {
+    for (guarded_regions[0..guarded_regions_len]) |g| {
+        if (addr >= g.base and addr < g.end) return true;
+    }
+    return false;
+}`,
+			new: `fn isGuardedAddr(addr: usize) bool {
+    const regions = guardedRegionsSlice();
+    for (regions[0..guarded_regions_len]) |g| {
+        if (addr >= g.base and addr < g.end) return true;
+    }
+    return false;
+}`,
+		},
+		{
+			file: "src/platform/trap_registry.zig",
+			old: `fn findCodeRegion(pc: usize) ?*const CodeRegion {
+    for (code_regions[0..code_regions_len]) |*r| {
+        if (pc >= r.start and pc < r.end) return r;
+    }
+    return null;
+}`,
+			new: `fn findCodeRegion(pc: usize) ?*const CodeRegion {
+    const regions = codeRegionsSlice();
+    for (regions[0..code_regions_len]) |*r| {
+        if (pc >= r.start and pc < r.end) return r;
+    }
+    return null;
+}`,
 		},
 		// 4. engine/codegen/shared/throw_trampoline.zig & eh_registry.zig
 		{
@@ -1252,7 +1488,11 @@ pub fn jitThunkFor(comptime Sig: type) _api_handles.JitCallbackFn {
             if (Ret == void) return null;
             switch (@typeInfo(Ret)) {
                 .error_union => |eu| {
-                    const ok = ret catch return @ptrFromInt(1);
+                    const ok = ret catch {
+                        jrt.trap_flag = 1;
+                        jrt.trap_kind = 19;
+                        return null;
+                    };
                     if (eu.payload != void) res_vals[0] = zigToVal(eu.payload, ok);
                 },
                 else => res_vals[0] = zigToVal(Ret, ret),
@@ -1392,11 +1632,12 @@ const _api_handles = @import("../api/handles.zig");`,
         return @ptrCast(@alignCast(jp));
     }`,
 		},
-		// 14. zwasm.zig: expose setBoundsChecks + classifyGuardFault for runtime/PAL VEH
+		// 14. zwasm.zig: expose setBoundsChecks + classifyGuardFault + JitSlotHost for runtime/PAL VEH & kwemu JIT
 		{
 			file: "src/zwasm.zig",
 			old:  `pub const Caller = @import("zwasm/caller.zig").Caller;`,
 			new: `pub const Caller = @import("zwasm/caller.zig").Caller;
+pub const JitSlotHost = @import("zwasm/jit_slot.zig").JitSlotHost;
 pub const BoundsChecks = @import("engine/compile.zig").BoundsChecks;
 pub fn setBoundsChecks(mode: BoundsChecks) void {
     @import("engine/compile.zig").setBoundsChecks(mode);
@@ -2726,5 +2967,361 @@ func prepareZwasmOverlay(zigBuildDir string, verbose bool) (string, error) {
 		return "", fmt.Errorf("prepare zwasm overlay %s: %w", overlayDir, err)
 	}
 
+	for relPath, content := range zwasmOverlayExtraFiles() {
+		target := filepath.Join(overlayDir, filepath.FromSlash(relPath))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return "", fmt.Errorf("create dir for extra zwasm file %s: %w", target, err)
+		}
+		if err := writeFileIfChanged(target, []byte(content), 0o644); err != nil {
+			return "", fmt.Errorf("write extra zwasm file %s: %w", target, err)
+		}
+	}
+
 	return filepath.Join(overlaySrc, "zwasm.zig"), nil
+}
+
+func zwasmOverlayExtraFiles() map[string]string {
+	return map[string]string{
+		"src/zwasm/jit_slot.zig": `const std = @import("std");
+const _instance = @import("instance.zig");
+const _runner = @import("../engine/runner.zig");
+const _jit_abi = @import("../engine/codegen/shared/jit_abi.zig");
+const _shared_thunk = @import("../engine/codegen/shared/thunk.zig");
+const _jit_mem = @import("../platform/jit_mem.zig");
+const _zir = @import("../ir/zir.zig");
+const _value = @import("../runtime/value.zig");
+
+const jit_fn_params = [_]_zir.ValType{ .i64, .i64, .i64, .i64 };
+const jit_fn_results = [_]_zir.ValType{.i64};
+const jit_fn_sig: _zir.FuncType = .{
+    .params = &jit_fn_params,
+    .results = &jit_fn_results,
+};
+
+const MemGrowFn = *const fn (rt: *_jit_abi.JitRuntime, delta_pages: u32) callconv(.c) i32;
+
+const GrowLink = struct {
+    rt: ?*_jit_abi.JitRuntime = null,
+    host: ?*JitSlotHost = null,
+    orig_fn: ?MemGrowFn = null,
+};
+
+var g_grow_links: [8]GrowLink = @splat(.{});
+
+fn wrappedMemoryGrow(rt: *_jit_abi.JitRuntime, delta_pages: u32) callconv(.c) i32 {
+    var orig: ?MemGrowFn = null;
+    var host_opt: ?*JitSlotHost = null;
+    for (&g_grow_links) |*link| {
+        if (link.rt == rt) {
+            orig = link.orig_fn;
+            host_opt = link.host;
+            break;
+        }
+    }
+    const f = orig orelse return -1;
+    const res = f(rt, delta_pages);
+    if (res >= 0) {
+        if (host_opt) |host| {
+            host.syncMemoryFromHost();
+        }
+    }
+    return res;
+}
+
+const SlotEntry = struct {
+    compiled: _runner.CompiledWasm,
+    rt: _jit_abi.JitRuntime,
+    globals: []_value.Value,
+    thunk_arena: _jit_mem.JitBlock,
+    orig_host_funcptr: u64,
+    orig_view_funcptr: u64,
+};
+
+pub const JitSlotHost = struct {
+    alloc: std.mem.Allocator = undefined,
+    host_jit: ?*_runner.JitInstance = null,
+    slots: std.AutoHashMapUnmanaged(u32, *SlotEntry) = .{},
+    view_ready: bool = false,
+    host_typeidx: u32 = 0,
+    view_funcptrs: ?[*]u64 = null,
+    view_typeidxs: ?[*]u32 = null,
+    view_len: usize = 0,
+    reverse_thunks: ?_jit_mem.JitBlock = null,
+    table_desc: [1]_jit_abi.TableSlice = undefined,
+    table_ci: [1]_jit_abi.TableJitCallInfo = undefined,
+    grow_hooked: bool = false,
+
+    pub fn bind(self: *JitSlotHost, alloc: std.mem.Allocator, host_inst: *_instance.Instance) void {
+        self.alloc = alloc;
+        const jp = host_inst.handle.jit orelse {
+            self.host_jit = null;
+            return;
+        };
+        self.host_jit = @ptrCast(@alignCast(jp));
+    }
+
+    pub fn deinit(self: *JitSlotHost) void {
+        if (self.host_jit) |hj| {
+            if (self.grow_hooked) {
+                for (&g_grow_links) |*link| {
+                    if (link.rt == &hj.owned.rt and link.host == self) {
+                        if (link.orig_fn) |orig| {
+                            hj.owned.rt.memory_grow_fn = orig;
+                        }
+                        link.* = .{};
+                        break;
+                    }
+                }
+                self.grow_hooked = false;
+            }
+            var it = self.slots.iterator();
+            while (it.next()) |kv| {
+                const slot = kv.key_ptr.*;
+                const entry = kv.value_ptr.*;
+                if (slot < hj.owned.funcptrs.len) {
+                    hj.owned.funcptrs[slot] = entry.orig_host_funcptr;
+                }
+                if (self.view_funcptrs) |vf| {
+                    if (slot < self.view_len) {
+                        vf[slot] = entry.orig_view_funcptr;
+                    }
+                }
+                self.destroySlot(entry);
+            }
+        }
+        self.slots.deinit(self.alloc);
+        self.slots = .{};
+        if (self.view_ready) {
+            if (self.reverse_thunks) |rt_arena| {
+                _shared_thunk.freeArena(rt_arena);
+                self.reverse_thunks = null;
+            }
+            if (self.view_funcptrs) |vf| {
+                if (self.view_len > 0) self.alloc.free(vf[0..self.view_len]);
+            }
+            if (self.view_typeidxs) |vt| {
+                if (self.view_len > 0) self.alloc.free(vt[0..self.view_len]);
+            }
+            self.view_funcptrs = null;
+            self.view_typeidxs = null;
+            self.view_len = 0;
+            self.view_ready = false;
+        }
+        self.host_jit = null;
+    }
+
+    pub fn caps(self: *const JitSlotHost) u32 {
+        const hj = self.host_jit orelse return 0;
+        if (hj.owned.rt.mem_limit == 0) return 0;
+        if (hj.owned.funcptrs.len == 0) return 0;
+        if (!_shared_thunk.sigFitsThunk(jit_fn_sig)) return 0;
+        // cap_available (1) | cap_mem32 (2) | cap_table (16) | cap_simd (32)
+        return 1 | 2 | 16 | 32;
+    }
+
+    pub fn activeCount(self: *const JitSlotHost) usize {
+        return self.slots.count();
+    }
+
+    pub fn compile(self: *JitSlotHost, wasm_bytes: []const u8, slot: u32, _: u32) i32 {
+        self.compileImpl(wasm_bytes, slot) catch return -1;
+        return 0;
+    }
+
+    pub fn free(self: *JitSlotHost, slot: u32) void {
+        const hj = self.host_jit orelse return;
+        const kv = self.slots.fetchRemove(slot) orelse return;
+        const entry = kv.value;
+        if (slot < hj.owned.funcptrs.len) {
+            hj.owned.funcptrs[slot] = entry.orig_host_funcptr;
+        }
+        if (self.view_funcptrs) |vf| {
+            if (slot < self.view_len) {
+                vf[slot] = entry.orig_view_funcptr;
+            }
+        }
+        self.destroySlot(entry);
+    }
+
+    fn syncMemoryFromHost(self: *JitSlotHost) void {
+        const hj = self.host_jit orelse return;
+        const base = hj.owned.rt.vm_base;
+        const limit = hj.owned.rt.mem_limit;
+        var it = self.slots.valueIterator();
+        while (it.next()) |entry_ptr| {
+            entry_ptr.*.rt.vm_base = base;
+            entry_ptr.*.rt.mem_limit = limit;
+        }
+    }
+
+    fn ensureViewAndGrowHook(self: *JitSlotHost, hj: *_runner.JitInstance, slot: u32) !void {
+        if (slot >= hj.owned.funcptrs.len or slot >= hj.owned.typeidxs.len) {
+            return error.SlotOutOfRange;
+        }
+        const expected_k = hj.owned.typeidxs[slot];
+        if (expected_k == std.math.maxInt(u32)) return error.InvalidSlotType;
+
+        if (!self.view_ready) {
+            const n = hj.owned.funcptrs.len;
+            const vf = try self.alloc.alloc(u64, n);
+            errdefer self.alloc.free(vf);
+            @memset(vf, 0);
+
+            const vt = try self.alloc.alloc(u32, n);
+            errdefer self.alloc.free(vt);
+            @memset(vt, std.math.maxInt(u32));
+
+            var match_count: usize = 0;
+            for (0..n) |i| {
+                if (hj.owned.typeidxs[i] == expected_k and hj.owned.funcptrs[i] != 0) {
+                    match_count += 1;
+                }
+            }
+
+            const rev_arena = try _shared_thunk.allocArena(match_count);
+            errdefer _shared_thunk.freeArena(rev_arena);
+
+            var t_idx: usize = 0;
+            const host_rt_addr = @intFromPtr(&hj.owned.rt);
+            for (0..n) |i| {
+                if (hj.owned.typeidxs[i] == expected_k and hj.owned.funcptrs[i] != 0) {
+                    const buf = _shared_thunk.thunkSlot(rev_arena, t_idx);
+                    _shared_thunk.emitThunk(buf, host_rt_addr, @intCast(hj.owned.funcptrs[i]), jit_fn_sig);
+                    vf[i] = @intFromPtr(buf.ptr);
+                    vt[i] = 0; // type 0 in ephemeral modules is (i64,i64,i64,i64)->i64
+                    t_idx += 1;
+                }
+            }
+            if (match_count > 0) {
+                try _shared_thunk.finalizeArena(rev_arena);
+            }
+
+            self.host_typeidx = expected_k;
+            self.view_funcptrs = vf.ptr;
+            self.view_typeidxs = vt.ptr;
+            self.view_len = n;
+            self.reverse_thunks = rev_arena;
+            self.table_desc[0] = .{
+                .refs = if (hj.owned.tables_descriptors.len > 0) hj.owned.tables_descriptors[0].refs else undefined,
+                .len = n,
+                .max = n,
+                .funcptrs = vf.ptr,
+            };
+            self.table_ci[0] = .{
+                .funcptr_base = vf.ptr,
+                .typeidx_base = vt.ptr,
+            };
+            self.view_ready = true;
+        } else if (expected_k != self.host_typeidx) {
+            return error.InvalidSlotType;
+        }
+
+        if (!self.grow_hooked) {
+            for (&g_grow_links) |*link| {
+                if (link.rt == null) {
+                    link.* = .{
+                        .rt = &hj.owned.rt,
+                        .host = self,
+                        .orig_fn = hj.owned.rt.memory_grow_fn,
+                    };
+                    hj.owned.rt.memory_grow_fn = wrappedMemoryGrow;
+                    self.grow_hooked = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn compileImpl(self: *JitSlotHost, wasm_bytes: []const u8, slot: u32) !void {
+        const hj = self.host_jit orelse return error.NotBound;
+        if (wasm_bytes.len == 0) return error.EmptyModule;
+        try self.ensureViewAndGrowHook(hj, slot);
+
+        var compiled = try _runner.compileWasm(self.alloc, wasm_bytes);
+        errdefer compiled.deinit(self.alloc);
+
+        if (compiled.num_imports != 0 or compiled.func_sigs.len == 0) {
+            return error.UnsupportedShape;
+        }
+        const sig0 = compiled.func_sigs[0];
+        if (sig0.params.len != 4 or sig0.results.len != 1 or sig0.results[0] != .i64) {
+            return error.UnsupportedShape;
+        }
+        for (sig0.params) |p| {
+            if (p != .i64) return error.UnsupportedShape;
+        }
+
+        const f0_off = compiled.module.func_offsets[0];
+        const f0_entry = @intFromPtr(compiled.module.block.bytes.ptr + f0_off);
+
+        const n_globals = compiled.globals_valtypes.len;
+        const globals: []_value.Value = if (n_globals > 0) try self.alloc.alloc(_value.Value, n_globals) else &.{};
+        errdefer if (globals.len > 0) self.alloc.free(globals);
+        for (globals) |*g| g.* = .{ .bits128 = 0 };
+
+        const entry = try self.alloc.create(SlotEntry);
+        errdefer self.alloc.destroy(entry);
+
+        const thunk_arena = try _shared_thunk.allocArena(1);
+        errdefer _shared_thunk.freeArena(thunk_arena);
+
+        const vf = self.view_funcptrs.?;
+        const vt = self.view_typeidxs.?;
+        const prev_opt = self.slots.get(slot);
+        const orig_host_fp: u64 = if (prev_opt) |prev| prev.orig_host_funcptr else hj.owned.funcptrs[slot];
+        const orig_view_fp: u64 = if (prev_opt) |prev| prev.orig_view_funcptr else vf[slot];
+
+        entry.* = .{
+            .compiled = compiled,
+            .rt = .{
+                .vm_base = hj.owned.rt.vm_base,
+                .mem_limit = hj.owned.rt.mem_limit,
+                .funcptr_base = vf,
+                .table_size = self.view_len,
+                .typeidx_base = vt,
+                .trap_flag = 0,
+                .globals_base = if (globals.len > 0) globals.ptr else undefined,
+                .globals_count = @intCast(globals.len),
+                .host_dispatch_base = undefined,
+                .host_dispatch_count = 0,
+                .tables_ptr = &self.table_desc,
+                .tables_count = 1,
+                .tables_jit_ci_ptr = &self.table_ci,
+                .tables_jit_ci_count = 1,
+                .host_state = hj.owned.rt.host_state,
+                .memory_grow_fn = hj.owned.rt.memory_grow_fn,
+                .stack_limit = hj.owned.rt.stack_limit,
+                .mem0_shared = hj.owned.rt.mem0_shared,
+                .mem0_page_size_log2 = hj.owned.rt.mem0_page_size_log2,
+            },
+            .globals = globals,
+            .thunk_arena = thunk_arena,
+            .orig_host_funcptr = orig_host_fp,
+            .orig_view_funcptr = orig_view_fp,
+        };
+
+        const thunk_buf = _shared_thunk.thunkSlot(thunk_arena, 0);
+        _shared_thunk.emitThunk(thunk_buf, @intFromPtr(&entry.rt), f0_entry, jit_fn_sig);
+        try _shared_thunk.finalizeArena(thunk_arena);
+
+        try self.slots.put(self.alloc, slot, entry);
+
+        const thunk_addr: u64 = @intFromPtr(thunk_buf.ptr);
+        hj.owned.funcptrs[slot] = thunk_addr;
+        vf[slot] = thunk_addr;
+
+        if (prev_opt) |prev| {
+            self.destroySlot(prev);
+        }
+    }
+
+    fn destroySlot(self: *JitSlotHost, entry: *SlotEntry) void {
+        _shared_thunk.freeArena(entry.thunk_arena);
+        if (entry.globals.len > 0) self.alloc.free(entry.globals);
+        entry.compiled.deinit(self.alloc);
+        self.alloc.destroy(entry);
+    }
+};
+`,
+	}
 }
