@@ -37,43 +37,50 @@ fn osMunmap(ptr: [*]u8, len: usize) void {
 
 const HEADER_SIZE: usize = 16;
 
-fn mmapAlloc(_: *anyopaque, len: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+pub fn allocBytes(len: usize) ?[]u8 {
+    if (len == 0) return &.{};
     const total = pageAlign(len + HEADER_SIZE);
     const base = osMmap(total, true) orelse return null;
     const hdr: *usize = @ptrCast(@alignCast(base));
     hdr.* = total;
-    return base + HEADER_SIZE;
+    return (base + HEADER_SIZE)[0..len];
 }
 
-fn mmapResize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+pub fn allocSlice(comptime T: type, count: usize) ?[]T {
+    const bytes = allocBytes(count * @sizeOf(T)) orelse return null;
+    const ptr: [*]T = @ptrCast(@alignCast(bytes.ptr));
+    return ptr[0..count];
+}
+
+pub fn reallocBytes(memory: []u8, new_len: usize) ?[]u8 {
+    if (memory.len == 0) return allocBytes(new_len);
     const base = memory.ptr - HEADER_SIZE;
     const hdr: *usize = @ptrCast(@alignCast(base));
-    return new_len + HEADER_SIZE <= hdr.*;
-}
-
-fn mmapRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-    if (mmapResize(ctx, memory, alignment, new_len, ret_addr)) return memory.ptr;
-    const new_ptr = mmapAlloc(ctx, new_len, alignment, ret_addr) orelse return null;
+    if (new_len + HEADER_SIZE <= hdr.*) {
+        return memory.ptr[0..new_len];
+    }
+    const new_slice = allocBytes(new_len) orelse return null;
     const copy_len = @min(memory.len, new_len);
-    @memcpy(new_ptr[0..copy_len], memory[0..copy_len]);
-    mmapFree(ctx, memory, alignment, ret_addr);
-    return new_ptr;
+    @memcpy(new_slice[0..copy_len], memory[0..copy_len]);
+    freeBytes(memory);
+    return new_slice;
 }
 
-fn mmapFree(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+pub fn freeBytes(memory: []u8) void {
+    if (memory.len == 0) return;
     const base = memory.ptr - HEADER_SIZE;
     const hdr: *usize = @ptrCast(@alignCast(base));
     osMunmap(base, hdr.*);
 }
 
-var dummy_ctx: u8 = 0;
-
-pub const os_allocator: std.mem.Allocator = .{
-    .ptr = &dummy_ctx,
-    .vtable = &.{
-        .alloc = mmapAlloc,
-        .resize = mmapResize,
-        .remap = mmapRemap,
-        .free = mmapFree,
-    },
+pub const OsAlloc = struct {
+    pub fn alloc(_: @This(), len: usize) ?[]u8 {
+        return allocBytes(len);
+    }
+    pub fn realloc(_: @This(), buf: []u8, new_len: usize) ?[]u8 {
+        return reallocBytes(buf, new_len);
+    }
+    pub fn free(_: @This(), buf: []u8) void {
+        freeBytes(buf);
+    }
 };

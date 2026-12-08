@@ -38,7 +38,7 @@ run() {
     tmp_exe="$(mktemp "$tmp_dir/🐚︎XXXXXXXXXXXX")" || { echo "Could not create launcher in $tmp_dir" >&2; exit 1; }
     trap 'rm -f "$tmp_exe"' EXIT
 
-    tail -c "+$((b_off + 1))" "$ME" | head -c "$b_len" > "$tmp_exe"
+    tail -c "+$((b_off + 1))" "$ME" 2>/dev/null | head -c "$b_len" > "$tmp_exe"
     [ -s "$tmp_exe" ] || { echo "brot: failed to extract launcher into $tmp_exe from $ME" >&2; exit 3; }
     chmod 700 "$tmp_exe"
     exec "$tmp_exe" "$ME" "$pool_off" "$pool_len" "$@"
