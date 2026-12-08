@@ -148,6 +148,8 @@ pub const ProcessSpawnOverlapped = extern struct {
 pub const PalAbiTable = extern struct {
     wasm_bytes: ?[*]const u8,
     wasm_len: usize,
+    kwemu_bytes: ?[*]const u8,
+    kwemu_len: usize,
 
     alloc_mem: *const fn (usize, usize, u32) callconv(pal_cc) ?[*]u8,
     protect_mem: *const fn ([*]u8, usize, u32) callconv(pal_cc) i32,
@@ -211,7 +213,7 @@ comptime {
     if (@sizeOf(AbiStat) != 112) @compileError("AbiStat must be 112 bytes");
     if (@sizeOf(AbiMemorySlot) != 16) @compileError("AbiMemorySlot must be 16 bytes");
     if (@sizeOf(AbiPlatformInfo) != 1264) @compileError("AbiPlatformInfo must be 1264 bytes");
-    if (@sizeOf(PalAbiTable) != 48 * 8) @compileError("PalAbiTable must be 48 slots (384 bytes)");
+    if (@sizeOf(PalAbiTable) != 50 * 8) @compileError("PalAbiTable must be 50 slots (400 bytes)");
 }
 
 test "ABI struct sizes and offsets" {
@@ -219,6 +221,6 @@ test "ABI struct sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(ProcessSpawnOverlapped));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(AbiStat));
     try std.testing.expectEqual(@as(usize, 1264), @sizeOf(AbiPlatformInfo));
-    try std.testing.expectEqual(@as(usize, 384), @sizeOf(PalAbiTable));
-    try std.testing.expectEqual(@as(usize, 0x178), @offsetOf(PalAbiTable, "system_info_wait"));
+    try std.testing.expectEqual(@as(usize, 400), @sizeOf(PalAbiTable));
+    try std.testing.expectEqual(@as(usize, 0x188), @offsetOf(PalAbiTable, "system_info_wait"));
 }

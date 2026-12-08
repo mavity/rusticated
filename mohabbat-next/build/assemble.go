@@ -81,6 +81,7 @@ type AssemblyAssets struct {
 	RuntimeX86_64          string
 	RuntimeAarch64         string
 	BrainWasm              string
+	KwemuWasm              string
 }
 
 type poolItem struct {
@@ -133,6 +134,9 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 	if assets.BrainWasm == "" {
 		return nil, fmt.Errorf("application brain WASM is required")
 	}
+	if assets.KwemuWasm == "" {
+		return nil, fmt.Errorf("kwemu WASM is required")
+	}
 
 	items := []poolItem{
 		{name: "platform-windows-x86_64", path: assets.PlatformWindowsX86_64},
@@ -144,17 +148,23 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "runtime-x86_64", path: assets.RuntimeX86_64},
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
 		{name: "brain.wasm", path: assets.BrainWasm},
+		{name: "kwemu.wasm", path: assets.KwemuWasm},
 	}
 
 	return encodeSharedPool(items)
 }
 
 func buildRunnerSharedPool(assets AssemblyAssets) ([]byte, error) {
+	if assets.KwemuWasm == "" {
+		return nil, fmt.Errorf("kwemu WASM is required")
+	}
+
 	items := []poolItem{
 		{name: "platform-windows-x86_64", path: assets.PlatformWindowsX86_64},
 		{name: "platform-windows-aarch64", path: assets.PlatformWindowsAarch64},
 		{name: "runtime-x86_64", path: assets.RuntimeX86_64},
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
+		{name: "kwemu.wasm", path: assets.KwemuWasm},
 	}
 
 	return encodeSharedPool(items)

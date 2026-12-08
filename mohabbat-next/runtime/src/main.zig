@@ -3,19 +3,16 @@ const std = @import("std");
 const zwasm = @import("zwasm");
 const pal_abi = @import("pal_abi");
 const pal_bridge = @import("pal_bridge.zig");
+const virtual_io = @import("virtual_io.zig");
 const wasm_env = @import("wasm_env.zig");
+const kwemu_spawn = @import("kwemu_spawn.zig");
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
     .page_size_max = 16384,
 };
 
-const EntryKind = enum(u8) {
-    none = 0,
-    run = 1,
-    initialize = 2,
-    start = 3,
-};
+const EntryKind = wasm_env.EntryKind;
 
 const EntrySelection = struct {
     has_run: bool = false,
@@ -37,14 +34,30 @@ const EntrySelection = struct {
     }
 };
 
+const PendingWrapped = struct {
+    wop: *virtual_io.WrappedHostOp,
+    ctx: *wasm_env.GuestContext,
+};
+
 const RuntimeGlobals = struct {
     initialized: bool = false,
     arena: pal_bridge.PalArenaState = .{},
     engine: zwasm.Engine = undefined,
     module: zwasm.Module = undefined,
-    linker: zwasm.Linker = undefined,
-    instance: zwasm.Instance = undefined,
-    entry_kind: EntryKind = .none,
+    has_kwemu_module: bool = false,
+    kwemu_module: zwasm.Module = undefined,
+    kwemu_bytes: ?[*]const u8 = null,
+    kwemu_bytes_len: usize = 0,
+    root_ctx: ?*wasm_env.GuestContext = null,
+    contexts: std.ArrayListUnmanaged(*wasm_env.GuestContext) = undefined,
+    wrapped_ops: std.ArrayListUnmanaged(PendingWrapped) = undefined,
+    remap_ops: std.ArrayListUnmanaged(*wasm_env.PathRemapOp) = undefined,
+    spawn_probes: std.ArrayListUnmanaged(*kwemu_spawn.SpawnProbe) = undefined,
+    path_sep: u8 = 0,
+
+    inline fn alloc(self: *RuntimeGlobals) std.mem.Allocator {
+        return pal_bridge.makePalAllocator(&self.arena);
+    }
 };
 
 var g_runtime: RuntimeGlobals = .{};
@@ -77,20 +90,479 @@ fn findEntryKind(module: *zwasm.Module, alloc: std.mem.Allocator) EntryKind {
     return selection.result();
 }
 
-fn invokeEntry(g: *RuntimeGlobals) void {
-    const name: []const u8 = switch (g.entry_kind) {
+fn invokeEntry(ctx: *wasm_env.GuestContext) void {
+    if (ctx.exited) return;
+    const name: []const u8 = switch (ctx.entry_kind) {
         .run => "run",
         .initialize => "_initialize",
         .start => "_start",
-        .none => return,
+        .none => {
+            if (!ctx.is_root) {
+                ctx.exit_code = 0;
+                ctx.exited = true;
+            }
+            return;
+        },
     };
-    var results: [0]zwasm.Value = .{};
-    g.instance.invoke(name, &.{}, &results) catch |err| {
-        var msg: [96]u8 = undefined;
-        const detail = std.fmt.bufPrint(&msg, "zwasm: guest entry trapped: {s}", .{@errorName(err)}) catch
-            panicMsg("zwasm: guest entry trapped");
-        panicMsg(detail);
+    if (ctx.entry_kind != .run and ctx.started) return;
+    ctx.started = true;
+
+    var results0: [0]zwasm.Value = .{};
+    ctx.instance.invoke(name, &.{}, &results0) catch |err| {
+        if (err == error.ResultArityMismatch) {
+            var results1: [1]zwasm.Value = undefined;
+            ctx.instance.invoke(name, &.{}, &results1) catch |err2| {
+                handleInvokeTrap(ctx, err2);
+                return;
+            };
+            if (results1[0] == .i32 and results1[0].i32 >= 0) {
+                if (ctx.is_root) {
+                    pal_bridge.abi().process_exit(results1[0].i32);
+                } else {
+                    ctx.exit_code = results1[0].i32;
+                    ctx.exited = true;
+                }
+            }
+            return;
+        }
+        handleInvokeTrap(ctx, err);
+        return;
     };
+
+    if (!ctx.is_root and ctx.entry_kind != .run) {
+        ctx.exit_code = 0;
+        ctx.exited = true;
+    }
+}
+
+fn handleInvokeTrap(ctx: *wasm_env.GuestContext, err: anyerror) void {
+    if (!ctx.is_root) {
+        if (ctx.forced_exit_code) |code| {
+            ctx.exit_code = code;
+        } else if (err == error.Interrupted) {
+            ctx.exit_code = 130;
+        } else {
+            ctx.exit_code = 1;
+        }
+        ctx.exited = true;
+        return;
+    }
+    var msg: [96]u8 = undefined;
+    const detail = std.fmt.bufPrint(&msg, "zwasm: guest entry trapped: {s}", .{@errorName(err)}) catch
+        panicMsg("zwasm: guest entry trapped");
+    panicMsg(detail);
+}
+
+fn closeHostHandle(token: u64) void {
+    pal_bridge.abi().handle_close(token);
+}
+
+fn signalChildCtx(ptr: *anyopaque, signum: u32) void {
+    const ctx: *wasm_env.GuestContext = @ptrCast(@alignCast(ptr));
+    if (ctx.exited) return;
+    switch (signum) {
+        2, 9, 15 => {
+            ctx.instance.interrupt();
+            ctx.needs_step = true;
+        },
+        else => {},
+    }
+}
+
+fn submitWrappedFn(ptr: *anyopaque, wop: *virtual_io.WrappedHostOp) void {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    const ctx: *wasm_env.GuestContext = @ptrCast(@alignCast(wop.owner.ptr));
+    g.wrapped_ops.append(g.alloc(), .{ .wop = wop, .ctx = ctx }) catch {
+        wop.abandoned = true;
+    };
+}
+
+fn submitRemapFn(ptr: *anyopaque, remap: *wasm_env.PathRemapOp) void {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    g.remap_ops.append(g.alloc(), remap) catch {
+        remap.abandoned = true;
+    };
+}
+
+fn cancelRuntimeOpFn(ptr: *anyopaque, owner_ptr: *anyopaque, ov_off: i32) bool {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    for (g.wrapped_ops.items) |item| {
+        if (item.wop.owner.ptr == owner_ptr and item.wop.guest_ov_off == ov_off and !item.wop.abandoned) {
+            item.wop.abandoned = true;
+            pal_bridge.abi().cancel(item.wop.headerPtr());
+            if (item.wop.owner.overlappedAt(ov_off, pal_abi.Overlapped)) |ov| {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                item.wop.owner.wake();
+            }
+            return true;
+        }
+    }
+    for (g.remap_ops.items) |remap| {
+        if (remap.owner.ptr == owner_ptr and remap.guest_ov_off == ov_off and !remap.abandoned) {
+            remap.abandoned = true;
+            pal_bridge.abi().cancel(&remap.host_ov);
+            if (remap.owner.overlappedAt(ov_off, pal_abi.Overlapped)) |ov| {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                remap.owner.wake();
+            }
+            return true;
+        }
+    }
+    for (g.spawn_probes.items) |probe| {
+        if (probe.owner.ptr == owner_ptr and probe.guest_ov_off == ov_off and !probe.abandoned) {
+            probe.abandoned = true;
+            pal_bridge.abi().cancel(&probe.ov);
+            if (probe.owner.overlappedAt(ov_off, pal_abi.Overlapped)) |ov| {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                probe.owner.wake();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hasKwemuModuleFn(ptr: *anyopaque) bool {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    return g.has_kwemu_module or (g.kwemu_bytes != null and g.kwemu_bytes_len > 0);
+}
+
+fn ensureKwemuCompiled(g: *RuntimeGlobals) bool {
+    if (g.has_kwemu_module) return true;
+    const kw_ptr = g.kwemu_bytes orelse return false;
+    if (g.kwemu_bytes_len == 0) return false;
+    const bytes = kw_ptr[0..g.kwemu_bytes_len];
+    const alloc = g.alloc();
+    var mod = g.engine.compile(bytes) catch return false;
+    errdefer mod.deinit();
+    var imports = mod.imports(alloc) catch return false;
+    defer imports.deinit();
+    for (imports.items) |imp| {
+        if (!std.mem.eql(u8, imp.module, "env")) return false;
+    }
+    g.kwemu_module = mod;
+    g.has_kwemu_module = true;
+    return true;
+}
+
+fn packNulList(alloc: std.mem.Allocator, items: []const []const u8) ![]u8 {
+    var total: usize = 0;
+    for (items) |item| total += item.len + 1;
+    const buf = try alloc.alloc(u8, total);
+    var off: usize = 0;
+    for (items) |item| {
+        @memcpy(buf[off..][0..item.len], item);
+        buf[off + item.len] = 0;
+        off += item.len + 1;
+    }
+    return buf;
+}
+
+fn spawnKwemuFn(
+    ptr: *anyopaque,
+    parent_ctx_ptr: *anyopaque,
+    owner: virtual_io.GuestOwner,
+    guest_ov_off: i32,
+    resolved_prog: []const u8,
+    resolved_args: []const []const u8,
+    env_vars: []const []const u8,
+    cwd: []const u8,
+    stdio_specs: []const kwemu_spawn.StdioSpec,
+    sysroot: []const u8,
+) bool {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    if (!ensureKwemuCompiled(g)) return false;
+    const parent_ctx: *wasm_env.GuestContext = @ptrCast(@alignCast(parent_ctx_ptr));
+    const alloc = g.alloc();
+
+    const child_ctx = alloc.create(wasm_env.GuestContext) catch return false;
+    var child_owns_ctx = true;
+    errdefer if (child_owns_ctx) alloc.destroy(child_ctx);
+
+    child_ctx.* = .{
+        .alloc = alloc,
+        .is_root = false,
+        .path_sep = g.path_sep,
+    };
+    child_ctx.handles = virtual_io.HandleTable.initEmptyStdio(alloc) catch return false;
+    var cleanup_child_handles = true;
+    errdefer if (cleanup_child_handles) child_ctx.handles.deinit(alloc, child_ctx, closeHostHandle);
+
+    // Build args: [resolved_prog, resolved_args...]
+    var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer arg_list.deinit(alloc);
+    arg_list.append(alloc, resolved_prog) catch return false;
+    for (resolved_args) |a| arg_list.append(alloc, a) catch return false;
+    child_ctx.args_packed = packNulList(alloc, arg_list.items) catch return false;
+    child_ctx.args_count = @intCast(arg_list.items.len);
+    errdefer {
+        alloc.free(child_ctx.args_packed);
+        child_ctx.args_packed = &.{};
+    }
+
+    // Build env (plus TERM if PTY specified one)
+    var pty_spec_opt: ?kwemu_spawn.StdioSpec = null;
+    for (stdio_specs) |s| {
+        if (s.kind == .pty) {
+            pty_spec_opt = s;
+            break;
+        }
+    }
+    var env_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer env_list.deinit(alloc);
+    for (env_vars) |kv| env_list.append(alloc, kv) catch return false;
+    var term_kv: []u8 = &.{};
+    defer if (term_kv.len > 0) alloc.free(term_kv);
+    if (pty_spec_opt) |ps| {
+        if (ps.pty_term.len > 0) {
+            term_kv = std.fmt.allocPrint(alloc, "TERM={s}", .{ps.pty_term}) catch return false;
+            env_list.append(alloc, term_kv) catch return false;
+        }
+    }
+    child_ctx.env_packed = packNulList(alloc, env_list.items) catch return false;
+    child_ctx.env_count = @intCast(env_list.items.len);
+    child_ctx.has_env_override = true;
+    errdefer {
+        alloc.free(child_ctx.env_packed);
+        child_ctx.env_packed = &.{};
+    }
+
+    if (cwd.len > 0) {
+        child_ctx.cwd_buf = alloc.dupe(u8, cwd) catch return false;
+    }
+    errdefer if (child_ctx.cwd_buf.len > 0) {
+        alloc.free(child_ctx.cwd_buf);
+        child_ctx.cwd_buf = &.{};
+    };
+    if (sysroot.len > 0) {
+        child_ctx.sysroot = alloc.dupe(u8, sysroot) catch return false;
+    }
+    errdefer if (child_ctx.sysroot.len > 0) {
+        alloc.free(child_ctx.sysroot);
+        child_ctx.sysroot = &.{};
+    };
+
+    // Wire stdio / PTY handles.
+    var g_pty: u64 = 0;
+    var g_in: u64 = 0;
+    var g_out: u64 = 0;
+    var g_err: u64 = 0;
+    var pty_ptr: ?*virtual_io.VirtualPty = null;
+    errdefer {
+        if (g_pty != 0) parent_ctx.handles.close(g_pty, parent_ctx, closeHostHandle);
+        if (g_in != 0) parent_ctx.handles.close(g_in, parent_ctx, closeHostHandle);
+        if (g_out != 0) parent_ctx.handles.close(g_out, parent_ctx, closeHostHandle);
+        if (g_err != 0) parent_ctx.handles.close(g_err, parent_ctx, closeHostHandle);
+    }
+
+    if (pty_spec_opt) |ps| {
+        const pty = virtual_io.VirtualPty.create(alloc, ps.pty_cols, ps.pty_rows) catch return false;
+        pty_ptr = pty;
+        g_pty = parent_ctx.handles.allocEntry(alloc, .{ .pty = pty }) catch {
+            pty.releaseRef();
+            return false;
+        };
+        g_out = g_pty;
+        pty.addRef();
+        pty.parent_to_child.addReadRef();
+        child_ctx.handles.setFixed(0, .{ .pty_child_read = pty }, child_ctx, closeHostHandle);
+
+        pty.addRef();
+        pty.child_to_parent.addWriteRef();
+        child_ctx.handles.setFixed(1, .{ .pty_child_write = pty }, child_ctx, closeHostHandle);
+
+        pty.addRef();
+        pty.child_to_parent.addWriteRef();
+        child_ctx.handles.setFixed(2, .{ .pty_child_write = pty }, child_ctx, closeHostHandle);
+    } else {
+        for (0..3) |i| {
+            const spec: kwemu_spawn.StdioSpec = if (i < stdio_specs.len) stdio_specs[i] else .{ .kind = .inherit };
+            switch (spec.kind) {
+                .inherit => {
+                    if (parent_ctx.handles.get(i)) |pe| {
+                        child_ctx.handles.setFixed(i, virtual_io.HandleTable.cloneForChild(pe), child_ctx, closeHostHandle);
+                    }
+                },
+                .null_stream => {},
+                .fd => {
+                    if (parent_ctx.handles.get(spec.fd_handle)) |pe| {
+                        child_ctx.handles.setFixed(i, virtual_io.HandleTable.cloneForChild(pe), child_ctx, closeHostHandle);
+                    }
+                },
+                .pipe => {
+                    const pipe = virtual_io.VirtualPipe.create(alloc) catch return false;
+                    pipe.addReadRef();
+                    pipe.addWriteRef();
+                    if (i == 0) {
+                        const pw = parent_ctx.handles.allocEntry(alloc, .{ .pipe_write = pipe }) catch {
+                            pipe.releaseReadRef();
+                            pipe.releaseWriteRef();
+                            return false;
+                        };
+                        g_in = pw;
+                        child_ctx.handles.setFixed(0, .{ .pipe_read = pipe }, child_ctx, closeHostHandle);
+                    } else {
+                        const pr = parent_ctx.handles.allocEntry(alloc, .{ .pipe_read = pipe }) catch {
+                            pipe.releaseReadRef();
+                            pipe.releaseWriteRef();
+                            return false;
+                        };
+                        if (i == 1) g_out = pr else g_err = pr;
+                        child_ctx.handles.setFixed(i, .{ .pipe_write = pipe }, child_ctx, closeHostHandle);
+                    }
+                },
+                .pty => unreachable,
+            }
+        }
+    }
+
+    // Compile/instantiate kwemu.wasm for this child.
+    child_ctx.entry_kind = findEntryKind(&g.kwemu_module, alloc);
+    child_ctx.linker = zwasm.Linker.init(&g.engine);
+    var linker_init = true;
+    errdefer if (linker_init) child_ctx.linker.deinit();
+
+    wasm_env.registerForContext(&child_ctx.linker, child_ctx) catch return false;
+    child_ctx.instance = child_ctx.linker.instantiate(&g.kwemu_module, .{ .fuel = .unmetered, .engine = .jit }) catch return false;
+    var inst_init = true;
+    errdefer if (inst_init) child_ctx.instance.deinit();
+
+    child_ctx.kw_jit.bind(alloc, &child_ctx.instance);
+    errdefer child_ctx.kw_jit.deinit();
+
+    const cp = virtual_io.ChildProc.create(alloc, child_ctx, signalChildCtx, pty_ptr) catch return false;
+    const g_child = parent_ctx.handles.allocEntry(alloc, .{ .child_proc = cp }) catch {
+        cp.releaseRef();
+        return false;
+    };
+    cp.addRef();
+    child_ctx.child_proc = cp;
+
+    g.contexts.append(alloc, child_ctx) catch {
+        parent_ctx.handles.close(g_child, parent_ctx, closeHostHandle);
+        child_ctx.child_proc = null;
+        cp.releaseRef();
+        return false;
+    };
+
+    // Ownership transferred to g.contexts.
+    child_owns_ctx = false;
+    cleanup_child_handles = false;
+    linker_init = false;
+    inst_init = false;
+
+    if (owner.overlappedAt(guest_ov_off, pal_abi.ProcessSpawnOverlapped)) |gov| {
+        gov.child_handle = g_child;
+        gov.pty_handle = g_pty;
+        gov.in_handle = g_in;
+        gov.out_handle = g_out;
+        gov.err_handle = g_err;
+        virtual_io.completeGuestOverlapped(&gov.header, 0, 0, g_child);
+        owner.wake();
+    }
+    return true;
+}
+
+fn forwardHostSpawnFn(
+    _: *anyopaque,
+    parent_ctx_ptr: *anyopaque,
+    _: virtual_io.GuestOwner,
+    guest_ov_off: i32,
+    cfg: []const u8,
+) void {
+    const parent_ctx: *wasm_env.GuestContext = @ptrCast(@alignCast(parent_ctx_ptr));
+    wasm_env.forwardHostSpawn(parent_ctx, guest_ov_off, cfg);
+}
+
+fn startSpawnFn(ptr: *anyopaque, parent_ctx: *wasm_env.GuestContext, guest_ov_off: i32, cfg: []const u8) void {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    const alloc = g.alloc();
+
+    // Fetch parent's effective env & cwd for PATH / relative path resolution.
+    var parent_env_buf: []u8 = &.{};
+    defer if (parent_env_buf.len > 0) alloc.free(parent_env_buf);
+    var parent_env_slice: []const u8 = "";
+    if (!parent_ctx.is_root and parent_ctx.has_env_override) {
+        parent_env_slice = parent_ctx.env_packed;
+    } else {
+        var dummy: [1]u8 = undefined;
+        const r = pal_bridge.abi().get_env(&dummy, 0);
+        const needed: usize = @intCast(r & 0xffff_ffff);
+        if (needed > 0) {
+            if (alloc.alloc(u8, needed)) |eb| {
+                parent_env_buf = eb;
+                _ = pal_bridge.abi().get_env(eb.ptr, eb.len);
+                parent_env_slice = eb;
+            } else |_| {}
+        }
+    }
+
+    var parent_cwd_buf: []u8 = &.{};
+    defer if (parent_cwd_buf.len > 0) alloc.free(parent_cwd_buf);
+    var parent_cwd_slice: []const u8 = parent_ctx.cwd_buf;
+    if (parent_cwd_slice.len == 0) {
+        var dummy: [1]u8 = undefined;
+        const needed: usize = @intCast(pal_bridge.abi().get_cwd(&dummy, 0));
+        if (needed > 0) {
+            if (alloc.alloc(u8, needed)) |cb| {
+                parent_cwd_buf = cb;
+                const got: usize = @intCast(pal_bridge.abi().get_cwd(cb.ptr, cb.len));
+                parent_cwd_slice = cb[0..@min(got, cb.len)];
+            } else |_| {}
+        }
+    }
+
+    const hooks: kwemu_spawn.SpawnHooks = .{
+        .ptr = g,
+        .has_kwemu_module_fn = hasKwemuModuleFn,
+        .spawn_kwemu_fn = spawnKwemuFn,
+        .forward_host_spawn_fn = forwardHostSpawnFn,
+    };
+
+    const probe = kwemu_spawn.SpawnProbe.create(
+        alloc,
+        hooks,
+        parent_ctx,
+        parent_ctx.owner(),
+        guest_ov_off,
+        cfg,
+        parent_env_slice,
+        parent_cwd_slice,
+        parent_ctx.sysroot,
+    ) catch {
+        wasm_env.forwardHostSpawn(parent_ctx, guest_ov_off, cfg);
+        return;
+    };
+    if (probe.poll()) {
+        probe.deinit();
+        return;
+    }
+    g.spawn_probes.append(alloc, probe) catch {
+        probe.abandoned = true;
+        probe.deinit();
+        wasm_env.forwardHostSpawn(parent_ctx, guest_ov_off, cfg);
+    };
+}
+
+fn abandonOpsForOwner(g: *RuntimeGlobals, owner_ptr: *anyopaque) void {
+    for (g.wrapped_ops.items) |item| {
+        if (item.wop.owner.ptr == owner_ptr and !item.wop.abandoned) {
+            item.wop.abandoned = true;
+            pal_bridge.abi().cancel(item.wop.headerPtr());
+        }
+    }
+    for (g.remap_ops.items) |remap| {
+        if (remap.owner.ptr == owner_ptr and !remap.abandoned) {
+            remap.abandoned = true;
+            pal_bridge.abi().cancel(&remap.host_ov);
+        }
+    }
+    for (g.spawn_probes.items) |probe| {
+        if (probe.owner.ptr == owner_ptr and !probe.abandoned) {
+            probe.abandoned = true;
+            pal_bridge.abi().cancel(&probe.ov);
+        }
+    }
 }
 
 const runtime_code_end_ptr = @extern([*]const u8, .{ .name = "runtime_code_end", .visibility = .hidden });
@@ -143,12 +615,16 @@ inline fn runtimeHeader() *RuntimeHeader {
 fn publishRuntimeHeader(g: *RuntimeGlobals) void {
     const hdr = runtimeHeader();
     hdr.initialized = 1;
-    if (g.instance.memory()) |m| {
+    const root = g.root_ctx orelse {
+        hdr.mem_base = null;
+        return;
+    };
+    if (root.instance.memory()) |m| {
         hdr.mem_base = m.slice().ptr;
     } else {
         hdr.mem_base = null;
     }
-    if (g.instance.jitCodeInfo()) |ji| {
+    if (root.instance.jitCodeInfo()) |ji| {
         hdr.jit_code_base = ji.code_base;
         hdr.jit_code_len = ji.code_len;
         hdr.func_entities_ptr = ji.func_entities_ptr;
@@ -165,36 +641,134 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
     if (!g.initialized) {
         applyRwPrefixRelocs();
         g.* = .{};
+        g.contexts = .empty;
+        g.wrapped_ops = .empty;
+        g.remap_ops = .empty;
+        g.spawn_probes = .empty;
         g.initialized = true;
 
         const wasm_ptr = pal_bridge.abi().wasm_bytes orelse panicMsg("zwasm: wasm_bytes is null");
         const wasm_len = pal_bridge.abi().wasm_len;
         if (wasm_len == 0) panicMsg("zwasm: wasm_len is 0");
+        g.kwemu_bytes = pal_bridge.abi().kwemu_bytes;
+        g.kwemu_bytes_len = pal_bridge.abi().kwemu_len;
 
-        const alloc = pal_bridge.makePalAllocator(&g.arena);
+        const alloc = g.alloc();
         if (hdr.guard_fault_ready != 0) {
             @atomicStore(u64, &hdr.classify_fault_fn, @intFromPtr(&classifyGuardFault), .release);
             zwasm.setBoundsChecks(.auto);
         } else {
             zwasm.setBoundsChecks(.explicit);
         }
+
+        var pinfo: pal_abi.AbiPlatformInfo = .{};
+        _ = pal_bridge.abi().get_platform_info(@ptrCast(&pinfo), @sizeOf(pal_abi.AbiPlatformInfo));
+        g.path_sep = if (pinfo.path_separator != 0) pinfo.path_separator else '/';
+
         @atomicStore(u32, &hdr.phase, 1, .release);
         g.engine = zwasm.Engine.init(alloc, .{}) catch panicMsg("zwasm: Engine.init failed");
         g.module = g.engine.compile(wasm_ptr[0..wasm_len]) catch panicMsg("zwasm: Module.compile failed");
         validateImports(&g.module, alloc);
-        g.entry_kind = findEntryKind(&g.module, alloc);
 
         @atomicStore(u32, &hdr.phase, 2, .release);
-        g.linker = zwasm.Linker.init(&g.engine);
-        wasm_env.registerAll(&g.linker) catch panicMsg("zwasm: Linker.registerAll failed");
-        g.instance = g.linker.instantiate(&g.module, .{ .fuel = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
+        const root_ctx = alloc.create(wasm_env.GuestContext) catch panicMsg("zwasm: OOM root_ctx");
+        root_ctx.* = .{
+            .alloc = alloc,
+            .is_root = true,
+            .entry_kind = findEntryKind(&g.module, alloc),
+            .path_sep = g.path_sep,
+        };
+        root_ctx.handles = virtual_io.HandleTable.initRoot(alloc) catch panicMsg("zwasm: OOM root handles");
+        root_ctx.linker = zwasm.Linker.init(&g.engine);
+        wasm_env.registerForContext(&root_ctx.linker, root_ctx) catch panicMsg("zwasm: Linker.registerForContext failed");
+        root_ctx.instance = root_ctx.linker.instantiate(&g.module, .{ .fuel = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
+        root_ctx.kw_jit.bind(alloc, &root_ctx.instance);
+        g.contexts.append(alloc, root_ctx) catch panicMsg("zwasm: OOM root contexts");
+        g.root_ctx = root_ctx;
+
+        wasm_env.setRuntimeCallbacks(.{
+            .ptr = g,
+            .submit_wrapped_fn = submitWrappedFn,
+            .submit_remap_fn = submitRemapFn,
+            .cancel_runtime_op_fn = cancelRuntimeOpFn,
+            .start_spawn_fn = startSpawnFn,
+        });
+
         publishRuntimeHeader(g);
         @atomicStore(u32, &hdr.phase, 3, .release);
     } else {
         @atomicStore(u32, &hdr.phase, 4, .release);
     }
 
-    invokeEntry(g);
+    // Any PAL wakeup may have completed a direct Overlapped in any live context.
+    for (g.contexts.items) |ctx| {
+        if (!ctx.exited) ctx.needs_step = true;
+    }
+
+    const alloc = g.alloc();
+    while (true) {
+        var progress = false;
+
+        // 1. Poll in-flight wrapped PAL ops, sysroot remaps, and spawn probes.
+        var wi: usize = g.wrapped_ops.items.len;
+        while (wi > 0) {
+            wi -= 1;
+            const item = g.wrapped_ops.items[wi];
+            if (wasm_env.pollOneWrappedOp(item.wop, item.ctx)) {
+                item.wop.destroy(alloc);
+                _ = g.wrapped_ops.swapRemove(wi);
+                progress = true;
+            }
+        }
+        var ri: usize = g.remap_ops.items.len;
+        while (ri > 0) {
+            ri -= 1;
+            const remap = g.remap_ops.items[ri];
+            if (remap.poll()) {
+                remap.destroy();
+                _ = g.remap_ops.swapRemove(ri);
+                progress = true;
+            }
+        }
+        var si: usize = g.spawn_probes.items.len;
+        while (si > 0) {
+            si -= 1;
+            const probe = g.spawn_probes.items[si];
+            if (probe.poll()) {
+                probe.deinit();
+                _ = g.spawn_probes.swapRemove(si);
+                progress = true;
+            }
+        }
+
+        // 2. Step runnable contexts (snapshot count since spawning may append).
+        const cur_len = g.contexts.items.len;
+        for (0..cur_len) |ci| {
+            const ctx = g.contexts.items[ci];
+            if (!ctx.exited and ctx.needs_step) {
+                ctx.needs_step = false;
+                invokeEntry(ctx);
+                progress = true;
+            }
+        }
+
+        // 3. Reap exited child contexts (never reap index 0 / root).
+        var di: usize = g.contexts.items.len;
+        while (di > 0) {
+            di -= 1;
+            const ctx = g.contexts.items[di];
+            if (!ctx.is_root and ctx.exited) {
+                abandonOpsForOwner(g, ctx);
+                ctx.deinitChildResources(closeHostHandle);
+                alloc.destroy(ctx);
+                _ = g.contexts.orderedRemove(di);
+                progress = true;
+            }
+        }
+
+        if (!progress) break;
+    }
+
     publishRuntimeHeader(g);
 }
 
@@ -222,9 +796,8 @@ comptime {
 }
 
 test "zwasm runtime unit smoke" {
-    // Verify basic compilation of pal_bridge + wasm_env + zwasm
     _ = @import("pal_bridge.zig");
-    try std.testing.expectEqual(@as(usize, 384), @sizeOf(pal_abi.PalAbiTable));
+    try std.testing.expectEqual(@as(usize, 400), @sizeOf(pal_abi.PalAbiTable));
 }
 
 const TestExport = struct {

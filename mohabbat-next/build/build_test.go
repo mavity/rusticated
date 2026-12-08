@@ -137,6 +137,7 @@ func TestAssembleVegetableBashHandoff(t *testing.T) {
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
 		BrainWasm:              writeAsset("brain.wasm"),
+		KwemuWasm:              writeAsset("kwemu.wasm"),
 	}
 
 	templatesDir := filepath.Join(workDir, "templates")
@@ -239,6 +240,7 @@ func TestBuildRunnerSharedPoolWithoutBrainWasm(t *testing.T) {
 		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
+		KwemuWasm:              writeAsset("kwemu.wasm"),
 	}
 
 	compressed, err := buildRunnerSharedPool(assets)
@@ -263,8 +265,8 @@ func TestBuildRunnerSharedPoolWithoutBrainWasm(t *testing.T) {
 		t.Fatalf("expected pool version 1, got %d", version)
 	}
 	count := binary.LittleEndian.Uint32(raw[12:16])
-	if count != 4 {
-		t.Fatalf("expected 4 entries in runner pool, got %d", count)
+	if count != 5 {
+		t.Fatalf("expected 5 entries in runner pool, got %d", count)
 	}
 
 	got := make(map[string]string, count)
@@ -276,7 +278,7 @@ func TestBuildRunnerSharedPoolWithoutBrainWasm(t *testing.T) {
 		got[name] = string(raw[off : off+length])
 	}
 
-	for _, name := range []string{"platform-windows-x86_64", "platform-windows-aarch64", "runtime-x86_64", "runtime-aarch64"} {
+	for _, name := range []string{"platform-windows-x86_64", "platform-windows-aarch64", "runtime-x86_64", "runtime-aarch64", "kwemu.wasm"} {
 		if got[name] != "payload-"+name {
 			t.Fatalf("entry %s = %q, want %q", name, got[name], "payload-"+name)
 		}
@@ -315,6 +317,7 @@ func TestAssembleRunner(t *testing.T) {
 		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
+		KwemuWasm:              writeAsset("kwemu.wasm"),
 	}
 
 	outExe := filepath.Join(workDir, "mohabbat-runner.exe")

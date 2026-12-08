@@ -1285,9 +1285,21 @@ fn abiSystemInfoWait(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
 }
 
 fn initializeAbiTable(table: *pal_abi.PalAbiTable, wasm_bytes: ?[*]const u8, wasm_len: usize) void {
+    initializeAbiTableWithKwemu(table, wasm_bytes, wasm_len, null, 0);
+}
+
+fn initializeAbiTableWithKwemu(
+    table: *pal_abi.PalAbiTable,
+    wasm_bytes: ?[*]const u8,
+    wasm_len: usize,
+    kwemu_bytes: ?[*]const u8,
+    kwemu_len: usize,
+) void {
     table.* = .{
         .wasm_bytes = wasm_bytes,
         .wasm_len = wasm_len,
+        .kwemu_bytes = kwemu_bytes,
+        .kwemu_len = kwemu_len,
         .alloc_mem = abiAllocMem,
         .protect_mem = abiProtectMem,
         .free_mem = abiFreeMem,
@@ -1460,7 +1472,13 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     const mem_base = va(null, total_size, 0x3000, 0x04) orelse return 13; // PAGE_READWRITE
 
     const table: *pal_abi.PalAbiTable = @ptrCast(@alignCast(mem_base));
-    initializeAbiTable(table, s.host.wasm_payload, s.host.wasm_payload_size);
+    initializeAbiTableWithKwemu(
+        table,
+        s.host.wasm_payload,
+        s.host.wasm_payload_size,
+        s.host.kwemu_payload,
+        s.host.kwemu_payload_size,
+    );
 
     const code_ptr = mem_base + pal_abi.PREFIX_ABI_OFFSET;
     @memcpy(code_ptr[0..runtime_len], runtime_ptr[0..runtime_len]);
@@ -1690,7 +1708,7 @@ comptime {
 test "windows PAL state and error mapping" {
     try std.testing.expectEqual(pal_abi.ERROR_NOENT, win.mapWinError(2));
     try std.testing.expectEqual(pal_abi.ERROR_CANCELED, win.mapWinError(995));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(win.WindowsPlatformHost));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(win.WindowsPlatformHost));
 }
 
 test "Windows PAL maps native status and errno classes" {
@@ -2442,6 +2460,8 @@ test "Windows ABI process_exit restores console mode and preserves exit codes" {
             .argc = 0,
             .wasm_payload = null,
             .wasm_payload_size = 0,
+            .kwemu_payload = null,
+            .kwemu_payload_size = 0,
         };
         state.stdin_h = @ptrFromInt(0x22);
         state.saved_in_mode = case.saved_mode;

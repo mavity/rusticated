@@ -20,6 +20,8 @@ pub const WindowsPlatformHost = extern struct {
     argc: usize,
     wasm_payload: ?[*]const u8,
     wasm_payload_size: usize,
+    kwemu_payload: ?[*]const u8 = null,
+    kwemu_payload_size: usize = 0,
 };
 
 pub const HANDLE = ?*anyopaque;
