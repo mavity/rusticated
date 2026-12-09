@@ -343,11 +343,11 @@ test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', asy
   assert.ok(stdoutText.includes('KWEMU_LINUX_PROBE_OK'), `stdout=${stdoutText} stderr=${stderrText}`);
 });
 
-test('mounted Zig, Go, and Rust (with crt-musl & chunked librustc_driver) run under kwemu.wasm', async (t) => {
-  const toolchainsDir = path.join(repoRoot, 'release', 'dist', 'toolchains');
+test('mounted Zig, Go, and Rust (with crt-musl) run under kwemu.wasm', async (t) => {
+  const toolchainsDir = path.join(repoRoot, 'release', 'dist', 'toolchain');
   const manifestPath = path.join(toolchainsDir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) {
-    t.skip('release/dist/toolchains/manifest.json not present (run go run ./mohabbat/cmd/pack-toolchains)');
+    t.skip('release/dist/toolchain/manifest.json not present (run go run ./release/toolchain)');
     return;
   }
 
@@ -426,15 +426,11 @@ test('mounted Zig, Go, and Rust (with crt-musl & chunked librustc_driver) run un
   assert.equal(zigRes.exitCode, 0, `zig version failed: ${zigRes.stderrText}`);
   assert.match(zigRes.stdoutText, /0\.17\./);
 
-  // Verify Go & Rust ELF + CRT assets are mounted and readable (full compiler runtime
-  // parity for Go sysmon and Rust libgcc_s/rustc_driver is tracked in Toolchain Parity).
-  const goStat = await vfs.statEntry('/opt/go/bin/go');
-  assert.ok(goStat && goStat.size > 1024 * 1024);
-  const ldStat = await vfs.statEntry('/lib/ld-musl-aarch64.so.1');
-  assert.ok(ldStat && ldStat.size > 100 * 1024);
-  const rustcStat = await vfs.statEntry('/opt/rust/bin/rustc');
-  assert.ok(rustcStat && rustcStat.size > 0);
-  const rustLibDir = await vfs.readdir('/opt/rust/lib');
-  const drvMeta = rustLibDir.find((e) => e.path.includes('librustc_driver-'));
-  assert.ok(drvMeta && drvMeta.size > 100 * 1024 * 1024);
+  const goRes = await runKwemuCmd(['/opt/go/bin/go', 'version']);
+  assert.equal(goRes.exitCode, 0, `go version failed: ${goRes.stderrText}`);
+  assert.match(goRes.stdoutText, /go version go1\.27\./);
+
+  const rustRes = await runKwemuCmd(['/opt/rust/bin/rustc', '--version']);
+  assert.equal(rustRes.exitCode, 0, `rustc --version failed: ${rustRes.stderrText}`);
+  assert.match(rustRes.stdoutText, /rustc 1\.100\./);
 });
