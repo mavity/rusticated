@@ -111,3 +111,112 @@ A new Zig project imports `kwemu`'s 10-function C API (`include/kw_emu.h`: `kw_c
 3. **Phase 3 — JIT Tier & Cross-Host Reuse**:
    * Apply the `jitcore.zig` active `elem` + `"kwemu"."__indirect_function_table"` patch and wire `kw_host_jit_*` in `washmhost`.
    * Reuse the same `kwemu.wasm` binary in Browser/Node `washmhost` and `mohabbat-next` (`zwasm`).
+
+---
+
+## Full Linux Support Delivery Plan
+
+With the multi-process Sv48 MMU (`PhysAlloc` + `AddressSpace` + `PTE_COW`), refcounted `OpenFile` / `Process` tables, streaming ELF + `PT_INTERP` + `#!` loader, and initial toolchain syscalls landed in the `~/rustica` JIT overlay, the remaining work to deliver full Linux userland support is organized as one holistic delivery spanning **`mohabbat-next`**, **`mohabbat/washmhost`** (Go/Wazero), and **`washmhost/browser`** (JS). **Toolchain Parity** is tracked separately as a follow-up.
+
+Because all three hosts expose the same Rusticated WASM ABI (`env.*`) to `kwemu.wasm`, every guest change in `kwemu` applies uniformly across all three environments, while host-side changes close the exact ABI divergences between native and browser.
+
+### ABI Parity
+
+Close existing cross-host ABI bugs and mismatches before expanding guest syscall coverage:
+
+* **Positional Writes in `washmhost/browser` and `mohabbat-next`:**
+  * `mohabbat/washmhost/env_fs.go` honors `WRITE_FLAG_POSITIONAL` (`1 << 25`) by reading the `u64` offset at `ovPtr + 24` and dispatching to `io.WriterAt` without advancing the file's stream cursor.
+  * `mohabbat/washmhost/js/browser/index.js` currently honors `READ_FLAG_POSITIONAL` (`1 << 24`) in `read()`, but ignores `WRITE_FLAG_POSITIONAL` in `write()` and always writes at `h.offset || 0`.
+  * Update `write()` in `washmhost/browser` (and verify `mohabbat-next` PAL/runtime) to decode `WRITE_FLAG_POSITIONAL` and `ovPtr + 24` so `SYS_pwrite64`, `SYS_pwritev`, and `SYS_copy_file_range` with `off_out` never corrupt files.
+* **TCP `net_open` Connect vs. Listen Flag:**
+  * `mohabbat/washmhost/env_net.go` defines `flags` bit 0 as `connect` (`1`) vs. `listen` (`0`), and bit 2 (`1 << 2`) as `UDP`.
+  * Update `kwemu`'s `SYS_connect` to pass `flags = 1` (currently passes `0`), and verify `washmhost/browser` and `mohabbat-next` interpret `flags` bit 0 and bit 2 identically.
+* **TTY Window Size Bit-Packing:**
+  * `washmhost/browser` returns `((cols & 0xffff) << 16) | (rows & 0xffff)` from `tty_get_size`, whereas `kwemu`'s `TIOCGWINSZ` handler unpacks `cols` from the low 16 bits and `rows` from the high 16 bits.
+  * Audit `mohabbat/washmhost` and `mohabbat-next`, freeze one canonical packing across all three hosts, and align `kwemu` `TIOCGWINSZ`.
+* **Guest Syscall Correctness Fixes:**
+  * **`SYS_readv`:** Replace the single-`iovec` implementation with an async loop over all `iovcnt` entries (matching `SYS_writev` and `SYS_preadv`) so multi-buffer scatter reads on pipes, files, and sockets work properly.
+  * **`SYS_waitid`:** Persist `wait_idtype` (`P_ALL`, `P_PID`, `P_PGID`) on `Thread` when parking in `.wait_child` instead of hardcoding `P_PID` on resume.
+  * **Browser host cleanup:** Remove the duplicate `if (params.kwemuHost)` registration block in `mohabbat/washmhost/js/browser/index.js`.
+
+**Verification:** `hello-a64.elf`, `go-probe-a64.elf`, and targeted `pwrite64`/`pwritev`/`readv`/`waitid`/`TIOCGWINSZ` ELFs produce identical results on `mohabbat-next`, `mohabbat/washmhost`, and `washmhost/browser`.
+
+### Process & Dynamic Linking
+
+Lock in multi-process memory safety, frame reclamation, and dynamic ELF loading (`ld.so`):
+
+* **Cross-Host AArch64 Lifecycle Suite:** Build and run a repeatable AArch64 ELF test suite on `mohabbat-next`, `mohabbat/washmhost`, and `washmhost/browser` covering:
+  * `fork()` + COW heap and stack mutation + `wait4()` status & zeroed `rusage` verification.
+  * `vfork()` + `pipe2()` + `dup3()` + `execve()` of a dynamically linked `PT_INTERP` child with stdout/stderr capture.
+  * `clone3()` (`sp = stack + stack_size`) and multi-threaded `futex` isolation across two processes sharing virtual addresses.
+  * Repeated `fork` + `execve` + `exit` loop confirming flat `PhysAlloc.usedFrames()` (zero physical frame or page-table leaks).
+  * Concurrent `execve` across sibling processes and multi-hop `#!` shebang execution.
+  * `flock` and `fcntl(F_SETLKW)` / `F_OFD_SETLKW` cross-process lock contention, wakeup, and automatic release on `close` / process exit.
+* **Dynamic Linker (`ld.so`) Hardening:**
+  * Exercise both `ld-linux-aarch64.so.1` (glibc) and `ld-musl-aarch64.so.1` (musl) via the streaming `PT_INTERP` loader.
+  * Verify `AT_PHDR`, `AT_BASE`, `AT_ENTRY`, `AT_RANDOM`, `AT_EXECFN`, `rseq` (`-ENOSYS` clean fallback), `membarrier`, `mprotect` on `RELRO` / `PTE_COW` pages, and `MAP_FIXED` replacement over existing mappings.
+* **Demand-Paged File `mmap`:**
+  * Replace eager full-file `WaitKind.mmap_read` with a lightweight per-process VMA table for file-backed mappings that faults in 64 KiB chunks on demand via positional `env.read`.
+  * Prevents startup stalls and wasm32 memory pressure when `dlopen` or `ld.so` maps large shared objects (such as `libLLVM.so` or `libc.so.6`).
+
+**Verification:** Static and dynamic glibc/musl AArch64 test binaries pass on all three hosts with zero leaked frames or open handles.
+
+### Networking & Async Readiness
+
+Bring TCP servers, non-blocking clients, DNS, and event loops (`epoll`/`poll`/`select`) to full parity for `go` netpoller, `tokio`/`mio`, `curl`, and `git`:
+
+* **TCP Server & Non-Blocking Client:**
+  * Wire `SYS_bind`, `SYS_listen`, and `SYS_accept` / `SYS_accept4` to `env.net_open` (`flags = 0`) and `env.net_accept`, recording ephemeral bound ports returned in `ov.continued`.
+  * Support non-blocking `SYS_connect` (`O_NONBLOCK`): start `env.net_open` asynchronously, return `-EINPROGRESS` immediately, track completion state on `OpenFile`, and report the final status via `SYS_getsockopt(SOL_SOCKET, SO_ERROR)` and `EPOLLOUT` readiness.
+* **Direct DNS via `env.net_lookup`:**
+  * Allow `SYS_socket(AF_INET, SOCK_DGRAM, ...)` for UDP port 53.
+  * Intercept DNS query packets sent to port 53, resolve the queried hostname via `env.net_lookup` (which already shares the same packed `[u32 total_size][u32 count][af_array][addr_data]` wire format in `mohabbat/washmhost/env_net.go` and `washmhost/browser`), and synthesize valid DNS A/AAAA response packets for `SYS_recvfrom`.
+  * Preserve `HTTP_PROXY` / `HTTPS_PROXY` (`http://10.0.0.2:8080`) routing in `washmhost/browser`.
+* **True Async Readiness (`epoll_pwait`, `ppoll`, `pselect6`):**
+  * Replace the always-ready `EPOLLIN | EPOLLOUT` stub in `checkOpenFileReady` for `socket_tcp` and `stdin`, and implement `SYS_pselect6` on top of the same readiness state.
+  * When a `socket_tcp` or `stdin` `OpenFile` is monitored for read readiness (`EPOLLIN` / `POLLIN`), arm a single background `env.read` into a per-`OpenFile` read-ahead buffer (canceled on `close` or `EPOLL_CTL_DEL`). Subsequent `read`/`recvfrom` drains the buffer first; `epoll_pwait`/`ppoll`/`pselect6` blocks cleanly until data arrives, EOF/error occurs, or the timer fires—requiring zero busy-spinning and zero new host ABI imports across all three hosts.
+
+**Verification:** Go `net/http` client and server, Rust `tokio` TCP echo, and `curl` / `git clone` over HTTPS succeed on `mohabbat-next`, `mohabbat/washmhost`, and `washmhost/browser`.
+
+### Shells, IPC & `/proc`
+
+Support interactive shells (`sh`, `bash`), terminal UIs, shared-memory IPC, and runtime introspection:
+
+* **TTY / PTY & Job Control:**
+  * Implement `SYS_setsid`, `SYS_getsid`, `TIOCGPGRP` / `TIOCSPGRP`, and `TCSETS` / `TCSETSW` / `TCSETSF` (bridging raw vs. canonical mode to `env.tty_set_mode` and tracking `termios` state per TTY `OpenFile`).
+  * Subscribe to host signals via `env.signal_wait` and deliver `SIGWINCH`, `SIGINT`, `SIGTSTP`, and `SIGCONT` to the foreground process group across native terminals (`mohabbat-next`, `mohabbat/washmhost`) and the browser xterm bridge (`washmhost/browser`).
+* **Shared Memory (`MAP_SHARED`) & Cross-Process Futexes:**
+  * Track `MAP_SHARED` ranges in the per-process VMA table so `AddressSpace.clone` shares those physical frames directly (`incRef` without `PTE_COW`) instead of copying on write.
+  * Implement `SYS_msync` for `MAP_SHARED` file-backed mappings (flushing dirty pages back via positional `env.write`).
+  * Key `wakeFutexWaiters` by physical address `(pa)` when `FUTEX_PRIVATE_FLAG` is unset so cross-process futexes on shared mappings work cleanly.
+* **Filesystem Metadata & Virtual `/proc`:**
+  * Wire `SYS_fchmod` (via `env.path_chmod` on stored `OpenFile.path`) and `SYS_utimensat` (via `env.path_set_times`), and apply `proc.umask` on `openat(O_CREAT)` and `mkdirat`.
+  * Add synthetic read-only `/proc/self/{maps,stat,status,auxv}` (plus `/proc/<pid>/*` aliases for `proc.pid`) and `/proc/{cpuinfo,meminfo}` for runtimes and tools that inspect process memory maps or CPU/RAM limits.
+* **Scalability Caps:**
+  * Raise fixed kernel limits (`MAX_PROCS`, `MAX_THREADS`, `MAX_OPEN_FILES`) to accommodate deep build process trees.
+  * Replace `MemFd`'s fixed frame array with a 2-level `PhysAlloc`-backed frame index so large `memfd_create` / shared-memory objects scale beyond 8 MiB without bloating static `.bss`.
+
+**Verification:** Interactive `sh`/`bash` pipelines (`cmd1 | cmd2`), `#!` scripts, `Ctrl-C` / window resize handling, shared-memory producer/consumer tests, and `git` workflows pass on all three hosts.
+
+### JIT & Sysroot Integration
+
+Ensure consistent execution performance and rootfs deployment across all three hosts:
+
+* **Cross-Host JIT Parity:**
+  * Verify `kw_host_jit_caps`, `kw_host_jit_compile`, and `kw_host_jit_free` (plus clean fallback when JIT is disabled or unavailable) across `mohabbat-next` (`zwasm`), `mohabbat/washmhost` (Wazero active-`elem` table wiring), and `washmhost/browser` (`WebAssembly.Table.set`).
+  * Confirm staggered `PIE_BASE` (`0x0000_0040_0000 + proc_idx * 0x1000_0000`) avoids JIT block-cache thrashing when alternating processes (such as `sh` → `tool` or `go` → `compile`) run inside one `kwemu.wasm` instance.
+* **Unified Sysroot Mounting:**
+  * Standardize how the `aarch64` Linux sysroot (`/lib/ld-linux-aarch64.so.1`, `/lib/ld-musl-aarch64.so.1`, `/bin/sh`, `/etc/resolv.conf`, `/etc/ssl/certs`) is exposed to `kwemu.wasm` across native directory/overlay mounts (`mohabbat-next`, `mohabbat/washmhost`) and IndexedDB / virtual FS bundles (`washmhost/browser`).
+
+---
+
+## Separate Follow-Up: Toolchain Parity
+
+Tracked independently after the holistic Linux delivery above is complete:
+
+* **Compiler & Build-System Matrix:** Benchmark and verify end-to-end builds, wall-clock performance, and peak physical frame usage across `mohabbat-next`, `mohabbat/washmhost`, and `washmhost/browser` for:
+  * `zig build-exe` and `zig build`
+  * `go build` and `go test`
+  * `rustc` and `cargo build` (offline mounted crates and crates.io over proxy/direct TLS)
+  * `bash` + `coreutils` + `git` full developer workflows
+* **Toolchain-Specific Quirks:** Address any compiler-specific syscall, linker (`lld`), incremental-cache, or memory-budget edge cases uncovered during the matrix run.
