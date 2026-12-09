@@ -1,5 +1,7 @@
 //! Rusticated WASM ABI (`env.*`) bindings for wasm32 guests.
 
+const std = @import("std");
+
 pub const FLAG_COMPLETED: u32 = 1 << 0;
 pub const READ_FLAG_POSITIONAL: u32 = 1 << 24;
 pub const WRITE_FLAG_POSITIONAL: u32 = 1 << 25;
@@ -51,6 +53,51 @@ pub const AbiStat = extern struct {
     blksize: i64 = 0,
     blocks: i64 = 0,
     valid_mask: u64 = 0,
+};
+
+pub const AbiMemorySlot = extern struct {
+    kind: u8 = 0,
+    flags: u8 = 0,
+    _pad: [6]u8 = @splat(0),
+    bytes: u64 = 0,
+};
+
+/// Host platform descriptor returned by `env.get_platform_info`.
+pub const AbiPlatformInfo = extern struct {
+    flags: u32 = 0,
+    path_separator: u8 = '/',
+    path_list_separator: u8 = ':',
+    os_kind: u16 = 0,
+    os_version: [4]u16 = @splat(0),
+    cpu_type: u16 = 0,
+    cpu_bitness: u8 = 0,
+    _pad0: u8 = 0,
+    os_name: [64]u8 = @splat(0),
+    wasm_platform: [64]u8 = @splat(0),
+    wasm_version: [4]u16 = @splat(0),
+    wasm_version_str: [64]u8 = @splat(0),
+    rusticated_name: [64]u8 = @splat(0),
+    rusticated_version: [4]u16 = @splat(0),
+    rusticated_version_str: [64]u8 = @splat(0),
+    build_version: [64]u8 = @splat(0),
+    build_time: [64]u8 = @splat(0),
+    build_platform: [64]u8 = @splat(0),
+    user_home_dir: [64]u8 = @splat(0),
+    temp_dir: [64]u8 = @splat(0),
+    _pad1: [4]u8 = @splat(0),
+    memory_slots: [16]AbiMemorySlot = @splat(.{}),
+    system_context_version: u32 = 0,
+    locale: [64]u8 = @splat(0),
+    time_zone: [64]u8 = @splat(0),
+    keyboard_layout_id: [128]u8 = @splat(0),
+    appearance: [32]u8 = @splat(0),
+    power_source: [32]u8 = @splat(0),
+    _pad2: [4]u8 = @splat(0),
+
+    pub fn cstr(field: []const u8) []const u8 {
+        const end = std.mem.indexOfScalar(u8, field, 0) orelse field.len;
+        return field[0..end];
+    }
 };
 
 pub const STAT_FLAG_NOFOLLOW: u32 = 1;
@@ -109,6 +156,7 @@ pub extern "env" fn get_args(buf_ptr: ?[*]u8, buf_cap: u32) i64;
 pub extern "env" fn get_env(buf_ptr: ?[*]u8, buf_cap: u32) i64;
 pub extern "env" fn get_cwd(buf_ptr: ?[*]u8, buf_cap: u32) i64;
 pub extern "env" fn set_cwd(path_ptr: [*]const u8, path_len: u32) i32;
+pub extern "env" fn get_platform_info(out_ptr: [*]u8, out_cap: u32) i32;
 pub extern "env" fn handle_close(handle: u64) void;
 pub extern "env" fn process_signal(proc_handle: u64, signum: u32) void;
 pub extern "env" fn process_exit(code: i32) void;
