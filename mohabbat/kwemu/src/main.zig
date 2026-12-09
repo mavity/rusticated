@@ -8,6 +8,7 @@ const env = @import("rusticated.zig");
 const mmu_mod = @import("mmu.zig");
 const elf_mod = @import("elf.zig");
 const signals = @import("signals.zig");
+const paths = @import("paths.zig");
 const PhysAlloc = mmu_mod.PhysAlloc;
 const AddressSpace = mmu_mod.AddressSpace;
 
@@ -482,6 +483,7 @@ var boot_phase: BootPhase = .uninit;
 var phys_initialized: bool = false;
 var phys: PhysAlloc = undefined;
 var hwcap: u64 = 0;
+var host_platform: env.AbiPlatformInfo = .{};
 const EventFd = struct {
     used: bool = false,
     val: u64 = 0,
@@ -811,11 +813,6 @@ fn terminateProcess(proc_idx: usize, status: i32) void {
                     }
                 }
             }
-            for (&threads) |*pt| {
-                if (pt.state == .wait_child and pt.proc_idx == p_idx) {
-                    pt.state = .ready;
-                }
-            }
             break;
         }
     }
@@ -1063,7 +1060,11 @@ fn freeExecStage(es: *ExecState) void {
     es.* = .{};
 }
 
-fn parseBootArgsAndEnv(es: *ExecState, buf: []u8) bool {
+fn parseBootArgsAndEnv(es: *ExecState, buf: []u8, proc_cwd: []const u8) bool {
+    const host_sep = host_platform.path_separator;
+    const host_list_sep = host_platform.path_list_separator;
+    const translate_env = (host_sep != '/' or host_list_sep != ':');
+
     const a_info = env.get_args(buf.ptr, @intCast(buf.len));
     const a_bytes: usize = @intCast(@as(u64, @bitCast(a_info)) & 0xFFFF_FFFF);
     es.argv_cnt = 0;
@@ -1091,21 +1092,103 @@ fn parseBootArgsAndEnv(es: *ExecState, buf: []u8) bool {
             es.argv_cnt -= 1;
         }
     }
+    if (es.argv_cnt > 0 and host_sep != '/') {
+        var raw_a0: [1024]u8 = undefined;
+        var norm_a0: [1024]u8 = undefined;
+        const a0 = stageRead(es, es.argv_off[0], @min(es.argv_len[0], raw_a0.len), &raw_a0);
+        if (paths.fromHostPath(host_sep, a0, &norm_a0)) |posix_a0| {
+            if (stageAppend(es, posix_a0)) |off| {
+                es.argv_off[0] = off;
+                es.argv_len[0] = @intCast(posix_a0.len);
+            }
+        }
+    }
 
     const e_info = env.get_env(buf.ptr, @intCast(buf.len));
     const e_bytes: usize = @intCast(@as(u64, @bitCast(e_info)) & 0xFFFF_FFFF);
     es.envp_cnt = 0;
+    var has_home = false;
+    var has_tmpdir = false;
+    var has_pwd = false;
+    var has_path = false;
+    var norm_buf: [8192]u8 = undefined;
     start = 0;
     for (buf[0..@min(e_bytes, buf.len)], 0..) |b, i| {
         if (b == 0) {
             if (es.envp_cnt < es.envp_off.len and i > start) {
-                const s = buf[start..i];
-                const off = stageAppend(es, s) orelse return false;
+                const raw_kv: []const u8 = buf[start..i];
+                var eff_kv: []const u8 = raw_kv;
+                if (std.mem.indexOfScalar(u8, raw_kv, '=')) |eq| {
+                    const key = raw_kv[0..eq];
+                    if (std.ascii.eqlIgnoreCase(key, "HOME")) has_home = true;
+                    if (std.ascii.eqlIgnoreCase(key, "TMPDIR")) has_tmpdir = true;
+                    if (std.ascii.eqlIgnoreCase(key, "PATH")) has_path = true;
+                    if (std.ascii.eqlIgnoreCase(key, "PWD")) {
+                        has_pwd = true;
+                        if (translate_env and 4 + proc_cwd.len <= norm_buf.len) {
+                            @memcpy(norm_buf[0..4], "PWD=");
+                            @memcpy(norm_buf[4 .. 4 + proc_cwd.len], proc_cwd);
+                            eff_kv = norm_buf[0 .. 4 + proc_cwd.len];
+                        }
+                    } else if (translate_env) {
+                        eff_kv = paths.normalizeEnvEntry(host_sep, host_list_sep, raw_kv, &norm_buf) orelse raw_kv;
+                    }
+                }
+                const off = stageAppend(es, eff_kv) orelse return false;
                 es.envp_off[es.envp_cnt] = off;
-                es.envp_len[es.envp_cnt] = @intCast(s.len);
+                es.envp_len[es.envp_cnt] = @intCast(eff_kv.len);
                 es.envp_cnt += 1;
             }
             start = i + 1;
+        }
+    }
+
+    if (translate_env) {
+        if (!has_pwd and es.envp_cnt < es.envp_off.len and 4 + proc_cwd.len <= norm_buf.len) {
+            @memcpy(norm_buf[0..4], "PWD=");
+            @memcpy(norm_buf[4 .. 4 + proc_cwd.len], proc_cwd);
+            if (stageAppend(es, norm_buf[0 .. 4 + proc_cwd.len])) |off| {
+                es.envp_off[es.envp_cnt] = off;
+                es.envp_len[es.envp_cnt] = @intCast(4 + proc_cwd.len);
+                es.envp_cnt += 1;
+            }
+        }
+        if (!has_home and es.envp_cnt < es.envp_off.len) {
+            const raw_home = env.AbiPlatformInfo.cstr(&host_platform.user_home_dir);
+            if (raw_home.len > 0) {
+                @memcpy(norm_buf[0..5], "HOME=");
+                if (paths.fromHostPath(host_sep, raw_home, norm_buf[5..])) |nh| {
+                    if (stageAppend(es, norm_buf[0 .. 5 + nh.len])) |off| {
+                        es.envp_off[es.envp_cnt] = off;
+                        es.envp_len[es.envp_cnt] = @intCast(5 + nh.len);
+                        es.envp_cnt += 1;
+                    }
+                }
+            }
+        }
+        if (!has_tmpdir and es.envp_cnt < es.envp_off.len) {
+            const raw_tmp = env.AbiPlatformInfo.cstr(&host_platform.temp_dir);
+            @memcpy(norm_buf[0..7], "TMPDIR=");
+            const nt = if (raw_tmp.len > 0)
+                (paths.fromHostPath(host_sep, raw_tmp, norm_buf[7..]) orelse "/tmp")
+            else
+                "/tmp";
+            if (nt.ptr != norm_buf[7..].ptr) {
+                @memcpy(norm_buf[7 .. 7 + nt.len], nt);
+            }
+            if (stageAppend(es, norm_buf[0 .. 7 + nt.len])) |off| {
+                es.envp_off[es.envp_cnt] = off;
+                es.envp_len[es.envp_cnt] = @intCast(7 + nt.len);
+                es.envp_cnt += 1;
+            }
+        }
+        if (!has_path and es.envp_cnt < es.envp_off.len) {
+            const def_path = "PATH=/usr/local/bin:/usr/bin:/bin";
+            if (stageAppend(es, def_path)) |off| {
+                es.envp_off[es.envp_cnt] = off;
+                es.envp_len[es.envp_cnt] = @intCast(def_path.len);
+                es.envp_cnt += 1;
+            }
         }
     }
     return true;
@@ -1241,7 +1324,7 @@ fn startNextExecSeg(t: *Thread, es: *ExecState) void {
     if (!es.is_interp and es.interp_path_len > 0) {
         es.is_interp = true;
         t.ov.base.reset();
-        env.path_open(&t.ov.base, &es.interp_path, @intCast(es.interp_path_len), env.O_RDONLY);
+        hostPathOpen(t, es.interp_path[0..es.interp_path_len], env.O_RDONLY);
         t.state = .wait_ov;
         t.wait_kind = .exec_open;
         return;
@@ -1335,101 +1418,70 @@ fn pollHostSignals() void {
     }
 }
 
-fn normalizePath(base: []const u8, rel: []const u8, out: []u8) ?[]const u8 {
-    var tmp_len: usize = 0;
-    var tmp: [2048]u8 = undefined;
-    if (rel.len > 0 and rel[0] == '/') {
-        if (rel.len > tmp.len) return null;
-        @memcpy(tmp[0..rel.len], rel);
-        tmp_len = rel.len;
-    } else if (base.len > 0) {
-        if (rel.len == 0) {
-            if (base.len > tmp.len) return null;
-            @memcpy(tmp[0..base.len], base);
-            tmp_len = base.len;
-        } else {
-            if (base.len + 1 + rel.len > tmp.len) return null;
-            @memcpy(tmp[0..base.len], base);
-            tmp[base.len] = '/';
-            @memcpy(tmp[base.len + 1 .. base.len + 1 + rel.len], rel);
-            tmp_len = base.len + 1 + rel.len;
-        }
-    } else {
-        if (rel.len > out.len) return null;
-        @memcpy(out[0..rel.len], rel);
-        return out[0..rel.len];
-    }
-
-    const is_abs = tmp_len > 0 and tmp[0] == '/';
-    var seg_starts: [128]usize = undefined;
-    var seg_lens: [128]usize = undefined;
-    var depth: usize = 0;
-
-    var i: usize = 0;
-    while (i < tmp_len) {
-        while (i < tmp_len and tmp[i] == '/') : (i += 1) {}
-        if (i >= tmp_len) break;
-        const start = i;
-        while (i < tmp_len and tmp[i] != '/') : (i += 1) {}
-        const seg = tmp[start..i];
-        if (std.mem.eql(u8, seg, ".")) continue;
-        if (std.mem.eql(u8, seg, "..")) {
-            if (depth > 0) {
-                depth -= 1;
-            } else if (!is_abs and depth < seg_starts.len) {
-                seg_starts[depth] = start;
-                seg_lens[depth] = 2;
-                depth += 1;
-            }
-            continue;
-        }
-        if (depth >= seg_starts.len) return null;
-        seg_starts[depth] = start;
-        seg_lens[depth] = seg.len;
-        depth += 1;
-    }
-
-    var out_len: usize = 0;
-    if (is_abs) {
-        if (out.len < 1) return null;
-        out[0] = '/';
-        out_len = 1;
-    }
-    for (0..depth) |d| {
-        if (d > 0) {
-            if (out_len + 1 > out.len) return null;
-            out[out_len] = '/';
-            out_len += 1;
-        }
-        const slen = seg_lens[d];
-        if (out_len + slen > out.len) return null;
-        @memcpy(out[out_len .. out_len + slen], tmp[seg_starts[d] .. seg_starts[d] + slen]);
-        out_len += slen;
-    }
-    if (out_len == 0) {
-        if (out.len < 1) return null;
-        out[0] = '.';
-        out_len = 1;
-    }
-    return out[0..out_len];
-}
-
 fn resolveDirPath(proc: *const Process, dirfd_raw: u64, rel: []const u8, out: []u8) ?[]const u8 {
     if (rel.len > 0 and rel[0] == '/') {
-        return normalizePath("", rel, out);
+        return paths.normalizePath("", rel, out);
     }
-    const dirfd: i64 = @bitCast(dirfd_raw);
+    const dirfd: i32 = @bitCast(@as(u32, @truncate(dirfd_raw)));
     if (dirfd == AT_FDCWD) {
-        return normalizePath(proc.cwd[0..proc.cwd_len], rel, out);
+        return paths.normalizePath(proc.cwd[0..proc.cwd_len], rel, out);
     }
     if (dirfd < 0 or dirfd >= MAX_FDS) return null;
     const slot = proc.fds[@intCast(dirfd)];
     if (slot.open_file_idx == NO_FD) return null;
     const df = &open_files[slot.open_file_idx];
     if (df.kind == .none or df.path_len == 0) {
-        return normalizePath(proc.cwd[0..proc.cwd_len], rel, out);
+        return paths.normalizePath(proc.cwd[0..proc.cwd_len], rel, out);
     }
-    return normalizePath(df.path[0..df.path_len], rel, out);
+    return paths.normalizePath(df.path[0..df.path_len], rel, out);
+}
+
+fn hostPathOpen(t: *Thread, guest_path: []const u8, flags: u32) void {
+    const hp = paths.toHostPath(host_platform.path_separator, guest_path, t.io_buf[4096..6144]) orelse guest_path;
+    env.path_open(&t.ov.base, hp.ptr, @intCast(hp.len), flags);
+}
+
+fn hostPathStat(t: *Thread, guest_path: []const u8, flags: u32) void {
+    const hp = paths.toHostPath(host_platform.path_separator, guest_path, t.io_buf[4096..6144]) orelse guest_path;
+    env.path_stat(&t.ov.base, hp.ptr, @intCast(hp.len), flags, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+}
+
+fn hostPathMkdir(t: *Thread, guest_path: []const u8, mode: u32) void {
+    const hp = paths.toHostPath(host_platform.path_separator, guest_path, t.io_buf[4096..6144]) orelse guest_path;
+    env.path_mkdir(&t.ov.base, hp.ptr, @intCast(hp.len), mode);
+}
+
+fn hostPathRemove(t: *Thread, guest_path: []const u8, flags: u32) void {
+    const hp = paths.toHostPath(host_platform.path_separator, guest_path, t.io_buf[4096..6144]) orelse guest_path;
+    env.path_remove(&t.ov.base, hp.ptr, @intCast(hp.len), flags);
+}
+
+fn hostPathRename(t: *Thread, old_guest: []const u8, new_guest: []const u8) void {
+    const old_h = paths.toHostPath(host_platform.path_separator, old_guest, t.io_buf[4096..6144]) orelse old_guest;
+    const new_h = paths.toHostPath(host_platform.path_separator, new_guest, t.io_buf[6144..8192]) orelse new_guest;
+    env.path_rename(&t.ov.base, old_h.ptr, @intCast(old_h.len), new_h.ptr, @intCast(new_h.len));
+}
+
+fn hostPathLink(t: *Thread, src_guest: []const u8, dst_guest: []const u8, flags: u32) void {
+    const src_h = paths.toHostPath(host_platform.path_separator, src_guest, t.io_buf[4096..6144]) orelse src_guest;
+    const dst_h = paths.toHostPath(host_platform.path_separator, dst_guest, t.io_buf[6144..8192]) orelse dst_guest;
+    env.path_link(&t.ov.base, src_h.ptr, @intCast(src_h.len), dst_h.ptr, @intCast(dst_h.len), flags);
+}
+
+fn hostPathSymlink(t: *Thread, target_guest: []const u8, link_guest: []const u8, kind: u32) void {
+    const target_h = paths.toHostPath(host_platform.path_separator, target_guest, t.io_buf[4096..6144]) orelse target_guest;
+    const link_h = paths.toHostPath(host_platform.path_separator, link_guest, t.io_buf[6144..8192]) orelse link_guest;
+    env.path_symlink(&t.ov.base, target_h.ptr, @intCast(target_h.len), link_h.ptr, @intCast(link_h.len), kind);
+}
+
+fn hostPathChmod(t: *Thread, guest_path: []const u8, mode: u32) void {
+    const hp = paths.toHostPath(host_platform.path_separator, guest_path, t.io_buf[4096..6144]) orelse guest_path;
+    env.path_chmod(&t.ov.base, hp.ptr, @intCast(hp.len), mode);
+}
+
+fn hostPathReadlink(t: *Thread, guest_path: []const u8) void {
+    const hp = paths.toHostPath(host_platform.path_separator, guest_path, t.io_buf[4096..6144]) orelse guest_path;
+    env.path_readlink(&t.ov.base, hp.ptr, @intCast(hp.len), &t.path_buf2, @intCast(t.pending_len));
 }
 
 fn writeLinuxStat(as: *AddressSpace, va: u64, st: *const env.AbiStat) bool {
@@ -2745,7 +2797,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_open_nonblock = nonblock;
             t.pending_open_path_len = @min(path.len, 512);
             t.ov.base.reset();
-            env.path_open(&t.ov.base, path.ptr, @intCast(path.len), flags & 0x7ff);
+            hostPathOpen(t, path, flags & 0x7ff);
             t.state = .wait_ov;
             t.wait_kind = .openat;
             return true;
@@ -2872,7 +2924,7 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EFAULT);
                 return false;
             };
-            const ev_data = as.readUserU64(&phys, a3 + 4) orelse {
+            const ev_data = as.readUserU64(&phys, a3 + 8) orelse {
                 t.regs.x[0] = @bitCast(-EFAULT);
                 return false;
             };
@@ -2919,8 +2971,8 @@ fn handleSyscall(t: *Thread) bool {
                 if (!it.used or count >= maxev) continue;
                 const rev = checkOpenFileReady(it.open_file_idx, it.events);
                 if (rev != 0) {
-                    _ = as.writeUserU32(&phys, a1 + count * 12, rev);
-                    _ = as.writeUserU64(&phys, a1 + count * 12 + 4, it.data);
+                    _ = as.writeUserU32(&phys, a1 + count * 16, rev);
+                    _ = as.writeUserU64(&phys, a1 + count * 16 + 8, it.data);
                     count += 1;
                 }
             }
@@ -3095,7 +3147,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_va = a1;
             t.pending_statx = false;
             t.ov.base.reset();
-            env.path_stat(&t.ov.base, &f.path, @intCast(f.path_len), 0, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+            hostPathStat(t, f.path[0..f.path_len], 0);
             t.state = .wait_ov;
             t.wait_kind = .stat;
             return true;
@@ -3118,7 +3170,7 @@ fn handleSyscall(t: *Thread) bool {
                 t.pending_va = a2;
                 t.pending_statx = false;
                 t.ov.base.reset();
-                env.path_stat(&t.ov.base, &f.path, @intCast(f.path_len), 0, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+                hostPathStat(t, f.path[0..f.path_len], 0);
                 t.state = .wait_ov;
                 t.wait_kind = .stat;
                 return true;
@@ -3131,7 +3183,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_statx = false;
             const nofollow: u32 = if ((a3 & AT_SYMLINK_NOFOLLOW) != 0) env.STAT_FLAG_NOFOLLOW else 0;
             t.ov.base.reset();
-            env.path_stat(&t.ov.base, path.ptr, @intCast(path.len), nofollow, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+            hostPathStat(t, path, nofollow);
             t.state = .wait_ov;
             t.wait_kind = .stat;
             return true;
@@ -3154,7 +3206,7 @@ fn handleSyscall(t: *Thread) bool {
                 t.pending_va = a4;
                 t.pending_statx = true;
                 t.ov.base.reset();
-                env.path_stat(&t.ov.base, &f.path, @intCast(f.path_len), 0, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+                hostPathStat(t, f.path[0..f.path_len], 0);
                 t.state = .wait_ov;
                 t.wait_kind = .stat;
                 return true;
@@ -3167,7 +3219,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_statx = true;
             const nofollow: u32 = if ((a2 & AT_SYMLINK_NOFOLLOW) != 0) env.STAT_FLAG_NOFOLLOW else 0;
             t.ov.base.reset();
-            env.path_stat(&t.ov.base, path.ptr, @intCast(path.len), nofollow, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+            hostPathStat(t, path, nofollow);
             t.state = .wait_ov;
             t.wait_kind = .stat;
             return true;
@@ -3199,7 +3251,7 @@ fn handleSyscall(t: *Thread) bool {
             }
             t.pending_open_path_len = path.len;
             t.ov.base.reset();
-            env.path_stat(&t.ov.base, path.ptr, @intCast(path.len), 0, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+            hostPathStat(t, path, 0);
             t.state = .wait_ov;
             t.wait_kind = .chdir_stat;
             return true;
@@ -3216,7 +3268,7 @@ fn handleSyscall(t: *Thread) bool {
             @memcpy(t.path_buf1[0..f.path_len], f.path[0..f.path_len]);
             t.pending_open_path_len = f.path_len;
             t.ov.base.reset();
-            env.path_stat(&t.ov.base, &t.path_buf1, @intCast(f.path_len), 0, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+            hostPathStat(t, t.path_buf1[0..f.path_len], 0);
             t.state = .wait_ov;
             t.wait_kind = .chdir_stat;
             return true;
@@ -3300,7 +3352,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             };
             t.ov.base.reset();
-            env.path_mkdir(&t.ov.base, path.ptr, @intCast(path.len), @truncate(a2 & ~@as(u64, proc.umask)));
+            hostPathMkdir(t, path, @truncate(a2 & ~@as(u64, proc.umask)));
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3315,7 +3367,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             };
             t.ov.base.reset();
-            env.path_remove(&t.ov.base, path.ptr, @intCast(path.len), @truncate(a2));
+            hostPathRemove(t, path, @truncate(a2));
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3338,7 +3390,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             };
             t.ov.base.reset();
-            env.path_rename(&t.ov.base, old_p.ptr, @intCast(old_p.len), new_p.ptr, @intCast(new_p.len));
+            hostPathRename(t, old_p, new_p);
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3361,7 +3413,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             };
             t.ov.base.reset();
-            env.path_link(&t.ov.base, src.ptr, @intCast(src.len), dst.ptr, @intCast(dst.len), @truncate(a4));
+            hostPathLink(t, src, dst, @truncate(a4));
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3380,7 +3432,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             };
             t.ov.base.reset();
-            env.path_symlink(&t.ov.base, target.ptr, @intCast(target.len), link_p.ptr, @intCast(link_p.len), 0);
+            hostPathSymlink(t, target, link_p, 0);
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3395,7 +3447,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             };
             t.ov.base.reset();
-            env.path_chmod(&t.ov.base, path.ptr, @intCast(path.len), @truncate(a2));
+            hostPathChmod(t, path, @truncate(a2));
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3407,7 +3459,7 @@ fn handleSyscall(t: *Thread) bool {
             };
             if (f.kind == .host and f.path_len > 0) {
                 t.ov.base.reset();
-                env.path_chmod(&t.ov.base, &f.path, @intCast(f.path_len), @truncate(a1));
+                hostPathChmod(t, f.path[0..f.path_len], @truncate(a1));
                 t.state = .wait_ov;
                 t.wait_kind = .simple_errno;
                 return true;
@@ -3451,7 +3503,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_va = a2;
             t.pending_len = @intCast(@min(a3, t.path_buf2.len));
             t.ov.base.reset();
-            env.path_readlink(&t.ov.base, path.ptr, @intCast(path.len), &t.path_buf2, @intCast(t.pending_len));
+            hostPathReadlink(t, path);
             t.state = .wait_ov;
             t.wait_kind = .readlink;
             return true;
@@ -3468,7 +3520,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_va = 0;
             t.pending_statx = false;
             t.ov.base.reset();
-            env.path_stat(&t.ov.base, path.ptr, @intCast(path.len), 0, @ptrCast(&t.stat_out), @sizeOf(env.AbiStat));
+            hostPathStat(t, path, 0);
             t.state = .wait_ov;
             t.wait_kind = .stat;
             return true;
@@ -4516,7 +4568,7 @@ fn handleSyscall(t: *Thread) bool {
             }
 
             t.ov.base.reset();
-            env.path_open(&t.ov.base, path.ptr, @intCast(path.len), env.O_RDONLY);
+            hostPathOpen(t, path, env.O_RDONLY);
             t.state = .wait_ov;
             t.wait_kind = .exec_open;
             return true;
@@ -4655,8 +4707,8 @@ fn processCompletedThreadOv(t: *Thread) bool {
             if (!it.used or count >= t.epoll_maxevents) continue;
             const rev = checkOpenFileReady(it.open_file_idx, it.events);
             if (rev != 0) {
-                _ = as.writeUserU32(&phys, t.epoll_events_va + count * 12, rev);
-                _ = as.writeUserU64(&phys, t.epoll_events_va + count * 12 + 4, it.data);
+                _ = as.writeUserU32(&phys, t.epoll_events_va + count * 16, rev);
+                _ = as.writeUserU64(&phys, t.epoll_events_va + count * 16 + 8, it.data);
                 count += 1;
             }
         }
@@ -4858,8 +4910,13 @@ fn processCompletedThreadOv(t: *Thread) bool {
             if (t.ov.base.err != 0) {
                 t.regs.x[0] = @bitCast(-env.wasiToLinuxErrno(t.ov.base.err));
             } else {
-                const n: usize = @intCast(@min(t.ov.base.result_ext, t.pending_len));
-                t.regs.x[0] = if (as.copyToUser(&phys, t.pending_va, t.path_buf2[0..n])) @intCast(n) else @bitCast(-EFAULT);
+                const raw_n: usize = @intCast(@min(t.ov.base.result_ext, t.path_buf2.len));
+                const out_slice = if (host_platform.path_separator != '/')
+                    (paths.fromHostPath(host_platform.path_separator, t.path_buf2[0..raw_n], &t.path_buf1) orelse t.path_buf2[0..raw_n])
+                else
+                    t.path_buf2[0..raw_n];
+                const n: usize = @min(out_slice.len, t.pending_len);
+                t.regs.x[0] = if (as.copyToUser(&phys, t.pending_va, out_slice[0..n])) @intCast(n) else @bitCast(-EFAULT);
             }
             t.state = .ready;
         },
@@ -5122,7 +5179,7 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 es.exe_path_len = new_exe_len;
                 es.shebang_hops += 1;
                 t.ov.base.reset();
-                env.path_open(&t.ov.base, interp.ptr, @intCast(interp.len), env.O_RDONLY);
+                hostPathOpen(t, interp, env.O_RDONLY);
                 t.wait_kind = .exec_open;
                 return false;
             }
@@ -5258,22 +5315,40 @@ export fn run() i32 {
                 hwcap = elf_mod.hwcapFromIsa(isa);
                 phys.initInPlace(phys_mem, cpu);
 
+                host_platform = .{};
+                if (env.get_platform_info(@ptrCast(&host_platform), @sizeOf(env.AbiPlatformInfo)) != 0 or host_platform.path_separator == 0) {
+                    host_platform.path_separator = '/';
+                }
+                if (host_platform.path_list_separator == 0) {
+                    host_platform.path_list_separator = ':';
+                }
+
                 processes[0] = .{ .state = .alive, .pid = 100, .ppid = 1, .pgid = 100 };
                 initFds(&processes[0]);
-                const cwd_res = env.get_cwd(&processes[0].cwd, processes[0].cwd.len);
+                var raw_cwd: [1024]u8 = undefined;
+                const cwd_res = env.get_cwd(&raw_cwd, raw_cwd.len);
                 const cwd_bytes: usize = @intCast(@as(u64, @bitCast(cwd_res)) & 0xFFFF_FFFF);
-                processes[0].cwd_len = @min(cwd_bytes, processes[0].cwd.len);
+                const raw_cwd_slice = raw_cwd[0..@min(cwd_bytes, raw_cwd.len)];
+                if (paths.fromHostPath(host_platform.path_separator, raw_cwd_slice, &processes[0].cwd)) |norm_cwd| {
+                    processes[0].cwd_len = norm_cwd.len;
+                } else {
+                    processes[0].cwd[0] = '/';
+                    processes[0].cwd_len = 1;
+                }
 
                 threads[0] = .{ .state = .wait_ov, .wait_kind = .exec_open, .proc_idx = 0, .tid = 100 };
                 const es = &exec_states[0];
                 es.* = .{ .active = true, .is_boot = true };
-                if (!parseBootArgsAndEnv(es, &threads[0].io_buf)) return finishProcess(1);
+                if (!parseBootArgsAndEnv(es, &threads[0].io_buf, processes[0].cwd[0..processes[0].cwd_len])) return finishProcess(1);
                 if (es.argv_cnt == 0) return finishProcess(1);
 
-                const target = stageRead(es, es.argv_off[0], @min(es.argv_len[0], @as(u16, @intCast(es.exe_path.len))), &es.exe_path);
-                es.exe_path_len = target.len;
+                const raw_target = stageRead(es, es.argv_off[0], @min(es.argv_len[0], @as(u16, @intCast(threads[0].path_buf2.len))), &threads[0].path_buf2);
+                const resolved_target = resolveDirPath(&processes[0], @bitCast(AT_FDCWD), raw_target, &threads[0].path_buf1) orelse raw_target;
+                const exe_len = @min(resolved_target.len, es.exe_path.len);
+                @memcpy(es.exe_path[0..exe_len], resolved_target[0..exe_len]);
+                es.exe_path_len = exe_len;
                 threads[0].ov.base.reset();
-                env.path_open(&threads[0].ov.base, target.ptr, @intCast(target.len), env.O_RDONLY);
+                hostPathOpen(&threads[0], resolved_target, env.O_RDONLY);
                 boot_phase = .booting;
             },
             .booting => {

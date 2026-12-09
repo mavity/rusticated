@@ -198,6 +198,27 @@ Support interactive shells (`sh`, `bash`), terminal UIs, shared-memory IPC, and 
 
 **Verification:** Interactive `sh`/`bash` pipelines (`cmd1 | cmd2`), `#!` scripts, `Ctrl-C` / window resize handling, shared-memory producer/consumer tests, and `git` workflows pass on all three hosts.
 
+### Host–Guest Path & Environment Boundary
+
+Unmodified `aarch64-linux` ELFs have POSIX path and environment conventions hardcoded at compile time (`/` is the sole path separator, `\` is a literal filename character, `:` is the `PATH` list separator, and absolute paths start with `/`), whereas the Rusticated host ABI operates in the native host OS format and exposes its conventions via `env.get_platform_info()`. Keep guest internals 100% pure POSIX and perform all host adaptation strictly at the `env.*` ABI boundary:
+
+* **Platform Discovery via `env.get_platform_info()`:**
+  * Import the existing `env.get_platform_info` ABI call and read `AbiPlatformInfo` once at boot (`path_separator`, `path_list_separator`, `user_home_dir`, `temp_dir`).
+  * Drive all translation directly from `path_separator != '/'` and `path_list_separator != ':'` (no ad-hoc OS flags; zero-cost no-op on Linux, macOS, and `washmhost/browser`).
+* **Strict POSIX Guest Normalization (`paths.zig`):**
+  * `normalizePath(base, rel, out)` splits exclusively on `'/'`, treats `'\\'` as an ordinary filename byte, treats only leading `'/'` as absolute, and always collapses `.`, `..`, and redundant `/` even when `base` is empty.
+  * `resolveDirPath` sign-extends `dirfd` as `i32` (`AT_FDCWD = -100`) before resolving relative paths against `proc.cwd` or `open_files[dirfd].path`.
+* **Exact ABI Boundary Translation (`fromHostPath` / `toHostPath`):**
+  * **Ingress (`fromHostPath`):** When `path_separator != '/'`, map drive-rooted paths (`C:\Users\...` or `C:/Users/...`) to `/<lower_drive>/...` and convert relative host separators to `/`. Applied only to host-provided paths: boot `env.get_cwd()`, boot `argv[0]`, `env.path_readlink` results, and boot path-valued env vars.
+  * **Egress (`toHostPath`):** When `path_separator != '/'`, map `/<drive>` and `/<drive>/...` (single ASCII drive letter) back to `<UPPER_DRIVE>:\...` right before `env.path_*` calls (`open`, `stat`, `link`, `symlink`, `readlink`, `chmod`, `remove`, `mkdir`, `rename`). Non-drive `/...` paths (`/lib/...`, `/usr/...`, `/etc/...`, `/tmp/...`) pass through unchanged so `mohabbat-next` sysroot remapping continues to intercept them.
+  * Virtual paths (`/dev/*`, `/proc/*`) are handled on pure POSIX paths before egress.
+* **Boot Environment Variable Normalization (`parseBootArgsAndEnv`):**
+  * Never heuristically rewrite arbitrary env vars (`HTTPS_PROXY`, flags, tokens).
+  * When `path_list_separator != ':'`, rewrite `PATH` by splitting on `path_list_separator`, converting each entry with `fromHostPath`, joining with `:`, and ensuring `/usr/local/bin:/usr/bin:/bin` is present.
+  * When `path_separator != '/'`, convert an explicit allowlist of directory/toolchain variables (`HOME`, `USERPROFILE`, `TMPDIR`, `TEMP`, `TMP`, `PWD`, `OLDPWD`, `GOPATH`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`, `ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) via `fromHostPath`, align `PWD` to the normalized `proc.cwd`, and derive missing `HOME`/`TMPDIR` from `AbiPlatformInfo.user_home_dir`/`temp_dir` (falling back to `/tmp`).
+
+**Verification:** Unit tests in `mohabbat/kwemu/src/paths.zig` cover POSIX normalization (including literal `\`), `fromHostPath`/`toHostPath` round-trips, sysroot passthrough, and `PATH`/env normalization; `linux_probe` under `kabibi.exe` ConPTY asserts `/`-rooted `getcwd()` and `:`-separated `PATH`.
+
 ### JIT & Sysroot Integration
 
 Ensure consistent execution performance and rootfs deployment across all three hosts:
