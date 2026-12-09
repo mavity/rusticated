@@ -235,12 +235,12 @@ Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dy
 
 * **CORS & Rolling `release/dist` Distribution:**
   * Upstream mirrors (`ziglang.org`, `dl.google.com/go`, `static.rust-lang.org`, `dl-cdn.alpinelinux.org`) omit `Access-Control-Allow-Origin` and cannot be fetched directly from a browser.
-  * Package selected toolchains and the musl CRT sysroot into `< 45 MiB` split ZIPs inside the 1-commit-deep rolling `release/dist/toolchains/` submodule (`github.com/mavity/dist`), staying under both GitHub's 100 MiB hard limit and jsDelivr's 50 MiB CDN limit.
+  * Package selected toolchains and the musl CRT sysroot into `< 45 MiB` split ZIPs inside the 1-commit-deep rolling `release/dist/toolchains/` submodule (`github.com/mavity/dist`), staying under GitHub's 50 MiB push warning (and 100 MiB hard cap) as well as jsDelivr's 50 MiB CDN limit.
   * Served with `Access-Control-Allow-Origin: *` and `Accept-Ranges: bytes` from `raw.githubusercontent.com/mavity/dist/main/toolchains/`, `cdn.jsdelivr.net/gh/mavity/dist@main/toolchains/`, or same-origin `./release/dist/toolchains/`.
   * **CRT / `.so` Requirements:**
-    * **Zig (`aarch64-linux`):** Statically linked with bundled `lld` and musl/glibc headers/CRTs — requires no external `.so` sysroot (`zig-bin.zip`, `zig-lib.zip` → `/opt/zig`).
-    * **Go (`linux-arm64`, `CGO_ENABLED=0`):** `go`, `compile`, `link`, `asm` are statically linked — requires no external `.so` sysroot (`go-tools.zip`, `go-src.zip` → `/opt/go`).
-    * **Rust (`aarch64-unknown-linux-musl`):** Dynamically linked against musl + `libgcc_s` (+ bundled `librustc_driver-*.so`) — declares `depends: ["crt-musl"]` to mount `crt-musl-aarch64.zip` (~2–3 MiB: `/lib/ld-musl-aarch64.so.1`, `/lib/libgcc_s.so.1`, `/usr/lib/crt*.o`, `/usr/lib/libc.a`) at `/` alongside split Rust component ZIPs (`rust-std`, `cargo`, `rustc-*` → `/opt/rust`).
+    * **Zig (`aarch64-linux`):** Statically linked with bundled `lld` and musl/glibc headers/CRTs — requires no external `.so` sysroot (`zig-1.zip`, `zig-2.zip` → `/opt/zig`).
+    * **Go (`linux-arm64`, `CGO_ENABLED=0`):** `go`, `compile`, `link`, `asm` are statically linked — requires no external `.so` sysroot (`go-1.zip`, `go-2.zip` → `/opt/go`).
+    * **Rust (`aarch64-unknown-linux-musl`):** Dynamically linked against musl + `libgcc_s` (+ bundled `librustc_driver-*.so`) — declares `depends: ["crt-musl"]` to mount `crt-musl-1.zip` (~2–3 MiB: `/lib/ld-musl-aarch64.so.1`, `/lib/libgcc_s.so.1`, `/usr/lib/crt*.o`, `/usr/lib/libc.a`) at `/` alongside split Rust component ZIPs (`rust-1.zip`, … → `/opt/rust`).
 * **Zero-Dependency Lazy `ZipMount` (`mohabbat/washmhost/js/browser/index.js`):**
   * Parses ZIP End-of-Central-Directory (EOCD) and Central Directory (including ZIP64 extended info) directly from an `ArrayBuffer` / `Uint8Array` / `Blob` into an in-memory directory tree.
   * Preserves POSIX mode bits (`externalFileAttributes >>> 16`, including `0o755` execute bits required by `mvdan/sh` and `kwemu`) and Unix symlinks (`(mode & 0o170000) === 0o120000` → `type: 'symlink'`, `target` decoded from entry content).
@@ -258,8 +258,12 @@ Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dy
   * Automatically merges mounted `binDirs` into `PATH` and sets toolchain defaults (`GOROOT=/opt/go`, `CGO_ENABLED=0`, `GOCACHE=/tmp/go-cache`, `GOPATH=/home/user/go`, `CARGO_HOME=/home/user/.cargo`, `ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache`, `LD_LIBRARY_PATH=/lib:/opt/rust/lib`) for both the parent guest and spawned `kwemu` children.
 * **Packager CLI (`mohabbat/cmd/pack-toolchains`):**
   * Repacks upstream `.tar.gz`/`.tar.xz`/`.apk` archives into `< 45 MiB` split ZIPs preserving POSIX permissions and Unix symlinks, and emits `manifest.json` (with SHA-256 digests, sizes, dependencies, mount points, `binDirs`, and env defaults) into `release/dist/toolchains/`.
+  * **Automatic / Idempotent Pull (`-ensure`, default when no explicit source flags are given):** Checks `release/dist/toolchains/manifest.json` and every `.zip` it references; if `release/dist/toolchains/` is empty, `manifest.json` is missing, or any toolchain ZIP is missing on disk, it automatically resolves the latest `aarch64-linux` upstream URLs (`ziglang.org/download/index.json`, `go.dev/dl/?mode=json`, `static.rust-lang.org/dist/channel-rust-stable.toml`, and Alpine `APKINDEX.tar.gz` for `musl`/`musl-dev`/`libgcc`), downloads only the missing toolchain(s), and regenerates the split ZIPs and `manifest.json`. Supports `-force` to rebuild all and `-only` to target specific toolchains.
+  * **Rolling `release/dist` Push & Default Manifest URLs:** Once populated, `release/dist` is committed as a 1-commit rolling distribution tree; `washmhost/browser` accepts `./release/dist/toolchains/manifest.json` (same-origin local) or `https://raw.githubusercontent.com/mavity/dist/main/toolchains/manifest.json` (CORS `*`).
 
-**Verification:** Automated Node tests verify `ZipMount` (`STORE` + `DEFLATE`, `0o755` mode, Unix symlinks, multi-ZIP same-mountPoint merging, `EROFS`, `Cache API` offline hit) and execute a real `aarch64-linux` ELF stored inside a mounted ZIP through `kwemu.wasm` in `washmhost/browser`.
+**Verification:**
+* Automated Node tests (`mohabbat/washmhost/js/browser/zip_mount.test.mjs`) verify `ZipMount` (`STORE` + `DEFLATE`, `0o755` mode, Unix symlinks, multi-ZIP same-mountPoint merging, `EROFS`, `Cache API` offline hit) and execute an `aarch64-linux` ELF stored inside a mounted ZIP through `kwemu.wasm`.
+* Live smoke tests against the packed `release/dist/toolchains/` verify `zig`, `go`, and `rustc` (plus `crt-musl` dynamic linking) inside `washmhost/browser` + `kwemu.wasm`.
 
 ---
 

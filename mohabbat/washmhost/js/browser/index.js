@@ -575,12 +575,40 @@ function parseZipCentralDirectory(bytes, mountPoint = '/', stripComponents = 0) 
     const slash = fullPath.lastIndexOf('/');
     const parent = slash <= 0 ? '/' : fullPath.slice(0, slash);
     ensureDir(parent, mtime);
-    dirs.get(parent).add(fullPath);
+    const isInternalChunk = fullPath.includes('.__part.');
+    const isPartsDesc = fullPath.endsWith('.__parts');
+    if (!isInternalChunk && !isPartsDesc) {
+      dirs.get(parent).add(fullPath);
+    }
 
     if (type === 'dir') {
       ensureDir(fullPath, mtime);
       const existing = entries.get(fullPath);
       if (existing) existing.mode = mode;
+    } else if (isPartsDesc) {
+      const targetPath = fullPath.slice(0, -'.__parts'.length);
+      dirs.get(parent).add(targetPath);
+      entries.set(fullPath, {
+        path: fullPath,
+        type: 'file',
+        mode,
+        size: uncompSize,
+        mtime,
+        method,
+        compSize,
+        uncompSize,
+        localHeaderOffset,
+        target: null
+      });
+      entries.set(targetPath, {
+        path: targetPath,
+        type: 'chunked',
+        descPath: fullPath,
+        mode,
+        size: uncompSize,
+        mtime,
+        metaCache: null
+      });
     } else {
       entries.set(fullPath, {
         path: fullPath,
@@ -667,6 +695,21 @@ class ZipMount {
   async statEntry(path) {
     const meta = this.entries.get(path);
     if (!meta) return null;
+    if (meta.type === 'chunked') {
+      if (!meta.metaCache) {
+        const desc = this.entries.get(meta.descPath);
+        const raw = await this._readEntryBytes(desc);
+        meta.metaCache = JSON.parse(new TextDecoder().decode(raw));
+      }
+      return {
+        path: meta.path,
+        type: 'file',
+        mode: meta.metaCache.mode || meta.mode,
+        size: meta.metaCache.size,
+        parts: meta.metaCache.parts,
+        mtime: meta.mtime
+      };
+    }
     if (meta.type === 'symlink') {
       if (meta.target === null) {
         const raw = await this._readEntryBytes(meta);
@@ -693,6 +736,9 @@ class ZipMount {
   async getEntry(path) {
     const meta = this.entries.get(path);
     if (!meta) return null;
+    if (meta.type === 'chunked') {
+      return this.statEntry(path);
+    }
     if (meta.type === 'dir') {
       return { path: meta.path, type: 'dir', mode: meta.mode, size: 0, mtime: meta.mtime };
     }
@@ -835,7 +881,35 @@ function createBrowserFilesystem(baseFS) {
       const m = mounts[i];
       if (!m.covers(path)) continue;
       const entry = wantContent ? await m.getEntry(path) : await m.statEntry(path);
-      if (entry) return entry;
+      if (entry) {
+        if (wantContent && typeof entry.parts === 'number' && entry.parts > 0) {
+          const assembled = new Uint8Array(entry.size);
+          let off = 0;
+          for (let pIdx = 0; pIdx < entry.parts; pIdx++) {
+            const partPath = `${path}.__part.${pIdx}`;
+            let partEntry = null;
+            for (let j = mounts.length - 1; j >= 0; j--) {
+              if (!mounts[j].covers(partPath)) continue;
+              partEntry = await mounts[j].getEntry(partPath);
+              if (partEntry) break;
+            }
+            if (!partEntry || !partEntry.content) {
+              throw browserFilesystemError('EIO', `missing chunk ${pIdx} for ${path}`);
+            }
+            assembled.set(partEntry.content, off);
+            off += partEntry.content.byteLength;
+          }
+          return {
+            path: entry.path,
+            type: 'file',
+            content: assembled,
+            size: assembled.byteLength,
+            mode: entry.mode,
+            mtime: entry.mtime
+          };
+        }
+        return entry;
+      }
     }
     if (isAncestorOfAnyMount(path)) {
       return { path, type: 'dir', mode: 0o755, size: 0, mtime: Date.now() };
