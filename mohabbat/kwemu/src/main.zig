@@ -505,6 +505,7 @@ var next_tid: i32 = 100;
 var next_pid: i32 = 100;
 var current_tid_idx: usize = 0;
 var exit_code: i32 = 0;
+var ov_yield: env.Overlapped = .{};
 var tty_fg_pgid: i32 = 100;
 var tty_termios: [60]u8 = init: {
     var t: [60]u8 = std.mem.zeroes([60]u8);
@@ -5305,6 +5306,7 @@ fn processCompletedThreadOv(t: *Thread) bool {
 }
 
 export fn run() i32 {
+    var run_iters: usize = 0;
     while (true) {
         switch (boot_phase) {
             .uninit => {
@@ -5391,6 +5393,12 @@ export fn run() i32 {
                 }
                 if (boot_phase != .running) continue;
                 if (!did_work) return -1;
+                run_iters += 1;
+                if (run_iters >= 64) {
+                    ov_yield.reset();
+                    env.timer_set(&ov_yield, 0);
+                    return -1;
+                }
             },
             .exited => return exit_code,
         }
