@@ -379,7 +379,481 @@ function browserFilesystemError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+// ── Lazy ZIP Mount & Offline-First Cache API Loader ──────────────────────────
+const DEFAULT_TOOLCHAIN_CACHE_NAME = 'washmhost-toolchains-v1';
+
+async function inflateRawBytes(compBytes) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream("deflate-raw") is not available in this runtime');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(compBytes).then(() => writer.close());
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  await writePromise;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function dosDateTimeToMs(dosTime, dosDate) {
+  if (!dosDate && !dosTime) return Date.now();
+  const sec = (dosTime & 0x1f) * 2;
+  const min = (dosTime >> 5) & 0x3f;
+  const hour = (dosTime >> 11) & 0x1f;
+  const day = Math.max(1, dosDate & 0x1f);
+  const month = Math.max(1, (dosDate >> 5) & 0x0f) - 1;
+  const year = ((dosDate >> 9) & 0x7f) + 1980;
+  return Date.UTC(year, month, day, hour, min, sec);
+}
+
+function normalizeMountPoint(mp) {
+  const norm = resolvePath('/', mp || '/');
+  return norm === '/' ? '/' : norm.replace(/\/+$/, '');
+}
+
+function parseZipCentralDirectory(bytes, mountPoint = '/', stripComponents = 0) {
+  const len = bytes.byteLength;
+  if (len < 22) throw new Error('Invalid ZIP archive: too small');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50
+  const minPos = Math.max(0, len - 22 - 65535);
+  let eocdPos = -1;
+  for (let i = len - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) throw new Error('Invalid ZIP archive: EOCD signature not found');
+
+  let cdCount = view.getUint16(eocdPos + 10, true);
+  let cdSize = view.getUint32(eocdPos + 12, true);
+  let cdOffset = view.getUint32(eocdPos + 16, true);
+
+  // Handle ZIP64 EOCD locator if present
+  if ((cdCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) && eocdPos >= 20) {
+    const locPos = eocdPos - 20;
+    if (view.getUint32(locPos, true) === 0x07064b50) {
+      const z64Off = Number(view.getBigUint64(locPos + 8, true));
+      if (z64Off >= 0 && z64Off + 56 <= len && view.getUint32(z64Off, true) === 0x06064b50) {
+        cdCount = Number(view.getBigUint64(z64Off + 32, true));
+        cdSize = Number(view.getBigUint64(z64Off + 40, true));
+        cdOffset = Number(view.getBigUint64(z64Off + 48, true));
+      }
+    }
+  }
+
+  if (cdOffset + cdSize > len) {
+    throw new Error('Invalid ZIP archive: Central Directory out of bounds');
+  }
+
+  const decoder = new TextDecoder();
+  const normMount = normalizeMountPoint(mountPoint);
+  const entries = new Map();
+  const dirs = new Map();
+
+  const ensureDir = (dirPath, mtime) => {
+    if (!dirs.has(dirPath)) dirs.set(dirPath, new Set());
+    if (!entries.has(dirPath)) {
+      entries.set(dirPath, {
+        path: dirPath,
+        type: 'dir',
+        mode: 0o755,
+        size: 0,
+        mtime: mtime || Date.now()
+      });
+    }
+    if (dirPath !== '/' && dirPath !== normMount) {
+      const slash = dirPath.lastIndexOf('/');
+      const parent = slash <= 0 ? '/' : dirPath.slice(0, slash);
+      ensureDir(parent, mtime);
+      dirs.get(parent).add(dirPath);
+    }
+  };
+
+  ensureDir(normMount, Date.now());
+
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  for (let idx = 0; idx < cdCount && pos + 46 <= cdEnd; idx++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) {
+      throw new Error(`Invalid ZIP Central Directory header at offset ${pos}`);
+    }
+    const versionMadeBy = view.getUint16(pos + 4, true);
+    const method = view.getUint16(pos + 10, true);
+    const dosTime = view.getUint16(pos + 12, true);
+    const dosDate = view.getUint16(pos + 14, true);
+    let compSize = view.getUint32(pos + 20, true);
+    let uncompSize = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const extAttr = view.getUint32(pos + 38, true);
+    let localHeaderOffset = view.getUint32(pos + 42, true);
+
+    const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
+    const extraStart = pos + 46 + nameLen;
+    const extraEnd = extraStart + extraLen;
+
+    // Parse ZIP64 extra field (header ID 0x0001) if needed
+    if (uncompSize === 0xffffffff || compSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+      let ep = extraStart;
+      while (ep + 4 <= extraEnd) {
+        const hdrId = view.getUint16(ep, true);
+        const dataSz = view.getUint16(ep + 2, true);
+        ep += 4;
+        if (hdrId === 0x0001 && ep + dataSz <= extraEnd) {
+          let zoff = ep;
+          if (uncompSize === 0xffffffff && zoff + 8 <= ep + dataSz) {
+            uncompSize = Number(view.getBigUint64(zoff, true));
+            zoff += 8;
+          }
+          if (compSize === 0xffffffff && zoff + 8 <= ep + dataSz) {
+            compSize = Number(view.getBigUint64(zoff, true));
+            zoff += 8;
+          }
+          if (localHeaderOffset === 0xffffffff && zoff + 8 <= ep + dataSz) {
+            localHeaderOffset = Number(view.getBigUint64(zoff, true));
+            zoff += 8;
+          }
+          break;
+        }
+        ep += dataSz;
+      }
+    }
+
+    pos = extraEnd + commentLen;
+
+    let rawName = decoder.decode(nameBytes).replace(/\\/g, '/');
+    const trailingSlash = rawName.endsWith('/');
+    rawName = rawName.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!rawName) continue;
+
+    let parts = rawName.split('/').filter((s) => s && s !== '.');
+    if (stripComponents > 0) {
+      if (parts.length <= stripComponents) continue;
+      parts = parts.slice(stripComponents);
+    }
+    if (parts.length === 0 || parts.includes('..')) continue;
+
+    const fullPath = normMount === '/' ? '/' + parts.join('/') : normMount + '/' + parts.join('/');
+    const mtime = dosDateTimeToMs(dosTime, dosDate);
+
+    // Determine entry type & POSIX mode from Unix external attributes when present
+    const madeByOS = versionMadeBy >>> 8;
+    const unixMode = extAttr >>> 16;
+    const fileTypeBits = unixMode & 0o170000;
+    let type = trailingSlash ? 'dir' : 'file';
+    let mode = trailingSlash ? 0o755 : 0o644;
+    if ((madeByOS === 3 || madeByOS === 19) && fileTypeBits !== 0) {
+      if (fileTypeBits === 0o120000) {
+        type = 'symlink';
+        mode = 0o777;
+      } else if (fileTypeBits === 0o040000) {
+        type = 'dir';
+        mode = (unixMode & 0o7777) || 0o755;
+      } else {
+        type = 'file';
+        mode = (unixMode & 0o7777) || 0o644;
+      }
+    }
+
+    const slash = fullPath.lastIndexOf('/');
+    const parent = slash <= 0 ? '/' : fullPath.slice(0, slash);
+    ensureDir(parent, mtime);
+    dirs.get(parent).add(fullPath);
+
+    if (type === 'dir') {
+      ensureDir(fullPath, mtime);
+      const existing = entries.get(fullPath);
+      if (existing) existing.mode = mode;
+    } else {
+      entries.set(fullPath, {
+        path: fullPath,
+        type,
+        mode,
+        size: uncompSize,
+        mtime,
+        method,
+        compSize,
+        uncompSize,
+        localHeaderOffset,
+        target: null
+      });
+    }
+  }
+
+  return { mountPoint: normMount, entries, dirs };
+}
+
+class ZipMount {
+  constructor(bytes, opts = {}) {
+    this.bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this.name = opts.name || opts.url || 'zip-mount';
+    this.stripComponents = Number(opts.stripComponents) || 0;
+    this.maxCacheBytes = Number(opts.maxCacheBytes) || (32 * 1024 * 1024);
+    this.binDirs = Array.isArray(opts.binDirs) ? opts.binDirs.slice() : [];
+    this.env = opts.env && typeof opts.env === 'object' ? { ...opts.env } : {};
+    const parsed = parseZipCentralDirectory(this.bytes, opts.mountPoint || '/', this.stripComponents);
+    this.mountPoint = parsed.mountPoint;
+    this.entries = parsed.entries;
+    this.dirs = parsed.dirs;
+    this._lru = new Map();
+    this._lruBytes = 0;
+  }
+
+  covers(path) {
+    return this.mountPoint === '/' || path === this.mountPoint || path.startsWith(this.mountPoint + '/');
+  }
+
+  hasExactEntry(path) {
+    return this.entries.has(path);
+  }
+
+  async _readEntryBytes(meta) {
+    if (this._lru.has(meta.path)) {
+      const cached = this._lru.get(meta.path);
+      this._lru.delete(meta.path);
+      this._lru.set(meta.path, cached);
+      return cached;
+    }
+    const view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
+    const lfh = meta.localHeaderOffset;
+    if (lfh + 30 > this.bytes.byteLength || view.getUint32(lfh, true) !== 0x04034b50) {
+      throw browserFilesystemError('EIO', `corrupt ZIP local header for ${meta.path}`);
+    }
+    const nameLen = view.getUint16(lfh + 26, true);
+    const extraLen = view.getUint16(lfh + 28, true);
+    const dataOff = lfh + 30 + nameLen + extraLen;
+    if (dataOff + meta.compSize > this.bytes.byteLength) {
+      throw browserFilesystemError('EIO', `truncated ZIP entry for ${meta.path}`);
+    }
+    const comp = this.bytes.subarray(dataOff, dataOff + meta.compSize);
+    let data;
+    if (meta.method === 0) {
+      data = comp.slice();
+    } else if (meta.method === 8) {
+      data = await inflateRawBytes(comp);
+    } else {
+      throw browserFilesystemError('ENOTSUP', `unsupported ZIP compression method ${meta.method} for ${meta.path}`);
+    }
+    if (data.byteLength <= this.maxCacheBytes) {
+      while (this._lruBytes + data.byteLength > this.maxCacheBytes && this._lru.size > 0) {
+        const oldestKey = this._lru.keys().next().value;
+        const oldestVal = this._lru.get(oldestKey);
+        this._lru.delete(oldestKey);
+        this._lruBytes -= oldestVal.byteLength;
+      }
+      this._lru.set(meta.path, data);
+      this._lruBytes += data.byteLength;
+    }
+    return data;
+  }
+
+  async statEntry(path) {
+    const meta = this.entries.get(path);
+    if (!meta) return null;
+    if (meta.type === 'symlink') {
+      if (meta.target === null) {
+        const raw = await this._readEntryBytes(meta);
+        meta.target = new TextDecoder().decode(raw);
+      }
+      return {
+        path: meta.path,
+        type: 'symlink',
+        target: meta.target,
+        mode: meta.mode,
+        size: meta.target.length,
+        mtime: meta.mtime
+      };
+    }
+    return {
+      path: meta.path,
+      type: meta.type,
+      mode: meta.mode,
+      size: meta.size,
+      mtime: meta.mtime
+    };
+  }
+
+  async getEntry(path) {
+    const meta = this.entries.get(path);
+    if (!meta) return null;
+    if (meta.type === 'dir') {
+      return { path: meta.path, type: 'dir', mode: meta.mode, size: 0, mtime: meta.mtime };
+    }
+    if (meta.type === 'symlink') {
+      return this.statEntry(path);
+    }
+    const content = await this._readEntryBytes(meta);
+    return {
+      path: meta.path,
+      type: 'file',
+      content,
+      size: content.byteLength,
+      mode: meta.mode,
+      mtime: meta.mtime
+    };
+  }
+
+  async readdir(path) {
+    const set = this.dirs.get(path);
+    if (!set) return null;
+    const out = [];
+    for (const childPath of set) {
+      const st = await this.statEntry(childPath);
+      if (st) out.push(st);
+    }
+    return out;
+  }
+}
+
+async function fetchZipBytes(source, opts = {}) {
+  if (source instanceof Uint8Array) return { bytes: source, fromCache: false };
+  if (source instanceof ArrayBuffer) return { bytes: new Uint8Array(source), fromCache: false };
+  if (ArrayBuffer.isView(source)) {
+    return { bytes: new Uint8Array(source.buffer, source.byteOffset, source.byteLength), fromCache: false };
+  }
+  if (source && typeof source.arrayBuffer === 'function') {
+    return { bytes: new Uint8Array(await source.arrayBuffer()), fromCache: false };
+  }
+  if (typeof source !== 'string' || !source.trim()) {
+    throw new Error('fetchZipBytes: unsupported ZIP source');
+  }
+
+  const url = source.trim();
+  const fetchImpl = opts.fetch || fetch;
+  const cacheStorage = opts.caches !== undefined ? opts.caches : (typeof caches !== 'undefined' ? caches : null);
+  const cacheName = opts.cacheName || DEFAULT_TOOLCHAIN_CACHE_NAME;
+  const useCache = Boolean(cacheStorage) && !opts.skipCache;
+
+  if (useCache) {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
+      const cache = await cacheStorage.open(cacheName);
+      const cached = await cache.match(url);
+      if (cached) {
+        const buf = await cached.arrayBuffer();
+        return { bytes: new Uint8Array(buf), fromCache: true };
+      }
+    } catch (_) {
+      // Cache API unavailable or blocked; fall through to network fetch
+    }
+  }
+
+  const fetchUrl = typeof opts.corsProxy === 'function'
+    ? opts.corsProxy(url)
+    : (typeof opts.corsProxy === 'string' && opts.corsProxy ? opts.corsProxy + encodeURIComponent(url) : url);
+  const res = await fetchImpl(fetchUrl);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching ZIP from ${url}`);
+  }
+
+  let bytes;
+  const total = Number(res.headers?.get?.('content-length')) || 0;
+  if (typeof opts.onProgress === 'function' && res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      opts.onProgress({ url, loaded, total });
+    }
+    bytes = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of chunks) {
+      bytes.set(c, off);
+      off += c.byteLength;
+    }
+  } else {
+    bytes = new Uint8Array(await res.arrayBuffer());
+    if (typeof opts.onProgress === 'function') {
+      opts.onProgress({ url, loaded: bytes.byteLength, total: total || bytes.byteLength });
+    }
+  }
+
+  if (useCache) {
+    try {
+      const cache = await cacheStorage.open(cacheName);
+      if (typeof Response !== 'undefined') {
+        await cache.put(url, new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/zip' } }));
+      }
+    } catch (_) {
+      // Ignore cache write quota errors; keep mounted in memory
+    }
+  }
+
+  return { bytes, fromCache: false };
+}
+
 function createBrowserFilesystem(baseFS) {
+  const mounts = [];
+  let nextMountId = 1;
+
+  const isAncestorOfAnyMount = (dirPath) => {
+    const prefix = dirPath === '/' ? '/' : dirPath + '/';
+    for (const m of mounts) {
+      if (m.mountPoint === dirPath || m.mountPoint.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+
+  const syntheticMountChildDirs = (dirPath) => {
+    const out = new Set();
+    const prefix = dirPath === '/' ? '/' : dirPath + '/';
+    for (const m of mounts) {
+      if (m.mountPoint.startsWith(prefix) && m.mountPoint.length > prefix.length) {
+        const rest = m.mountPoint.slice(prefix.length);
+        const firstSeg = rest.split('/')[0];
+        if (firstSeg) out.add(prefix + firstSeg);
+      }
+    }
+    return out;
+  };
+
+  const findInMounts = async (path, wantContent) => {
+    for (let i = mounts.length - 1; i >= 0; i--) {
+      const m = mounts[i];
+      if (!m.covers(path)) continue;
+      const entry = wantContent ? await m.getEntry(path) : await m.statEntry(path);
+      if (entry) return entry;
+    }
+    if (isAncestorOfAnyMount(path)) {
+      return { path, type: 'dir', mode: 0o755, size: 0, mtime: Date.now() };
+    }
+    return null;
+  };
+
+  const isReadOnlyMountFile = (path) => {
+    for (let i = mounts.length - 1; i >= 0; i--) {
+      const m = mounts[i];
+      if (m.covers(path) && m.hasExactEntry(path)) {
+        const meta = m.entries.get(path);
+        if (meta && meta.type !== 'dir') return true;
+      }
+    }
+    return false;
+  };
+
   const filesystem = {
     init() {
       return baseFS.init();
@@ -389,25 +863,94 @@ function createBrowserFilesystem(baseFS) {
       return baseFS.seed(extraEntries);
     },
 
-    getEntry(path) {
-      return baseFS.getEntry(path);
+    addMount(mount) {
+      const id = nextMountId++;
+      mount.id = id;
+      mounts.push(mount);
+      return id;
     },
 
-    putEntry(entry) {
+    removeMount(mountPointOrId) {
+      let removed = 0;
+      for (let i = mounts.length - 1; i >= 0; i--) {
+        const m = mounts[i];
+        const match = typeof mountPointOrId === 'number'
+          ? m.id === mountPointOrId
+          : m.mountPoint === normalizeMountPoint(mountPointOrId);
+        if (match) {
+          mounts.splice(i, 1);
+          removed++;
+        }
+      }
+      return removed;
+    },
+
+    listMounts() {
+      return mounts.map((m) => ({
+        id: m.id,
+        name: m.name,
+        mountPoint: m.mountPoint,
+        entries: m.entries.size,
+        binDirs: m.binDirs.slice(),
+        env: { ...m.env }
+      }));
+    },
+
+    async getEntry(path) {
+      const base = await baseFS.getEntry(path);
+      if (base) return base;
+      return findInMounts(path, true);
+    },
+
+    async putEntry(entry) {
+      if (entry && entry.type !== 'dir' && isReadOnlyMountFile(entry.path)) {
+        const inBase = await baseFS.getEntry(entry.path);
+        if (!inBase) {
+          throw browserFilesystemError('EROFS', `read-only mounted file: ${entry.path}`);
+        }
+      }
       return baseFS.putEntry(entry);
     },
 
-    removeEntry(path) {
+    async removeEntry(path) {
+      const inBase = await baseFS.getEntry(path);
+      if (!inBase && isReadOnlyMountFile(path)) {
+        throw browserFilesystemError('EROFS', `cannot remove read-only mounted file: ${path}`);
+      }
       return baseFS.removeEntry(path);
     },
 
-    readdir(path) {
-      return baseFS.readdir(path);
+    async readdir(path) {
+      const norm = normalizeMountPoint(path);
+      const byPath = new Map();
+      const baseEntries = await baseFS.readdir(norm);
+      if (Array.isArray(baseEntries)) {
+        for (const ent of baseEntries) byPath.set(ent.path, ent);
+      }
+      for (let i = mounts.length - 1; i >= 0; i--) {
+        const m = mounts[i];
+        if (!m.covers(norm)) continue;
+        const mEntries = await m.readdir(norm);
+        if (Array.isArray(mEntries)) {
+          for (const ent of mEntries) {
+            if (!byPath.has(ent.path)) byPath.set(ent.path, ent);
+          }
+        }
+      }
+      for (const synthDir of syntheticMountChildDirs(norm)) {
+        if (!byPath.has(synthDir)) {
+          byPath.set(synthDir, { path: synthDir, type: 'dir', mode: 0o755, size: 0, mtime: Date.now() });
+        }
+      }
+      return Array.from(byPath.values());
     },
 
     async statEntry(path) {
-      if (typeof baseFS.statEntry === 'function') return baseFS.statEntry(path);
-      return baseFS.getEntry(path);
+      const base = typeof baseFS.statEntry === 'function'
+        ? await baseFS.statEntry(path)
+        : await baseFS.getEntry(path);
+      if (base) return base;
+      return findInMounts(path, false);
     },
 
     async chmodEntry(entry) {
@@ -2094,35 +2637,131 @@ function createBrowserVirtualNet(fetchImpl) {
   };
 }
 
-function withDefaultProxyEnv(rawEnv) {
+function withDefaultProxyEnv(rawEnv, fs = null) {
+  let outObj;
   if (!rawEnv) {
-    return {
+    outObj = {
       TERM: 'xterm-256color',
       COLORTERM: 'truecolor',
-      PATH: '/bin',
+      PATH: '/usr/local/bin:/usr/bin:/bin',
       HOME: '/home/user',
       HTTP_PROXY: DEFAULT_PROXY_URL,
       HTTPS_PROXY: DEFAULT_PROXY_URL,
       NO_PROXY: DEFAULT_NO_PROXY
     };
+  } else if (Array.isArray(rawEnv)) {
+    outObj = {};
+    for (const entry of rawEnv) {
+      const s = String(entry);
+      const eq = s.indexOf('=');
+      if (eq > 0) outObj[s.slice(0, eq)] = s.slice(eq + 1);
+    }
+  } else {
+    outObj = { ...rawEnv };
   }
+
+  const lowerKeys = new Set(Object.keys(outObj).map((k) => k.toLowerCase()));
+  if (!lowerKeys.has('http_proxy')) outObj.HTTP_PROXY = DEFAULT_PROXY_URL;
+  if (!lowerKeys.has('https_proxy')) outObj.HTTPS_PROXY = DEFAULT_PROXY_URL;
+  if (!lowerKeys.has('no_proxy')) outObj.NO_PROXY = DEFAULT_NO_PROXY;
+
+  if (fs && typeof fs.listMounts === 'function') {
+    const mounts = fs.listMounts();
+    const extraBins = [];
+    for (const m of mounts) {
+      if (Array.isArray(m.binDirs)) {
+        for (const bd of m.binDirs) {
+          const norm = normalizeMountPoint(bd);
+          if (!extraBins.includes(norm)) extraBins.push(norm);
+        }
+      }
+      if (m.env && typeof m.env === 'object') {
+        for (const [k, v] of Object.entries(m.env)) {
+          if (!lowerKeys.has(k.toLowerCase())) {
+            outObj[k] = String(v);
+            lowerKeys.add(k.toLowerCase());
+          }
+        }
+      }
+    }
+    if (extraBins.length > 0) {
+      const curPath = outObj.PATH || '/usr/local/bin:/usr/bin:/bin';
+      const parts = curPath.split(':').filter(Boolean);
+      const merged = [];
+      for (const d of [...extraBins, ...parts]) {
+        if (!merged.includes(d)) merged.push(d);
+      }
+      outObj.PATH = merged.join(':');
+    }
+  }
+
   if (Array.isArray(rawEnv)) {
-    const out = rawEnv.slice();
-    const hasKey = (name) => {
-      const prefix = name.toLowerCase() + '=';
-      return out.some((entry) => String(entry).toLowerCase().startsWith(prefix));
-    };
-    if (!hasKey('HTTP_PROXY')) out.push(`HTTP_PROXY=${DEFAULT_PROXY_URL}`);
-    if (!hasKey('HTTPS_PROXY')) out.push(`HTTPS_PROXY=${DEFAULT_PROXY_URL}`);
-    if (!hasKey('NO_PROXY')) out.push(`NO_PROXY=${DEFAULT_NO_PROXY}`);
-    return out;
+    return Object.entries(outObj).map(([k, v]) => `${k}=${v}`);
   }
-  const out = { ...rawEnv };
-  const lowerKeys = new Set(Object.keys(out).map((k) => k.toLowerCase()));
-  if (!lowerKeys.has('http_proxy')) out.HTTP_PROXY = DEFAULT_PROXY_URL;
-  if (!lowerKeys.has('https_proxy')) out.HTTPS_PROXY = DEFAULT_PROXY_URL;
-  if (!lowerKeys.has('no_proxy')) out.NO_PROXY = DEFAULT_NO_PROXY;
-  return out;
+  return outObj;
+}
+
+async function mountZipIntoFS(fs, mountPoint, source, opts = {}) {
+  const { bytes, fromCache } = await fetchZipBytes(source, opts);
+  const mount = new ZipMount(bytes, {
+    ...opts,
+    mountPoint,
+    name: opts.name || (typeof source === 'string' ? source : 'zip-mount')
+  });
+  const id = fs.addMount(mount);
+  return { id, mount, fromCache };
+}
+
+async function resolveToolchainManifest(manifestOrUrl, opts = {}) {
+  if (manifestOrUrl && typeof manifestOrUrl === 'object') {
+    return { manifest: manifestOrUrl, baseUrl: opts.baseUrl || '' };
+  }
+  const url = String(manifestOrUrl || './release/dist/toolchains/manifest.json').trim();
+  const fetchImpl = opts.fetch || fetch;
+  const res = await fetchImpl(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching toolchain manifest from ${url}`);
+  const manifest = await res.json();
+  const slash = url.lastIndexOf('/');
+  const baseUrl = opts.baseUrl || (slash >= 0 ? url.slice(0, slash + 1) : '');
+  return { manifest, baseUrl };
+}
+
+async function mountToolchainFromManifest(fs, name, manifestOrUrl, opts = {}, visited = new Set()) {
+  if (visited.has(name)) return [];
+  visited.add(name);
+  const { manifest, baseUrl } = await resolveToolchainManifest(manifestOrUrl, opts);
+  const tc = manifest && manifest.toolchains && manifest.toolchains[name];
+  if (!tc) throw new Error(`Toolchain "${name}" not found in manifest`);
+
+  const mounted = [];
+  if (Array.isArray(tc.depends)) {
+    for (const dep of tc.depends) {
+      const depMounts = await mountToolchainFromManifest(fs, dep, manifest, { ...opts, baseUrl }, visited);
+      mounted.push(...depMounts);
+    }
+  }
+
+  const mountPoint = tc.mountPoint || '/';
+  const zips = Array.isArray(tc.zips) ? tc.zips : [];
+  for (let i = 0; i < zips.length; i++) {
+    const z = zips[i];
+    const zUrl = typeof z === 'string'
+      ? (/^[a-z]+:\/\//i.test(z) || z.startsWith('/') ? z : baseUrl + z)
+      : (/^[a-z]+:\/\//i.test(z.url || z.file) || (z.url || z.file).startsWith('/') ? (z.url || z.file) : baseUrl + (z.url || z.file));
+    const zMountPoint = (typeof z === 'object' && z.mountPoint) ? z.mountPoint : mountPoint;
+    const zStrip = (typeof z === 'object' && typeof z.stripComponents === 'number')
+      ? z.stripComponents
+      : (Number(tc.stripComponents) || 0);
+    const res = await mountZipIntoFS(fs, zMountPoint, zUrl, {
+      ...opts,
+      name: `${name}:${typeof z === 'string' ? z : (z.file || z.url)}`,
+      stripComponents: zStrip,
+      binDirs: i === 0 ? (tc.binDirs || []) : [],
+      env: i === 0 ? (tc.env || {}) : {}
+    });
+    mounted.push(res);
+  }
+  return mounted;
 }
 
 // ── ABI Import Constructor ───────────────────────────────────────────────────
@@ -2205,7 +2844,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
     hostState.onExitCb = params.onExit;
   }
   const args = params.args || ['vegetable'];
-  const envObj = withDefaultProxyEnv(params.env);
+  const envObj = withDefaultProxyEnv(params.env, fs);
   const extensions = params.extensions || {};
   const virtualNet = createBrowserVirtualNet(
     params.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : () => Promise.reject(new Error('fetch unavailable')))
@@ -4342,6 +4981,33 @@ async function washmhost(params = {}) {
   await fs.init();
   await fs.seed(params.initialFiles || []);
 
+  // Mount any startup ZIPs and/or manifest-selected toolchains before guest boot
+  if (Array.isArray(params.mounts)) {
+    for (const m of params.mounts) {
+      if (!m) continue;
+      await mountZipIntoFS(fs, m.mountPoint || '/', m.source ?? m.url, {
+        fetch: params.fetch,
+        caches: params.caches,
+        corsProxy: params.corsProxy,
+        cacheName: params.cacheName,
+        onProgress: params.onMountProgress,
+        ...m
+      });
+    }
+  }
+  if (Array.isArray(params.toolchains) && params.toolchains.length > 0) {
+    const manifestSource = params.toolchainManifest || './release/dist/toolchains/manifest.json';
+    for (const tcName of params.toolchains) {
+      await mountToolchainFromManifest(fs, tcName, manifestSource, {
+        fetch: params.fetch,
+        caches: params.caches,
+        corsProxy: params.corsProxy,
+        cacheName: params.cacheName,
+        onProgress: params.onMountProgress
+      });
+    }
+  }
+
   // Fetch / load WASM binary or Vegetable
   let loadedWasmURL = '';
   let wasmBinary = await resolveWasmBinary(params.wasm, params.fetch || fetch, (source) => {
@@ -4415,6 +5081,22 @@ async function washmhost(params = {}) {
     getMemory: () => hostState.memory,
     getInstance: () => instance,
     getFS: () => fs,
+    mountZip: (mountPoint, source, opts = {}) => mountZipIntoFS(fs, mountPoint, source, {
+      fetch: params.fetch,
+      caches: params.caches,
+      corsProxy: params.corsProxy,
+      cacheName: params.cacheName,
+      ...opts
+    }),
+    unmount: (mountPointOrId) => fs.removeMount(mountPointOrId),
+    mountToolchain: (name, manifestOrUrl = params.toolchainManifest, opts = {}) => mountToolchainFromManifest(fs, name, manifestOrUrl, {
+      fetch: params.fetch,
+      caches: params.caches,
+      corsProxy: params.corsProxy,
+      cacheName: params.cacheName,
+      ...opts
+    }),
+    listMounts: () => fs.listMounts(),
     getLoadedWasmURL: () => loadedWasmURL,
     terminate: (exitCode = 0) => {
       hostState.forcedExitCode = exitCode;
@@ -4444,6 +5126,12 @@ globalThis.washmhostExports = {
     getActiveHost: () => activeHost,
     HostState,
     AsyncIndexedDBFS,
+    createBrowserFilesystem,
+    ZipMount,
+    fetchZipBytes,
+    mountZipIntoFS,
+    mountToolchainFromManifest,
+    DEFAULT_TOOLCHAIN_CACHE_NAME,
     resolvePath,
     marshalStat,
     STAT_KIND_UNKNOWN,
