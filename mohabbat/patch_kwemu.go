@@ -12,7 +12,7 @@ import (
 const kwemuUpstreamRepo = "https://github.com/pithings/unkernel.git"
 
 var (
-	reZigArrayRepeat = regexp.MustCompile(`\[_\]([A-Za-z0-9_]+)\{\s*([^}]+?)\s*\}\s*\*\*\s*(\d+)`)
+	reZigArrayRepeat = regexp.MustCompile(`\[_\]([A-Za-z0-9_]+)\{\s*([^}]+?)\s*\}\s*\*\*\s*([A-Za-z0-9_]+)`)
 )
 
 // ApplyKwemuOverlay fetches upstream pithings/unkernel into target/kwemu-upstream
@@ -110,6 +110,26 @@ func patchKwemuFilesInMemory(files map[string][]byte) {
 			s = strings.ReplaceAll(s,
 				"std.debug.assert(@sizeOf(usize) == 8);",
 				"std.debug.assert(@sizeOf(usize) == 4 or @sizeOf(usize) == 8);",
+			)
+		}
+
+		// 4b. Zig 0.17.1 compatibility: avoid @bitCast([2]u64) to extern struct Op with enum field.
+		if rel == "src/a64/ops.zig" {
+			s = strings.ReplaceAll(s,
+				"    pub inline fn op(d: Decoded) Op {\n        return @bitCast([2]u64{ d.lo, d.imm });\n    }",
+				"    pub inline fn op(d: Decoded) Op {\n"+
+					"        return .{\n"+
+					"            .h = @enumFromInt(@as(u8, @truncate(d.lo))),\n"+
+					"            .a = @truncate(d.lo >> 8),\n"+
+					"            .b = @truncate(d.lo >> 16),\n"+
+					"            .c = @truncate(d.lo >> 24),\n"+
+					"            .d = @truncate(d.lo >> 32),\n"+
+					"            .e = @truncate(d.lo >> 40),\n"+
+					"            .f = @truncate(d.lo >> 48),\n"+
+					"            .g = @truncate(d.lo >> 56),\n"+
+					"            .imm = d.imm,\n"+
+					"        };\n"+
+					"    }",
 			)
 		}
 

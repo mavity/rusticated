@@ -41,6 +41,9 @@ func findMohabbatNextDir() (string, error) {
 }
 
 func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
+	if err := mohabbat.ApplyKwemuOverlay(repoRoot, verbose); err != nil {
+		return "", fmt.Errorf("apply kwemu overlay: %w", err)
+	}
 	kwemuDir := filepath.Join(repoRoot, "mohabbat", "kwemu")
 	cmd := exec.Command("zig", "build")
 	cmd.Dir = kwemuDir
