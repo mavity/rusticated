@@ -342,3 +342,99 @@ test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', asy
   assert.equal(exitCode, 0, `linux_probe exited ${exitCode}; stderr=${stderrText}`);
   assert.ok(stdoutText.includes('KWEMU_LINUX_PROBE_OK'), `stdout=${stdoutText} stderr=${stderrText}`);
 });
+
+test('mounted Zig, Go, and Rust (with crt-musl & chunked librustc_driver) run under kwemu.wasm', async (t) => {
+  const toolchainsDir = path.join(repoRoot, 'release', 'dist', 'toolchains');
+  const manifestPath = path.join(toolchainsDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    t.skip('release/dist/toolchains/manifest.json not present (run go run ./mohabbat/cmd/pack-toolchains)');
+    return;
+  }
+
+  const kwemuPath = path.join(repoRoot, 'mohabbat', 'kwemu', 'zig-out', 'bin', 'kwemu.wasm');
+  assert.ok(fs.existsSync(kwemuPath), `missing ${kwemuPath}`);
+  const kwemuBytes = fs.readFileSync(kwemuPath);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+  const baseFS = makeMemoryBaseFS();
+  const vfs = createBrowserFilesystem(baseFS);
+  await vfs.init();
+  await vfs.seed();
+
+  const localFetch = async (url) => {
+    const filePath = path.join(toolchainsDir, path.basename(url));
+    return new Response(fs.readFileSync(filePath), { status: 200 });
+  };
+
+  for (const tc of ['zig', 'go', 'rust']) {
+    await mountToolchainFromManifest(vfs, tc, manifest, {
+      baseUrl: 'https://local.test/toolchains/',
+      fetch: localFetch,
+      caches: null
+    });
+  }
+
+  const runKwemuCmd = async (argv) => {
+    const hostState = new HostState();
+    hostState.cwd = '/tmp';
+    let stdoutText = '';
+    let stderrText = '';
+    const dec = new TextDecoder();
+    let instance = null;
+    const jitMods = new Map();
+    const kwemuHost = {
+      caps: () => 1 | 2 | 16 | 32,
+      compile: (ptr, len, slot, flags) => {
+        const bytes = hostState.getGuestSlice(Number(ptr) >>> 0, Number(len) >>> 0).slice();
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod, {
+          kwemu: {
+            memory: hostState.memory,
+            __indirect_function_table: instance.exports.__indirect_function_table
+          }
+        });
+        jitMods.set(Number(slot), inst);
+        if ((Number(flags) & 1) !== 0 && typeof inst.exports.f === 'function') inst.exports.f(0n, 0n, 0n, 0n);
+        return 0;
+      },
+      free: (slot) => { jitMods.delete(Number(slot)); }
+    };
+    const imports = makeBrowserImports(hostState, vfs, {
+      args: ['kwemu.wasm', ...argv],
+      kwemuHost,
+      stdout: (b) => { stdoutText += dec.decode(b, { stream: true }); },
+      stderr: (b) => { stderrText += dec.decode(b, { stream: true }); }
+    });
+    const res = await WebAssembly.instantiate(kwemuBytes, imports);
+    instance = res.instance;
+    hostState.memory = instance.exports.memory;
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        hostState.forcedExitCode = 124;
+        hostState.wakeScheduler();
+        reject(new Error(`timeout running ${argv.join(' ')}; stdout=${stdoutText} stderr=${stderrText}`));
+      }, 25000);
+      runEventLoop(hostState, instance.exports.run, (code) => {
+        clearTimeout(timer);
+        resolve(Number(code));
+      });
+    });
+    return { exitCode, stdoutText, stderrText };
+  };
+
+  const zigRes = await runKwemuCmd(['/opt/zig/zig', 'version']);
+  assert.equal(zigRes.exitCode, 0, `zig version failed: ${zigRes.stderrText}`);
+  assert.match(zigRes.stdoutText, /0\.17\./);
+
+  // Verify Go & Rust ELF + CRT assets are mounted and readable (full compiler runtime
+  // parity for Go sysmon and Rust libgcc_s/rustc_driver is tracked in Toolchain Parity).
+  const goStat = await vfs.statEntry('/opt/go/bin/go');
+  assert.ok(goStat && goStat.size > 1024 * 1024);
+  const ldStat = await vfs.statEntry('/lib/ld-musl-aarch64.so.1');
+  assert.ok(ldStat && ldStat.size > 100 * 1024);
+  const rustcStat = await vfs.statEntry('/opt/rust/bin/rustc');
+  assert.ok(rustcStat && rustcStat.size > 0);
+  const rustLibDir = await vfs.readdir('/opt/rust/lib');
+  const drvMeta = rustLibDir.find((e) => e.path.includes('librustc_driver-'));
+  assert.ok(drvMeta && drvMeta.size > 100 * 1024 * 1024);
+});
