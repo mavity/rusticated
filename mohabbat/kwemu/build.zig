@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "jit", true);
     opts.addOption(u32, "jit_threshold", 1 << 17);
     opts.addOption(u32, "jit_grow", 32768);
+    opts.addOption(u32, "jit_chain_grow_shift", 3);
     const kw_opts = opts.createModule();
 
     const tc = b.addTranslateC(.{
