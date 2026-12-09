@@ -13,6 +13,8 @@
 const FLAG_COMPLETED = 1;
 // This request flag selects the read-specific u64 offset at ovPtr + 24.
 const READ_FLAG_POSITIONAL = 1 << 24;
+// This request flag selects the write-specific u64 offset at ovPtr + 24.
+const WRITE_FLAG_POSITIONAL = 1 << 25;
 
 // ── WASI (wasip1) errno mapping ───────────────────────────────────────────────
 const wasiSuccess          = 0;
@@ -2451,13 +2453,44 @@ function makeBrowserImports(hostState, fs, params = {}) {
     },
 
     write: (ovPtr, handle, ptr, len) => {
+      const ovPtrNum = Number(ovPtr) >>> 0;
+      const opId = hostState.registerOp(ovPtrNum);
+      const view = hostState.view;
+      const requestFlags = view.getUint32(ovPtrNum, true);
+      if ((requestFlags & ~WRITE_FLAG_POSITIONAL) !== 0) {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+        return;
+      }
+
+      const positioned = (requestFlags & WRITE_FLAG_POSITIONAL) !== 0;
+      let position = null;
+      if (positioned) {
+        if (ovPtrNum + 32 > view.byteLength) {
+          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+          return;
+        }
+        const offset = view.getBigUint64(ovPtrNum + 24, true);
+        if (offset > BigInt(Number.MAX_SAFE_INTEGER)) {
+          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEOVERFLOW, 0, 0));
+          return;
+        }
+        position = Number(offset);
+      }
+
       const h = hostState.getHandle(handle);
-      const opId = hostState.registerOp(Number(ovPtr));
-      const uPtr = Number(ptr);
-      const uLen = Number(len);
+      const uPtr = Number(ptr) >>> 0;
+      const uLen = Number(len) >>> 0;
 
       if (!h) {
-        hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEBADF, 0, 0));
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEBADF, 0, 0));
+        return;
+      }
+      if (positioned && h.type !== 'file') {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiESPIPE, 0, 0));
+        return;
+      }
+      if (uPtr + uLen > view.byteLength) {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
         return;
       }
 
@@ -2502,7 +2535,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
 
       if (h.type === 'file') {
         const entry = h.entry;
-        const offset = h.offset || 0;
+        const offset = positioned ? position : (h.offset || 0);
         const needed = offset + uLen;
         let buf = entry.content;
         if (!buf || buf.length < needed) {
@@ -2515,12 +2548,12 @@ function makeBrowserImports(hostState, fs, params = {}) {
         entry.size = newSize;
         entry.content = buf.subarray(0, newSize);
         updateEntryMtime(entry);
-        h.offset = needed;
+        if (!positioned) h.offset = needed;
 
         fs.putEntry(entry).then(() => {
-          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, uLen));
+          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, 0, 0, uLen));
         }).catch((err) => {
-          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, mapErrno(err), 0, 0));
+          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, mapErrno(err), 0, 0));
         });
         return;
       }
@@ -3612,13 +3645,6 @@ function makeBrowserImports(hostState, fs, params = {}) {
       return 0;
     }
   };
-
-  if (params.kwemuHost) {
-    const kh = params.kwemuHost;
-    env.kw_host_jit_caps = () => kh.caps();
-    env.kw_host_jit_compile = (ptr, len, slot, flags) => kh.compile(ptr, len, slot, flags);
-    env.kw_host_jit_free = (slot) => kh.free(slot);
-  }
 
   if (params.kwemuHost) {
     const kh = params.kwemuHost;

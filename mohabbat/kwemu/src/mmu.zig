@@ -182,8 +182,12 @@ pub const AddressSpace = struct {
     }
 
     pub fn clone(self: *AddressSpace, phys: *PhysAlloc) AddressSpace {
+        return self.cloneWithShared(phys, &.{});
+    }
+
+    pub fn cloneWithShared(self: *AddressSpace, phys: *PhysAlloc, shared_ranges: []const [2]u64) AddressSpace {
         const dst_pgd = phys.allocFrame();
-        cloneTable(phys, self.pgd, dst_pgd, 3);
+        cloneTable(phys, self.pgd, dst_pgd, 3, 0, shared_ranges);
         kw.kw_flush_tlb_all(phys.cpu);
         return .{
             .pgd = dst_pgd,
@@ -193,21 +197,30 @@ pub const AddressSpace = struct {
         };
     }
 
-    fn cloneTable(phys: *PhysAlloc, src_pa: u64, dst_pa: u64, level: u6) void {
+    fn isSharedVa(va: u64, shared_ranges: []const [2]u64) bool {
+        for (shared_ranges) |r| {
+            if (va >= r[0] and va < r[1]) return true;
+        }
+        return false;
+    }
+
+    fn cloneTable(phys: *PhysAlloc, src_pa: u64, dst_pa: u64, level: u6, base_va: u64, shared_ranges: []const [2]u64) void {
         const src_tbl = phys.table(src_pa);
         const dst_tbl = phys.table(dst_pa);
+        const shift: u6 = 12 + 9 * level;
         for (src_tbl, 0..) |*src_e, i| {
             const e = src_e.*;
+            const entry_va = base_va | (@as(u64, i) << shift);
             if (level > 0) {
                 if (e & PTE_V == 0) continue;
                 const src_child = (e >> 10) << 12;
                 const dst_child = phys.allocFrame();
                 dst_tbl[i] = ((dst_child >> 12) << 10) | PTE_V;
-                cloneTable(phys, src_child, dst_child, level - 1);
+                cloneTable(phys, src_child, dst_child, level - 1, entry_va, shared_ranges);
             } else {
                 if (e & PTE_V != 0) {
                     const leaf_pa = (e >> 10) << 12;
-                    if (e & PTE_W != 0) {
+                    if ((e & PTE_W != 0) and !isSharedVa(entry_va, shared_ranges)) {
                         const cow_pte = (e & ~PTE_W) | PTE_COW;
                         src_e.* = cow_pte;
                         dst_tbl[i] = cow_pte;
@@ -220,6 +233,12 @@ pub const AddressSpace = struct {
                 }
             }
         }
+    }
+
+    pub fn resolvePa(self: *const AddressSpace, phys: *PhysAlloc, va: u64) ?u64 {
+        const s = self.slot(phys, va, false) orelse return null;
+        if (s.* & PTE_V == 0) return null;
+        return ((s.* >> 10) << 12) | (va & (PAGE - 1));
     }
 
     pub fn slot(self: *const AddressSpace, phys: *PhysAlloc, va: u64, create: bool) ?*u64 {
@@ -315,6 +334,32 @@ pub const AddressSpace = struct {
             const flags = (s.* & 0x3FF & ~PTE_COW) | PTE_W | PTE_R | PTE_A | PTE_D;
             s.* = ((new_pa >> 12) << 10) | flags;
         }
+        kw.kw_flush_tlb_range(phys.cpu, page_va, page_va + PAGE);
+    }
+
+    pub fn isReservedFault(self: *const AddressSpace, phys: *PhysAlloc, va: u64, access: u32) bool {
+        const s = self.slot(phys, va, false) orelse return false;
+        if (s.* & PTE_V != 0 or s.* & PTE_RESV == 0) return false;
+        const need: u64 = switch (access) {
+            kw.KW_ACCESS_READ => PTE_R,
+            kw.KW_ACCESS_WRITE => PTE_W,
+            kw.KW_ACCESS_EXEC => PTE_X,
+            else => return false,
+        };
+        return (s.* & need) != 0;
+    }
+
+    pub fn mapFilePage(self: *AddressSpace, phys: *PhysAlloc, va: u64, data: []const u8) void {
+        const s = self.slot(phys, va, false) orelse return;
+        if (s.* & PTE_V == 0) {
+            populate(phys, s);
+        }
+        const pa = (s.* >> 10) << 12;
+        if (data.len > 0) {
+            @memcpy(phys.hostPtr(pa)[0..@min(data.len, PAGE)], data[0..@min(data.len, PAGE)]);
+        }
+        s.* |= PTE_A;
+        const page_va = va & ~@as(u64, PAGE - 1);
         kw.kw_flush_tlb_range(phys.cpu, page_va, page_va + PAGE);
     }
 
