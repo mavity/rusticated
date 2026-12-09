@@ -37,7 +37,7 @@ pub const PROT_BITS: u64 = PTE_R | PTE_W | PTE_X;
 pub const STACK_TOP: u64 = 0x3f_ffff_0000;
 pub const STACK_SIZE: u64 = 8 << 20;
 pub const MMAP_BASE: u64 = 0x3f_0000_0000;
-pub const SIGPAGE_VA: u64 = 0x3f_fffe_0000;
+pub const SIGPAGE_VA: u64 = 0x3f_ffff_8000;
 
 /// Kernel-global physical frame allocator with intrusive free list and per-frame refcounts.
 pub const PhysAlloc = struct {
@@ -351,9 +351,8 @@ pub const AddressSpace = struct {
 
     pub fn mapFilePage(self: *AddressSpace, phys: *PhysAlloc, va: u64, data: []const u8) void {
         const s = self.slot(phys, va, false) orelse return;
-        if (s.* & PTE_V == 0) {
-            populate(phys, s);
-        }
+        if ((s.* & PTE_V) != 0 or (s.* & PTE_RESV) == 0) return;
+        populate(phys, s);
         const pa = (s.* >> 10) << 12;
         if (data.len > 0) {
             @memcpy(phys.hostPtr(pa)[0..@min(data.len, PAGE)], data[0..@min(data.len, PAGE)]);

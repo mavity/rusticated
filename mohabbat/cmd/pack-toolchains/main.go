@@ -1,9 +1,9 @@
 // Command pack-toolchains repacks upstream aarch64-linux toolchain and CRT archives
-// (.tar.gz, .tar.xz, .apk, .tar) into <45 MiB split ZIPs with preserved POSIX modes
-// and Unix symlinks, and emits a manifest.json for washmhost/browser.
+// (.tar.gz, .tar.xz, .apk, .tar) into single ZIPs (crt-musl.zip, zig.zip, go.zip,
+// rust.zip) with preserved POSIX modes and Unix symlinks, and emits manifest.json.
 //
-// With no explicit source flags (or with -ensure), it checks release/dist/toolchains/
-// and automatically pulls & packs any missing toolchain or CRT ZIPs from official
+// With no explicit source flags (or with -ensure), it checks outDir and
+// automatically pulls & packs any missing toolchain or CRT ZIP from official
 // upstream mirrors.
 package main
 
@@ -11,7 +11,6 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bufio"
-	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"crypto/sha256"
@@ -24,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,170 +61,6 @@ func (m *multiFlag) Set(v string) error {
 		}
 	}
 	return nil
-}
-
-type countingWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}
-
-type splitZipWriter struct {
-	outDir   string
-	prefix   string
-	maxBytes int64
-	partIdx  int
-	curFile  *os.File
-	curCW    *countingWriter
-	curZW    *zip.Writer
-	curPath  string
-	cdEst    int64
-	assets   []ZipAsset
-}
-
-func newSplitZipWriter(outDir, prefix string, maxBytes int64) *splitZipWriter {
-	return &splitZipWriter{outDir: outDir, prefix: prefix, maxBytes: maxBytes}
-}
-
-func (s *splitZipWriter) rotate() error {
-	if err := s.finishCurrent(); err != nil {
-		return err
-	}
-	s.partIdx++
-	name := fmt.Sprintf("%s-%d.zip", s.prefix, s.partIdx)
-	fullPath := filepath.Join(s.outDir, name)
-	f, err := os.Create(fullPath)
-	if err != nil {
-		return err
-	}
-	cw := &countingWriter{w: f}
-	zw := zip.NewWriter(cw)
-	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
-		return flate.NewWriter(out, flate.BestCompression)
-	})
-	s.curFile = f
-	s.curCW = cw
-	s.curZW = zw
-	s.curPath = fullPath
-	s.cdEst = 64 // EOCD + slack
-	return nil
-}
-
-func (s *splitZipWriter) finishCurrent() error {
-	if s.curZW == nil {
-		return nil
-	}
-	if err := s.curZW.Close(); err != nil {
-		_ = s.curFile.Close()
-		return err
-	}
-	if err := s.curFile.Close(); err != nil {
-		return err
-	}
-	s.curZW = nil
-	s.curCW = nil
-	s.curFile = nil
-
-	data, err := os.ReadFile(s.curPath)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(data)
-	s.assets = append(s.assets, ZipAsset{
-		File:   filepath.Base(s.curPath),
-		Bytes:  int64(len(data)),
-		SHA256: hex.EncodeToString(sum[:]),
-	})
-	return nil
-}
-
-func (s *splitZipWriter) addSingleEntry(relPath string, mode fs.FileMode, modTime time.Time, data []byte) error {
-	// For non-tiny entries, measure compressed bytes accurately so we never exceed maxBytes.
-	var preComp []byte
-	estEntryBytes := int64(len(data)) + int64(len(relPath)) + 96
-	useStore := mode&fs.ModeSymlink != 0 || len(data) < 64
-	if !useStore && len(data) > 64*1024 {
-		var buf bytes.Buffer
-		fw, err := flate.NewWriter(&buf, flate.BestCompression)
-		if err == nil {
-			_, _ = fw.Write(data)
-			_ = fw.Close()
-			preComp = buf.Bytes()
-			estEntryBytes = int64(len(preComp)) + int64(len(relPath)) + 96
-		}
-	}
-
-	// If a single file's compressed size exceeds maxBytes, split it into raw chunks + .__parts descriptor.
-	const chunkRawMax = 24 * 1024 * 1024
-	if int64(len(preComp)) > s.maxBytes-256*1024 && len(data) > chunkRawMax {
-		nParts := (len(data) + chunkRawMax - 1) / chunkRawMax
-		for i := 0; i < nParts; i++ {
-			start := i * chunkRawMax
-			end := start + chunkRawMax
-			if end > len(data) {
-				end = len(data)
-			}
-			partName := fmt.Sprintf("%s.__part.%d", relPath, i)
-			if err := s.addSingleEntry(partName, 0o644, modTime, data[start:end]); err != nil {
-				return err
-			}
-		}
-		descBytes, _ := json.Marshal(struct {
-			Size  int   `json:"size"`
-			Parts int   `json:"parts"`
-			Mode  int64 `json:"mode"`
-		}{
-			Size:  len(data),
-			Parts: nParts,
-			Mode:  int64(mode & fs.ModePerm),
-		})
-		return s.addSingleEntry(relPath+".__parts", mode, modTime, descBytes)
-	}
-
-	if s.curZW != nil {
-		_ = s.curZW.Flush()
-		curTotal := s.curCW.n + s.cdEst
-		if curTotal > 0 && curTotal+estEntryBytes > s.maxBytes {
-			if err := s.rotate(); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := s.rotate(); err != nil {
-			return err
-		}
-	}
-
-	hdr := &zip.FileHeader{
-		Name:     relPath,
-		Method:   zip.Deflate,
-		Modified: modTime,
-	}
-	hdr.SetMode(mode)
-	if useStore {
-		hdr.Method = zip.Store
-	}
-	w, err := s.curZW.CreateHeader(hdr)
-	if err != nil {
-		return err
-	}
-	if len(data) > 0 {
-		if _, err := w.Write(data); err != nil {
-			return err
-		}
-	}
-	_ = s.curZW.Flush()
-	s.cdEst += int64(46 + len(relPath) + 16)
-	return nil
-}
-
-func (s *splitZipWriter) addEntry(relPath string, mode fs.FileMode, modTime time.Time, data []byte) error {
-	return s.addSingleEntry(relPath, mode, modTime, data)
 }
 
 var httpClient = &http.Client{Timeout: 10 * time.Minute}
@@ -296,7 +132,7 @@ func stripPath(raw string, strip int) string {
 	return strings.Join(parts, "/")
 }
 
-func packTarIntoSplitZip(szw *splitZipWriter, src string, strip int) error {
+func packTarIntoZip(zw *zip.Writer, src string, strip int) error {
 	rc, name, err := openSource(src)
 	if err != nil {
 		return err
@@ -326,19 +162,30 @@ func packTarIntoSplitZip(szw *splitZipWriter, src string, strip int) error {
 		case tar.TypeDir:
 			continue
 		case tar.TypeSymlink:
-			if err := szw.addEntry(rel, fs.ModeSymlink|0o777, th.ModTime, []byte(th.Linkname)); err != nil {
-				return err
-			}
-		case tar.TypeReg, tar.TypeRegA:
-			data, err := io.ReadAll(tr)
+			hdr := &zip.FileHeader{Name: rel, Method: zip.Store, Modified: th.ModTime}
+			hdr.SetMode(fs.ModeSymlink | 0o777)
+			w, err := zw.CreateHeader(hdr)
 			if err != nil {
 				return err
 			}
+			if _, err := w.Write([]byte(th.Linkname)); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
 			perm := fs.FileMode(th.Mode) & fs.ModePerm
 			if perm == 0 {
 				perm = 0o644
 			}
-			if err := szw.addEntry(rel, perm, th.ModTime, data); err != nil {
+			hdr := &zip.FileHeader{Name: rel, Method: zip.Deflate, Modified: th.ModTime}
+			if th.Size < 64 {
+				hdr.Method = zip.Store
+			}
+			hdr.SetMode(perm)
+			w, err := zw.CreateHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(w, tr); err != nil {
 				return err
 			}
 		}
@@ -445,14 +292,36 @@ func resolveZigUpstream() ([]string, error) {
 		}
 		return ""
 	}
-	// Prefer latest stable semver release over master
+	bestVer := [3]int{-1, -1, -1}
+	bestURL := ""
 	for ver := range idx {
 		if ver == "master" {
 			continue
 		}
-		if url := pick(ver); url != "" {
-			return []string{url}, nil
+		parts := strings.Split(ver, ".")
+		if len(parts) != 3 {
+			continue
 		}
+		maj, e1 := strconv.Atoi(parts[0])
+		min, e2 := strconv.Atoi(parts[1])
+		pat, e3 := strconv.Atoi(parts[2])
+		if e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		url := pick(ver)
+		if url == "" {
+			continue
+		}
+		cur := [3]int{maj, min, pat}
+		if cur[0] > bestVer[0] ||
+			(cur[0] == bestVer[0] && cur[1] > bestVer[1]) ||
+			(cur[0] == bestVer[0] && cur[1] == bestVer[1] && cur[2] > bestVer[2]) {
+			bestVer = cur
+			bestURL = url
+		}
+	}
+	if bestURL != "" {
+		return []string{bestURL}, nil
 	}
 	if url := pick("master"); url != "" {
 		return []string{url}, nil
@@ -542,17 +411,23 @@ func toolchainCompleteOnDisk(outDir string, entry *ToolchainEntry) bool {
 	return true
 }
 
-func removeOldPrefixZips(outDir, prefix string) {
-	matches, _ := filepath.Glob(filepath.Join(outDir, prefix+"-*.zip"))
-	for _, p := range matches {
-		_ = os.Remove(p)
+func sha256File(path string) (int64, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
 	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return 0, "", err
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func main() {
 	var (
 		outDir    string
-		maxZipMB  int64
 		ensure    bool
 		force     bool
 		onlyRaw   string
@@ -566,11 +441,10 @@ func main() {
 		crtStrip  int
 	)
 
-	flag.StringVar(&outDir, "out", filepath.Join("release", "dist", "toolchains"), "Output directory for split ZIPs and manifest.json")
-	flag.Int64Var(&maxZipMB, "max-zip-mb", 45, "Maximum size per split ZIP in MiB (keep <50 to avoid GitHub 50 MiB warning and stay jsDelivr-compatible)")
-	flag.BoolVar(&ensure, "ensure", true, "Automatically pull upstream archives for any missing toolchain or missing ZIP in outDir")
+	flag.StringVar(&outDir, "out", filepath.Join("release", "dist", "toolchain"), "Output directory for toolchain ZIPs and manifest.json")
+	flag.BoolVar(&ensure, "ensure", true, "Automatically pull upstream archives for any missing toolchain or ZIP in outDir")
 	flag.BoolVar(&force, "force", false, "Re-download and repack all selected toolchains even if already present")
-	flag.StringVar(&onlyRaw, "only", "", "Comma-separated subset of toolchains to sync/pack (crt-musl,zig,go,rust)")
+	flag.StringVar(&onlyRaw, "only", "", "Comma-separated subset of toolchains (crt-musl,zig,go,rust)")
 	flag.Var(&crtSrcs, "crt-musl", "Comma-separated or repeated musl CRT .apk/.tar.gz/.tar.xz sources")
 	flag.Var(&zigSrcs, "zig", "Comma-separated or repeated Zig aarch64-linux archive sources")
 	flag.Var(&goSrcs, "go", "Comma-separated or repeated Go linux-arm64 archive sources")
@@ -612,7 +486,6 @@ func main() {
 		}
 	}
 
-	maxBytes := maxZipMB * 1024 * 1024
 	changed := false
 
 	packGroup := func(name, mountPoint string, explicitSrcs []string, resolveFn func() ([]string, error), strip int, depends, binDirs []string, env map[string]string) error {
@@ -625,7 +498,7 @@ func main() {
 				return nil
 			}
 			if !force && toolchainCompleteOnDisk(outDir, manifest.Toolchains[name]) {
-				fmt.Printf("ok %s (%d zip(s) present)\n", name, len(manifest.Toolchains[name].Zips))
+				fmt.Printf("ok %s (%s present)\n", name, manifest.Toolchains[name].Zips[0].File)
 				return nil
 			}
 			var err error
@@ -634,15 +507,42 @@ func main() {
 				return fmt.Errorf("resolve upstream %s: %w", name, err)
 			}
 		}
-		removeOldPrefixZips(outDir, name)
-		szw := newSplitZipWriter(outDir, name, maxBytes)
+
+		// Clean up any legacy numbered chunks (e.g. rust-1.zip) before writing <name>.zip.
+		if oldMatches, _ := filepath.Glob(filepath.Join(outDir, name+"-*.zip")); len(oldMatches) > 0 {
+			for _, p := range oldMatches {
+				_ = os.Remove(p)
+			}
+		}
+
+		zipName := name + ".zip"
+		zipPath := filepath.Join(outDir, zipName)
+		f, err := os.Create(zipPath)
+		if err != nil {
+			return err
+		}
+		zw := zip.NewWriter(f)
+		zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+			return flate.NewWriter(out, flate.DefaultCompression)
+		})
 		for _, src := range srcs {
-			fmt.Printf("packing %s <- %s (strip=%d)...\n", name, src, strip)
-			if err := packTarIntoSplitZip(szw, src, strip); err != nil {
+			fmt.Printf("packing %s <- %s (strip=%d)...\n", zipName, src, strip)
+			if err := packTarIntoZip(zw, src, strip); err != nil {
+				_ = zw.Close()
+				_ = f.Close()
 				return err
 			}
 		}
-		if err := szw.finishCurrent(); err != nil {
+		if err := zw.Close(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+
+		nBytes, sumHex, err := sha256File(zipPath)
+		if err != nil {
 			return err
 		}
 		manifest.Toolchains[name] = &ToolchainEntry{
@@ -650,7 +550,7 @@ func main() {
 			Depends:    depends,
 			BinDirs:    binDirs,
 			Env:        env,
-			Zips:       szw.assets,
+			Zips:       []ZipAsset{{File: zipName, Bytes: nBytes, SHA256: sumHex}},
 		}
 		changed = true
 		return nil
