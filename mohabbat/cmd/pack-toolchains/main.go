@@ -149,6 +149,20 @@ func packTarIntoZip(zw *zip.Writer, src string, strip int) error {
 			if _, err := w.Write([]byte(th.Linkname)); err != nil {
 				return err
 			}
+		case tar.TypeLink:
+			target := stripPath(th.Linkname, strip)
+			if target == "" {
+				continue
+			}
+			hdr := &zip.FileHeader{Name: rel, Method: zip.Store, Modified: th.ModTime}
+			hdr.SetMode(fs.ModeSymlink | 0o777)
+			w, err := zw.CreateHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write([]byte("/" + target)); err != nil {
+				return err
+			}
 		case tar.TypeReg, tar.TypeRegA:
 			perm := fs.FileMode(th.Mode) & fs.ModePerm
 			if perm == 0 {
@@ -210,15 +224,34 @@ func resolveAlpineMuslCRTs() ([]string, error) {
 		return nil, fmt.Errorf("APKINDEX not found in %sAPKINDEX.tar.gz", base)
 	}
 
-	want := map[string]string{"musl": "", "musl-dev": "", "libgcc": ""}
-	var curP, curV string
+	type apkPkg struct {
+		name     string
+		version  string
+		deps     []string
+		provides []string
+	}
+	pkgs := make(map[string]apkPkg)
+	provides := make(map[string]string)
+
+	var cur apkPkg
 	sc := bufio.NewScanner(strings.NewReader(string(indexData)))
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	flush := func() {
-		if _, ok := want[curP]; ok && curV != "" && want[curP] == "" {
-			want[curP] = fmt.Sprintf("%s%s-%s.apk", base, curP, curV)
+		if cur.name != "" && cur.version != "" {
+			if _, exists := pkgs[cur.name]; !exists {
+				pkgs[cur.name] = cur
+				provides[cur.name] = cur.name
+				for _, pr := range cur.provides {
+					prName := strings.SplitN(pr, "=", 2)[0]
+					if prName != "" {
+						if _, ok := provides[prName]; !ok {
+							provides[prName] = cur.name
+						}
+					}
+				}
+			}
 		}
-		curP, curV = "", ""
+		cur = apkPkg{}
 	}
 	for sc.Scan() {
 		line := sc.Text()
@@ -227,19 +260,51 @@ func resolveAlpineMuslCRTs() ([]string, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "P:") {
-			curP = line[2:]
+			cur.name = line[2:]
 		} else if strings.HasPrefix(line, "V:") {
-			curV = line[2:]
+			cur.version = line[2:]
+		} else if strings.HasPrefix(line, "D:") {
+			cur.deps = strings.Fields(line[2:])
+		} else if strings.HasPrefix(line, "p:") {
+			cur.provides = strings.Fields(line[2:])
 		}
 	}
 	flush()
 
-	var out []string
-	for _, pkg := range []string{"musl", "musl-dev", "libgcc"} {
-		if want[pkg] == "" {
-			return nil, fmt.Errorf("package %q not found in Alpine APKINDEX", pkg)
+	roots := []string{"musl", "musl-dev", "libgcc", "binutils", "gcc"}
+	resolved := make(map[string]bool)
+	var order []string
+	stack := append([]string(nil), roots...)
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if resolved[n] {
+			continue
 		}
-		out = append(out, want[pkg])
+		pkg, ok := pkgs[n]
+		if !ok {
+			return nil, fmt.Errorf("package %q not found in Alpine APKINDEX", n)
+		}
+		resolved[n] = true
+		order = append(order, n)
+		for _, dep := range pkg.deps {
+			if strings.HasPrefix(dep, "!") {
+				continue
+			}
+			dname := dep
+			if idx := strings.IndexAny(dname, "=<>~"); idx >= 0 {
+				dname = dname[:idx]
+			}
+			if target, ok := provides[dname]; ok && !resolved[target] {
+				stack = append(stack, target)
+			}
+		}
+	}
+
+	var out []string
+	for _, name := range order {
+		pkg := pkgs[name]
+		out = append(out, fmt.Sprintf("%s%s-%s.apk", base, pkg.name, pkg.version))
 	}
 	return out, nil
 }
