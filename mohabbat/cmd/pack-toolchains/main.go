@@ -1,6 +1,6 @@
 // Command pack-toolchains repacks upstream aarch64-linux toolchain and CRT archives
 // (.tar.gz, .tar.xz, .apk, .tar) into single ZIPs (crt-musl.zip, zig.zip, go.zip,
-// rust.zip) with preserved POSIX modes and Unix symlinks, and emits manifest.json.
+// rust.zip) with preserved POSIX modes and Unix symlinks.
 //
 // With no explicit source flags (or with -ensure), it checks outDir and
 // automatically pulls & packs any missing toolchain or CRT ZIP from official
@@ -13,8 +13,6 @@ import (
 	"bufio"
 	"compress/flate"
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -29,26 +27,6 @@ import (
 
 	"github.com/ulikunitz/xz"
 )
-
-type Manifest struct {
-	Version    int                        `json:"version"`
-	Generated  string                     `json:"generated"`
-	Toolchains map[string]*ToolchainEntry `json:"toolchains"`
-}
-
-type ToolchainEntry struct {
-	MountPoint string            `json:"mountPoint"`
-	Depends    []string          `json:"depends,omitempty"`
-	BinDirs    []string          `json:"binDirs,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Zips       []ZipAsset        `json:"zips"`
-}
-
-type ZipAsset struct {
-	File   string `json:"file"`
-	Bytes  int64  `json:"bytes"`
-	SHA256 string `json:"sha256"`
-}
 
 type multiFlag []string
 
@@ -398,31 +376,9 @@ func resolveRustUpstream() ([]string, error) {
 	return out, nil
 }
 
-func toolchainCompleteOnDisk(outDir string, entry *ToolchainEntry) bool {
-	if entry == nil || len(entry.Zips) == 0 {
-		return false
-	}
-	for _, z := range entry.Zips {
-		info, err := os.Stat(filepath.Join(outDir, z.File))
-		if err != nil || info.IsDir() || info.Size() != z.Bytes {
-			return false
-		}
-	}
-	return true
-}
-
-func sha256File(path string) (int64, string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return 0, "", err
-	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+func zipPresentOnDisk(outDir, zipName string) bool {
+	info, err := os.Stat(filepath.Join(outDir, zipName))
+	return err == nil && !info.IsDir() && info.Size() > 0
 }
 
 func main() {
@@ -441,7 +397,7 @@ func main() {
 		crtStrip  int
 	)
 
-	flag.StringVar(&outDir, "out", filepath.Join("release", "dist", "toolchain"), "Output directory for toolchain ZIPs and manifest.json")
+	flag.StringVar(&outDir, "out", filepath.Join("release", "dist", "toolchain"), "Output directory for toolchain ZIPs")
 	flag.BoolVar(&ensure, "ensure", true, "Automatically pull upstream archives for any missing toolchain or ZIP in outDir")
 	flag.BoolVar(&force, "force", false, "Re-download and repack all selected toolchains even if already present")
 	flag.StringVar(&onlyRaw, "only", "", "Comma-separated subset of toolchains (crt-musl,zig,go,rust)")
@@ -473,32 +429,20 @@ func main() {
 		return len(onlySet) == 0 || onlySet[name]
 	}
 
-	manifestPath := filepath.Join(outDir, "manifest.json")
-	manifest := Manifest{
-		Version:    1,
-		Generated:  time.Now().UTC().Format(time.RFC3339),
-		Toolchains: map[string]*ToolchainEntry{},
-	}
-	if existingBytes, err := os.ReadFile(manifestPath); err == nil {
-		var prev Manifest
-		if json.Unmarshal(existingBytes, &prev) == nil && prev.Toolchains != nil {
-			manifest.Toolchains = prev.Toolchains
-		}
-	}
+	_ = os.Remove(filepath.Join(outDir, "manifest.json"))
 
-	changed := false
-
-	packGroup := func(name, mountPoint string, explicitSrcs []string, resolveFn func() ([]string, error), strip int, depends, binDirs []string, env map[string]string) error {
+	packGroup := func(name string, explicitSrcs []string, resolveFn func() ([]string, error), strip int) error {
 		if !wantTC(name) {
 			return nil
 		}
+		zipName := name + ".zip"
 		srcs := explicitSrcs
 		if len(srcs) == 0 {
 			if explicitMode || !ensure {
 				return nil
 			}
-			if !force && toolchainCompleteOnDisk(outDir, manifest.Toolchains[name]) {
-				fmt.Printf("ok %s (%s present)\n", name, manifest.Toolchains[name].Zips[0].File)
+			if !force && zipPresentOnDisk(outDir, zipName) {
+				fmt.Printf("ok %s (%s present)\n", name, zipName)
 				return nil
 			}
 			var err error
@@ -515,7 +459,6 @@ func main() {
 			}
 		}
 
-		zipName := name + ".zip"
 		zipPath := filepath.Join(outDir, zipName)
 		f, err := os.Create(zipPath)
 		if err != nil {
@@ -541,61 +484,28 @@ func main() {
 			return err
 		}
 
-		nBytes, sumHex, err := sha256File(zipPath)
+		info, err := os.Stat(zipPath)
 		if err != nil {
 			return err
 		}
-		manifest.Toolchains[name] = &ToolchainEntry{
-			MountPoint: mountPoint,
-			Depends:    depends,
-			BinDirs:    binDirs,
-			Env:        env,
-			Zips:       []ZipAsset{{File: zipName, Bytes: nBytes, SHA256: sumHex}},
-		}
-		changed = true
+		fmt.Printf("wrote %s (%d bytes)\n", zipPath, info.Size())
 		return nil
 	}
 
-	if err := packGroup("crt-musl", "/", crtSrcs, resolveAlpineMuslCRTs, crtStrip, nil, nil, nil); err != nil {
+	if err := packGroup("crt-musl", crtSrcs, resolveAlpineMuslCRTs, crtStrip); err != nil {
 		fmt.Fprintf(os.Stderr, "pack crt-musl: %v\n", err)
 		os.Exit(1)
 	}
-	if err := packGroup("zig", "/opt/zig", zigSrcs, resolveZigUpstream, zigStrip, nil, []string{"/opt/zig"}, map[string]string{
-		"ZIG_GLOBAL_CACHE_DIR": "/tmp/zig-cache",
-	}); err != nil {
+	if err := packGroup("zig", zigSrcs, resolveZigUpstream, zigStrip); err != nil {
 		fmt.Fprintf(os.Stderr, "pack zig: %v\n", err)
 		os.Exit(1)
 	}
-	if err := packGroup("go", "/opt/go", goSrcs, resolveGoUpstream, goStrip, nil, []string{"/opt/go/bin"}, map[string]string{
-		"GOROOT":      "/opt/go",
-		"CGO_ENABLED": "0",
-		"GOCACHE":     "/tmp/go-cache",
-		"GOPATH":      "/home/user/go",
-	}); err != nil {
+	if err := packGroup("go", goSrcs, resolveGoUpstream, goStrip); err != nil {
 		fmt.Fprintf(os.Stderr, "pack go: %v\n", err)
 		os.Exit(1)
 	}
-	if err := packGroup("rust", "/opt/rust", rustSrcs, resolveRustUpstream, rustStrip, []string{"crt-musl"}, []string{"/opt/rust/bin"}, map[string]string{
-		"CARGO_HOME":      "/home/user/.cargo",
-		"LD_LIBRARY_PATH": "/lib:/usr/lib:/opt/rust/lib",
-	}); err != nil {
+	if err := packGroup("rust", rustSrcs, resolveRustUpstream, rustStrip); err != nil {
 		fmt.Fprintf(os.Stderr, "pack rust: %v\n", err)
 		os.Exit(1)
-	}
-
-	if _, statErr := os.Stat(manifestPath); changed || statErr != nil {
-		manifest.Generated = time.Now().UTC().Format(time.RFC3339)
-		encoded, err := json.MarshalIndent(manifest, "", "  ")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "marshal manifest: %v\n", err)
-			os.Exit(1)
-		}
-		if err := os.WriteFile(manifestPath, append(encoded, '\n'), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "write %s: %v\n", manifestPath, err)
-			os.Exit(1)
-		}
-		fmt.Printf("wrote %s (%d toolchains)\n", manifestPath, len(manifest.Toolchains))
-	} else {
-		fmt.Printf("up to date: %s\n", manifestPath)
 	}
 }

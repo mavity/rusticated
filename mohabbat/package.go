@@ -74,6 +74,20 @@ func assembleVegetable(ws, brainPath, buildDir, outputPath string) error {
 		nodePtyOffsets[artifact.name] = [2]uint64{uint64(pool.Len()), uint64(len(data))}
 		pool.Write(data)
 	}
+	var kwemuOffset, kwemuLen uint64
+	isKabibi := strings.EqualFold(filepath.Base(outputPath), "kabibi.bat") ||
+		strings.EqualFold(filepath.Base(brainPath), "kabibi.wasm")
+	if isKabibi {
+		kwemuPath := filepath.Join(ws, "mohabbat", "kwemu", "zig-out", "bin", "kwemu.wasm")
+		kwemuBytes, err := os.ReadFile(kwemuPath)
+		if err != nil {
+			return fmt.Errorf("read embedded kwemu.wasm %s: %w", kwemuPath, err)
+		}
+		kwemuOffset = uint64(pool.Len())
+		kwemuLen = uint64(len(kwemuBytes))
+		pool.Write(kwemuBytes)
+		fmt.Printf("🍆    kwemu: %s bytes (embedded in %s)\n", formatSize(int64(kwemuLen)), filepath.Base(outputPath))
+	}
 	payloadOffset := uint64(pool.Len())
 	payloadLen := uint64(len(brainBytes))
 	pool.Write(brainBytes)
@@ -149,7 +163,7 @@ func assembleVegetable(ws, brainPath, buildDir, outputPath string) error {
 			slots[nodeIdx].jsTextLen = len(s)
 		}
 
-		zoneA = buildZoneA(offsets, lengths, slots[nodeIdx].jsTextLen, poolLen, whOffsets, whLens, payloadOffset, payloadLen)
+		zoneA = buildZoneA(offsets, lengths, slots[nodeIdx].jsTextLen, poolLen, whOffsets, whLens, payloadOffset, payloadLen, kwemuOffset, kwemuLen)
 		next := len(zoneA)
 		newOffsets := make([]int, len(slots))
 		for i := range slots {
@@ -188,7 +202,7 @@ func assembleVegetable(ws, brainPath, buildDir, outputPath string) error {
 				per[nodeIdx].brot = append([]byte(s), brotliWasmBytes...)
 				slots[nodeIdx].jsTextLen = len(s)
 			}
-			zoneA = buildZoneA(offsets, lengths, slots[nodeIdx].jsTextLen, poolLen, whOffsets, whLens, payloadOffset, payloadLen)
+			zoneA = buildZoneA(offsets, lengths, slots[nodeIdx].jsTextLen, poolLen, whOffsets, whLens, payloadOffset, payloadLen, kwemuOffset, kwemuLen)
 			break
 		}
 	}
@@ -218,10 +232,10 @@ func assembleVegetable(ws, brainPath, buildDir, outputPath string) error {
 }
 
 // buildZoneA produces the polyglot script header for Modern Four.
-func buildZoneA(offsets, lengths []int, nodeJsLen int, poolLen uint64, whOffsets, whLens []uint64, payloadOffset, payloadLen uint64) string {
+func buildZoneA(offsets, lengths []int, nodeJsLen int, poolLen uint64, whOffsets, whLens []uint64, payloadOffset, payloadLen, kwemuOffset, kwemuLen uint64) string {
 	const tmplPOSIX = `# 2>nul || @echo off & @goto :_MOHABBAT_WIN_START_
 :; ME="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || printf "%s" "$0")"; S_OFF=0; S_LEN=0; W_OFF=0; W_LEN=0
-:; P_LEN="{{POOL_LEN}}"; PLD_OFF="{{PAYLOAD_OFF}}"; PLD_LEN="{{PAYLOAD_LEN}}"
+:; P_LEN="{{POOL_LEN}}"; PLD_OFF="{{PAYLOAD_OFF}}"; PLD_LEN="{{PAYLOAD_LEN}}"; KWEMU_OFF="{{KWEMU_OFF}}"; KWEMU_LEN="{{KWEMU_LEN}}"
 :; MOHABBAT_VERBOSE="${MOHABBAT_VERBOSE:-0}"
 :; for ARG in "$@"; do
 :;   if [ "$ARG" = "-v" ] || [ "$ARG" = "--verbose" ]; then MOHABBAT_VERBOSE=1; fi
@@ -524,6 +538,8 @@ exit /b !RET!
 	s = strings.ReplaceAll(s, "{{POOL_LEN}}", fmt.Sprintf("%-20d", poolLen))
 	s = strings.ReplaceAll(s, "{{PAYLOAD_OFF}}", fmt.Sprintf("%-20d", payloadOffset))
 	s = strings.ReplaceAll(s, "{{PAYLOAD_LEN}}", fmt.Sprintf("%-20d", payloadLen))
+	s = strings.ReplaceAll(s, "{{KWEMU_OFF}}", fmt.Sprintf("%-20d", kwemuOffset))
+	s = strings.ReplaceAll(s, "{{KWEMU_LEN}}", fmt.Sprintf("%-20d", kwemuLen))
 
 	replace := func(s, key string, i int, vals []int) string {
 		val := 0

@@ -42,8 +42,17 @@
         ? [customArtifact]
         : ['./kabibi.bat', './release/dist/kabibi.bat'];
 
+      const toolchainBaseUrl = params.get('toolchain_url') || 'https://assets.kabi.bi/toolchain/';
+      const toolchainsParam = params.get('toolchains');
+      const toolchains = toolchainsParam === 'none'
+        ? []
+        : (toolchainsParam ? toolchainsParam.split(',').map((s) => s.trim()).filter(Boolean) : ['zig', 'go', 'rust']);
+
       ensureWashmhostLoaded()
-        .then((washmhostExports) => washmhostExports.loadVegetable(candidates))
+        .then((washmhostExports) => washmhostExports.loadVegetable(candidates, {
+          toolchains,
+          toolchainBaseUrl
+        }))
         .catch((error) => {
           console.error('Kabibi failed to start:', error);
         });

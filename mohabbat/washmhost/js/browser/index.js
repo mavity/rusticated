@@ -2724,55 +2724,84 @@ async function mountZipIntoFS(fs, mountPoint, source, opts = {}) {
   return { id, mount, fromCache };
 }
 
-async function resolveToolchainManifest(manifestOrUrl, opts = {}) {
-  if (manifestOrUrl && typeof manifestOrUrl === 'object') {
-    return { manifest: manifestOrUrl, baseUrl: opts.baseUrl || '' };
+const DEFAULT_TOOLCHAIN_BASE_URL = 'https://assets.kabi.bi/toolchain/';
+
+const BUILTIN_TOOLCHAINS = {
+  'crt-musl': {
+    file: 'crt-musl.zip',
+    mountPoint: '/'
+  },
+  zig: {
+    file: 'zig.zip',
+    mountPoint: '/opt/zig',
+    binDirs: ['/opt/zig'],
+    env: {
+      ZIG_GLOBAL_CACHE_DIR: '/tmp/zig-cache'
+    }
+  },
+  go: {
+    file: 'go.zip',
+    mountPoint: '/opt/go',
+    binDirs: ['/opt/go/bin'],
+    env: {
+      GOROOT: '/opt/go',
+      CGO_ENABLED: '0',
+      GOCACHE: '/tmp/go-cache',
+      GOPATH: '/home/user/go'
+    }
+  },
+  rust: {
+    file: 'rust.zip',
+    mountPoint: '/opt/rust',
+    depends: ['crt-musl'],
+    binDirs: ['/opt/rust/bin'],
+    env: {
+      CARGO_HOME: '/home/user/.cargo',
+      LD_LIBRARY_PATH: '/lib:/usr/lib:/opt/rust/lib'
+    }
   }
-  const url = String(manifestOrUrl || './release/dist/toolchains/manifest.json').trim();
-  const fetchImpl = opts.fetch || fetch;
-  const res = await fetchImpl(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching toolchain manifest from ${url}`);
-  const manifest = await res.json();
-  const slash = url.lastIndexOf('/');
-  const baseUrl = opts.baseUrl || (slash >= 0 ? url.slice(0, slash + 1) : '');
-  return { manifest, baseUrl };
+};
+
+function normalizeBaseUrl(baseUrl) {
+  const raw = String(baseUrl || DEFAULT_TOOLCHAIN_BASE_URL).trim();
+  if (!raw) return DEFAULT_TOOLCHAIN_BASE_URL;
+  return raw.endsWith('/') ? raw : raw + '/';
 }
 
-async function mountToolchainFromManifest(fs, name, manifestOrUrl, opts = {}, visited = new Set()) {
+async function mountToolchain(fs, name, baseUrl = DEFAULT_TOOLCHAIN_BASE_URL, opts = {}, visited = new Set()) {
   if (visited.has(name)) return [];
   visited.add(name);
-  const { manifest, baseUrl } = await resolveToolchainManifest(manifestOrUrl, opts);
-  const tc = manifest && manifest.toolchains && manifest.toolchains[name];
-  if (!tc) throw new Error(`Toolchain "${name}" not found in manifest`);
+  const tc = BUILTIN_TOOLCHAINS[name];
+  if (!tc) throw new Error(`Unknown toolchain "${name}"`);
 
+  const base = normalizeBaseUrl(baseUrl);
   const mounted = [];
   if (Array.isArray(tc.depends)) {
     for (const dep of tc.depends) {
-      const depMounts = await mountToolchainFromManifest(fs, dep, manifest, { ...opts, baseUrl }, visited);
+      const depMounts = await mountToolchain(fs, dep, base, opts, visited);
       mounted.push(...depMounts);
     }
   }
 
-  const mountPoint = tc.mountPoint || '/';
-  const zips = Array.isArray(tc.zips) ? tc.zips : [];
-  for (let i = 0; i < zips.length; i++) {
-    const z = zips[i];
-    const zUrl = typeof z === 'string'
-      ? (/^[a-z]+:\/\//i.test(z) || z.startsWith('/') ? z : baseUrl + z)
-      : (/^[a-z]+:\/\//i.test(z.url || z.file) || (z.url || z.file).startsWith('/') ? (z.url || z.file) : baseUrl + (z.url || z.file));
-    const zMountPoint = (typeof z === 'object' && z.mountPoint) ? z.mountPoint : mountPoint;
-    const zStrip = (typeof z === 'object' && typeof z.stripComponents === 'number')
-      ? z.stripComponents
-      : (Number(tc.stripComponents) || 0);
-    const res = await mountZipIntoFS(fs, zMountPoint, zUrl, {
-      ...opts,
-      name: `${name}:${typeof z === 'string' ? z : (z.file || z.url)}`,
-      stripComponents: zStrip,
-      binDirs: i === 0 ? (tc.binDirs || []) : [],
-      env: i === 0 ? (tc.env || {}) : {}
-    });
-    mounted.push(res);
+  const mountOpts = {
+    ...opts,
+    name: `${name}:${tc.file}`,
+    binDirs: tc.binDirs || [],
+    env: tc.env || {}
+  };
+  let res;
+  try {
+    res = await mountZipIntoFS(fs, tc.mountPoint, base + tc.file, mountOpts);
+  } catch (err) {
+    // Mirror ai/assets/catalog.go fallback: if https://assets.kabi.bi/toolchain/<file>
+    // is not found, retry at https://assets.kabi.bi/<file>.
+    if (base === DEFAULT_TOOLCHAIN_BASE_URL && /HTTP 404\b/.test(String(err && err.message))) {
+      res = await mountZipIntoFS(fs, tc.mountPoint, 'https://assets.kabi.bi/' + tc.file, mountOpts);
+    } else {
+      throw err;
+    }
   }
+  mounted.push(res);
   return mounted;
 }
 
@@ -4801,7 +4830,7 @@ async function runEventLoop(hostState, runFunc, onExit) {
 }
 
 // ── Vegetable Decompression Helper ───────────────────────────────────────────
-async function unpackVegetable(buffer) {
+async function unpackVegetableBundle(buffer) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   const headerSlice = bytes.subarray(0, Math.min(bytes.length, 32768));
   const headerText = new TextDecoder('utf-8', { fatal: false }).decode(headerSlice);
@@ -4828,6 +4857,14 @@ async function unpackVegetable(buffer) {
     /PLD_LEN\s*=\s*["']?([0-9]+)/,
     /payloadLen\s*=\s*["']?([0-9]+)/,
     /set\s+"PLD_LEN=([0-9]+)/
+  ]);
+  const kwemuOff = parseVar([
+    /KWEMU_OFF\s*=\s*["']?([0-9]+)/,
+    /set\s+"KWEMU_OFF=([0-9]+)/
+  ]);
+  const kwemuLen = parseVar([
+    /KWEMU_LEN\s*=\s*["']?([0-9]+)/,
+    /set\s+"KWEMU_LEN=([0-9]+)/
   ]);
   const wasmLen = parseVar([
     /wasmLen\s*=\s*["']?([0-9]+)/
@@ -4880,7 +4917,10 @@ async function unpackVegetable(buffer) {
   const inPtr = brot_alloc(compressedPool.length);
   new Uint8Array(memory.buffer, inPtr, compressedPool.length).set(compressedPool);
 
-  const uncompressedLen = pldOff + pldLen;
+  const hasKwemu = kwemuOff !== null && kwemuLen !== null && kwemuLen > 0;
+  const uncompressedLen = hasKwemu
+    ? Math.max(pldOff + pldLen, kwemuOff + kwemuLen)
+    : (pldOff + pldLen);
   const packed = brot_decompress(inPtr, compressedPool.length, uncompressedLen);
   if (packed === 0n) {
     throw new Error('Vegetable pool decompression failed');
@@ -4889,10 +4929,22 @@ async function unpackVegetable(buffer) {
   const outPtr = Number(packed & 0xFFFFFFFFn);
   const brainWasm = new Uint8Array(memory.buffer, outPtr + pldOff, pldLen);
 
-  // Return an isolated ArrayBuffer copy of the payload WASM
+  // Return isolated ArrayBuffer copies of the payload WASM and optional embedded kwemu.wasm
   const outBuf = new ArrayBuffer(pldLen);
   new Uint8Array(outBuf).set(brainWasm);
-  return outBuf;
+
+  let kwemuBuf = null;
+  if (hasKwemu) {
+    const kwemuSlice = new Uint8Array(memory.buffer, outPtr + kwemuOff, kwemuLen);
+    kwemuBuf = new ArrayBuffer(kwemuLen);
+    new Uint8Array(kwemuBuf).set(kwemuSlice);
+  }
+  return { brain: outBuf, kwemu: kwemuBuf };
+}
+
+async function unpackVegetable(buffer) {
+  const { brain } = await unpackVegetableBundle(buffer);
+  return brain;
 }
 
 // ── Main Entry Closure ───────────────────────────────────────────────────────
@@ -5008,15 +5060,21 @@ async function washmhost(params = {}) {
     }
   }
   if (Array.isArray(params.toolchains) && params.toolchains.length > 0) {
-    const manifestSource = params.toolchainManifest || './release/dist/toolchains/manifest.json';
+    const baseUrl = params.toolchainBaseUrl || DEFAULT_TOOLCHAIN_BASE_URL;
+    const mountedDeps = new Set();
     for (const tcName of params.toolchains) {
-      await mountToolchainFromManifest(fs, tcName, manifestSource, {
-        fetch: params.fetch,
-        caches: params.caches,
-        corsProxy: params.corsProxy,
-        cacheName: params.cacheName,
-        onProgress: params.onMountProgress
-      });
+      try {
+        await mountToolchain(fs, tcName, baseUrl, {
+          fetch: params.fetch,
+          caches: params.caches,
+          corsProxy: params.corsProxy,
+          cacheName: params.cacheName,
+          onProgress: params.onMountProgress
+        }, mountedDeps);
+      } catch (err) {
+        if (params.strictToolchains) throw err;
+        console.warn(`[washmhost] failed to mount toolchain "${tcName}":`, err);
+      }
     }
   }
 
@@ -5034,12 +5092,18 @@ async function washmhost(params = {}) {
                     headBytes[2] === 0x73 &&
                     headBytes[3] === 0x6D;
 
+  let embeddedKwemu = null;
   if (!isRawWasm) {
-    // Unpack payload WASM (brain) directly from the vegetable
-    wasmBinary = await unpackVegetable(wasmBinary);
+    // Unpack payload WASM (brain) and optional embedded kwemu.wasm directly from the vegetable
+    const bundle = await unpackVegetableBundle(wasmBinary);
+    wasmBinary = bundle.brain;
+    embeddedKwemu = bundle.kwemu;
   }
 
-  const { env } = makeBrowserImports(hostState, fs, params);
+  const effectiveParams = (!params.kwemu && embeddedKwemu)
+    ? { ...params, kwemu: embeddedKwemu }
+    : params;
+  const { env } = makeBrowserImports(hostState, fs, effectiveParams);
   const { instance } = await WebAssembly.instantiate(wasmBinary, { env });
 
   hostState.memory = instance.exports.memory;
@@ -5101,7 +5165,7 @@ async function washmhost(params = {}) {
       ...opts
     }),
     unmount: (mountPointOrId) => fs.removeMount(mountPointOrId),
-    mountToolchain: (name, manifestOrUrl = params.toolchainManifest, opts = {}) => mountToolchainFromManifest(fs, name, manifestOrUrl, {
+    mountToolchain: (name, baseUrl = params.toolchainBaseUrl || DEFAULT_TOOLCHAIN_BASE_URL, opts = {}) => mountToolchain(fs, name, baseUrl, {
       fetch: params.fetch,
       caches: params.caches,
       corsProxy: params.corsProxy,
@@ -5142,7 +5206,9 @@ globalThis.washmhostExports = {
     ZipMount,
     fetchZipBytes,
     mountZipIntoFS,
-    mountToolchainFromManifest,
+    mountToolchain,
+    BUILTIN_TOOLCHAINS,
+    DEFAULT_TOOLCHAIN_BASE_URL,
     DEFAULT_TOOLCHAIN_CACHE_NAME,
     resolvePath,
     marshalStat,
@@ -5171,6 +5237,7 @@ globalThis.washmhostExports = {
     wasiEHOSTUNREACH,
     mapErrno,
     unpackVegetable,
+    unpackVegetableBundle,
     makeBrowserImports,
     runEventLoop,
     takeEvalOverflow: () => {

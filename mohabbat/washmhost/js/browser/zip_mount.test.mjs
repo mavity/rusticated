@@ -17,7 +17,7 @@ const {
   ZipMount,
   fetchZipBytes,
   mountZipIntoFS,
-  mountToolchainFromManifest,
+  mountToolchain,
   makeBrowserImports,
   runEventLoop
 } = globalThis.washmhostExports;
@@ -189,7 +189,7 @@ test('ZipMount: STORE + DEFLATE, 0o755 mode, symlinks, multi-ZIP merge, and EROF
   assert.equal(new TextDecoder().decode((await vfs.getEntry('/tmp/writable.txt')).content), 'ok');
 });
 
-test('Cache API offline-first loading and manifest dependency mounting', async () => {
+test('Cache API offline-first loading and toolchain dependency mounting', async () => {
   const baseFS = makeMemoryBaseFS();
   const vfs = createBrowserFilesystem(baseFS);
   await vfs.init();
@@ -216,27 +216,12 @@ test('Cache API offline-first loading and manifest dependency mounting', async (
   let fetchCalls = 0;
   const onlineFetch = async (url) => {
     fetchCalls++;
-    if (url.endsWith('crt-musl-1.zip')) return new Response(crtBytes, { status: 200 });
-    if (url.endsWith('rust-1.zip')) return new Response(rustBytes, { status: 200 });
+    if (url.endsWith('/crt-musl.zip')) return new Response(crtBytes, { status: 200 });
+    if (url.endsWith('/rust.zip')) return new Response(rustBytes, { status: 200 });
     return new Response(null, { status: 404 });
   };
 
-  const manifest = {
-    version: 1,
-    toolchains: {
-      'crt-musl': { mountPoint: '/', zips: ['crt-musl-1.zip'] },
-      rust: {
-        mountPoint: '/opt/rust',
-        depends: ['crt-musl'],
-        binDirs: ['/opt/rust/bin'],
-        env: { CARGO_HOME: '/home/user/.cargo', LD_LIBRARY_PATH: '/lib:/opt/rust/lib' },
-        zips: ['rust-1.zip']
-      }
-    }
-  };
-
-  const first = await mountToolchainFromManifest(vfs, 'rust', manifest, {
-    baseUrl: 'https://cdn.example/toolchains/',
+  const first = await mountToolchain(vfs, 'rust', 'https://cdn.example/toolchain/', {
     fetch: onlineFetch,
     caches: mockCaches
   });
@@ -250,8 +235,7 @@ test('Cache API offline-first loading and manifest dependency mounting', async (
   await vfs2.init();
   await vfs2.seed();
   const offlineFetch = async () => { throw new Error('offline'); };
-  const second = await mountToolchainFromManifest(vfs2, 'rust', manifest, {
-    baseUrl: 'https://cdn.example/toolchains/',
+  const second = await mountToolchain(vfs2, 'rust', 'https://cdn.example/toolchain/', {
     fetch: offlineFetch,
     caches: mockCaches
   });
@@ -267,7 +251,7 @@ test('Cache API offline-first loading and manifest dependency mounting', async (
   const envText = new TextDecoder().decode(new Uint8Array(hostState.memory.buffer, 1024, needed));
   assert.ok(envText.includes('PATH=/opt/rust/bin:'));
   assert.ok(envText.includes('CARGO_HOME=/home/user/.cargo'));
-  assert.ok(envText.includes('LD_LIBRARY_PATH=/lib:/opt/rust/lib'));
+  assert.ok(envText.includes('LD_LIBRARY_PATH=/lib:/usr/lib:/opt/rust/lib'));
 });
 
 test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', async () => {
@@ -345,16 +329,14 @@ test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', asy
 
 test('mounted Zig, Go, and Rust (with crt-musl) run under kwemu.wasm', async (t) => {
   const toolchainsDir = path.join(repoRoot, 'release', 'dist', 'toolchain');
-  const manifestPath = path.join(toolchainsDir, 'manifest.json');
-  if (!fs.existsSync(manifestPath)) {
-    t.skip('release/dist/toolchain/manifest.json not present (run go run ./release/toolchain)');
+  if (!fs.existsSync(path.join(toolchainsDir, 'zig.zip'))) {
+    t.skip('release/dist/toolchain/*.zip not present (run go run ./release/toolchain)');
     return;
   }
 
   const kwemuPath = path.join(repoRoot, 'mohabbat', 'kwemu', 'zig-out', 'bin', 'kwemu.wasm');
   assert.ok(fs.existsSync(kwemuPath), `missing ${kwemuPath}`);
   const kwemuBytes = fs.readFileSync(kwemuPath);
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
   const baseFS = makeMemoryBaseFS();
   const vfs = createBrowserFilesystem(baseFS);
@@ -367,8 +349,7 @@ test('mounted Zig, Go, and Rust (with crt-musl) run under kwemu.wasm', async (t)
   };
 
   for (const tc of ['zig', 'go', 'rust']) {
-    await mountToolchainFromManifest(vfs, tc, manifest, {
-      baseUrl: 'https://local.test/toolchains/',
+    await mountToolchain(vfs, tc, 'https://local.test/toolchain/', {
       fetch: localFetch,
       caches: null
     });
