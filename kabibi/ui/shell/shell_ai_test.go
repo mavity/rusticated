@@ -904,3 +904,94 @@ func (c *customSessionAIRunner) RunTurn(ctx context.Context, prompt string, onFe
 func (c *customSessionAIRunner) Close() {
 	c.aiSess.Shutdown()
 }
+
+func TestFormatShellActivityPromptSuffixAndCompaction(t *testing.T) {
+	rootDir := t.TempDir()
+	subDir := filepath.Join(rootDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	es, err := NewExecutionSession(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Nothing happened: no suffix should be added.
+	if got := formatShellActivityPromptSuffix(es); got != "" {
+		t.Fatalf("expected empty suffix when no commands or cwd changes occurred, got %q", got)
+	}
+
+	// 2. Run user commands (including >40 lines of output) and cd, plus an AI turn & AI tool record that must be excluded.
+	if _, err := es.RunCommand(context.Background(), `i=1; while [ $i -le 50 ]; do printf "line-%02d\n" "$i"; i=$((i+1)); done`, nil, SourceUserShell, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.RunCommand(context.Background(), "cd "+filepath.ToSlash(subDir), nil, SourceUserShell, nil); err != nil {
+		t.Fatal(err)
+	}
+	es.RecordBlock(BlockAITurn, SourceUserShell, "prior ai prompt", "prior ai answer", 0, time.Now())
+	es.RecordBlock(BlockCommand, SourceAITool, "echo ai_tool_cmd", "ai_tool_out\n", 0, time.Now())
+
+	suffix := formatShellActivityPromptSuffix(es)
+	for _, want := range []string{
+		"[Shell activity since last prompt]",
+		"Current directory: " + filepath.Clean(subDir),
+		"changed from " + filepath.Clean(rootDir),
+		"line-01",
+		"line-20",
+		"... [10 lines omitted] ...",
+		"line-31",
+		"line-50",
+	} {
+		if !strings.Contains(suffix, want) {
+			t.Errorf("prompt suffix missing %q:\n%s", want, suffix)
+		}
+	}
+	for _, unwanted := range []string{"line-21", "line-30", "prior ai prompt", "echo ai_tool_cmd"} {
+		if strings.Contains(suffix, unwanted) {
+			t.Errorf("prompt suffix unexpectedly included %q:\n%s", unwanted, suffix)
+		}
+	}
+
+	// 3. After MarkAITurnCompleted, no suffix is added until new activity happens.
+	es.MarkAITurnCompleted()
+	if got := formatShellActivityPromptSuffix(es); got != "" {
+		t.Fatalf("expected empty suffix after MarkAITurnCompleted, got %q", got)
+	}
+}
+
+func TestCommandBlockRendersThoughtDoubleIndentedItalic(t *testing.T) {
+	block := CommandBlock{
+		Kind:   BlockAITurn,
+		Source: SourceUserShell,
+		Prompt: "$ ",
+		Input:  "explain",
+		Output: *bytes.NewBufferString("Answer."),
+		aiSegments: []aiBlockSegment{
+			{isThought: true, text: "internal reasoning"},
+			{isThought: false, text: "Answer."},
+		},
+		thoughtLen: len("internal reasoning"),
+		Status:     StatusSuccess,
+	}
+	buf := renderBlockCached(&block, 60)
+	var rows []string
+	var foundThoughtItalic bool
+	for y := 0; y < buf.Height; y++ {
+		row := extractRowString(buf, y)
+		rows = append(rows, row)
+		if strings.Contains(row, "internal reasoning") {
+			if !strings.HasPrefix(row, "    internal reasoning") {
+				t.Fatalf("thought row not double-indented (4 spaces): %q", row)
+			}
+			for x := 4; x < 4+len("internal"); x++ {
+				if buf.Get(x, y).Style.Attributes()&terminal.CharItalic == 0 {
+					t.Fatalf("thought cell at x=%d lacks CharItalic: %+v", x, buf.Get(x, y))
+				}
+			}
+			foundThoughtItalic = true
+		}
+	}
+	if !foundThoughtItalic {
+		t.Fatalf("thought text not found in rendered rows: %q", strings.Join(rows, "\n"))
+	}
+}

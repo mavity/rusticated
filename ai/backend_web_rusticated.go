@@ -308,13 +308,11 @@ const webAdapterBootstrapJS = `
               }
 
               let contentParts = [];
+              let thoughtText = '';
 
-              // Handle thought channel (e.g. Gemma 4 thinking tokens)
+              // Preserve thought channel (e.g. Gemma 4 thinking tokens) separately from content
               if (chunk && chunk.channels && typeof chunk.channels.thought === 'string' && chunk.channels.thought) {
-                contentParts.push({
-                  type: 'text',
-                  text: chunk.channels.thought
-                });
+                thoughtText = chunk.channels.thought;
               }
 
               // Handle content
@@ -343,6 +341,9 @@ const webAdapterBootstrapJS = `
                 role: chunk?.role || 'model',
                 content: contentParts,
               };
+              if (thoughtText) {
+                normalizedChunk.channels = { thought: thoughtText };
+              }
 
               const toolCalls = chunk?.tool_calls || chunk?.toolCalls;
               if (Array.isArray(toolCalls) && toolCalls.length > 0) {

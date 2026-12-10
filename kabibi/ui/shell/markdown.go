@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
+	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 )
 
@@ -100,4 +101,85 @@ func sanitizeMarkdownControls(source string) string {
 		}
 		return -1
 	}, source)
+}
+
+const thoughtDoubleIndent = "    "
+
+// RenderThoughtANSI formats model reasoning text with a double indent (4 spaces)
+// and ANSI italic styling, wrapped to width columns.
+func RenderThoughtANSI(source string, width int) string {
+	clean := sanitizeMarkdownControls(source)
+	if clean == "" {
+		return ""
+	}
+	if width < 8 {
+		width = 8
+	}
+	innerW := width - len(thoughtDoubleIndent)
+	trailingNewline := strings.HasSuffix(clean, "\n")
+	if trailingNewline {
+		clean = strings.TrimSuffix(clean, "\n")
+	}
+
+	rawLines := strings.Split(clean, "\n")
+	outLines := make([]string, 0, len(rawLines))
+	for _, rawLine := range rawLines {
+		if rawLine == "" {
+			outLines = append(outLines, "")
+			continue
+		}
+		for _, wrapped := range wrapThoughtLine(rawLine, innerW) {
+			outLines = append(outLines, thoughtDoubleIndent+"\x1b[3m"+wrapped+"\x1b[23m")
+		}
+	}
+	res := strings.Join(outLines, "\n")
+	if trailingNewline {
+		res += "\n"
+	}
+	return res
+}
+
+func wrapThoughtLine(line string, maxW int) []string {
+	if maxW <= 0 {
+		return []string{line}
+	}
+	runes := []rune(line)
+	if runewidth.StringWidth(line) <= maxW {
+		return []string{line}
+	}
+	var out []string
+	start := 0
+	for start < len(runes) {
+		curW := 0
+		end := start
+		lastSpace := -1
+		for end < len(runes) {
+			rw := runewidth.RuneWidth(runes[end])
+			if rw < 0 {
+				rw = 0
+			}
+			if curW+rw > maxW && end > start {
+				break
+			}
+			if runes[end] == ' ' || runes[end] == '\t' {
+				lastSpace = end
+			}
+			curW += rw
+			end++
+		}
+		if end < len(runes) && lastSpace > start {
+			out = append(out, strings.TrimRight(string(runes[start:lastSpace]), " \t"))
+			start = lastSpace + 1
+			for start < len(runes) && runes[start] == ' ' {
+				start++
+			}
+		} else {
+			out = append(out, string(runes[start:end]))
+			start = end
+		}
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
 }

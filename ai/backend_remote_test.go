@@ -536,3 +536,84 @@ func TestRemoteMalformedToolArgumentsArePreservedForDispatch(t *testing.T) {
 		t.Fatalf("serialized arguments = %s, want schema-valid empty object for the error exchange", requestArguments)
 	}
 }
+
+func TestRemoteAccumulatorsSeparateThoughtFromAnswerText(t *testing.T) {
+	t.Run("openai_completions", func(t *testing.T) {
+		var events []ModelEvent
+		acc := newRemoteAccumulatorWithWire(RemoteOpenRouter, wireOpenAICompletions, nil, func(e ModelEvent) {
+			events = append(events, e)
+		})
+		if err := acc.consume("", `{"choices":[{"delta":{"reasoning_content":"step 1","content":"ans 1"}}]}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.consume("", `{"choices":[{"delta":{"reasoning":"step 2"}}]}`); err != nil {
+			t.Fatal(err)
+		}
+		if acc.text.String() != "ans 1" {
+			t.Fatalf("acc.text = %q, want %q", acc.text.String(), "ans 1")
+		}
+		if len(events) != 3 {
+			t.Fatalf("events = %#v, want 3 events", events)
+		}
+		if events[0] != (ThoughtEvent{Text: "step 1"}) || events[1] != (TextEvent{Text: "ans 1"}) || events[2] != (ThoughtEvent{Text: "step 2"}) {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+
+	t.Run("openai_responses", func(t *testing.T) {
+		var events []ModelEvent
+		acc := newRemoteAccumulatorWithWire(RemoteOpenAI, wireOpenAIResponses, nil, func(e ModelEvent) {
+			events = append(events, e)
+		})
+		if err := acc.consume("response.reasoning_summary_text.delta", `{"type":"response.reasoning_summary_text.delta","delta":"summary "}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.consume("response.reasoning_text.delta", `{"type":"response.reasoning_text.delta","delta":"detail"}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.consume("response.output_text.delta", `{"type":"response.output_text.delta","delta":"visible"}`); err != nil {
+			t.Fatal(err)
+		}
+		if acc.text.String() != "visible" {
+			t.Fatalf("acc.text = %q, want %q", acc.text.String(), "visible")
+		}
+		if len(events) != 3 || events[0] != (ThoughtEvent{Text: "summary "}) || events[1] != (ThoughtEvent{Text: "detail"}) || events[2] != (TextEvent{Text: "visible"}) {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+
+	t.Run("anthropic", func(t *testing.T) {
+		var events []ModelEvent
+		acc := newRemoteAccumulatorWithWire(RemoteAnthropic, wireAnthropicMessages, nil, func(e ModelEvent) {
+			events = append(events, e)
+		})
+		if err := acc.consume("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pondering"}}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := acc.consume("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"reply"}}`); err != nil {
+			t.Fatal(err)
+		}
+		if acc.text.String() != "reply" {
+			t.Fatalf("acc.text = %q, want %q", acc.text.String(), "reply")
+		}
+		if len(events) != 2 || events[0] != (ThoughtEvent{Text: "pondering"}) || events[1] != (TextEvent{Text: "reply"}) {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+
+	t.Run("gemini", func(t *testing.T) {
+		var events []ModelEvent
+		acc := newRemoteAccumulatorWithWire(RemoteGemini, wireGeminiContent, nil, func(e ModelEvent) {
+			events = append(events, e)
+		})
+		if err := acc.consume("", `{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"shown"}]}}]}`); err != nil {
+			t.Fatal(err)
+		}
+		if acc.text.String() != "shown" {
+			t.Fatalf("acc.text = %q, want %q", acc.text.String(), "shown")
+		}
+		if len(events) != 2 || events[0] != (ThoughtEvent{Text: "hidden"}) || events[1] != (TextEvent{Text: "shown"}) {
+			t.Fatalf("unexpected events: %#v", events)
+		}
+	})
+}

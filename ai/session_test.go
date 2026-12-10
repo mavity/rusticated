@@ -1965,3 +1965,48 @@ func TestCompactContextWaitsForBackgroundEmbeddingAndReopensClosedEngine(t *test
 		t.Fatal("expected s.Engine() to be reopened after CompactContext")
 	}
 }
+
+func TestSessionStreamsThoughtsWithoutAddingToHistory(t *testing.T) {
+	conv := &scriptedSessionConversation{
+		responses: [][]ModelEvent{
+			{
+				ThoughtEvent{Text: "secret reasoning"},
+				TextEvent{Text: "visible answer"},
+			},
+		},
+	}
+	backend := &scriptedSessionBackend{conversation: conv}
+	var thoughts strings.Builder
+	var contents strings.Builder
+	s, err := NewSession(SessionConfig{
+		Engine:    &Engine{impl: &engineImpl{backend: backend}},
+		OnThought: func(text string) { thoughts.WriteString(text) },
+		OnContent: func(text string) { contents.WriteString(text) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RunTurn(context.Background(), "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if thoughts.String() != "secret reasoning" {
+		t.Fatalf("thoughts = %q, want %q", thoughts.String(), "secret reasoning")
+	}
+	if contents.String() != "visible answer" {
+		t.Fatalf("contents = %q, want %q", contents.String(), "visible answer")
+	}
+	if len(s.CanonicalHistory) != 2 {
+		t.Fatalf("len(CanonicalHistory) = %d, want 2: %#v", len(s.CanonicalHistory), s.CanonicalHistory)
+	}
+	if s.CanonicalHistory[1].Text != "visible answer" {
+		t.Fatalf("CanonicalHistory[1].Text = %q, want %q", s.CanonicalHistory[1].Text, "visible answer")
+	}
+	for _, p := range s.CompactedHistory {
+		if strings.Contains(p.Text, "secret reasoning") {
+			t.Fatalf("CompactedHistory leaked thinking text: %#v", p)
+		}
+	}
+}

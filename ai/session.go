@@ -358,6 +358,7 @@ type SessionConfig struct {
 	Tools           map[string]Tool
 	CompactionLimit int
 	OnContent       LogFeedback
+	OnThought       LogFeedback
 	OnFeedback      LogFeedback
 	Verbose         bool
 }
@@ -376,6 +377,7 @@ type Session struct {
 	verbose             bool
 	verboseConfigLogged bool
 	onContent           LogFeedback
+	onThought           LogFeedback
 	onFeedback          LogFeedback
 	CanonicalHistory    []PromptPart
 	CompactedHistory    []PromptPart
@@ -523,6 +525,7 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 		compactionLimit: cfg.CompactionLimit,
 		verbose:         cfg.Verbose,
 		onContent:       cfg.OnContent,
+		onThought:       cfg.OnThought,
 		onFeedback:      cfg.OnFeedback,
 		toolRegistry:    make(map[string]Tool, len(cfg.Tools)),
 	}
@@ -664,6 +667,12 @@ func (s *Session) emitFeedback(text string) {
 func (s *Session) emitContent(text string) {
 	if s.onContent != nil {
 		s.onContent(text)
+	}
+}
+
+func (s *Session) emitThought(text string) {
+	if s.onThought != nil && text != "" {
+		s.onThought(text)
 	}
 }
 
@@ -1352,6 +1361,8 @@ func (s *Session) runAgenticTurn(
 			}
 			genEnd = now
 			switch e := event.(type) {
+			case ThoughtEvent:
+				s.emitThought(e.Text)
 			case TextEvent:
 				generatedText.WriteString(e.Text)
 			case ToolCallEvent:

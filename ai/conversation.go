@@ -51,6 +51,13 @@ type TextEvent struct {
 
 func (TextEvent) isModelEvent() {}
 
+// ThoughtEvent is emitted when incremental reasoning/thought tokens are generated.
+type ThoughtEvent struct {
+	Text string
+}
+
+func (ThoughtEvent) isModelEvent() {}
+
 // ToolCall represents a single function call requested by the model.
 // RawArguments is the arguments object exactly as the runtime emitted it, for
 // decoding straight into a typed struct; Arguments is the same data as a map.
@@ -493,10 +500,13 @@ func buildMessageJSONWithDate(parts []PromptPart, lastDate *string) (string, err
 	return string(out), err
 }
 
-// parseChunkEvents parses a raw chunk from LiteRT-LM into its TextEvents and/or
-// ToolCallEvent.
+// parseChunkEvents parses a raw chunk from LiteRT-LM into its ThoughtEvents,
+// TextEvents, and/or ToolCallEvent.
 func parseChunkEvents(raw string) []ModelEvent {
 	var chunk struct {
+		Channels struct {
+			Thought string `json:"thought"`
+		} `json:"channels"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -519,8 +529,17 @@ func parseChunkEvents(raw string) []ModelEvent {
 	}
 
 	var events []ModelEvent
+	if chunk.Channels.Thought != "" {
+		events = append(events, ThoughtEvent{Text: chunk.Channels.Thought})
+	}
 	for _, c := range chunk.Content {
-		if c.Text != "" {
+		if c.Text == "" {
+			continue
+		}
+		switch c.Type {
+		case "thought", "thinking":
+			events = append(events, ThoughtEvent{Text: c.Text})
+		default:
 			events = append(events, TextEvent{Text: c.Text})
 		}
 	}
