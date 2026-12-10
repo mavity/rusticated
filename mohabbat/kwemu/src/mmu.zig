@@ -295,6 +295,20 @@ pub const AddressSpace = struct {
         kw.kw_flush_tlb_range(phys.cpu, start, end);
     }
 
+    pub fn dontneed(self: *AddressSpace, phys: *PhysAlloc, start: u64, end: u64) void {
+        var va = start;
+        while (va < end) : (va += PAGE) {
+            if (self.slot(phys, va, false)) |s| {
+                if (s.* & PTE_V != 0) {
+                    const prot = (s.* & PROT_BITS) | (if ((s.* & PTE_COW) != 0) PTE_W else 0);
+                    phys.decRef((s.* >> 10) << 12);
+                    s.* = PTE_RESV | prot;
+                }
+            }
+        }
+        kw.kw_flush_tlb_range(phys.cpu, start, end);
+    }
+
     pub fn protect(self: *AddressSpace, phys: *PhysAlloc, start: u64, end: u64, prot: u64) void {
         var va = start;
         while (va < end) : (va += PAGE) {

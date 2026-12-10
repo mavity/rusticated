@@ -33,9 +33,11 @@ const MAX_EPOLL_ITEMS: usize = 64;
 const MAX_MEMFDS: usize = 32;
 const MAX_MEMFD_BYTES: u64 = 512 << 20; // 512 MiB via 2-level PhysAlloc index
 const MAX_FLOCKS: usize = 64;
-const MAX_VMAS: usize = 64;
+const MAX_VMAS: usize = 256;
 const MAX_DNS_REPLIES: usize = 8;
 const MAX_READ_AHEADS: usize = 32;
+const MAX_DIR_BUFS: usize = 32;
+const DIR_BUF_CAP: usize = 16384;
 const SLICE_BUDGET: u64 = 100_000;
 const NO_FD: u16 = 0xFFFF;
 
@@ -65,6 +67,7 @@ const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
 const ELOOP: i64 = 40;
 const EWOULDBLOCK: i64 = EAGAIN;
+const EOPNOTSUPP: i64 = 95;
 const EAFNOSUPPORT: i64 = 97;
 const ENOTCONN: i64 = 107;
 const EINPROGRESS: i64 = 115;
@@ -88,6 +91,7 @@ const SYS_renameat: u64 = 38;
 const SYS_statfs: u64 = 43;
 const SYS_fstatfs: u64 = 44;
 const SYS_ftruncate: u64 = 46;
+const SYS_fallocate: u64 = 47;
 const SYS_faccessat: u64 = 48;
 const SYS_chdir: u64 = 49;
 const SYS_fchdir: u64 = 50;
@@ -224,6 +228,13 @@ const ReadAhead = struct {
     ov: env.Overlapped = .{},
 };
 
+const DirBuf = struct {
+    used: bool = false,
+    pos: usize = 0,
+    len: usize = 0,
+    buf: [DIR_BUF_CAP]u8 = undefined,
+};
+
 const OpenFile = struct {
     refcount: u32 = 0,
     kind: FdKind = .none,
@@ -232,6 +243,7 @@ const OpenFile = struct {
     nonblock: bool = false,
     sub_idx: usize = 0, // pipe index, eventfd index, epoll index, or dns_reply index
     ra_idx: u16 = NO_FD,
+    dir_idx: u16 = NO_FD,
     path_len: usize = 0,
     path: [512]u8 = undefined,
     synthetic_off: usize = 0,
@@ -357,6 +369,7 @@ const WaitKind = enum {
     sleep,
     mmap_read,
     mmap_page_in,
+    vma_sync,
     exec_open,
     exec_hdr,
     exec_phdr,
@@ -406,6 +419,7 @@ const Thread = struct {
     pending_iov_va: u64 = 0,
     pending_iov_cnt: usize = 0,
     pending_iov_idx: usize = 0,
+    pending_iov_off: u64 = 0,
     pending_total: usize = 0,
     pending_statx: bool = false,
     pending_open_cloexec: bool = false,
@@ -433,6 +447,7 @@ const Thread = struct {
 
 const MAX_EXEC_STAGE_FRAMES: usize = 32;
 const MAX_EXEC_PHDRS: usize = 32;
+const MAX_EXEC_ARGS: usize = 1024;
 
 const ExecState = struct {
     active: bool = false,
@@ -440,8 +455,8 @@ const ExecState = struct {
     stage_frames: [MAX_EXEC_STAGE_FRAMES]u64 = @splat(0),
     stage_frame_cnt: usize = 0,
     stage_byte_off: usize = 0,
-    argv_off: [256]u32 = undefined,
-    argv_len: [256]u16 = undefined,
+    argv_off: [MAX_EXEC_ARGS]u32 = undefined,
+    argv_len: [MAX_EXEC_ARGS]u16 = undefined,
     argv_cnt: usize = 0,
     envp_off: [256]u32 = undefined,
     envp_len: [256]u16 = undefined,
@@ -499,6 +514,7 @@ var memfds: [MAX_MEMFDS]MemFd = @splat(.{});
 var flocks: [MAX_FLOCKS]FileLock = @splat(.{});
 var dns_replies: [MAX_DNS_REPLIES]DnsReply = @splat(.{});
 var read_aheads: [MAX_READ_AHEADS]ReadAhead = @splat(.{});
+var dir_bufs: [MAX_DIR_BUFS]DirBuf = @splat(.{});
 var threads: [MAX_THREADS]Thread = std.mem.zeroes([MAX_THREADS]Thread);
 var exec_states: [MAX_THREADS]ExecState = @splat(.{});
 var next_tid: i32 = 100;
@@ -616,6 +632,10 @@ fn releaseOpenFile(of_idx: u16) void {
                 ra.* = .{};
             }
             of.ra_idx = NO_FD;
+        }
+        if (of.dir_idx != NO_FD) {
+            dir_bufs[of.dir_idx] = .{};
+            of.dir_idx = NO_FD;
         }
         switch (of.kind) {
             .host, .socket_tcp => {
@@ -1205,7 +1225,7 @@ fn commitExec(t: *Thread, es: *ExecState) bool {
 
     // Materialize argv/envp slices into a temporary frame-backed buffer? No, we can read them into io_buf or pass directly!
     // Use t.path_buf1/2? We have up to 256 args; allocate a temporary staging slice array on stack using t.io_buf!
-    var arg_slices: [256][]const u8 = undefined;
+    var arg_slices: [MAX_EXEC_ARGS][]const u8 = undefined;
     var env_slices: [256][]const u8 = undefined;
     var str_pool_off: usize = 0;
     for (0..es.argv_cnt) |i| {
@@ -1348,7 +1368,7 @@ fn startNextExecSeg(t: *Thread, es: *ExecState) void {
 
 fn wakePipeWaiters(pidx: usize) void {
     for (&threads) |*t| {
-        if (t.state == .wait_pipe and t.pipe_idx == pidx) {
+        if (t.state == .wait_pipe and (t.pipe_idx == pidx or t.pipe_idx == std.math.maxInt(usize))) {
             t.state = .ready;
         }
         if (t.state == .wait_epoll) {
@@ -1773,10 +1793,15 @@ fn startNextWritev(t: *Thread) bool {
             t.state = .ready;
             return false;
         };
-        t.pending_iov_idx += 1;
-        if (len_u64 == 0) continue;
-        const chunk: usize = @intCast(@min(len_u64, IO_CHUNK_SIZE));
-        if (!as.copyFromUser(&phys, t.io_buf[0..chunk], base)) {
+        if (t.pending_iov_off >= len_u64) {
+            t.pending_iov_idx += 1;
+            t.pending_iov_off = 0;
+            continue;
+        }
+        const rem_iov = len_u64 - t.pending_iov_off;
+        const cur_va = base + t.pending_iov_off;
+        const chunk: usize = @intCast(@min(rem_iov, IO_CHUNK_SIZE));
+        if (!as.copyFromUser(&phys, t.io_buf[0..chunk], cur_va)) {
             t.regs.x[0] = @bitCast(-EFAULT);
             t.state = .ready;
             return false;
@@ -1797,7 +1822,13 @@ fn startNextWritev(t: *Thread) bool {
                 t.state = .ready;
                 return false;
             }
-            t.pending_total += @intCast(w);
+            const uw: usize = @intCast(w);
+            t.pending_total += uw;
+            t.pending_iov_off += uw;
+            if (t.pending_iov_off >= len_u64) {
+                t.pending_iov_idx += 1;
+                t.pending_iov_off = 0;
+            }
             continue;
         }
         t.ov.base.reset();
@@ -2140,10 +2171,15 @@ fn startNextPreadv(t: *Thread) bool {
             t.state = .ready;
             return false;
         };
-        t.pending_iov_idx += 1;
-        if (len_u64 == 0) continue;
-        const chunk: usize = @intCast(@min(len_u64, IO_CHUNK_SIZE));
-        t.pending_va = base;
+        if (t.pending_iov_off >= len_u64) {
+            t.pending_iov_idx += 1;
+            t.pending_iov_off = 0;
+            continue;
+        }
+        const rem_iov = len_u64 - t.pending_iov_off;
+        const cur_va = base + t.pending_iov_off;
+        const chunk: usize = @intCast(@min(rem_iov, IO_CHUNK_SIZE));
+        t.pending_va = cur_va;
         t.pending_len = chunk;
         t.ov = .{ .base = .{ .flags = env.READ_FLAG_POSITIONAL }, .offset = t.pending_mmap_off };
         env.read(&t.ov.base, f.host_handle, &t.io_buf, @intCast(chunk));
@@ -2176,10 +2212,15 @@ fn startNextPwritev(t: *Thread) bool {
             t.state = .ready;
             return false;
         };
-        t.pending_iov_idx += 1;
-        if (len_u64 == 0) continue;
-        const chunk: usize = @intCast(@min(len_u64, IO_CHUNK_SIZE));
-        if (!as.copyFromUser(&phys, t.io_buf[0..chunk], base)) {
+        if (t.pending_iov_off >= len_u64) {
+            t.pending_iov_idx += 1;
+            t.pending_iov_off = 0;
+            continue;
+        }
+        const rem_iov = len_u64 - t.pending_iov_off;
+        const cur_va = base + t.pending_iov_off;
+        const chunk: usize = @intCast(@min(rem_iov, IO_CHUNK_SIZE));
+        if (!as.copyFromUser(&phys, t.io_buf[0..chunk], cur_va)) {
             t.regs.x[0] = @bitCast(-EFAULT);
             t.state = .ready;
             return false;
@@ -2215,19 +2256,29 @@ fn startNextReadv(t: *Thread) bool {
             t.state = .ready;
             return false;
         };
-        t.pending_iov_idx += 1;
-        if (len_u64 == 0) continue;
-        const chunk: usize = @intCast(@min(len_u64, IO_CHUNK_SIZE));
+        if (t.pending_iov_off >= len_u64) {
+            t.pending_iov_idx += 1;
+            t.pending_iov_off = 0;
+            continue;
+        }
+        const rem_iov = len_u64 - t.pending_iov_off;
+        const cur_va = base + t.pending_iov_off;
+        const chunk: usize = @intCast(@min(rem_iov, IO_CHUNK_SIZE));
         switch (f.kind) {
             .memfd => {
                 const got = memfdRead(&memfds[f.sub_idx], f.synthetic_off, t.io_buf[0..chunk]);
-                if (got > 0 and !as.copyToUser(&phys, base, t.io_buf[0..got])) {
+                if (got > 0 and !as.copyToUser(&phys, cur_va, t.io_buf[0..got])) {
                     t.regs.x[0] = @bitCast(-EFAULT);
                     t.state = .ready;
                     return false;
                 }
                 f.synthetic_off += got;
                 t.pending_total += got;
+                t.pending_iov_off += got;
+                if (t.pending_iov_off >= len_u64) {
+                    t.pending_iov_idx += 1;
+                    t.pending_iov_off = 0;
+                }
                 if (got < chunk) break;
                 continue;
             },
@@ -2252,27 +2303,37 @@ fn startNextReadv(t: *Thread) bool {
                     return false;
                 }
                 const ugot: usize = @intCast(got);
-                if (ugot > 0 and !as.copyToUser(&phys, base, t.io_buf[0..ugot])) {
+                if (ugot > 0 and !as.copyToUser(&phys, cur_va, t.io_buf[0..ugot])) {
                     t.regs.x[0] = @bitCast(-EFAULT);
                     t.state = .ready;
                     return false;
                 }
                 t.pending_total += ugot;
+                t.pending_iov_off += ugot;
+                if (t.pending_iov_off >= len_u64) {
+                    t.pending_iov_idx += 1;
+                    t.pending_iov_off = 0;
+                }
                 if (ugot < chunk) break;
                 continue;
             },
             .host, .socket_tcp => {
                 if (drainReadAhead(f, t.io_buf[0..chunk])) |ugot| {
-                    if (ugot > 0 and !as.copyToUser(&phys, base, t.io_buf[0..ugot])) {
+                    if (ugot > 0 and !as.copyToUser(&phys, cur_va, t.io_buf[0..ugot])) {
                         t.regs.x[0] = @bitCast(-EFAULT);
                         t.state = .ready;
                         return false;
                     }
                     t.pending_total += ugot;
+                    t.pending_iov_off += ugot;
+                    if (t.pending_iov_off >= len_u64) {
+                        t.pending_iov_idx += 1;
+                        t.pending_iov_off = 0;
+                    }
                     if (ugot < chunk) break;
                     continue;
                 }
-                t.pending_va = base;
+                t.pending_va = cur_va;
                 t.pending_len = chunk;
                 t.ov.base.reset();
                 env.read(&t.ov.base, f.host_handle, &t.io_buf, @intCast(chunk));
@@ -2314,6 +2375,114 @@ fn startCopyRead(t: *Thread) bool {
     t.state = .wait_ov;
     t.wait_kind = .copy_read;
     return true;
+}
+
+fn emitDirents(as: *AddressSpace, dst_va: u64, dst_max: usize, raw: []const u8) struct { in_consumed: usize, out_written: usize } {
+    var in_off: usize = 0;
+    var out_off: usize = 0;
+    while (in_off < raw.len) {
+        const entry_start = in_off;
+        const kind = raw[in_off];
+        in_off += 1;
+        var name_end = in_off;
+        while (name_end < raw.len and raw[name_end] != 0) : (name_end += 1) {}
+        const name = raw[in_off..name_end];
+        const next_off = @min(name_end + 1, raw.len);
+        const reclen: usize = (19 + name.len + 1 + 7) & ~@as(usize, 7);
+        if (out_off + reclen > dst_max) {
+            in_off = entry_start;
+            break;
+        }
+        var ent: [512]u8 = std.mem.zeroes([512]u8);
+        if (reclen > ent.len) {
+            in_off = next_off;
+            continue;
+        }
+        std.mem.writeInt(u64, ent[0..8], out_off + 1, .little);
+        std.mem.writeInt(i64, ent[8..16], @intCast(out_off + reclen), .little);
+        std.mem.writeInt(u16, ent[16..18], @intCast(reclen), .little);
+        ent[18] = switch (kind) {
+            2 => 4, // DT_DIR
+            3 => 10, // DT_LNK
+            else => 8, // DT_REG
+        };
+        @memcpy(ent[19 .. 19 + name.len], name);
+        _ = as.copyToUser(&phys, dst_va + out_off, ent[0..reclen]);
+        out_off += reclen;
+        in_off = next_off;
+    }
+    return .{ .in_consumed = in_off, .out_written = out_off };
+}
+
+fn stepVmaSync(t: *Thread) bool {
+    const proc = &processes[t.proc_idx];
+    const as = &proc.as;
+    const sync_end = t.pending_iov_va;
+    const of = &open_files[t.pending_fd];
+    while (t.pending_va < sync_end) {
+        if (as.resolvePa(&phys, t.pending_va) == null) {
+            t.pending_va += mmu_mod.PAGE;
+            t.pending_mmap_off += mmu_mod.PAGE;
+            continue;
+        }
+        var chunk: usize = 0;
+        const start_va = t.pending_va;
+        const start_off = t.pending_mmap_off;
+        while (t.pending_va < sync_end and chunk + @as(usize, @intCast(mmu_mod.PAGE)) <= IO_CHUNK_SIZE) {
+            const pa = as.resolvePa(&phys, t.pending_va) orelse break;
+            const p = phys.hostPtr(pa);
+            @memcpy(t.io_buf[chunk .. chunk + @as(usize, @intCast(mmu_mod.PAGE))], p[0..@intCast(mmu_mod.PAGE)]);
+            chunk += @intCast(mmu_mod.PAGE);
+            t.pending_va += mmu_mod.PAGE;
+            t.pending_mmap_off += mmu_mod.PAGE;
+        }
+        if (chunk == 0) {
+            t.pending_va = start_va + mmu_mod.PAGE;
+            t.pending_mmap_off = start_off + mmu_mod.PAGE;
+            continue;
+        }
+        if (of.kind == .host and of.host_handle != std.math.maxInt(u64)) {
+            t.ov = .{ .base = .{ .flags = env.WRITE_FLAG_POSITIONAL }, .offset = start_off };
+            env.write(&t.ov.base, of.host_handle, &t.io_buf, @intCast(chunk));
+            t.state = .wait_ov;
+            t.wait_kind = .vma_sync;
+            return true;
+        } else if (of.kind == .memfd) {
+            _ = memfdWrite(&memfds[of.sub_idx], start_off, t.io_buf[0..chunk]);
+        }
+    }
+    if (t.pending_statx) {
+        as.unmap(&phys, t.pending_mmap_va, t.pending_mmap_prot);
+        unmapVmas(proc, t.pending_mmap_va, t.pending_mmap_prot);
+    }
+    t.regs.x[0] = 0;
+    t.state = .ready;
+    return false;
+}
+
+fn startVmaSync(t: *Thread, orig_start: u64, orig_end: u64, do_unmap: bool) bool {
+    const proc = &processes[t.proc_idx];
+    for (&proc.vmas) |*v| {
+        if (!v.used or !v.shared or (v.prot & 2) == 0 or v.open_file_idx == NO_FD) continue;
+        if (v.start >= orig_end or v.end <= orig_start) continue;
+        const s = @max(v.start, orig_start);
+        const e = @min(v.end, orig_end);
+        if (e <= s) continue;
+        t.pending_fd = v.open_file_idx;
+        t.pending_va = s;
+        t.pending_iov_va = e;
+        t.pending_mmap_off = v.file_off + (s - v.start);
+        t.pending_mmap_va = orig_start;
+        t.pending_mmap_prot = orig_end;
+        t.pending_statx = do_unmap;
+        return stepVmaSync(t);
+    }
+    if (do_unmap) {
+        proc.as.unmap(&phys, orig_start, orig_end);
+        unmapVmas(proc, orig_start, orig_end);
+    }
+    t.regs.x[0] = 0;
+    return false;
 }
 
 /// Returns true if the thread is now parked (not `.ready`).
@@ -2478,6 +2647,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_iov_va = a1;
             t.pending_iov_cnt = @intCast(@min(a2, 1024));
             t.pending_iov_idx = 0;
+            t.pending_iov_off = 0;
             t.pending_total = 0;
             return startNextWritev(t);
         },
@@ -2623,6 +2793,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_iov_va = a1;
             t.pending_iov_cnt = @intCast(@min(a2, 1024));
             t.pending_iov_idx = 0;
+            t.pending_iov_off = 0;
             t.pending_total = 0;
             return startNextReadv(t);
         },
@@ -2702,6 +2873,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_iov_va = a1;
             t.pending_iov_cnt = @intCast(@min(a2, 1024));
             t.pending_iov_idx = 0;
+            t.pending_iov_off = 0;
             t.pending_total = 0;
             t.pending_mmap_off = a3;
             return startNextPreadv(t);
@@ -2719,6 +2891,7 @@ fn handleSyscall(t: *Thread) bool {
             t.pending_iov_va = a1;
             t.pending_iov_cnt = @intCast(@min(a2, 1024));
             t.pending_iov_idx = 0;
+            t.pending_iov_off = 0;
             t.pending_total = 0;
             t.pending_mmap_off = a3;
             return startNextPwritev(t);
@@ -3007,6 +3180,20 @@ fn handleSyscall(t: *Thread) bool {
                 _ = as.writeUserU32(&phys, pfd_va + 4, (@as(u32, rev) << 16) | events);
                 if (rev != 0) ready += 1;
             }
+            if (ready == 0 and nfds > 0) {
+                var should_block = true;
+                if (a2 != 0) {
+                    const sec = as.readUserU64(&phys, a2) orelse 0;
+                    const nsec = as.readUserU64(&phys, a2 + 8) orelse 0;
+                    if (sec == 0 and nsec == 0) should_block = false;
+                }
+                if (should_block) {
+                    t.regs.pc -= 4;
+                    t.state = .wait_pipe;
+                    t.pipe_idx = std.math.maxInt(usize);
+                    return true;
+                }
+            }
             t.regs.x[0] = @intCast(ready);
             return false;
         },
@@ -3064,10 +3251,26 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             }
             const max_bytes: usize = @intCast(@min(a2, IO_CHUNK_SIZE));
+            if (f.dir_idx != NO_FD) {
+                const db = &dir_bufs[f.dir_idx];
+                if (db.pos < db.len) {
+                    const res = emitDirents(as, a1, max_bytes, db.buf[db.pos..db.len]);
+                    db.pos += res.in_consumed;
+                    if (db.pos >= db.len) {
+                        db.* = .{};
+                        f.dir_idx = NO_FD;
+                    }
+                    t.regs.x[0] = @intCast(res.out_written);
+                    return false;
+                }
+                db.* = .{};
+                f.dir_idx = NO_FD;
+            }
+            t.pending_fd = @intCast(a0);
             t.pending_va = a1;
             t.pending_len = max_bytes;
             t.ov.base.reset();
-            env.dir_read(&t.ov.base, f.host_handle, &t.io_buf, @intCast(@min(max_bytes, 16384)));
+            env.dir_read(&t.ov.base, f.host_handle, &t.io_buf, DIR_BUF_CAP);
             t.state = .wait_ov;
             t.wait_kind = .getdents;
             return true;
@@ -3129,6 +3332,41 @@ fn handleSyscall(t: *Thread) bool {
             }
             t.ov.base.reset();
             env.handle_truncate(&t.ov.base, f.host_handle, @bitCast(a1));
+            t.state = .wait_ov;
+            t.wait_kind = .simple_errno;
+            return true;
+        },
+        SYS_fallocate => {
+            const f = getFd(proc, a0) orelse {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            };
+            if (a1 != 0) {
+                t.regs.x[0] = @bitCast(-EOPNOTSUPP);
+                return false;
+            }
+            const off_i: i64 = @bitCast(a2);
+            const len_i: i64 = @bitCast(a3);
+            if (off_i < 0 or len_i <= 0) {
+                t.regs.x[0] = @bitCast(-EINVAL);
+                return false;
+            }
+            const end_sz: u64 = @intCast(off_i + len_i);
+            if (f.kind == .memfd) {
+                if (end_sz > MAX_MEMFD_BYTES) {
+                    t.regs.x[0] = @bitCast(-ENOMEM);
+                    return false;
+                }
+                if (end_sz > memfds[f.sub_idx].size) memfds[f.sub_idx].size = end_sz;
+                t.regs.x[0] = 0;
+                return false;
+            }
+            if (f.kind != .host) {
+                t.regs.x[0] = @bitCast(-EOPNOTSUPP);
+                return false;
+            }
+            t.ov.base.reset();
+            env.handle_truncate(&t.ov.base, f.host_handle, @intCast(end_sz));
             t.state = .wait_ov;
             t.wait_kind = .simple_errno;
             return true;
@@ -3620,10 +3858,35 @@ fn handleSyscall(t: *Thread) bool {
             return false;
         },
         SYS_ioctl => {
-            const f = getFd(proc, a0) orelse {
+            const slot = getFdSlot(proc, a0) orelse {
                 t.regs.x[0] = @bitCast(-EBADF);
                 return false;
             };
+            const f = &open_files[slot.open_file_idx];
+            if (a1 == 0x5421) { // FIONBIO
+                const v = as.readUserU32(&phys, a2) orelse {
+                    t.regs.x[0] = @bitCast(-EFAULT);
+                    return false;
+                };
+                f.nonblock = (v != 0);
+                t.regs.x[0] = 0;
+                return false;
+            }
+            if (a1 == 0x5451) { // FIOCLEX
+                slot.cloexec = true;
+                t.regs.x[0] = 0;
+                return false;
+            }
+            if (a1 == 0x5450) { // FIONCLEX
+                slot.cloexec = false;
+                t.regs.x[0] = 0;
+                return false;
+            }
+            if (a1 == 0x541b) { // FIONREAD
+                const avail: u32 = if (f.kind == .pipe_read) @intCast(pipes[f.sub_idx].len) else 0;
+                t.regs.x[0] = if (as.writeUserU32(&phys, a2, avail)) 0 else @bitCast(-EFAULT);
+                return false;
+            }
             const is_tty = f.is_stdio and env.fd_isatty(@intCast(f.host_handle)) != 0;
             if (a1 == 0x5413 and is_tty) {
                 const sz = env.tty_get_size(f.host_handle);
@@ -3734,10 +3997,7 @@ fn handleSyscall(t: *Thread) bool {
         SYS_munmap => {
             const start = a0 & ~@as(u64, mmu_mod.PAGE - 1);
             const end = (a0 + a1 + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
-            as.unmap(&phys, start, end);
-            unmapVmas(proc, start, end);
-            t.regs.x[0] = 0;
-            return false;
+            return startVmaSync(t, start, end, true);
         },
         SYS_mremap => {
             const old_len = (a1 + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
@@ -3772,7 +4032,21 @@ fn handleSyscall(t: *Thread) bool {
             t.regs.x[0] = 0;
             return false;
         },
-        SYS_madvise, SYS_mincore, SYS_msync => {
+        SYS_madvise => {
+            if (a2 == 4) { // MADV_DONTNEED
+                const start = a0 & ~@as(u64, mmu_mod.PAGE - 1);
+                const end = (a0 + a1 + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
+                if (end > start) as.dontneed(&phys, start, end);
+            }
+            t.regs.x[0] = 0;
+            return false;
+        },
+        SYS_msync => {
+            const start = a0 & ~@as(u64, mmu_mod.PAGE - 1);
+            const end = (a0 + a1 + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
+            return startVmaSync(t, start, end, false);
+        },
+        SYS_mincore => {
             t.regs.x[0] = 0;
             return false;
         },
@@ -4430,6 +4704,25 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @intCast(n);
                 return false;
             }
+            if (f.kind == .pipe_write) {
+                const p = &pipes[f.sub_idx];
+                if (p.readers == 0) {
+                    t.regs.x[0] = @bitCast(-EPIPE);
+                    return false;
+                }
+                if (p.len == PIPE_CAP) {
+                    if (f.nonblock) {
+                        t.regs.x[0] = @bitCast(-EAGAIN);
+                        return false;
+                    }
+                    t.regs.pc -= 4;
+                    t.state = .wait_pipe;
+                    t.pipe_idx = f.sub_idx;
+                    return true;
+                }
+                t.regs.x[0] = @bitCast(writePipe(f.sub_idx, t.io_buf[0..n], f.nonblock));
+                return false;
+            }
             if (f.kind != .socket_tcp or f.host_handle == std.math.maxInt(u64)) {
                 t.regs.x[0] = @bitCast(-ENOTCONN);
                 return false;
@@ -4471,6 +4764,30 @@ fn handleSyscall(t: *Thread) bool {
                     return false;
                 }
                 t.regs.x[0] = @bitCast(-EAGAIN);
+                return false;
+            }
+            if (f.kind == .pipe_read) {
+                const p = &pipes[f.sub_idx];
+                if (p.len == 0) {
+                    if (p.writers == 0) {
+                        t.regs.x[0] = 0;
+                        return false;
+                    }
+                    if (f.nonblock) {
+                        t.regs.x[0] = @bitCast(-EAGAIN);
+                        return false;
+                    }
+                    t.regs.pc -= 4;
+                    t.state = .wait_pipe;
+                    t.pipe_idx = f.sub_idx;
+                    return true;
+                }
+                const got = readPipe(f.sub_idx, t.io_buf[0..n], f.nonblock);
+                if (got > 0 and !as.copyToUser(&phys, a1, t.io_buf[0..@intCast(got)])) {
+                    t.regs.x[0] = @bitCast(-EFAULT);
+                } else {
+                    t.regs.x[0] = @bitCast(got);
+                }
                 return false;
             }
             if (f.kind != .socket_tcp or f.host_handle == std.math.maxInt(u64)) {
@@ -4757,7 +5074,9 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-env.wasiToLinuxErrno(t.ov.base.err));
                 t.state = .ready;
             } else {
-                t.pending_total += @intCast(t.ov.base.result_ext);
+                const n: usize = @intCast(t.ov.base.result_ext);
+                t.pending_total += n;
+                t.pending_iov_off += n;
                 _ = startNextWritev(t);
             }
         },
@@ -4772,6 +5091,7 @@ fn processCompletedThreadOv(t: *Thread) bool {
                     t.state = .ready;
                 } else {
                     t.pending_total += n;
+                    t.pending_iov_off += n;
                     if (n < t.pending_len) {
                         t.regs.x[0] = @intCast(t.pending_total);
                         t.state = .ready;
@@ -4793,6 +5113,7 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 } else {
                     t.pending_total += n;
                     t.pending_mmap_off += n;
+                    t.pending_iov_off += n;
                     if (n < t.pending_len) {
                         t.regs.x[0] = @intCast(t.pending_total);
                         t.state = .ready;
@@ -4810,6 +5131,7 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 const n: usize = @intCast(t.ov.base.result_ext);
                 t.pending_total += n;
                 t.pending_mmap_off += n;
+                t.pending_iov_off += n;
                 _ = startNextPwritev(t);
             }
         },
@@ -4950,33 +5272,24 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 t.state = .ready;
                 return true;
             }
-            const raw_len: usize = @intCast(t.ov.base.result_ext);
-            var in_off: usize = 0;
-            var out_off: usize = 0;
-            while (in_off < raw_len) {
-                const kind = t.io_buf[in_off];
-                in_off += 1;
-                var name_end = in_off;
-                while (name_end < raw_len and t.io_buf[name_end] != 0) : (name_end += 1) {}
-                const name = t.io_buf[in_off..name_end];
-                in_off = @min(name_end + 1, raw_len);
-                const reclen: usize = (19 + name.len + 1 + 7) & ~@as(usize, 7);
-                if (out_off + reclen > t.pending_len) break;
-                var ent: [512]u8 = std.mem.zeroes([512]u8);
-                if (reclen > ent.len) continue;
-                std.mem.writeInt(u64, ent[0..8], out_off + 1, .little);
-                std.mem.writeInt(i64, ent[8..16], @intCast(out_off + reclen), .little);
-                std.mem.writeInt(u16, ent[16..18], @intCast(reclen), .little);
-                ent[18] = switch (kind) {
-                    2 => 4, // DT_DIR
-                    3 => 10, // DT_LNK
-                    else => 8, // DT_REG
-                };
-                @memcpy(ent[19 .. 19 + name.len], name);
-                _ = as.copyToUser(&phys, t.pending_va + out_off, ent[0..reclen]);
-                out_off += reclen;
+            const raw_len: usize = @intCast(@min(t.ov.base.result_ext, DIR_BUF_CAP));
+            const res = emitDirents(as, t.pending_va, t.pending_len, t.io_buf[0..raw_len]);
+            if (res.in_consumed < raw_len) {
+                if (getFd(proc, t.pending_fd)) |df| {
+                    const rem = raw_len - res.in_consumed;
+                    for (&dir_bufs, 0..) |*db, d_idx| {
+                        if (!db.used) {
+                            db.used = true;
+                            db.pos = 0;
+                            db.len = rem;
+                            @memcpy(db.buf[0..rem], t.io_buf[res.in_consumed..raw_len]);
+                            df.dir_idx = @intCast(d_idx);
+                            break;
+                        }
+                    }
+                }
             }
-            t.regs.x[0] = @intCast(out_off);
+            t.regs.x[0] = @intCast(res.out_written);
             t.state = .ready;
         },
         .sleep => {
@@ -5011,6 +5324,9 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 as.mapFilePage(&phys, t.pending_mmap_va + off, slice);
             }
             t.state = .ready;
+        },
+        .vma_sync => {
+            return !stepVmaSync(t);
         },
         .net_connect => {
             if (t.ov.base.err != 0) {
