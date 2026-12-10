@@ -478,7 +478,7 @@ fn pollSystemContextChanged(s: *PalState) bool {
 }
 
 fn abiGetPlatformInfoFull(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
-    if (cap < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
+    if (cap < 1264) return pal_abi.ERROR_INVALID;
     var info: pal_abi.AbiPlatformInfo = .{};
     info.path_separator = '/';
     info.path_list_separator = ':';
@@ -510,9 +510,13 @@ fn abiGetPlatformInfoFull(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
     } else {
         copyFixed(&info.temp_dir, "/tmp");
     }
+    if (envLookup(s, "HOSTNAME")) |hname| {
+        copyFixed(&info.hostname, hname);
+    }
     populateSystemContext(s, &info);
     const bytes = std.mem.asBytes(&info);
-    @memcpy(out[0..bytes.len], bytes);
+    const write_len = @min(cap, bytes.len);
+    @memcpy(out[0..write_len], bytes[0..write_len]);
     return 0;
 }
 

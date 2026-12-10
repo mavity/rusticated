@@ -23,13 +23,15 @@ func rusticated_get_platform_info(ptr unsafe.Pointer, maxLen uint32) uint32
 func rusticated_system_info_wait(overlapped unsafe.Pointer)
 
 const (
-	PlatformInfoSize                       = 1264
+	PlatformInfoBaseSize                   = 1264
+	PlatformInfoSize                       = 1328
 	PlatformInfoSystemContextVersionOffset = 936
 	PlatformInfoLocaleOffset               = 940
 	PlatformInfoTimeZoneOffset             = 1004
 	PlatformInfoKeyboardLayoutIDOffset     = 1068
 	PlatformInfoAppearanceOffset           = 1196
 	PlatformInfoPowerSourceOffset          = 1228
+	PlatformInfoHostnameOffset             = 1264
 	PlatformInfoKeyboardLayoutIDSize       = 128
 
 	MemorySlotCount = 16
@@ -78,6 +80,7 @@ type PlatformInfo struct {
 	KeyboardLayoutID     string
 	Appearance           string
 	PowerSource          string
+	Hostname             string
 }
 
 var (
@@ -158,6 +161,7 @@ func readPlatformInfo() *PlatformInfo {
 	pi.KeyboardLayoutID = stringFromBuf(buf[PlatformInfoKeyboardLayoutIDOffset : PlatformInfoKeyboardLayoutIDOffset+PlatformInfoKeyboardLayoutIDSize])
 	pi.Appearance = stringFromBuf(buf[PlatformInfoAppearanceOffset : PlatformInfoAppearanceOffset+32])
 	pi.PowerSource = stringFromBuf(buf[PlatformInfoPowerSourceOffset : PlatformInfoPowerSourceOffset+32])
+	pi.Hostname = stringFromBuf(buf[PlatformInfoHostnameOffset : PlatformInfoHostnameOffset+64])
 	return pi
 }
 

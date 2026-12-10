@@ -14,13 +14,15 @@ import (
 const systemInfoPollInterval = 250 * time.Millisecond
 
 const (
-	platformInfoSize                       = 1264
+	platformInfoBaseSize                   = 1264
+	platformInfoSize                       = 1328
 	platformInfoSystemContextVersionOffset = 936
 	platformInfoLocaleOffset               = 940
 	platformInfoTimeZoneOffset             = 1004
 	platformInfoKeyboardLayoutIDOffset     = 1068
 	platformInfoAppearanceOffset           = 1196
 	platformInfoPowerSourceOffset          = 1228
+	platformInfoHostnameOffset             = 1264
 )
 
 type systemContext struct {

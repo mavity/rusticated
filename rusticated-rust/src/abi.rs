@@ -200,14 +200,19 @@ pub struct AbiPlatformInfo {
     pub appearance: [u8; 32],
     /// Current power source, when available.
     pub power_source: [u8; 32],
+    /// Alignment padding to 8-byte boundary (1260 -> 1264).
+    pub _pad2: [u8; 4],
+    /// Hostname string (64 bytes).
+    pub hostname: [u8; 64],
 }
 
-const _: [(); 1264] = [(); core::mem::size_of::<AbiPlatformInfo>()];
+const _: [(); 1328] = [(); core::mem::size_of::<AbiPlatformInfo>()];
 const _: [(); 936] = [(); core::mem::offset_of!(AbiPlatformInfo, system_context_version)];
 const _: [(); 940] = [(); core::mem::offset_of!(AbiPlatformInfo, locale)];
 const _: [(); 1004] = [(); core::mem::offset_of!(AbiPlatformInfo, time_zone)];
 const _: [(); 1068] = [(); core::mem::offset_of!(AbiPlatformInfo, keyboard_layout_id)];
 const _: [(); 1196] = [(); core::mem::offset_of!(AbiPlatformInfo, appearance)];
+const _: [(); 1264] = [(); core::mem::offset_of!(AbiPlatformInfo, hostname)];
 const _: [(); 1228] = [(); core::mem::offset_of!(AbiPlatformInfo, power_source)];
 
 impl Default for AbiPlatformInfo {

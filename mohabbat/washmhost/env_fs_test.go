@@ -151,8 +151,8 @@ func TestSysGetPlatformInfoCanonicalizesHostPaths(t *testing.T) {
 		}
 	})
 	t.Run("08_struct_size", func(t *testing.T) {
-		if platformInfoSize != 1264 {
-			t.Errorf("platform info size = %d, want 1264", platformInfoSize)
+		if platformInfoSize != 1328 {
+			t.Errorf("platform info size = %d, want 1328", platformInfoSize)
 		}
 	})
 	t.Run("09_home_canonical", func(t *testing.T) {
@@ -167,7 +167,7 @@ func TestSysGetPlatformInfoCanonicalizesHostPaths(t *testing.T) {
 	})
 	t.Run("11_small_buffer", func(t *testing.T) {
 		small := newMockModule(0x10000)
-		stack := []uint64{uint64(0x100), uint64(platformInfoSize - 1)}
+		stack := []uint64{uint64(0x100), uint64(platformInfoBaseSize - 1)}
 		env.sys_get_platform_info(context.Background(), small, stack)
 		if stack[0] != uint64(wasiE2BIG) {
 			t.Errorf("small buffer result = %d, want E2BIG", stack[0])
@@ -179,6 +179,13 @@ func TestSysGetPlatformInfoCanonicalizesHostPaths(t *testing.T) {
 		env.sys_get_platform_info(context.Background(), small, stack)
 		if stack[0] != uint64(wasiEFAULT) {
 			t.Errorf("invalid pointer result = %d, want EFAULT", stack[0])
+		}
+	})
+	t.Run("13_hostname", func(t *testing.T) {
+		if hostName, err := os.Hostname(); err == nil && hostName != "" {
+			if got := readString(platformInfoHostnameOffset); got != hostName {
+				t.Errorf("platform hostname = %q, want %q", got, hostName)
+			}
 		}
 	})
 }

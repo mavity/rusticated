@@ -2713,18 +2713,22 @@ function withDefaultProxyEnv(rawEnv, fs = null) {
   return outObj;
 }
 
-async function mountZipIntoFS(fs, mountPoint, source, opts = {}) {
-  const { bytes, fromCache } = await fetchZipBytes(source, opts);
+function mountZipBytesIntoFS(fs, mountPoint, bytes, opts = {}, fromCache = false) {
   const mount = new ZipMount(bytes, {
     ...opts,
     mountPoint,
-    name: opts.name || (typeof source === 'string' ? source : 'zip-mount')
+    name: opts.name || 'zip-mount'
   });
   const id = fs.addMount(mount);
   return { id, mount, fromCache };
 }
 
-const DEFAULT_TOOLCHAIN_BASE_URL = 'https://assets.kabi.bi/toolchain/';
+async function mountZipIntoFS(fs, mountPoint, source, opts = {}) {
+  const { bytes, fromCache } = await fetchZipBytes(source, opts);
+  return mountZipBytesIntoFS(fs, mountPoint, bytes, opts, fromCache);
+}
+
+const DEFAULT_TOOLCHAIN_BASE_URL = 'https://assets.kabi.bi/';
 
 const BUILTIN_TOOLCHAINS = {
   'crt-musl': {
@@ -2759,6 +2763,27 @@ const BUILTIN_TOOLCHAINS = {
       CARGO_HOME: '/home/user/.cargo',
       LD_LIBRARY_PATH: '/lib:/usr/lib:/opt/rust/lib'
     }
+  },
+  python: {
+    file: 'python.zip',
+    mountPoint: '/',
+    depends: ['crt-musl'],
+    binDirs: ['/usr/bin'],
+    env: {
+      PYTHONDONTWRITEBYTECODE: '1',
+      SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+      LD_LIBRARY_PATH: '/lib:/usr/lib'
+    }
+  },
+  node: {
+    file: 'node.zip',
+    mountPoint: '/',
+    depends: ['crt-musl'],
+    binDirs: ['/usr/bin'],
+    env: {
+      SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+      LD_LIBRARY_PATH: '/lib:/usr/lib'
+    }
   }
 };
 
@@ -2789,20 +2814,84 @@ async function mountToolchain(fs, name, baseUrl = DEFAULT_TOOLCHAIN_BASE_URL, op
     binDirs: tc.binDirs || [],
     env: tc.env || {}
   };
-  let res;
-  try {
-    res = await mountZipIntoFS(fs, tc.mountPoint, base + tc.file, mountOpts);
-  } catch (err) {
-    // Mirror ai/assets/catalog.go fallback: if https://assets.kabi.bi/toolchain/<file>
-    // is not found, retry at https://assets.kabi.bi/<file>.
-    if (base === DEFAULT_TOOLCHAIN_BASE_URL && /HTTP 404\b/.test(String(err && err.message))) {
-      res = await mountZipIntoFS(fs, tc.mountPoint, 'https://assets.kabi.bi/' + tc.file, mountOpts);
-    } else {
-      throw err;
-    }
-  }
+  const res = await mountZipIntoFS(fs, tc.mountPoint, base + tc.file, mountOpts);
   mounted.push(res);
   return mounted;
+}
+
+async function mountToolchains(fs, names, baseUrl = DEFAULT_TOOLCHAIN_BASE_URL, opts = {}, strict = false) {
+  const order = [];
+  const visited = new Set();
+  const visiting = new Set();
+  const errors = [];
+  const base = normalizeBaseUrl(baseUrl);
+
+  const visit = (name) => {
+    if (visited.has(name)) return;
+    if (visiting.has(name)) throw new Error(`Toolchain dependency cycle at "${name}"`);
+    const tc = BUILTIN_TOOLCHAINS[name];
+    if (!tc) throw new Error(`Unknown toolchain "${name}"`);
+
+    visiting.add(name);
+    try {
+      for (const dep of tc.depends || []) visit(dep);
+    } finally {
+      visiting.delete(name);
+    }
+    visited.add(name);
+    order.push(name);
+  };
+
+  for (const name of names) {
+    try {
+      visit(name);
+    } catch (error) {
+      errors.push({ name, error });
+    }
+  }
+
+  if (strict && errors.length > 0) throw errors[0].error;
+
+  const fetchOne = async (name) => {
+    const tc = BUILTIN_TOOLCHAINS[name];
+    return { name, result: await fetchZipBytes(base + tc.file, opts) };
+  };
+  const fetchResults = strict
+    ? await Promise.all(order.map(fetchOne))
+    : await Promise.all(order.map(async (name) => {
+      try {
+        return await fetchOne(name);
+      } catch (error) {
+        return { name, error };
+      }
+    }));
+  const fetched = new Map(fetchResults.map((item) => [item.name, item]));
+  for (const item of fetchResults) {
+    if (item.error) errors.push({ name: item.name, error: item.error });
+  }
+
+  if (strict && errors.length > 0) throw errors[0].error;
+
+  const mounted = [];
+  for (const name of order) {
+    const item = fetched.get(name);
+    if (!item || item.error) continue;
+
+    const tc = BUILTIN_TOOLCHAINS[name];
+    try {
+      mounted.push(mountZipBytesIntoFS(fs, tc.mountPoint, item.result.bytes, {
+        ...opts,
+        name: `${name}:${tc.file}`,
+        binDirs: tc.binDirs || [],
+        env: tc.env || {}
+      }, item.result.fromCache));
+    } catch (error) {
+      errors.push({ name, error });
+      if (strict) throw error;
+    }
+  }
+
+  return { mounted, errors };
 }
 
 // ── ABI Import Constructor ───────────────────────────────────────────────────
@@ -3798,7 +3887,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
     },
 
     get_platform_info: (ptr, maxLen) => {
-      const descriptor = new Uint8Array(1264);
+      const descriptor = new Uint8Array(1328);
       const view = new DataView(descriptor.buffer);
       view.setUint32(0, 1, true);
       descriptor[4] = '/'.charCodeAt(0);
@@ -3835,9 +3924,15 @@ function makeBrowserImports(hostState, fs, params = {}) {
       setContextString(940, 64, systemContext.locale);
       setContextString(1004, 64, systemContext.timeZone);
       setContextString(1196, 32, systemContext.appearance);
+      const browserHost = (typeof location !== 'undefined' && location && location.hostname)
+        ? String(location.hostname)
+        : 'browser';
+      setContextString(1264, 64, browserHost);
 
-      if (Number(maxLen) < descriptor.length) return wasiE2BIG;
-      hostState.getGuestSlice(Number(ptr), descriptor.length).set(descriptor);
+      const cap = Number(maxLen);
+      if (cap < 1264) return wasiE2BIG;
+      const writeLen = Math.min(cap, descriptor.length);
+      hostState.getGuestSlice(Number(ptr), writeLen).set(descriptor.subarray(0, writeLen));
       return 0;
     },
     system_info_wait,
@@ -5061,20 +5156,15 @@ async function washmhost(params = {}) {
   }
   if (Array.isArray(params.toolchains) && params.toolchains.length > 0) {
     const baseUrl = params.toolchainBaseUrl || DEFAULT_TOOLCHAIN_BASE_URL;
-    const mountedDeps = new Set();
-    for (const tcName of params.toolchains) {
-      try {
-        await mountToolchain(fs, tcName, baseUrl, {
-          fetch: params.fetch,
-          caches: params.caches,
-          corsProxy: params.corsProxy,
-          cacheName: params.cacheName,
-          onProgress: params.onMountProgress
-        }, mountedDeps);
-      } catch (err) {
-        if (params.strictToolchains) throw err;
-        console.warn(`[washmhost] failed to mount toolchain "${tcName}":`, err);
-      }
+    const { errors } = await mountToolchains(fs, params.toolchains, baseUrl, {
+      fetch: params.fetch,
+      caches: params.caches,
+      corsProxy: params.corsProxy,
+      cacheName: params.cacheName,
+      onProgress: params.onMountProgress
+    }, params.strictToolchains);
+    for (const { name, error } of errors) {
+      console.warn(`[washmhost] failed to mount toolchain "${name}":`, error);
     }
   }
 
@@ -5207,6 +5297,7 @@ globalThis.washmhostExports = {
     fetchZipBytes,
     mountZipIntoFS,
     mountToolchain,
+    mountToolchains,
     BUILTIN_TOOLCHAINS,
     DEFAULT_TOOLCHAIN_BASE_URL,
     DEFAULT_TOOLCHAIN_CACHE_NAME,

@@ -235,7 +235,7 @@ Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dy
 
 * **Distribution & `kwemu.wasm` Packaging:**
   * Upstream mirrors (`ziglang.org`, `dl.google.com/go`, `static.rust-lang.org`, `dl-cdn.alpinelinux.org`) omit `Access-Control-Allow-Origin` and cannot be fetched directly from a browser.
-  * Each toolchain and the musl CRT sysroot is packaged as a single unsplit ZIP (`crt-musl.zip`, `zig.zip`, `go.zip`, `rust.zip`) into gitignored `release/dist/toolchain/` via `go run ./release/toolchain` and uploaded to the Cloudflare R2 assets bucket (`https://assets.kabi.bi/toolchain/`, with automatic HTTP 404 fallback to `https://assets.kabi.bi/` and `?toolchain_url=` query override for local testing). No `manifest.json` is used; toolchain metadata (`file`, `mountPoint`, `binDirs`, `depends`, `env`) is declared statically in `washmhost/browser`.
+  * Each toolchain and the musl CRT sysroot is packaged as a single unsplit ZIP (`crt-musl.zip`, `zig.zip`, `go.zip`, `rust.zip`) into gitignored `release/dist/toolchain/` via `go run ./release/toolchain`. Upload the ZIP files to the root of the Cloudflare R2 assets bucket (`https://assets.kabi.bi/<file>`); the local staging directory does not correspond to a remote `toolchain/` prefix. `?toolchain_url=` can override the base URL for local testing. No `manifest.json` is used; toolchain metadata (`file`, `mountPoint`, `binDirs`, `depends`, `env`) is declared statically in `washmhost/browser`.
   * `kwemu.wasm` is embedded directly inside `kabibi.bat` (inside its zstd vegetable pool alongside `brain.wasm`, referenced via `KWEMU_OFF` / `KWEMU_LEN` in Zone A) rather than staged as a separate file in `release/dist/`. `unpackVegetableBundle` extracts both `brain` and `kwemu` at boot and wires `kwemu` into `makeBrowserImports`.
   * **CRT / `.so` Requirements:**
     * **Zig (`aarch64-linux`):** Statically linked with bundled `lld` and musl/glibc headers/CRTs — requires no external `.so` sysroot (`zig.zip` → `/opt/zig`).
@@ -253,7 +253,8 @@ Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dy
   * Multiple ZIPs can share the same `mountPoint`; `readdir` merges unique entries across `baseFS` and all matching mounts and synthesizes intermediate mount-point directories (e.g., `/opt`).
   * Writes/deletes targeting paths inside read-only mount subtrees return `wasiEROFS`.
 * **Host API & Toolchain Environment Wiring:**
-  * Startup config: `loadVegetable(candidates, { toolchains: ['zig', 'go', 'rust'], toolchainBaseUrl: 'https://assets.kabi.bi/toolchain/' })` (or `washmhost({ mounts: [...], toolchainBaseUrl: '...', toolchains: ['zig', 'go', 'rust'] })`).
+  * Startup config: `loadVegetable(candidates, { toolchains: ['zig', 'go', 'rust'], toolchainBaseUrl: 'https://assets.kabi.bi/' })` (or `washmhost({ mounts: [...], toolchainBaseUrl: '...', toolchains: ['zig', 'go', 'rust'] })`).
+  * Selected toolchain ZIPs are fetched concurrently, then mounted in stable dependency-first order. A failed ZIP is reported without blocking other successful ZIPs; `strictToolchains` retains fail-fast startup behavior.
   * Runtime controller API: `await controller.mountZip(mountPoint, source, opts)`, `controller.unmount(mountPoint)`, `await controller.mountToolchain(name, opts)`, `controller.listMounts()`.
   * Automatically merges mounted `binDirs` into `PATH` and sets toolchain defaults (`GOROOT=/opt/go`, `CGO_ENABLED=0`, `GOCACHE=/tmp/go-cache`, `GOPATH=/home/user/go`, `CARGO_HOME=/home/user/.cargo`, `ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache`, `LD_LIBRARY_PATH=/lib:/opt/rust/lib`) for both the parent guest and spawned `kwemu` children.
 * **Packager CLI (`mohabbat/cmd/pack-toolchains` & `release/toolchain`):**
