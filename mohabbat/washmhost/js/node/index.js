@@ -2459,8 +2459,10 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ptr i32, len i32) -> i32 errno
   // 1264-byte binary struct — mirrors env_utils.go layout
   function get_platform_info(ptr, maxLen) {
-    const structSize = 1264;
-    if (Number(maxLen) < structSize) return wasiE2BIG;
+    const baseSize = 1264;
+    const structSize = 1328;
+    const cap = Number(maxLen);
+    if (cap < baseSize) return wasiE2BIG;
 
     const buf = Buffer.alloc(structSize);
 
@@ -2520,8 +2522,10 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     };
     copyContext(940, 64, systemContext.locale);
     copyContext(1004, 64, systemContext.timeZone);
+    copyContext(1264, 64, os.hostname());
 
-    guestWrite(Number(ptr), buf);
+    const writeLen = Math.min(cap, structSize);
+    guestWrite(Number(ptr), buf.subarray(0, writeLen));
     return 0;
   }
 

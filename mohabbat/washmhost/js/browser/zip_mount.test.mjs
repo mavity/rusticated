@@ -18,6 +18,7 @@ const {
   fetchZipBytes,
   mountZipIntoFS,
   mountToolchain,
+  mountToolchains,
   makeBrowserImports,
   runEventLoop
 } = globalThis.washmhostExports;
@@ -254,6 +255,74 @@ test('Cache API offline-first loading and toolchain dependency mounting', async 
   assert.ok(envText.includes('LD_LIBRARY_PATH=/lib:/usr/lib:/opt/rust/lib'));
 });
 
+test('default toolchain URLs target ZIPs at the assets bucket root', async () => {
+  const vfs = createBrowserFilesystem(makeMemoryBaseFS());
+  await vfs.init();
+  await vfs.seed();
+
+  const zip = buildTestZip([
+    { name: 'zig', data: 'ZIG', method: 0, unixMode: 0o100755 }
+  ]);
+  const fetchCalls = [];
+  await mountToolchain(vfs, 'zig', undefined, {
+    caches: null,
+    fetch: async (url) => {
+      fetchCalls.push(url);
+      return new Response(zip, { status: 200 });
+    }
+  });
+
+  assert.deepEqual(fetchCalls, ['https://assets.kabi.bi/zig.zip']);
+  assert.ok(await vfs.statEntry('/opt/zig/zig'));
+});
+
+test('toolchain ZIPs fetch concurrently and individual failures do not block other mounts', async () => {
+  const vfs = createBrowserFilesystem(makeMemoryBaseFS());
+  await vfs.init();
+  await vfs.seed();
+
+  const zipByFile = {
+    'crt-musl.zip': buildTestZip([
+      { name: 'lib/ld-musl-aarch64.so.1', data: 'MUSL', method: 0 }
+    ]),
+    'zig.zip': buildTestZip([
+      { name: 'zig', data: 'ZIG', method: 0, unixMode: 0o100755 }
+    ]),
+    'rust.zip': buildTestZip([
+      { name: 'bin/rustc', data: 'RUSTC', method: 0, unixMode: 0o100755 }
+    ])
+  };
+  let activeFetches = 0;
+  let peakFetches = 0;
+  const fetchedUrls = [];
+  const { mounted, errors } = await mountToolchains(vfs, ['zig', 'go', 'rust'], 'https://local.test/', {
+    caches: null,
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      activeFetches++;
+      peakFetches = Math.max(peakFetches, activeFetches);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      activeFetches--;
+      const file = url.slice(url.lastIndexOf('/') + 1);
+      return zipByFile[file]
+        ? new Response(zipByFile[file], { status: 200 })
+        : new Response(null, { status: 404 });
+    }
+  });
+
+  assert.ok(peakFetches > 1, 'toolchain downloads should overlap');
+  assert.equal(fetchedUrls.length, 4);
+  assert.deepEqual(errors.map(({ name }) => name), ['go']);
+  assert.deepEqual(mounted.map(({ mount }) => mount.name), [
+    'zig:zig.zip',
+    'crt-musl:crt-musl.zip',
+    'rust:rust.zip'
+  ]);
+  assert.ok(await vfs.statEntry('/opt/zig/zig'));
+  assert.ok(await vfs.statEntry('/lib/ld-musl-aarch64.so.1'));
+  assert.ok(await vfs.statEntry('/opt/rust/bin/rustc'));
+});
+
 test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', async () => {
   const kwemuPath = path.join(repoRoot, 'mohabbat', 'kwemu', 'zig-out', 'bin', 'kwemu.wasm');
   assert.ok(fs.existsSync(kwemuPath), `missing ${kwemuPath}; run zig build in mohabbat/kwemu`);
@@ -418,4 +487,41 @@ test('mounted Zig, Go, and Rust (with crt-musl) run under kwemu.wasm', async (t)
   const cargoRes = await runKwemuCmd(['/opt/rust/bin/cargo', '--version']);
   assert.equal(cargoRes.exitCode, 0, `cargo --version failed: ${cargoRes.stderrText}`);
   assert.match(cargoRes.stdoutText, /cargo 1\.100\./);
+
+  const pythonZipPath = path.join(toolchainsDir, 'python.zip');
+  if (fs.existsSync(pythonZipPath)) {
+    const pyMount = await mountZipIntoFS(vfs, '/', fs.readFileSync(pythonZipPath), { name: 'python.zip' });
+    const pyScript = [
+      'import sys, json, sqlite3, socket, asyncio, threading',
+      's1, s2 = socket.socketpair()',
+      's1.sendall(b"ping"); assert s2.recv(4) == b"ping"',
+      's2.sendall(b"pong"); assert s1.recv(4) == b"pong"',
+      's1.close(); s2.close()',
+      'res = []',
+      't = threading.Thread(target=lambda: res.append("ok"))',
+      't.start(); t.join()',
+      'async def main():',
+      '    await asyncio.sleep(0.01)',
+      '    return "async_ok"',
+      'a = asyncio.run(main())',
+      'c = sqlite3.connect(":memory:")',
+      'print(json.dumps({"py": sys.version.split()[0], "sq": c.execute("select 40+2").fetchone()[0], "th": res[0], "as": a}))'
+    ].join('\n');
+    const pyRes = await runKwemuCmd(['/usr/bin/python3', '-c', pyScript]);
+    assert.equal(pyRes.exitCode, 0, `python3 failed: ${pyRes.stderrText}`);
+    const pyOut = JSON.parse(pyRes.stdoutText.trim());
+    assert.equal(pyOut.sq, 42);
+    assert.equal(pyOut.th, 'ok');
+    assert.equal(pyOut.as, 'async_ok');
+    vfs.removeMount(pyMount.id);
+  }
+
+  const nodeZipPath = path.join(toolchainsDir, 'node.zip');
+  if (fs.existsSync(nodeZipPath)) {
+    const nodeMount = await mountZipIntoFS(vfs, '/', fs.readFileSync(nodeZipPath), { name: 'node.zip' });
+    const nodeRes = await runKwemuCmd(['/usr/bin/node', '--version']);
+    assert.equal(nodeRes.exitCode, 0, `node --version failed: ${nodeRes.stderrText}`);
+    assert.match(nodeRes.stdoutText, /^v\d+\.\d+\.\d+/);
+    vfs.removeMount(nodeMount.id);
+  }
 });

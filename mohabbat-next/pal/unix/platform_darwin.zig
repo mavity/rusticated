@@ -478,7 +478,7 @@ fn envLookup(s: *PalState, key: [*:0]const u8) ?[]const u8 {
 }
 
 fn abiGetPlatformInfo(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
-    if (cap < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
+    if (cap < 1264) return pal_abi.ERROR_INVALID;
     const s = statePtr();
     var info: pal_abi.AbiPlatformInfo = .{};
     info.path_separator = '/';
@@ -499,8 +499,12 @@ fn abiGetPlatformInfo(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
     if (envLookup(s, "HOME")) |home| {
         copyFixed(&info.user_home_dir, home);
     }
+    if (envLookup(s, "HOSTNAME")) |hname| {
+        copyFixed(&info.hostname, hname);
+    }
     const bytes = std.mem.asBytes(&info);
-    @memcpy(out[0..bytes.len], bytes);
+    const write_len = @min(cap, bytes.len);
+    @memcpy(out[0..write_len], bytes[0..write_len]);
     return 0;
 }
 

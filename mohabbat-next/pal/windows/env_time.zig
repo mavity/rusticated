@@ -261,7 +261,7 @@ fn expectFilled(actual: []const u8, value: u8) !void {
 }
 
 pub fn getPlatformInfo(s: *PalState, out: [*]u8, cap: usize) u32 {
-    if (cap < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
+    if (cap < 1264) return pal_abi.ERROR_INVALID;
     var info: pal_abi.AbiPlatformInfo = .{};
     info.path_separator = '\\';
     info.path_list_separator = ';';
@@ -300,9 +300,22 @@ pub fn getPlatformInfo(s: *PalState, out: [*]u8, cap: usize) u32 {
             _ = mem.wideToUtf8(s, &wbuf, @intCast(wlen), &info.temp_dir, info.temp_dir.len);
         }
     }
+    // Populate hostname via GetEnvironmentVariableW(L"COMPUTERNAME")
+    if (mem.resolveKernel32(s, "GetEnvironmentVariableW")) |p_gev| {
+        const GetEnvWFn = *const fn ([*:0]const u16, [*]u16, u32) callconv(win.win_cc) u32;
+        const get_env: GetEnvWFn = @ptrCast(@alignCast(p_gev));
+        const key_cn = [_:0]u16{ 'C', 'O', 'M', 'P', 'U', 'T', 'E', 'R', 'N', 'A', 'M', 'E' };
+        var wbuf: [260]u16 = undefined;
+        const wlen = get_env(&key_cn, &wbuf, wbuf.len);
+        if (wlen > 0 and wlen < wbuf.len) {
+            _ = mem.wideToUtf8(s, &wbuf, @intCast(wlen), &info.hostname, info.hostname.len);
+        }
+    }
+
     populateSystemContext(s, &info);
     const bytes = std.mem.asBytes(&info);
-    @memcpy(out[0..bytes.len], bytes);
+    const write_len = @min(cap, bytes.len);
+    @memcpy(out[0..write_len], bytes[0..write_len]);
     return 0;
 }
 

@@ -289,13 +289,12 @@ func (h *HostEnv) sys_get_platform_info(ctx context.Context, m api.Module, stack
 	// Offset 612: Temp directory string (64 bytes)
 	// Offsets 680..935 contain 16 tagged 16-byte memory slots.
 
-	structSize := uint32(platformInfoSize)
-	if maxLen < structSize {
+	if maxLen < platformInfoBaseSize {
 		stack[0] = uint64(wasiE2BIG)
 		return
 	}
 
-	buf := make([]byte, structSize)
+	buf := make([]byte, platformInfoSize)
 
 	// Flags (bit 0: case sensitive)
 	flags := uint32(0)
@@ -390,8 +389,15 @@ func (h *HostEnv) sys_get_platform_info(ctx context.Context, m api.Module, stack
 	copySystemInfoString(buf, platformInfoKeyboardLayoutIDOffset, 128, systemContext.keyboardLayoutID)
 	copySystemInfoString(buf, platformInfoAppearanceOffset, 32, systemContext.appearance)
 	copySystemInfoString(buf, platformInfoPowerSourceOffset, 32, systemContext.powerSource)
+	if hostName, err := os.Hostname(); err == nil && hostName != "" {
+		copySystemInfoString(buf, platformInfoHostnameOffset, 64, hostName)
+	}
 
-	if ok := mem.Write(ptr, buf); !ok {
+	writeLen := len(buf)
+	if int(maxLen) < writeLen {
+		writeLen = int(maxLen)
+	}
+	if ok := mem.Write(ptr, buf[:writeLen]); !ok {
 		stack[0] = uint64(wasiEFAULT)
 		return
 	}

@@ -42,7 +42,7 @@
         ? [customArtifact]
         : ['./kabibi.bat', './release/dist/kabibi.bat'];
 
-      const toolchainBaseUrl = params.get('toolchain_url') || 'https://assets.kabi.bi/toolchain/';
+      const toolchainBaseUrl = params.get('toolchain_url') || 'https://assets.kabi.bi/';
       const toolchainsParam = params.get('toolchains');
       const toolchains = toolchainsParam === 'none'
         ? []

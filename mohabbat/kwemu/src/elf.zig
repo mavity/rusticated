@@ -141,12 +141,12 @@ pub fn setupInitialStack(
     start_pc: u64,
 ) LoadError!void {
     // Map [sigpage]: mov x8, #139 (__NR_rt_sigreturn); svc #0
-    as.reserve(phys, mmu_mod.SIGPAGE_VA, mmu_mod.SIGPAGE_VA + mmu_mod.PAGE, 1 | 4);
+    if (!as.reserve(phys, mmu_mod.SIGPAGE_VA, mmu_mod.SIGPAGE_VA + mmu_mod.PAGE, 1 | 4)) return error.MapFailed;
     const sigcode = [8]u8{ 0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4 };
     if (!as.copyToUser(phys, mmu_mod.SIGPAGE_VA, &sigcode)) return error.MapFailed;
 
     // Reserve user stack (RW)
-    as.reserve(phys, mmu_mod.STACK_TOP - mmu_mod.STACK_SIZE, mmu_mod.STACK_TOP, 1 | 2);
+    if (!as.reserve(phys, mmu_mod.STACK_TOP - mmu_mod.STACK_SIZE, mmu_mod.STACK_TOP, 1 | 2)) return error.MapFailed;
 
     var sp: u64 = mmu_mod.STACK_TOP;
 
@@ -327,7 +327,7 @@ pub fn loadElfWithInterp(
 
         const seg_start = p_vaddr & ~@as(u64, mmu_mod.PAGE - 1);
         const seg_end = (p_vaddr + p_memsz + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
-        as.reserve(phys, seg_start, seg_end, prot);
+        if (!as.reserve(phys, seg_start, seg_end, prot)) return error.MapFailed;
 
         if (p_filesz > 0) {
             const foff: usize = @intCast(p_offset);
@@ -341,12 +341,12 @@ pub fn loadElfWithInterp(
     as.brk = max_va;
 
     // Map [sigpage]: mov x8, #139 (__NR_rt_sigreturn); svc #0
-    as.reserve(phys, mmu_mod.SIGPAGE_VA, mmu_mod.SIGPAGE_VA + mmu_mod.PAGE, 1 | 4);
+    if (!as.reserve(phys, mmu_mod.SIGPAGE_VA, mmu_mod.SIGPAGE_VA + mmu_mod.PAGE, 1 | 4)) return error.MapFailed;
     const sigcode = [8]u8{ 0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4 };
     if (!as.copyToUser(phys, mmu_mod.SIGPAGE_VA, &sigcode)) return error.MapFailed;
 
     // Reserve user stack (RW)
-    as.reserve(phys, mmu_mod.STACK_TOP - mmu_mod.STACK_SIZE, mmu_mod.STACK_TOP, 1 | 2);
+    if (!as.reserve(phys, mmu_mod.STACK_TOP - mmu_mod.STACK_SIZE, mmu_mod.STACK_TOP, 1 | 2)) return error.MapFailed;
 
     // Build initial stack: strings + random + platform, then auxv, envp, argv, argc
     var sp: u64 = mmu_mod.STACK_TOP;
@@ -419,7 +419,7 @@ pub fn loadElfWithInterp(
             if (p_flags & 1 != 0) prot |= 4;
             const seg_start = p_vaddr & ~@as(u64, mmu_mod.PAGE - 1);
             const seg_end = (p_vaddr + p_memsz + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
-            as.reserve(phys, seg_start, seg_end, prot);
+            if (!as.reserve(phys, seg_start, seg_end, prot)) return error.MapFailed;
             if (p_filesz > 0) {
                 const foff: usize = @intCast(p_offset);
                 const flen: usize = @intCast(p_filesz);
