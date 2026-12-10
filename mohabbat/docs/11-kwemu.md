@@ -276,3 +276,60 @@ Tracked independently after the holistic Linux delivery above is complete:
   * `rustc` and `cargo build` (offline mounted crates and crates.io over proxy/direct TLS)
   * `bash` + `coreutils` + `git` full developer workflows
 * **Toolchain-Specific Quirks:** Address any compiler-specific syscall, linker (`lld`), incremental-cache, or memory-budget edge cases uncovered during the matrix run.
+
+---
+
+## Fortifying the Brew: Dynamic Language Runtimes & Hardening
+
+Strengthening `kwemu` and the browser `ZipMount` pipeline lets Kabibi run dynamic language runtimes—specifically **CPython (`aarch64` musl)**, **Edge.js (QuickJS `aarch64` musl)**, and eventually **stock V8 Node.js**—as mounted `aarch64` toolchains without blocking on a Rusticated C/C++ `libc`. In parallel, this keeps the door open to later promote hot-loop runtimes directly to native Rusticated `wasm32` (via a Rusticated `libc` + stack-suspension / `Overlapped` `libuv` backend) while `kwemu` remains the universal Linux execution layer.
+
+*(Note on JIT code coherence: `kwemu`'s AArch64 core already tracks self-modifying stores, retires exec-TLB generations on `IC IVAU`, and revalidates decoded/JIT blocks on `kw_flush_tlb_range()`—which `AddressSpace.protect()` already invokes on `SYS_mprotect`. No additional JIT invalidation mechanism is required for runtime code generation.)*
+
+### Lazy VMA Reservations
+
+Eliminate upfront Sv48 page-table allocation for large virtual reservations (such as V8's multi-GiB `PROT_NONE` pointer-compression cages, Go arenas, and large thread stacks) in `mohabbat/kwemu/src/mmu.zig` and `mohabbat/kwemu/src/main.zig`:
+
+* **Unified VMA Table:** Promote `Process.vmas` from file-backed-only tracking to a unified VMA table covering both anonymous and file-backed mappings, lifting the fixed `MAX_VMAS = 256` ceiling so large runtimes never silently drop mappings.
+* **Demand Page-Table Population:** Stop walking every 4 KiB page and allocating L0/L1/L2 page-table frames inside `AddressSpace.reserve()` during `SYS_mmap`. Instead, record the VMA and allocate Sv48 page-table frames lazily on `KW_EV_FAULT` or `userPage()` only when the faulting access matches the VMA's permissions.
+* **Page-Table Reclamation:** When `AddressSpace.unmap()` clears entries, reclaim empty L0/L1/L2 page-table frames back to `PhysAlloc` so repeated `mmap`/`munmap` cycles do not leak physical frames.
+* **Virtual Address Reuse & Alignment Hints:** Replace the monotonic bump-down `as.mmap_top -= len` allocator in `SYS_mmap` with a free-gap search over the VMA list so unmapped virtual ranges are reused and non-fixed address/alignment hints (`addr != 0` without `MAP_FIXED`) are honored when available.
+
+### Graceful Memory Exhaustion
+
+Prevent guest allocation spikes from aborting the entire `kwemu` runtime in `mohabbat/kwemu/src/mmu.zig`:
+
+* **Fallible Frame Allocation:** Change `PhysAlloc.allocFrame()` to return `?u64` instead of calling `@panic` when `MAX_PHYS_BYTES` is reached or `@wasmMemoryGrow` fails.
+* **Clean `-ENOMEM` Propagation:** Propagate allocation failures from `SYS_mmap`, `SYS_brk`, `SYS_mremap`, `SYS_clone`, and page-fault handling back to the guest as `-ENOMEM` (or `SIGSEGV` when a demand fault cannot be satisfied) rather than trapping the host WASM instance.
+
+### Full-Duplex Socketpairs
+
+Bring `SYS_socketpair` in `mohabbat/kwemu/src/main.zig` into compliance with `libuv`, Python `asyncio`, and Unix IPC conventions:
+
+* **Bidirectional Pipe Backing:** Replace the current single unidirectional pipe (`fd0` = `pipe_read`, `fd1` = `pipe_write`) with a matched pair of in-memory pipes (one per direction) so both endpoints support concurrent reads, writes, `shutdown`, and `epoll`/`ppoll` readiness notifications.
+
+### Runtime Table Headroom
+
+Raise tight static table caps in `mohabbat/kwemu/src/main.zig` that heavy dynamic runtimes, package managers, and bundlers can exhaust:
+
+* **Descriptor & Event-Loop Capacity:** Expand `MAX_EPOLL_ITEMS` (currently `64`), `MAX_FDS` (`256`), `MAX_OPEN_FILES` (`1024`), `MAX_EVENTFDS` (`32`), and `MAX_EPOLLS` (`32`) so `libuv` event loops, Python `asyncio` servers, and `npm`/`pip` workloads do not hit `EMFILE` or drop `epoll` registrations.
+* **Socket & Watch Compatibility:** Evaluate `AF_INET6` dual-stack / IPv4-mapped fallback in `SYS_socket` (currently returning `-EAFNOSUPPORT`), in-memory `AF_UNIX` stream sockets for local IPC, and `timerfd_*` / `inotify_init1` behavior as required by Python and Node/Edge.js integration tests.
+
+### TLS Trust & Dynamic Runtime ZIPs
+
+Extend `mohabbat/cmd/pack-toolchains/main.go` and `mohabbat/washmhost/js/browser/index.js` (`BUILTIN_TOOLCHAINS`) to deliver Python and Node-compatible runtimes through the existing offline-first `ZipMount` mechanism:
+
+* **Shared CA Trust Bundle:** Include Alpine's `ca-certificates-bundle` (`/etc/ssl/certs/ca-certificates.crt`) in `crt-musl.zip` via `resolveAlpineMuslCRTs()` so Python (`ssl`, `urllib`, `pip`) and Node/Edge.js (`https`, `fetch`, `npm`) can verify TLS certificates out of the box.
+* **CPython Toolchain (`python.zip`):** Pack Alpine `aarch64` `python3` with stdlib, `libffi`, `openssl`, `zlib`, and `sqlite-libs`, registered in `BUILTIN_TOOLCHAINS` with `depends: ['crt-musl']`, `PYTHONDONTWRITEBYTECODE=1` (avoiding `EROFS` writes into the read-only `ZipMount`), and `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`.
+* **Edge.js & Node.js Toolchains (`edgejs.zip` / `node.zip`):** Pack an `aarch64` musl **Edge.js (QuickJS)** build first as a compact, V8-free Node 24 runtime, and validate stock Alpine `aarch64` `nodejs` once **Lazy VMA Reservations** and **Graceful Memory Exhaustion** are in place.
+
+### Fortification Verification
+
+Validate each area with targeted automated coverage before expanding runtime support further:
+
+* **MMU & Allocator Unit Tests (`mohabbat/kwemu/src/mmu.zig`):** Verify multi-GiB `PROT_NONE` reservations allocate minimal frames under **Lazy VMA Reservations**, confirm VA reuse and empty page-table reclamation after `munmap`, and test **Graceful Memory Exhaustion** returning `null`/`-ENOMEM` without panicking.
+* **POSIX & Runtime Integration Tests (`mohabbat/washmhost` & `mohabbat-next`):**
+  * Exercise **Full-Duplex Socketpairs** with bidirectional `read`/`write` and `epoll_pwait` round-trips, plus high-FD / high-`epoll`-item stress for **Runtime Table Headroom**.
+  * Run `python3 -c` covering `asyncio`, `threading`, `subprocess`, `sqlite3`, `json`, and interactive REPL over PTY.
+  * Run Edge.js (QuickJS) and Node.js scripts covering `fs`, `http`, `crypto`, and `child_process`.
+* **Browser `ZipMount` Tests (`mohabbat/washmhost/js/browser/zip_mount.test.mjs`):** Verify mounting and executing the runtimes packaged under **TLS Trust & Dynamic Runtime ZIPs** inside `washmhost/browser`.
+
