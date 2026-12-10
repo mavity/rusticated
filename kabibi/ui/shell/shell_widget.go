@@ -655,6 +655,7 @@ func renderBlockCached(block *CommandBlock, width int) terminal.CellBuf {
 		block.cachedPrompt == block.Prompt &&
 		block.cachedInput == block.Input &&
 		block.cachedOutLen == outLen &&
+		block.cachedThoughtLen == block.thoughtLen &&
 		block.cachedLiveGen == liveGeneration &&
 		block.cachedAnim == block.AnimLine &&
 		block.cachedKind == block.Kind &&
@@ -672,13 +673,17 @@ func renderBlockCached(block *CommandBlock, width int) terminal.CellBuf {
 			if block.Prompt != "" || block.Input != "" {
 				rawText = block.Prompt + block.Input + "\n"
 			}
-			output := block.Output.String()
-			if block.Status == StatusActive {
-				rawText += sanitizeMarkdownControls(output)
-			} else if rendered, err := renderAssistantMarkdown(output, width); err != nil {
-				rawText += "[markdown render error: " + err.Error() + "]\n" + sanitizeMarkdownControls(output)
+			if len(block.aiSegments) > 0 {
+				rawText += renderAISegments(block.aiSegments, block.Status == StatusActive, width)
 			} else {
-				rawText += rendered
+				output := block.Output.String()
+				if block.Status == StatusActive {
+					rawText += sanitizeMarkdownControls(output)
+				} else if rendered, err := renderAssistantMarkdown(output, width); err != nil {
+					rawText += "[markdown render error: " + err.Error() + "]\n" + sanitizeMarkdownControls(output)
+				} else {
+					rawText += rendered
+				}
 			}
 		} else if block.Kind == BlockBanner || (block.Prompt == "" && block.Input == "") {
 			rawText = block.Output.String()
@@ -747,6 +752,7 @@ func renderBlockCached(block *CommandBlock, width int) terminal.CellBuf {
 	block.cachedPrompt = block.Prompt
 	block.cachedInput = block.Input
 	block.cachedOutLen = outLen
+	block.cachedThoughtLen = block.thoughtLen
 	block.cachedLiveGen = liveGeneration
 	block.cachedAnim = block.AnimLine
 	block.cachedKind = block.Kind
@@ -2028,7 +2034,7 @@ func (s *Shell) submitAndExecuteAsync(animate bool) {
 					s.blocks[blockIdx].AnimLine = frameGlyph + " " + s.statusLine
 					s.mu.Unlock()
 					s.invalidate()
-				} else if s.blocks[blockIdx].Kind == BlockAITurn && s.blocks[blockIdx].Output.Len() == 0 {
+				} else if s.blocks[blockIdx].Kind == BlockAITurn && s.blocks[blockIdx].Output.Len() == 0 && s.blocks[blockIdx].thoughtLen == 0 {
 					s.blocks[blockIdx].AnimLine = frameGlyph + " thinking…"
 					s.mu.Unlock()
 					s.invalidate()
@@ -2086,6 +2092,9 @@ func (s *Shell) submitAndExecuteAsync(animate bool) {
 					s.blocks[blockIdx].FirstOutputAt = now
 				}
 				s.blocks[blockIdx].Output.WriteString(text)
+				if s.blocks[blockIdx].Kind == BlockAITurn {
+					appendAISegmentLocked(&s.blocks[blockIdx], false, text)
+				}
 			}
 			s.mu.Unlock()
 			s.invalidate()
@@ -2128,6 +2137,8 @@ func (s *Shell) submitAndExecuteAsync(animate bool) {
 					s.mu.Lock()
 					s.blocks[blockIdx].Kind = BlockAITurn
 					s.blocks[blockIdx].Output.Reset()
+					s.blocks[blockIdx].aiSegments = nil
+					s.blocks[blockIdx].thoughtLen = 0
 					s.blocks[blockIdx].liveOutput = nil
 					s.mu.Unlock()
 					liveState = nil
@@ -2216,6 +2227,41 @@ func (s *Shell) updateActiveArtifactFeedback(blockIdx int, feedback string) {
 	s.invalidate()
 }
 
+func appendAISegmentLocked(block *CommandBlock, isThought bool, text string) {
+	if text == "" {
+		return
+	}
+	if n := len(block.aiSegments); n > 0 && block.aiSegments[n-1].isThought == isThought {
+		block.aiSegments[n-1].text += text
+		return
+	}
+	block.aiSegments = append(block.aiSegments, aiBlockSegment{isThought: isThought, text: text})
+}
+
+func renderAISegments(segments []aiBlockSegment, active bool, width int) string {
+	var b strings.Builder
+	for _, seg := range segments {
+		var part string
+		if seg.isThought {
+			part = RenderThoughtANSI(seg.text, width)
+		} else if active {
+			part = sanitizeMarkdownControls(seg.text)
+		} else if rendered, err := renderAssistantMarkdown(seg.text, width); err != nil {
+			part = "[markdown render error: " + err.Error() + "]\n" + sanitizeMarkdownControls(seg.text)
+		} else {
+			part = rendered
+		}
+		if part == "" {
+			continue
+		}
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") && !strings.HasPrefix(part, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString(part)
+	}
+	return b.String()
+}
+
 func (s *Shell) runAIFallback(
 	ctx context.Context,
 	blockIdx int,
@@ -2225,23 +2271,46 @@ func (s *Shell) runAIFallback(
 	startedAt time.Time,
 	appendBlockText func(string),
 ) {
-	err := aiRunner.RunTurn(
-		ctx,
-		prompt,
-		func(feedback string) {
-			s.updateActiveArtifactFeedback(blockIdx, feedback)
-		},
-		func(content string) {
-			s.mu.Lock()
-			s.statusTextRaw = ""
-			s.statusLine = ""
-			if blockIdx >= 0 && blockIdx < len(s.blocks) {
-				s.blocks[blockIdx].AnimLine = ""
+	onFeedback := func(feedback string) {
+		s.updateActiveArtifactFeedback(blockIdx, feedback)
+	}
+	onThought := func(thought string) {
+		if thought == "" {
+			return
+		}
+		s.stopCommandSubmitAnimation(blockIdx)
+		now := time.Now()
+		s.mu.Lock()
+		s.statusTextRaw = ""
+		s.statusLine = ""
+		if blockIdx >= 0 && blockIdx < len(s.blocks) {
+			s.blocks[blockIdx].AnimLine = ""
+			if s.blocks[blockIdx].FirstOutputAt.IsZero() {
+				s.blocks[blockIdx].FirstOutputAt = now
 			}
-			s.mu.Unlock()
-			appendBlockText(content)
-		},
-	)
+			appendAISegmentLocked(&s.blocks[blockIdx], true, thought)
+			s.blocks[blockIdx].thoughtLen += len(thought)
+		}
+		s.mu.Unlock()
+		s.invalidate()
+	}
+	onContent := func(content string) {
+		s.mu.Lock()
+		s.statusTextRaw = ""
+		s.statusLine = ""
+		if blockIdx >= 0 && blockIdx < len(s.blocks) {
+			s.blocks[blockIdx].AnimLine = ""
+		}
+		s.mu.Unlock()
+		appendBlockText(content)
+	}
+
+	var err error
+	if thoughtRunner, ok := aiRunner.(ThoughtAIRunner); ok {
+		err = thoughtRunner.RunTurnWithThought(ctx, prompt, onFeedback, onThought, onContent)
+	} else {
+		err = aiRunner.RunTurn(ctx, prompt, onFeedback, onContent)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			appendBlockText("\n^C\n")
@@ -2279,6 +2348,7 @@ func (s *Shell) runAIFallback(
 		firstOut := s.blocks[blockIdx].FirstOutputAt
 		s.mu.Unlock()
 		recID = execSess.RecordBlockWithTimings(BlockAITurn, SourceUserShell, prompt, out, 0, typedAt, startedAt, firstOut, time.Now()).ID
+		execSess.MarkAITurnCompleted()
 	}
 	s.finishBlockWithRecord(blockIdx, recID, BlockAITurn, StatusSuccess, 0, startedAt)
 }

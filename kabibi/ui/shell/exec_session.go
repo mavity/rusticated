@@ -131,6 +131,7 @@ type ExecutionSession struct {
 	records             []CommandRecord
 	nextRecordID        int
 	lastAITurnCommandID int
+	lastAITurnCwd       string
 
 	ptyMu     sync.Mutex
 	activePTY pty.PTY
@@ -412,6 +413,7 @@ func NewExecutionSession(dir string) (*ExecutionSession, error) {
 
 	es.runner = r
 	es.initialCwd = r.Dir
+	es.lastAITurnCwd = r.Dir
 	es.pathCache = newPathCommandCache()
 	es.requestPathCacheRefresh(true)
 	return es, nil
@@ -1300,13 +1302,39 @@ func (es *ExecutionSession) QueryHistory(sinceLastAITurn bool, count int, includ
 	return filtered
 }
 
-// MarkAITurnCompleted updates the watermark of commands seen by the AI session.
+// MarkAITurnCompleted updates the watermark of commands and working directory
+// seen by the AI session.
 func (es *ExecutionSession) MarkAITurnCompleted() {
+	cwd := es.Dir()
 	es.mu.Lock()
 	defer es.mu.Unlock()
 	if len(es.records) > 0 {
 		es.lastAITurnCommandID = es.records[len(es.records)-1].ID
 	}
+	es.lastAITurnCwd = cwd
+}
+
+// UserShellActivitySinceLastAITurn returns the current working directory, the
+// working directory recorded at the end of the previous AI turn, and any user-shell
+// commands executed since that turn.
+func (es *ExecutionSession) UserShellActivitySinceLastAITurn() (cwd string, prevCwd string, commands []CommandRecord) {
+	if es == nil {
+		return "", "", nil
+	}
+	cwd = es.Dir()
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	prevCwd = es.lastAITurnCwd
+	for _, r := range es.records {
+		if r.ID <= es.lastAITurnCommandID {
+			continue
+		}
+		if r.Kind != BlockCommand || r.Source != SourceUserShell {
+			continue
+		}
+		commands = append(commands, r)
+	}
+	return cwd, prevCwd, commands
 }
 
 // LastAITurnCommandID returns the ID of the last command record at the end of the previous AI turn.

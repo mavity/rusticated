@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -31,6 +32,13 @@ type AIRunner interface {
 	Close()
 }
 
+// ThoughtAIRunner is an optional extension of AIRunner that streams model
+// reasoning separately from the assistant's main answer.
+type ThoughtAIRunner interface {
+	AIRunner
+	RunTurnWithThought(ctx context.Context, prompt string, onFeedback ai.LogFeedback, onThought ai.LogFeedback, onContent ai.LogFeedback) error
+}
+
 // LazyAIRunner initializes LiteRT-LM (Engine, Embedder, and ai.Session) on demand
 // when the first AI fallback turn occurs, forwarding all live feedback and content
 // callbacks to the currently active turn.
@@ -54,6 +62,7 @@ type LazyAIRunner struct {
 
 	cbMu       sync.Mutex
 	onFeedback ai.LogFeedback
+	onThought  ai.LogFeedback
 	onContent  ai.LogFeedback
 }
 
@@ -160,7 +169,7 @@ func (r *LazyAIRunner) beginOperation(ctx context.Context) (context.Context, err
 }
 
 func (r *LazyAIRunner) endOperation() {
-	r.setTurnCallbacks(nil, nil)
+	r.setTurnCallbacks(nil, nil, nil)
 	r.mu.Lock()
 	if !r.busy {
 		r.mu.Unlock()
@@ -179,10 +188,11 @@ func (r *LazyAIRunner) endOperation() {
 	}
 }
 
-func (r *LazyAIRunner) setTurnCallbacks(onFeedback, onContent ai.LogFeedback) {
+func (r *LazyAIRunner) setTurnCallbacks(onFeedback, onThought, onContent ai.LogFeedback) {
 	r.cbMu.Lock()
 	defer r.cbMu.Unlock()
 	r.onFeedback = onFeedback
+	r.onThought = onThought
 	r.onContent = onContent
 }
 
@@ -210,6 +220,15 @@ func (r *LazyAIRunner) emitEmbeddingDiagnostic(text string) {
 func (r *LazyAIRunner) emitContent(text string) {
 	r.cbMu.Lock()
 	fn := r.onContent
+	r.cbMu.Unlock()
+	if fn != nil {
+		fn(text)
+	}
+}
+
+func (r *LazyAIRunner) emitThought(text string) {
+	r.cbMu.Lock()
+	fn := r.onThought
 	r.cbMu.Unlock()
 	if fn != nil {
 		fn(text)
@@ -444,6 +463,7 @@ func (r *LazyAIRunner) ensureInitialized(ctx context.Context) error {
 		Tools:           buildKabibiMainTools(partEmb, r.execSess, compactionLimit, r.verbose, r.emitFeedback),
 		CompactionLimit: compactionLimit,
 		OnFeedback:      r.emitFeedback,
+		OnThought:       r.emitThought,
 		OnContent:       r.emitContent,
 		Verbose:         r.verbose,
 	})
@@ -510,13 +530,19 @@ func kabibiSystemMessage(envContext string, sysContext string) string {
 
 // RunTurn runs a single AI turn, lazily initializing the underlying ai.Session if needed.
 func (r *LazyAIRunner) RunTurn(ctx context.Context, prompt string, onFeedback ai.LogFeedback, onContent ai.LogFeedback) error {
+	return r.RunTurnWithThought(ctx, prompt, onFeedback, nil, onContent)
+}
+
+// RunTurnWithThought runs a single AI turn while streaming model reasoning
+// separately from main answer content.
+func (r *LazyAIRunner) RunTurnWithThought(ctx context.Context, prompt string, onFeedback ai.LogFeedback, onThought ai.LogFeedback, onContent ai.LogFeedback) error {
 	ctx, err := r.beginOperation(ctx)
 	if err != nil {
 		return err
 	}
 	defer r.endOperation()
 
-	r.setTurnCallbacks(onFeedback, onContent)
+	r.setTurnCallbacks(onFeedback, onThought, onContent)
 
 	if err := r.ensureInitialized(ctx); err != nil {
 		return err
@@ -528,11 +554,77 @@ func (r *LazyAIRunner) RunTurn(ctx context.Context, prompt string, onFeedback ai
 	if sess == nil {
 		return errors.New("AI session initialization completed without a session")
 	}
-	err = sess.RunTurn(ctx, prompt)
+	effectivePrompt := prompt + formatShellActivityPromptSuffix(r.execSess)
+	err = sess.RunTurn(ctx, effectivePrompt)
 	if err == nil && r.execSess != nil {
 		r.execSess.MarkAITurnCompleted()
 	}
 	return err
+}
+
+const (
+	shellPromptOutputHeadLines = 20
+	shellPromptOutputTailLines = 20
+)
+
+func compactShellOutputForPrompt(output string) string {
+	norm := strings.ReplaceAll(output, "\r\n", "\n")
+	norm = strings.TrimSuffix(norm, "\n")
+	if norm == "" {
+		return ""
+	}
+	lines := strings.Split(norm, "\n")
+	if len(lines) <= shellPromptOutputHeadLines+shellPromptOutputTailLines {
+		return norm
+	}
+	omitted := len(lines) - (shellPromptOutputHeadLines + shellPromptOutputTailLines)
+	compacted := make([]string, 0, shellPromptOutputHeadLines+shellPromptOutputTailLines+1)
+	compacted = append(compacted, lines[:shellPromptOutputHeadLines]...)
+	compacted = append(compacted, fmt.Sprintf("... [%d lines omitted] ...", omitted))
+	compacted = append(compacted, lines[len(lines)-shellPromptOutputTailLines:]...)
+	return strings.Join(compacted, "\n")
+}
+
+func formatShellActivityPromptSuffix(execSess *ExecutionSession) string {
+	if execSess == nil {
+		return ""
+	}
+	cwd, prevCwd, cmds := execSess.UserShellActivitySinceLastAITurn()
+	cleanCwd := cwd
+	if cleanCwd != "" {
+		cleanCwd = filepath.Clean(cleanCwd)
+	}
+	cleanPrev := prevCwd
+	if cleanPrev != "" {
+		cleanPrev = filepath.Clean(cleanPrev)
+	}
+	cwdChanged := cleanCwd != cleanPrev
+	if !cwdChanged && len(cmds) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("\n\n[Shell activity since last prompt]\n")
+	if cwd != "" {
+		if cwdChanged && prevCwd != "" {
+			fmt.Fprintf(&b, "Current directory: %s (changed from %s)\n", cwd, prevCwd)
+		} else {
+			fmt.Fprintf(&b, "Current directory: %s\n", cwd)
+		}
+	}
+	for _, cmd := range cmds {
+		cmdLine := strings.TrimSpace(cmd.Command)
+		if cmd.ExitCode != 0 {
+			fmt.Fprintf(&b, "$ %s (exit %d)\n", cmdLine, cmd.ExitCode)
+		} else {
+			fmt.Fprintf(&b, "$ %s\n", cmdLine)
+		}
+		if compacted := compactShellOutputForPrompt(cmd.Output); compacted != "" {
+			b.WriteString(compacted)
+			b.WriteByte('\n')
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // ExecuteOneShotLine executes a single command or natural-language prompt in
@@ -721,16 +813,33 @@ func (e *EphemeralLineWriter) Wipe() error {
 
 func runOneShotAI(ctx context.Context, aiRunner *LazyAIRunner, prompt string, out io.Writer) error {
 	var endedWithNewline bool
+	var wroteThought bool
+	var thoughtEndedWithNewline bool
 	ephemeral := NewEphemeralLineWriter(out)
-	err := aiRunner.RunTurn(
+	err := aiRunner.RunTurnWithThought(
 		ctx,
 		prompt,
 		func(feedback string) {
 			_ = ephemeral.Feedback(feedback)
 		},
+		func(thought string) {
+			if thought != "" {
+				_ = ephemeral.Wipe()
+				formatted := RenderThoughtANSI(thought, 80)
+				wroteThought = true
+				thoughtEndedWithNewline = strings.HasSuffix(formatted, "\n")
+				endedWithNewline = thoughtEndedWithNewline
+				_, _ = io.WriteString(out, formatted)
+			}
+		},
 		func(content string) {
 			if content != "" {
 				_ = ephemeral.Wipe()
+				if wroteThought && !thoughtEndedWithNewline {
+					_, _ = io.WriteString(out, "\n")
+					thoughtEndedWithNewline = true
+				}
+				wroteThought = false
 				endedWithNewline = strings.HasSuffix(content, "\n")
 				_, _ = io.WriteString(out, content)
 			}
