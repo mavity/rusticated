@@ -853,7 +853,8 @@ fn tryReapWait4(proc: *Process, pid_signed: i64, wstatus_va: u64, rusage_va: u64
     return null;
 }
 
-fn tryReapWaitid(proc: *Process, idtype: u64, id: u64, infop_va: u64) ?i64 {
+fn tryReapWaitid(proc: *Process, idtype: u64, id: u64, infop_va: u64, options: u32) ?i64 {
+    const WNOWAIT: u32 = 0x0100_0000;
     const pid_signed: i64 = switch (idtype) {
         0 => -1, // P_ALL
         1 => @intCast(@as(i64, @bitCast(id))), // P_PID
@@ -876,7 +877,9 @@ fn tryReapWaitid(proc: *Process, idtype: u64, id: u64, infop_va: u64) ?i64 {
                 std.mem.writeInt(i32, si[24..28], si_status, .little);
                 if (!proc.as.copyToUser(&phys, infop_va, &si)) return -EFAULT;
             }
-            child.* = .{};
+            if ((options & WNOWAIT) == 0) {
+                child.* = .{};
+            }
             return 0;
         }
     }
@@ -2353,7 +2356,7 @@ fn handleSyscall(t: *Thread) bool {
         },
         SYS_waitid => {
             const options: u32 = @truncate(a3);
-            if (tryReapWaitid(proc, a0, a1, a2)) |res| {
+            if (tryReapWaitid(proc, a0, a1, a2, options)) |res| {
                 t.regs.x[0] = @bitCast(res);
                 return false;
             }
@@ -4659,6 +4662,7 @@ fn stepThread(t: *Thread) void {
                         const h = if (stderr_f) |sf| sf.host_handle else 2;
                         t.ov.base.reset();
                         env.write(&t.ov.base, h, &t.io_buf, @intCast(msg.len));
+                        t.pending_len = signals.SIGSEGV;
                         t.state = .wait_ov;
                         t.wait_kind = .fault_exit;
                         return;
@@ -4668,6 +4672,25 @@ fn stepThread(t: *Thread) void {
                 }
             },
             kw.KW_EV_ILLEGAL => {
+                const sa = &proc.sigactions[signals.SIGILL - 1];
+                const sigill_bit = @as(u64, 1) << (signals.SIGILL - 1);
+                if (sa.handler != signals.SIG_DFL and sa.handler != signals.SIG_IGN and (t.sigmask & sigill_bit) == 0) {
+                    t.fault_addr = t.regs.pc;
+                    t.pending_sigs |= sigill_bit;
+                    continue;
+                }
+                const insn = proc.as.readUserU32(&phys, t.regs.pc) orelse 0;
+                const msg = std.fmt.bufPrint(&t.io_buf, "kwemu: SIGILL tid={d} pc=0x{x} lr=0x{x} insn=0x{x:0>8} sp=0x{x} last_nr={d} last_ret={d}\n", .{ t.tid, t.regs.pc, t.regs.x[30], insn, t.regs.sp, t.last_nr, t.last_ret }) catch "";
+                if (msg.len > 0) {
+                    const stderr_f = getFd(proc, 2);
+                    const h = if (stderr_f) |sf| sf.host_handle else 2;
+                    t.ov.base.reset();
+                    env.write(&t.ov.base, h, &t.io_buf, @intCast(msg.len));
+                    t.pending_len = signals.SIGILL;
+                    t.state = .wait_ov;
+                    t.wait_kind = .fault_exit;
+                    return;
+                }
                 terminateProcess(t.proc_idx, 4);
                 return;
             },
@@ -5297,7 +5320,7 @@ fn processCompletedThreadOv(t: *Thread) bool {
             return false;
         },
         .fault_exit => {
-            terminateProcess(t.proc_idx, 11);
+            terminateProcess(t.proc_idx, @intCast(if (t.pending_len != 0) t.pending_len else 11));
             return true;
         },
         .none => {},
@@ -5376,7 +5399,7 @@ export fn run() i32 {
                     if (t.state == .wait_child) {
                         const proc = &processes[t.proc_idx];
                         const res_opt = if (t.pending_statx)
-                            tryReapWaitid(proc, t.wait_idtype, @bitCast(t.wait_pid), t.pending_va)
+                            tryReapWaitid(proc, t.wait_idtype, @bitCast(t.wait_pid), t.pending_va, t.wait_options)
                         else
                             tryReapWait4(proc, t.wait_pid, t.pending_va, t.wait_rusage_va);
                         if (res_opt) |res| {

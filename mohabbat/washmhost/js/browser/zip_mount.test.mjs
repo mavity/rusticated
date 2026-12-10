@@ -414,4 +414,8 @@ test('mounted Zig, Go, and Rust (with crt-musl) run under kwemu.wasm', async (t)
   const rustRes = await runKwemuCmd(['/opt/rust/bin/rustc', '--version']);
   assert.equal(rustRes.exitCode, 0, `rustc --version failed: ${rustRes.stderrText}`);
   assert.match(rustRes.stdoutText, /rustc 1\.100\./);
+
+  const cargoRes = await runKwemuCmd(['/opt/rust/bin/cargo', '--version']);
+  assert.equal(cargoRes.exitCode, 0, `cargo --version failed: ${cargoRes.stderrText}`);
+  assert.match(cargoRes.stdoutText, /cargo 1\.100\./);
 });
