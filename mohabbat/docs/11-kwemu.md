@@ -254,7 +254,7 @@ Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dy
   * Writes/deletes targeting paths inside read-only mount subtrees return `wasiEROFS`.
 * **Host API & Toolchain Environment Wiring:**
   * Startup config: `loadVegetable(candidates, { toolchains: ['zig', 'go', 'rust'], toolchainBaseUrl: 'https://assets.kabi.bi/' })` (or `washmhost({ mounts: [...], toolchainBaseUrl: '...', toolchains: ['zig', 'go', 'rust'] })`).
-  * Selected toolchain ZIPs are fetched concurrently, then mounted in stable dependency-first order. A failed ZIP is reported without blocking other successful ZIPs; `strictToolchains` retains fail-fast startup behavior.
+  * Selected toolchain ZIPs are fetched and mounted sequentially in dependency-first order. A failed ZIP is reported without blocking subsequent ZIPs; `strictToolchains` retains fail-fast startup behavior.
   * Runtime controller API: `await controller.mountZip(mountPoint, source, opts)`, `controller.unmount(mountPoint)`, `await controller.mountToolchain(name, opts)`, `controller.listMounts()`.
   * Automatically merges mounted `binDirs` into `PATH` and sets toolchain defaults (`GOROOT=/opt/go`, `CGO_ENABLED=0`, `GOCACHE=/tmp/go-cache`, `GOPATH=/home/user/go`, `CARGO_HOME=/home/user/.cargo`, `ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache`, `LD_LIBRARY_PATH=/lib:/opt/rust/lib`) for both the parent guest and spawned `kwemu` children.
 * **Packager CLI (`mohabbat/cmd/pack-toolchains` & `release/toolchain`):**

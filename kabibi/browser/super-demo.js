@@ -380,6 +380,16 @@
         color: #98a2aa;
         letter-spacing: .03em;
       }
+      @keyframes kabibi-ctrl-logo-glow {
+        0%, 100% {
+          filter: drop-shadow(0 0 1px rgba(255,255,255,0.75)) drop-shadow(0 0 4px var(--ctrl-glow-color, #7ddcff));
+          opacity: 0.78;
+        }
+        50% {
+          filter: drop-shadow(0 0 2px #fff) drop-shadow(0 0 8px var(--ctrl-glow-color, #7ddcff)) drop-shadow(0 0 14px var(--ctrl-glow-color, #7ddcff));
+          opacity: 1;
+        }
+      }
       .kabibi-key--ctrl img {
         box-sizing: border-box;
         width: clamp(1.05rem, 2cqw, 1.7rem);
@@ -389,6 +399,9 @@
         transform: translateX(-9%) scale(1.5);
         object-fit: contain;
         pointer-events: none;
+      }
+      .kabibi-key--ctrl[data-loading="true"] img {
+        animation: kabibi-ctrl-logo-glow 1.35s ease-in-out infinite;
       }
       .kabibi-key-dish--ctrl {
         display: flex;
@@ -494,6 +507,7 @@
     controlButton.appendChild(createKeyCapSvg(document, true));
     controlButton.setAttribute('aria-label', 'Ctrl');
     controlButton.setAttribute('aria-pressed', 'false');
+    controlButton.setAttribute('data-loading', 'false');
     controlButton.title = 'Toggle Ctrl modifier';
     const logo = document.createElement('img');
     const favicon = typeof document.querySelector === 'function'
@@ -601,10 +615,47 @@
     document.addEventListener('keyup', releasePhysicalKey, true);
     document.addEventListener('focusout', releasePhysicalKeys, true);
     if (typeof window.addEventListener === 'function') window.addEventListener('blur', releasePhysicalKeys);
+    const TOOLCHAIN_GLOW_COLORS = {
+      'crt-musl': '#5eead4',
+      zig: '#f7a41d',
+      go: '#00add8',
+      rust: '#f76b38',
+      python: '#ffd43b',
+      node: '#68a063'
+    };
     return {
       element: controls,
       setNarrow(narrow) {
         controls.className = `kabibi-keyboard${narrow ? ' kabibi-keyboard--narrow' : ''}`;
+      },
+      setLoading(loading, toolchainName) {
+        const activeToolchain = typeof loading === 'string'
+          ? loading
+          : (typeof toolchainName === 'string' && toolchainName ? toolchainName : null);
+        const isLoading = Boolean(loading);
+        controlButton.setAttribute('data-loading', isLoading ? 'true' : 'false');
+        if (isLoading) {
+          const glowColor = (activeToolchain && TOOLCHAIN_GLOW_COLORS[activeToolchain]) || '#7ddcff';
+          if (controlButton.style && typeof controlButton.style.setProperty === 'function') {
+            controlButton.style.setProperty('--ctrl-glow-color', glowColor);
+          }
+          if (activeToolchain) {
+            controlButton.setAttribute('data-loading-toolchain', activeToolchain);
+          } else if (typeof controlButton.removeAttribute === 'function') {
+            controlButton.removeAttribute('data-loading-toolchain');
+          }
+        } else {
+          if (controlButton.style && typeof controlButton.style.removeProperty === 'function') {
+            controlButton.style.removeProperty('--ctrl-glow-color');
+          } else if (controlButton.style) {
+            delete controlButton.style['--ctrl-glow-color'];
+          }
+          if (typeof controlButton.removeAttribute === 'function') {
+            controlButton.removeAttribute('data-loading-toolchain');
+          } else {
+            controlButton.setAttribute('data-loading-toolchain', '');
+          }
+        }
       },
       handleKeyEvent(event) {
         if (event && event.type === 'keydown' && !event.isComposing) {
@@ -2943,6 +2994,9 @@
         stage.remove();
         root.style.opacity = '';
         root.style.pointerEvents = '';
+      },
+      setLoading(loading, toolchainName) {
+        keyboard.setLoading(loading, toolchainName);
       },
       powerOn,
       powerOff

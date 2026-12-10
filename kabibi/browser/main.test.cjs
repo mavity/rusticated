@@ -1066,6 +1066,100 @@ test('super-demo powers off when a newly-started host exits', async () => {
   assert.deepEqual(lifecycle, ['power-on', 'power-off', 'renderer-dispose']);
 });
 
+test('super-demo holds on dead CRT with loading glow until host toolchains are ready', async () => {
+  const { document, window, context } = createHarness();
+  const lifecycle = [];
+  let resolveToolchains;
+  let toolchainsReady = false;
+  let currentToolchain = 'zig';
+  const listeners = new Set();
+  const toolchainsPromise = new Promise((resolve) => {
+    resolveToolchains = () => {
+      toolchainsReady = true;
+      currentToolchain = null;
+      for (const l of listeners) l(null);
+      resolve({ mounted: [], errors: [] });
+    };
+  });
+  context.KabibiBrowserSuperDemo = {
+    start() {
+      return {
+        setLoading(loading, tc) { lifecycle.push(`loading:${loading}:${tc || ''}`); },
+        powerOn() { lifecycle.push('power-on'); },
+        powerOff() { return Promise.resolve(); },
+        resize() {},
+        dispose() { lifecycle.push('renderer-dispose'); }
+      };
+    }
+  };
+  const host = {
+    attachTerminal() { lifecycle.push('host-attached'); },
+    pushStdin() {},
+    triggerSignal() {},
+    terminate() {},
+    toolchainsReady: toolchainsPromise,
+    isToolchainsReady: () => toolchainsReady,
+    getCurrentToolchain: () => currentToolchain,
+    onToolchainChange: (cb) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    }
+  };
+  const parent = document.createElement('div');
+  document.body.appendChild(parent);
+  const mounted = await context.KabibiBrowser.mount({
+    parent,
+    document,
+    window,
+    Terminal: FakeTerminal,
+    FitAddon: FakeFitAddon,
+    host,
+    mode: 'super-demo'
+  });
+
+  assert.deepEqual(lifecycle, ['host-attached', 'loading:true:zig']);
+
+  currentToolchain = 'go';
+  for (const l of listeners) l('go');
+  assert.deepEqual(lifecycle, ['host-attached', 'loading:true:zig', 'loading:true:go']);
+
+  resolveToolchains();
+  await toolchainsPromise;
+  await Promise.resolve();
+  assert.deepEqual(lifecycle, ['host-attached', 'loading:true:zig', 'loading:true:go', 'loading:false:', 'power-on']);
+  await mounted.dispose();
+});
+
+test('super-demo screen keyboard toggles Ctrl logo loading glow state and tint per toolchain', () => {
+  const { document, context } = createHarness();
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'super-demo.js'), 'utf8'), context);
+  const root = document.createElement('div');
+  const terminal = new FakeTerminal({});
+  terminal.modes = { applicationCursorKeys: false };
+  const keyboard = context.KabibiBrowserSuperDemo.createVirtualKeyboard(document, terminal, root);
+  const style = root.children.find((child) => child.tagName === 'STYLE');
+  const ctrlButton = root.children
+    .find((child) => child.className === 'kabibi-keyboard')
+    .children[0].children[0].children[0];
+
+  assert.match(style.textContent, /@keyframes kabibi-ctrl-logo-glow/);
+  assert.match(style.textContent, /var\(--ctrl-glow-color/);
+  assert.match(style.textContent, /\.kabibi-key--ctrl\[data-loading="true"\] img/);
+  assert.equal(ctrlButton.getAttribute('data-loading'), 'false');
+  keyboard.setLoading(true, 'zig');
+  assert.equal(ctrlButton.getAttribute('data-loading'), 'true');
+  assert.equal(ctrlButton.getAttribute('data-loading-toolchain'), 'zig');
+  assert.equal(ctrlButton.style['--ctrl-glow-color'], '#f7a41d');
+  keyboard.setLoading(true, 'go');
+  assert.equal(ctrlButton.getAttribute('data-loading-toolchain'), 'go');
+  assert.equal(ctrlButton.style['--ctrl-glow-color'], '#00add8');
+  keyboard.setLoading(false);
+  assert.equal(ctrlButton.getAttribute('data-loading'), 'false');
+  assert.ok(!ctrlButton.getAttribute('data-loading-toolchain'));
+  assert.equal(ctrlButton.style['--ctrl-glow-color'], undefined);
+  keyboard.dispose();
+});
+
 test('super-demo screen keyboard renders all keys and sends xterm sequences', () => {
   const { document, context } = createHarness();
   vm.runInContext(fs.readFileSync(path.join(__dirname, 'super-demo.js'), 'utf8'), context);

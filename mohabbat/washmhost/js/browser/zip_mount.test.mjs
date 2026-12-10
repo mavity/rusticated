@@ -12,6 +12,7 @@ const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
 // Load washmhost/browser IIFE into globalThis.washmhostExports
 await import('./index.js');
 const {
+  washmhost,
   HostState,
   createBrowserFilesystem,
   ZipMount,
@@ -276,7 +277,7 @@ test('default toolchain URLs target ZIPs at the assets bucket root', async () =>
   assert.ok(await vfs.statEntry('/opt/zig/zig'));
 });
 
-test('toolchain ZIPs fetch concurrently and individual failures do not block other mounts', async () => {
+test('toolchain ZIPs fetch sequentially and individual failures do not block other mounts', async () => {
   const vfs = createBrowserFilesystem(makeMemoryBaseFS());
   await vfs.init();
   await vfs.seed();
@@ -295,8 +296,10 @@ test('toolchain ZIPs fetch concurrently and individual failures do not block oth
   let activeFetches = 0;
   let peakFetches = 0;
   const fetchedUrls = [];
+  const toolchainEvents = [];
   const { mounted, errors } = await mountToolchains(vfs, ['zig', 'go', 'rust'], 'https://local.test/', {
     caches: null,
+    onToolchainChange: (name) => toolchainEvents.push(name),
     fetch: async (url) => {
       fetchedUrls.push(url);
       activeFetches++;
@@ -310,7 +313,8 @@ test('toolchain ZIPs fetch concurrently and individual failures do not block oth
     }
   });
 
-  assert.ok(peakFetches > 1, 'toolchain downloads should overlap');
+  assert.equal(peakFetches, 1, 'toolchain downloads should run sequentially');
+  assert.deepEqual(toolchainEvents, ['zig', 'go', 'crt-musl', 'rust', null]);
   assert.equal(fetchedUrls.length, 4);
   assert.deepEqual(errors.map(({ name }) => name), ['go']);
   assert.deepEqual(mounted.map(({ mount }) => mount.name), [
@@ -321,6 +325,58 @@ test('toolchain ZIPs fetch concurrently and individual failures do not block oth
   assert.ok(await vfs.statEntry('/opt/zig/zig'));
   assert.ok(await vfs.statEntry('/lib/ld-musl-aarch64.so.1'));
   assert.ok(await vfs.statEntry('/opt/rust/bin/rustc'));
+});
+
+test('washmhost boots without blocking on background toolchains and exposes toolchainsReady', async () => {
+  // Minimal valid WASM module: exports memory (1 page) and run() -> void
+  const minimalWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x10, 0x02,
+    0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b
+  ]);
+  const zigZip = buildTestZip([
+    { name: 'zig', data: 'ZIG', method: 0, unixMode: 0o100755 }
+  ]);
+
+  let releaseZig;
+  const zigGate = new Promise((resolve) => { releaseZig = resolve; });
+  const baseFS = makeMemoryBaseFS();
+
+  const controller = await washmhost({
+    fs: baseFS,
+    wasm: minimalWasm,
+    toolchains: ['zig'],
+    toolchainBaseUrl: 'https://local.test/',
+    caches: null,
+    fetch: async () => {
+      await zigGate;
+      return new Response(zigZip, { status: 200 });
+    }
+  });
+
+  assert.equal(controller.isToolchainsReady(), false);
+  assert.equal(await controller.getFS().statEntry('/opt/zig/zig'), null);
+
+  // Toolchain PATH/env defaults are already seeded for guest startup before mount completes
+  const hostState = new HostState(new WebAssembly.Memory({ initial: 2 }));
+  const { env } = makeBrowserImports(hostState, controller.getFS(), { toolchains: ['zig'] });
+  const info = env.get_env(0, 0);
+  const needed = Number(info & 0xffffffffn);
+  env.get_env(1024, needed);
+  const envText = new TextDecoder().decode(new Uint8Array(hostState.memory.buffer, 1024, needed));
+  assert.ok(envText.includes('PATH=/opt/zig:'));
+  assert.ok(envText.includes('ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache'));
+
+  releaseZig();
+  await controller.toolchainsReady;
+  assert.equal(controller.isToolchainsReady(), true);
+  assert.ok(await controller.getFS().statEntry('/opt/zig/zig'));
+  controller.terminate(0);
 });
 
 test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', async () => {

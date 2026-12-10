@@ -2649,7 +2649,40 @@ function createBrowserVirtualNet(fetchImpl) {
   };
 }
 
-function withDefaultProxyEnv(rawEnv, fs = null) {
+function resolveToolchainOrder(names) {
+  const order = [];
+  const visited = new Set();
+  const visiting = new Set();
+  const errors = [];
+
+  const visit = (name) => {
+    if (visited.has(name)) return;
+    if (visiting.has(name)) throw new Error(`Toolchain dependency cycle at "${name}"`);
+    const tc = BUILTIN_TOOLCHAINS[name];
+    if (!tc) throw new Error(`Unknown toolchain "${name}"`);
+
+    visiting.add(name);
+    try {
+      for (const dep of tc.depends || []) visit(dep);
+    } finally {
+      visiting.delete(name);
+    }
+    visited.add(name);
+    order.push(name);
+  };
+
+  for (const name of names || []) {
+    try {
+      visit(name);
+    } catch (error) {
+      errors.push({ name, error });
+    }
+  }
+
+  return { order, errors };
+}
+
+function withDefaultProxyEnv(rawEnv, fs = null, toolchains = null) {
   let outObj;
   if (!rawEnv) {
     outObj = {
@@ -2677,34 +2710,40 @@ function withDefaultProxyEnv(rawEnv, fs = null) {
   if (!lowerKeys.has('https_proxy')) outObj.HTTPS_PROXY = DEFAULT_PROXY_URL;
   if (!lowerKeys.has('no_proxy')) outObj.NO_PROXY = DEFAULT_NO_PROXY;
 
+  const extraBins = [];
+  const applyEnvLayer = (layer) => {
+    if (!layer) return;
+    if (Array.isArray(layer.binDirs)) {
+      for (const bd of layer.binDirs) {
+        const norm = normalizeMountPoint(bd);
+        if (!extraBins.includes(norm)) extraBins.push(norm);
+      }
+    }
+    if (layer.env && typeof layer.env === 'object') {
+      for (const [k, v] of Object.entries(layer.env)) {
+        if (!lowerKeys.has(k.toLowerCase())) {
+          outObj[k] = String(v);
+          lowerKeys.add(k.toLowerCase());
+        }
+      }
+    }
+  };
+
   if (fs && typeof fs.listMounts === 'function') {
-    const mounts = fs.listMounts();
-    const extraBins = [];
-    for (const m of mounts) {
-      if (Array.isArray(m.binDirs)) {
-        for (const bd of m.binDirs) {
-          const norm = normalizeMountPoint(bd);
-          if (!extraBins.includes(norm)) extraBins.push(norm);
-        }
-      }
-      if (m.env && typeof m.env === 'object') {
-        for (const [k, v] of Object.entries(m.env)) {
-          if (!lowerKeys.has(k.toLowerCase())) {
-            outObj[k] = String(v);
-            lowerKeys.add(k.toLowerCase());
-          }
-        }
-      }
+    for (const m of fs.listMounts()) applyEnvLayer(m);
+  }
+  if (Array.isArray(toolchains) && toolchains.length > 0) {
+    const { order } = resolveToolchainOrder(toolchains);
+    for (const name of order) applyEnvLayer(BUILTIN_TOOLCHAINS[name]);
+  }
+  if (extraBins.length > 0) {
+    const curPath = outObj.PATH || '/usr/local/bin:/usr/bin:/bin';
+    const parts = curPath.split(':').filter(Boolean);
+    const merged = [];
+    for (const d of [...extraBins, ...parts]) {
+      if (!merged.includes(d)) merged.push(d);
     }
-    if (extraBins.length > 0) {
-      const curPath = outObj.PATH || '/usr/local/bin:/usr/bin:/bin';
-      const parts = curPath.split(':').filter(Boolean);
-      const merged = [];
-      for (const d of [...extraBins, ...parts]) {
-        if (!merged.includes(d)) merged.push(d);
-      }
-      outObj.PATH = merged.join(':');
-    }
+    outObj.PATH = merged.join(':');
   }
 
   if (Array.isArray(rawEnv)) {
@@ -2820,75 +2859,45 @@ async function mountToolchain(fs, name, baseUrl = DEFAULT_TOOLCHAIN_BASE_URL, op
 }
 
 async function mountToolchains(fs, names, baseUrl = DEFAULT_TOOLCHAIN_BASE_URL, opts = {}, strict = false) {
-  const order = [];
-  const visited = new Set();
-  const visiting = new Set();
-  const errors = [];
+  const { order, errors } = resolveToolchainOrder(names);
   const base = normalizeBaseUrl(baseUrl);
-
-  const visit = (name) => {
-    if (visited.has(name)) return;
-    if (visiting.has(name)) throw new Error(`Toolchain dependency cycle at "${name}"`);
-    const tc = BUILTIN_TOOLCHAINS[name];
-    if (!tc) throw new Error(`Unknown toolchain "${name}"`);
-
-    visiting.add(name);
-    try {
-      for (const dep of tc.depends || []) visit(dep);
-    } finally {
-      visiting.delete(name);
-    }
-    visited.add(name);
-    order.push(name);
-  };
-
-  for (const name of names) {
-    try {
-      visit(name);
-    } catch (error) {
-      errors.push({ name, error });
-    }
-  }
-
-  if (strict && errors.length > 0) throw errors[0].error;
-
-  const fetchOne = async (name) => {
-    const tc = BUILTIN_TOOLCHAINS[name];
-    return { name, result: await fetchZipBytes(base + tc.file, opts) };
-  };
-  const fetchResults = strict
-    ? await Promise.all(order.map(fetchOne))
-    : await Promise.all(order.map(async (name) => {
-      try {
-        return await fetchOne(name);
-      } catch (error) {
-        return { name, error };
-      }
-    }));
-  const fetched = new Map(fetchResults.map((item) => [item.name, item]));
-  for (const item of fetchResults) {
-    if (item.error) errors.push({ name: item.name, error: item.error });
-  }
+  const onToolchainChange = typeof opts.onToolchainChange === 'function' ? opts.onToolchainChange : null;
 
   if (strict && errors.length > 0) throw errors[0].error;
 
   const mounted = [];
   for (const name of order) {
-    const item = fetched.get(name);
-    if (!item || item.error) continue;
-
     const tc = BUILTIN_TOOLCHAINS[name];
+    if (onToolchainChange) {
+      try {
+        onToolchainChange(name);
+      } catch (_) {}
+    }
     try {
-      mounted.push(mountZipBytesIntoFS(fs, tc.mountPoint, item.result.bytes, {
+      const { bytes, fromCache } = await fetchZipBytes(base + tc.file, opts);
+      mounted.push(mountZipBytesIntoFS(fs, tc.mountPoint, bytes, {
         ...opts,
         name: `${name}:${tc.file}`,
         binDirs: tc.binDirs || [],
         env: tc.env || {}
-      }, item.result.fromCache));
+      }, fromCache));
     } catch (error) {
       errors.push({ name, error });
-      if (strict) throw error;
+      if (strict) {
+        if (onToolchainChange) {
+          try {
+            onToolchainChange(null);
+          } catch (_) {}
+        }
+        throw error;
+      }
     }
+  }
+
+  if (onToolchainChange) {
+    try {
+      onToolchainChange(null);
+    } catch (_) {}
   }
 
   return { mounted, errors };
@@ -2974,7 +2983,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
     hostState.onExitCb = params.onExit;
   }
   const args = params.args || ['vegetable'];
-  const envObj = withDefaultProxyEnv(params.env, fs);
+  const envObj = withDefaultProxyEnv(params.env, fs, params.toolchains);
   const extensions = params.extensions || {};
   const virtualNet = createBrowserVirtualNet(
     params.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : () => Promise.reject(new Error('fetch unavailable')))
@@ -5154,17 +5163,47 @@ async function washmhost(params = {}) {
       });
     }
   }
+  let toolchainsSettled = true;
+  let currentToolchain = null;
+  const toolchainListeners = new Set();
+  const notifyToolchainChange = (name) => {
+    currentToolchain = name || null;
+    for (const listener of toolchainListeners) {
+      try {
+        listener(currentToolchain);
+      } catch (_) {}
+    }
+  };
+  let toolchainsReady = Promise.resolve({ mounted: [], errors: [] });
   if (Array.isArray(params.toolchains) && params.toolchains.length > 0) {
     const baseUrl = params.toolchainBaseUrl || DEFAULT_TOOLCHAIN_BASE_URL;
-    const { errors } = await mountToolchains(fs, params.toolchains, baseUrl, {
+    const mountPromise = mountToolchains(fs, params.toolchains, baseUrl, {
       fetch: params.fetch,
       caches: params.caches,
       corsProxy: params.corsProxy,
       cacheName: params.cacheName,
-      onProgress: params.onMountProgress
-    }, params.strictToolchains);
-    for (const { name, error } of errors) {
-      console.warn(`[washmhost] failed to mount toolchain "${name}":`, error);
+      onProgress: params.onMountProgress,
+      onToolchainChange: notifyToolchainChange
+    }, Boolean(params.strictToolchains));
+    if (params.strictToolchains) {
+      const result = await mountPromise;
+      notifyToolchainChange(null);
+      toolchainsReady = Promise.resolve(result);
+    } else {
+      toolchainsSettled = false;
+      toolchainsReady = mountPromise.then((result) => {
+        for (const { name, error } of result.errors) {
+          console.warn(`[washmhost] failed to mount toolchain "${name}":`, error);
+        }
+        notifyToolchainChange(null);
+        toolchainsSettled = true;
+        return result;
+      }).catch((error) => {
+        console.warn('[washmhost] failed to mount toolchains:', error);
+        notifyToolchainChange(null);
+        toolchainsSettled = true;
+        return { mounted: [], errors: [{ name: '*', error }] };
+      });
     }
   }
 
@@ -5263,6 +5302,16 @@ async function washmhost(params = {}) {
       ...opts
     }),
     listMounts: () => fs.listMounts(),
+    toolchainsReady,
+    isToolchainsReady: () => toolchainsSettled,
+    getCurrentToolchain: () => currentToolchain,
+    onToolchainChange: (listener) => {
+      if (typeof listener !== 'function') return () => {};
+      toolchainListeners.add(listener);
+      return () => {
+        toolchainListeners.delete(listener);
+      };
+    },
     getLoadedWasmURL: () => loadedWasmURL,
     terminate: (exitCode = 0) => {
       hostState.forcedExitCode = exitCode;
