@@ -233,14 +233,14 @@ Ensure consistent execution performance and rootfs deployment across all three h
 
 Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dynamic-linker sysroots inside `washmhost/browser` without CORS failures or unpacking tens of thousands of files into IndexedDB. Because `kwemu.wasm` shares the exact same `createBrowserFilesystem` instance as the parent Rusticated WASM guest (`kabibi.wasm`), every mounted ZIP is simultaneously visible to both the Rusticated ABI (`kabibi`, `mvdan/sh`, `u-root`) and `kwemu` Linux processes.
 
-* **CORS & Rolling `release/dist` Distribution:**
+* **Distribution & `kwemu.wasm` Packaging:**
   * Upstream mirrors (`ziglang.org`, `dl.google.com/go`, `static.rust-lang.org`, `dl-cdn.alpinelinux.org`) omit `Access-Control-Allow-Origin` and cannot be fetched directly from a browser.
-  * Package selected toolchains and the musl CRT sysroot into `< 45 MiB` split ZIPs inside the 1-commit-deep rolling `release/dist/toolchains/` submodule (`github.com/mavity/dist`), staying under GitHub's 50 MiB push warning (and 100 MiB hard cap) as well as jsDelivr's 50 MiB CDN limit.
-  * Served with `Access-Control-Allow-Origin: *` and `Accept-Ranges: bytes` from `raw.githubusercontent.com/mavity/dist/main/toolchains/`, `cdn.jsdelivr.net/gh/mavity/dist@main/toolchains/`, or same-origin `./release/dist/toolchains/`.
+  * Each toolchain and the musl CRT sysroot is packaged as a single unsplit ZIP (`crt-musl.zip`, `zig.zip`, `go.zip`, `rust.zip`) into gitignored `release/dist/toolchain/` via `go run ./release/toolchain` and uploaded to the Cloudflare R2 assets bucket (`https://assets.kabi.bi/toolchain/`, with automatic HTTP 404 fallback to `https://assets.kabi.bi/` and `?toolchain_url=` query override for local testing). No `manifest.json` is used; toolchain metadata (`file`, `mountPoint`, `binDirs`, `depends`, `env`) is declared statically in `washmhost/browser`.
+  * `kwemu.wasm` is embedded directly inside `kabibi.bat` (inside its zstd vegetable pool alongside `brain.wasm`, referenced via `KWEMU_OFF` / `KWEMU_LEN` in Zone A) rather than staged as a separate file in `release/dist/`. `unpackVegetableBundle` extracts both `brain` and `kwemu` at boot and wires `kwemu` into `makeBrowserImports`.
   * **CRT / `.so` Requirements:**
-    * **Zig (`aarch64-linux`):** Statically linked with bundled `lld` and musl/glibc headers/CRTs — requires no external `.so` sysroot (`zig-1.zip`, `zig-2.zip` → `/opt/zig`).
-    * **Go (`linux-arm64`, `CGO_ENABLED=0`):** `go`, `compile`, `link`, `asm` are statically linked — requires no external `.so` sysroot (`go-1.zip`, `go-2.zip` → `/opt/go`).
-    * **Rust (`aarch64-unknown-linux-musl`):** Dynamically linked against musl + `libgcc_s` (+ bundled `librustc_driver-*.so`) — declares `depends: ["crt-musl"]` to mount `crt-musl-1.zip` (~2–3 MiB: `/lib/ld-musl-aarch64.so.1`, `/lib/libgcc_s.so.1`, `/usr/lib/crt*.o`, `/usr/lib/libc.a`) at `/` alongside split Rust component ZIPs (`rust-1.zip`, … → `/opt/rust`).
+    * **Zig (`aarch64-linux`):** Statically linked with bundled `lld` and musl/glibc headers/CRTs — requires no external `.so` sysroot (`zig.zip` → `/opt/zig`).
+    * **Go (`linux-arm64`, `CGO_ENABLED=0`):** `go`, `compile`, `link`, `asm` are statically linked — requires no external `.so` sysroot (`go.zip` → `/opt/go`).
+    * **Rust (`aarch64-unknown-linux-musl`):** Dynamically linked against musl + `libgcc_s` (+ bundled `librustc_driver-*.so`) — declares `depends: ["crt-musl"]` to mount `crt-musl.zip` (`/lib/ld-musl-aarch64.so.1`, `/lib/libgcc_s.so.1`, `/usr/lib/crt*.o`, `/usr/lib/libc.a`) at `/` alongside `rust.zip` → `/opt/rust`.
 * **Zero-Dependency Lazy `ZipMount` (`mohabbat/washmhost/js/browser/index.js`):**
   * Parses ZIP End-of-Central-Directory (EOCD) and Central Directory (including ZIP64 extended info) directly from an `ArrayBuffer` / `Uint8Array` / `Blob` into an in-memory directory tree.
   * Preserves POSIX mode bits (`externalFileAttributes >>> 16`, including `0o755` execute bits required by `mvdan/sh` and `kwemu`) and Unix symlinks (`(mode & 0o170000) === 0o120000` → `type: 'symlink'`, `target` decoded from entry content).
@@ -250,20 +250,19 @@ Enable runtime mounting of `aarch64-linux` toolchains (Zig, Go, Rust) and CRT/dy
   * Supports URL strings, `Blob`/`File`, `ArrayBuffer`/`Uint8Array`, and optional `corsProxy` / `cacheName` / `skipCache` options.
 * **Multi-Layer Overlay VFS (`createBrowserFilesystem`):**
   * Writable IndexedDB `baseFS` sits on top of an ordered stack of read-only `ZipMount` layers.
-  * Multiple split ZIPs can share the same `mountPoint` (e.g., `zig-bin.zip` + `zig-lib.zip` both mounted at `/opt/zig`); `readdir` merges unique entries across `baseFS` and all matching mounts and synthesizes intermediate mount-point directories (e.g., `/opt`).
+  * Multiple ZIPs can share the same `mountPoint`; `readdir` merges unique entries across `baseFS` and all matching mounts and synthesizes intermediate mount-point directories (e.g., `/opt`).
   * Writes/deletes targeting paths inside read-only mount subtrees return `wasiEROFS`.
 * **Host API & Toolchain Environment Wiring:**
-  * Startup config: `washmhost({ mounts: [...], toolchainManifest: '...', toolchains: ['zig', 'go'] })`.
+  * Startup config: `loadVegetable(candidates, { toolchains: ['zig', 'go', 'rust'], toolchainBaseUrl: 'https://assets.kabi.bi/toolchain/' })` (or `washmhost({ mounts: [...], toolchainBaseUrl: '...', toolchains: ['zig', 'go', 'rust'] })`).
   * Runtime controller API: `await controller.mountZip(mountPoint, source, opts)`, `controller.unmount(mountPoint)`, `await controller.mountToolchain(name, opts)`, `controller.listMounts()`.
   * Automatically merges mounted `binDirs` into `PATH` and sets toolchain defaults (`GOROOT=/opt/go`, `CGO_ENABLED=0`, `GOCACHE=/tmp/go-cache`, `GOPATH=/home/user/go`, `CARGO_HOME=/home/user/.cargo`, `ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache`, `LD_LIBRARY_PATH=/lib:/opt/rust/lib`) for both the parent guest and spawned `kwemu` children.
-* **Packager CLI (`mohabbat/cmd/pack-toolchains`):**
-  * Repacks upstream `.tar.gz`/`.tar.xz`/`.apk` archives into `< 45 MiB` split ZIPs preserving POSIX permissions and Unix symlinks, and emits `manifest.json` (with SHA-256 digests, sizes, dependencies, mount points, `binDirs`, and env defaults) into `release/dist/toolchains/`.
-  * **Automatic / Idempotent Pull (`-ensure`, default when no explicit source flags are given):** Checks `release/dist/toolchains/manifest.json` and every `.zip` it references; if `release/dist/toolchains/` is empty, `manifest.json` is missing, or any toolchain ZIP is missing on disk, it automatically resolves the latest `aarch64-linux` upstream URLs (`ziglang.org/download/index.json`, `go.dev/dl/?mode=json`, `static.rust-lang.org/dist/channel-rust-stable.toml`, and Alpine `APKINDEX.tar.gz` for `musl`/`musl-dev`/`libgcc`), downloads only the missing toolchain(s), and regenerates the split ZIPs and `manifest.json`. Supports `-force` to rebuild all and `-only` to target specific toolchains.
-  * **Rolling `release/dist` Push & Default Manifest URLs:** Once populated, `release/dist` is committed as a 1-commit rolling distribution tree; `washmhost/browser` accepts `./release/dist/toolchains/manifest.json` (same-origin local) or `https://raw.githubusercontent.com/mavity/dist/main/toolchains/manifest.json` (CORS `*`).
+* **Packager CLI (`mohabbat/cmd/pack-toolchains` & `release/toolchain`):**
+  * `go run ./release/toolchain` repacks upstream `.tar.gz`/`.tar.xz`/`.apk` archives into single ZIPs (`crt-musl.zip`, `zig.zip`, `go.zip`, `rust.zip`) preserving POSIX permissions and Unix symlinks into `release/dist/toolchain/`.
+  * **Automatic / Idempotent Pull (`-ensure`, default when no explicit source flags are given):** Checks whether each expected `<name>.zip` exists in `release/dist/toolchain/`; if missing, automatically resolves the latest `aarch64-linux` upstream URLs (`ziglang.org/download/index.json`, `go.dev/dl/?mode=json`, `static.rust-lang.org/dist/channel-rust-stable.toml`, and Alpine `APKINDEX.tar.gz` for `musl`/`musl-dev`/`libgcc`), downloads only the missing toolchain(s), and writes the single ZIPs. Supports `-force` to rebuild all and `-only` to target specific toolchains.
 
 **Verification:**
-* Automated Node tests (`mohabbat/washmhost/js/browser/zip_mount.test.mjs`) verify `ZipMount` (`STORE` + `DEFLATE`, `0o755` mode, Unix symlinks, multi-ZIP same-mountPoint merging, `EROFS`, `Cache API` offline hit) and execute an `aarch64-linux` ELF stored inside a mounted ZIP through `kwemu.wasm`.
-* Live smoke tests against the packed `release/dist/toolchains/` verify `zig`, `go`, and `rustc` (plus `crt-musl` dynamic linking) inside `washmhost/browser` + `kwemu.wasm`.
+* Automated Node tests (`mohabbat/washmhost/js/browser/zip_mount.test.mjs`) verify `ZipMount` (`STORE` + `DEFLATE`, `0o755` mode, Unix symlinks, multi-ZIP same-mountPoint merging, `EROFS`, `Cache API` offline hit) and execute `zig version`, `go version`, `rustc --version`, and `cargo --version` under `kwemu.wasm`.
+* Live browser end-to-end verification loads the staged `release/dist/` (`index.html`, `washmhost.js`, `kabibi.bat` with embedded `kwemu.wasm`) and runs `which` and version checks for `zig`, `go`, `rustc`, and `cargo` directly in the Kabibi shell.
 
 ---
 
