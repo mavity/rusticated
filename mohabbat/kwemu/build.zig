@@ -75,7 +75,8 @@ pub fn build(b: *std.Build) void {
     exe.rdynamic = true;
     exe.export_table = true;
     exe.import_memory = import_memory;
-    exe.initial_memory = 32 * 1024 * 1024;
+    exe.initial_memory = 64 * 1024 * 1024;
     exe.max_memory = 2 * 1024 * 1024 * 1024;
+    exe.stack_size = 2 * 1024 * 1024;
     b.installArtifact(exe);
 }

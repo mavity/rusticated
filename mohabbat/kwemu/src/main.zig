@@ -22,18 +22,17 @@ pub const panic = std.debug.FullPanic(struct {
 const INITIAL_PHYS_SIZE: usize = 64 << 20;
 const IO_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_PROCS: usize = 64;
-const MAX_FDS: usize = 256;
-const MAX_OPEN_FILES: usize = 1024;
+const MAX_FDS: usize = 1024;
+const MAX_OPEN_FILES: usize = 2048;
 const MAX_THREADS: usize = 128;
-const MAX_PIPES: usize = 64;
+const MAX_PIPES: usize = 128;
 const PIPE_CAP: usize = 64 * 1024;
-const MAX_EVENTFDS: usize = 32;
-const MAX_EPOLLS: usize = 32;
-const MAX_EPOLL_ITEMS: usize = 64;
+const MAX_EVENTFDS: usize = 128;
+const MAX_EPOLLS: usize = 128;
+const MAX_EPOLL_ITEMS: usize = 256;
 const MAX_MEMFDS: usize = 32;
 const MAX_MEMFD_BYTES: u64 = 512 << 20; // 512 MiB via 2-level PhysAlloc index
 const MAX_FLOCKS: usize = 64;
-const MAX_VMAS: usize = 256;
 const MAX_DNS_REPLIES: usize = 8;
 const MAX_READ_AHEADS: usize = 32;
 const MAX_DIR_BUFS: usize = 32;
@@ -202,6 +201,7 @@ const FdKind = enum {
     dev_urandom,
     pipe_read,
     pipe_write,
+    socket_pair,
     eventfd,
     epoll,
     socket_tcp,
@@ -242,16 +242,20 @@ const OpenFile = struct {
     is_stdio: bool = false,
     nonblock: bool = false,
     sub_idx: usize = 0, // pipe index, eventfd index, epoll index, or dns_reply index
+    sub_idx_w: usize = 0, // write pipe index for socket_pair
     ra_idx: u16 = NO_FD,
     dir_idx: u16 = NO_FD,
     path_len: usize = 0,
     path: [512]u8 = undefined,
     synthetic_off: usize = 0,
+    net_af: u16 = 2,
     net_ip: [4]u8 = .{ 0, 0, 0, 0 },
     net_port: u16 = 0,
     net_local_port: u16 = 0,
     net_state: u8 = 0, // 0=init, 1=connecting, 2=connected, 3=listening
     net_err: i32 = 0,
+    sock_shut_rd: bool = false,
+    sock_shut_wr: bool = false,
     net_ov: env.Overlapped = .{},
 };
 
@@ -266,25 +270,14 @@ const ProcState = enum {
     zombie,
 };
 
-const Vma = struct {
-    used: bool = false,
-    start: u64 = 0,
-    end: u64 = 0,
-    prot: u64 = 0,
-    shared: bool = false,
-    open_file_idx: u16 = NO_FD,
-    file_off: u64 = 0,
-};
-
 const Process = struct {
     state: ProcState = .free,
     pid: i32 = 0,
     ppid: i32 = 0,
     pgid: i32 = 0,
     sid: i32 = 100,
-    as: AddressSpace = .{},
+    as: AddressSpace = .{ .retain_file = retainOpenFile, .release_file = releaseOpenFile },
     fds: [MAX_FDS]FdSlot = @splat(.{}),
-    vmas: [MAX_VMAS]Vma = @splat(.{}),
     cwd_len: usize = 0,
     cwd: [1024]u8 = undefined,
     exe_path_len: usize = 0,
@@ -506,6 +499,8 @@ const EventFd = struct {
 };
 
 var processes: [MAX_PROCS]Process = @splat(.{});
+var proc_vmas: [MAX_PROCS][mmu_mod.MAX_VMAS]mmu_mod.Vma = @splat(@splat(.{}));
+var exec_vmas: [MAX_THREADS][mmu_mod.MAX_VMAS]mmu_mod.Vma = @splat(@splat(.{}));
 var open_files: [MAX_OPEN_FILES]OpenFile = @splat(.{});
 var pipes: [MAX_PIPES]Pipe = std.mem.zeroes([MAX_PIPES]Pipe);
 var eventfds: [MAX_EVENTFDS]EventFd = std.mem.zeroes([MAX_EVENTFDS]EventFd);
@@ -595,12 +590,21 @@ fn allocFd(proc: *Process, min_fd: usize) ?usize {
     return null;
 }
 
+fn retainOpenFile(of_idx: u16) void {
+    if (of_idx >= MAX_OPEN_FILES) return;
+    open_files[of_idx].refcount += 1;
+}
+
 fn dupFdSlot(proc: *Process, src_of_idx: u16, dst_fd: usize, cloexec: bool) void {
     proc.fds[dst_fd] = .{ .open_file_idx = src_of_idx, .cloexec = cloexec };
     const of = &open_files[src_of_idx];
     of.refcount += 1;
     if (of.kind == .pipe_read) pipes[of.sub_idx].readers += 1;
     if (of.kind == .pipe_write) pipes[of.sub_idx].writers += 1;
+    if (of.kind == .socket_pair) {
+        if (!of.sock_shut_rd) pipes[of.sub_idx].readers += 1;
+        if (!of.sock_shut_wr) pipes[of.sub_idx_w].writers += 1;
+    }
 }
 
 fn releaseOpenFile(of_idx: u16) void {
@@ -619,6 +623,20 @@ fn releaseOpenFile(of_idx: u16) void {
             if (p.writers > 0) p.writers -= 1;
             if (p.readers == 0 and p.writers == 0) p.used = false;
             wakePipeWaiters(of.sub_idx);
+        },
+        .socket_pair => {
+            if (!of.sock_shut_rd) {
+                const pr = &pipes[of.sub_idx];
+                if (pr.readers > 0) pr.readers -= 1;
+                if (pr.readers == 0 and pr.writers == 0) pr.used = false;
+                wakePipeWaiters(of.sub_idx);
+            }
+            if (!of.sock_shut_wr) {
+                const pw = &pipes[of.sub_idx_w];
+                if (pw.writers > 0) pw.writers -= 1;
+                if (pw.readers == 0 and pw.writers == 0) pw.used = false;
+                wakePipeWaiters(of.sub_idx_w);
+            }
         },
         else => {},
     }
@@ -656,77 +674,6 @@ fn releaseOpenFile(of_idx: u16) void {
         }
         releaseLocksForOpenFile(of_idx);
         of.* = .{};
-    }
-}
-
-fn addFileVma(proc: *Process, start: u64, end: u64, prot: u64, shared: bool, of_idx: u16, file_off: u64) void {
-    unmapVmas(proc, start, end);
-    for (&proc.vmas) |*v| {
-        if (!v.used) {
-            v.* = .{
-                .used = true,
-                .start = start,
-                .end = end,
-                .prot = prot,
-                .shared = shared,
-                .open_file_idx = of_idx,
-                .file_off = file_off,
-            };
-            if (of_idx != NO_FD) open_files[of_idx].refcount += 1;
-            return;
-        }
-    }
-}
-
-fn findFileVma(proc: *const Process, va: u64) ?*const Vma {
-    for (&proc.vmas) |*v| {
-        if (v.used and va >= v.start and va < v.end) return v;
-    }
-    return null;
-}
-
-fn unmapVmas(proc: *Process, start: u64, end: u64) void {
-    for (&proc.vmas) |*v| {
-        if (!v.used) continue;
-        if (end <= v.start or start >= v.end) continue;
-        if (start <= v.start and end >= v.end) {
-            if (v.open_file_idx != NO_FD) releaseOpenFile(v.open_file_idx);
-            v.* = .{};
-        } else if (start <= v.start and end < v.end) {
-            v.file_off += (end - v.start);
-            v.start = end;
-        } else if (start > v.start and end >= v.end) {
-            v.end = start;
-        } else {
-            // Split [v.start, start) and [end, v.end)
-            const orig_end = v.end;
-            const orig_off = v.file_off;
-            v.end = start;
-            for (&proc.vmas) |*nv| {
-                if (!nv.used) {
-                    nv.* = .{
-                        .used = true,
-                        .start = end,
-                        .end = orig_end,
-                        .prot = v.prot,
-                        .shared = v.shared,
-                        .open_file_idx = v.open_file_idx,
-                        .file_off = orig_off + (end - v.start),
-                    };
-                    if (v.open_file_idx != NO_FD) open_files[v.open_file_idx].refcount += 1;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn clearAllVmas(proc: *Process) void {
-    for (&proc.vmas) |*v| {
-        if (v.used) {
-            if (v.open_file_idx != NO_FD) releaseOpenFile(v.open_file_idx);
-            v.* = .{};
-        }
     }
 }
 
@@ -799,7 +746,6 @@ fn terminateProcess(proc_idx: usize, status: i32) void {
     for (0..MAX_FDS) |fd| {
         closeFd(proc, fd);
     }
-    clearAllVmas(proc);
     releaseLocksForPid(proc.pid);
 
     proc.as.destroy(&phys);
@@ -969,14 +915,19 @@ fn doClone(
     next_tid += 1;
     const ctid = cpid; // main thread tid == pid
 
-    var shared_ranges: [MAX_VMAS][2]u64 = undefined;
+    var shared_ranges: [mmu_mod.MAX_VMAS][2]u64 = undefined;
     var shared_cnt: usize = 0;
-    for (proc.vmas) |v| {
+    for (proc.as.vmas) |v| {
         if (v.used and v.shared) {
             shared_ranges[shared_cnt] = .{ v.start, v.end };
             shared_cnt += 1;
         }
     }
+
+    const cloned_as = proc.as.cloneWithShared(&phys, &proc_vmas[c_pidx], shared_ranges[0..shared_cnt]) orelse {
+        t.regs.x[0] = @bitCast(-ENOMEM);
+        return false;
+    };
 
     const cproc = &processes[c_pidx];
     cproc.* = .{
@@ -985,7 +936,7 @@ fn doClone(
         .ppid = proc.pid,
         .pgid = proc.pgid,
         .sid = proc.sid,
-        .as = proc.as.cloneWithShared(&phys, shared_ranges[0..shared_cnt]),
+        .as = cloned_as,
         .cwd_len = proc.cwd_len,
         .exe_path_len = proc.exe_path_len,
         .sigactions = proc.sigactions,
@@ -998,12 +949,6 @@ fn doClone(
     for (proc.fds, 0..) |slot, fd_i| {
         if (slot.open_file_idx != NO_FD) {
             dupFdSlot(cproc, slot.open_file_idx, fd_i, slot.cloexec);
-        }
-    }
-    for (proc.vmas, 0..) |v, vi| {
-        if (v.used) {
-            cproc.vmas[vi] = v;
-            if (v.open_file_idx != NO_FD) open_files[v.open_file_idx].refcount += 1;
         }
     }
 
@@ -1042,7 +987,7 @@ fn stageAppend(es: *ExecState, s: []const u8) ?u32 {
         const in_frame: usize = @intCast(es.stage_byte_off % mmu_mod.PAGE);
         if (frame_idx >= MAX_EXEC_STAGE_FRAMES) return null;
         if (frame_idx >= es.stage_frame_cnt) {
-            es.stage_frames[es.stage_frame_cnt] = phys.allocFrame();
+            es.stage_frames[es.stage_frame_cnt] = phys.allocFrame() orelse return null;
             es.stage_frame_cnt += 1;
         }
         const avail: usize = @intCast(mmu_mod.PAGE - in_frame);
@@ -1261,7 +1206,6 @@ fn commitExec(t: *Thread, es: *ExecState) bool {
 
     // Commit point (infallible)
     if (!es.is_boot) {
-        clearAllVmas(proc);
         proc.as.destroy(&phys);
         for (&threads) |*cand| {
             if (cand != t and cand.state != .free and cand.proc_idx == t.proc_idx) {
@@ -1278,6 +1222,9 @@ fn commitExec(t: *Thread, es: *ExecState) bool {
         }
     }
     proc.as = es.new_as;
+    @memcpy(&proc_vmas[t.proc_idx], es.new_as.vmas);
+    proc.as.vmas = &proc_vmas[t.proc_idx];
+    es.new_as.vmas = &.{};
     es.new_as = .{};
 
     @memcpy(proc.exe_path[0..es.exe_path_len], es.exe_path[0..es.exe_path_len]);
@@ -1319,7 +1266,17 @@ fn startNextExecSeg(t: *Thread, es: *ExecState) void {
         const prot = elf_mod.protFromFlags(ph.p_flags);
         const seg_start = vaddr & ~@as(u64, mmu_mod.PAGE - 1);
         const seg_end = (vaddr + ph.p_memsz + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
-        es.new_as.reserve(&phys, seg_start, seg_end, prot);
+        if (!es.new_as.reserve(&phys, seg_start, seg_end, prot)) {
+            const was_boot = es.is_boot;
+            freeExecStage(es);
+            if (was_boot) {
+                _ = finishProcess(126);
+            } else {
+                t.regs.x[0] = @bitCast(-ENOMEM);
+                t.state = .ready;
+            }
+            return;
+        }
         if (!es.is_interp and seg_end > es.max_va) es.max_va = seg_end;
         if (ph.p_filesz > 0) {
             es.seg_off = 0;
@@ -1706,6 +1663,68 @@ fn buildDnsResponse(query: []const u8, qend: usize, qtype: u16, lookup_payload: 
     return w;
 }
 
+const SockaddrError = error{ Fault, Invalid, AfNoSupport };
+
+fn sockaddrErrToErrno(err: SockaddrError) i64 {
+    return switch (err) {
+        error.Fault => EFAULT,
+        error.Invalid => EINVAL,
+        error.AfNoSupport => EAFNOSUPPORT,
+    };
+}
+
+fn parseSockaddr(as: *AddressSpace, addr_va: u64, len_u64: u64) SockaddrError!struct { af: u16, ip4: [4]u8, port: u16 } {
+    if (len_u64 < 8) return error.Invalid;
+    var hdr: [4]u8 = undefined;
+    if (!as.copyFromUser(&phys, &hdr, addr_va)) return error.Fault;
+    const af = std.mem.readInt(u16, hdr[0..2], .little);
+    const port = std.mem.readInt(u16, hdr[2..4], .big);
+    if (af == 2) {
+        if (len_u64 < 16) return error.Invalid;
+        var sa: [16]u8 = undefined;
+        if (!as.copyFromUser(&phys, &sa, addr_va)) return error.Fault;
+        return .{ .af = 2, .ip4 = .{ sa[4], sa[5], sa[6], sa[7] }, .port = port };
+    }
+    if (af == 10) {
+        if (len_u64 < 28) return error.Invalid;
+        var sa6: [28]u8 = undefined;
+        if (!as.copyFromUser(&phys, &sa6, addr_va)) return error.Fault;
+        const ip6 = sa6[8..24];
+        const all_zero = std.mem.allEqual(u8, ip6, 0);
+        if (all_zero) return .{ .af = 10, .ip4 = .{ 0, 0, 0, 0 }, .port = port };
+        const is_loopback = std.mem.allEqual(u8, ip6[0..15], 0) and ip6[15] == 1;
+        if (is_loopback) return .{ .af = 10, .ip4 = .{ 127, 0, 0, 1 }, .port = port };
+        const is_v4mapped = std.mem.allEqual(u8, ip6[0..10], 0) and ip6[10] == 0xff and ip6[11] == 0xff;
+        if (is_v4mapped) return .{ .af = 10, .ip4 = .{ ip6[12], ip6[13], ip6[14], ip6[15] }, .port = port };
+        return error.AfNoSupport;
+    }
+    return error.AfNoSupport;
+}
+
+fn writeSockaddr(as: *AddressSpace, addr_va: u64, len_va: u64, af: u16, ip4: [4]u8, port: u16) bool {
+    const len_val = as.readUserU32(&phys, len_va) orelse return false;
+    if (af == 10) {
+        var sa6: [28]u8 = std.mem.zeroes([28]u8);
+        std.mem.writeInt(u16, sa6[0..2], 10, .little);
+        std.mem.writeInt(u16, sa6[2..4], port, .big);
+        if (ip4[0] == 127 and ip4[1] == 0 and ip4[2] == 0 and ip4[3] == 1) {
+            sa6[8 + 15] = 1;
+        } else if (ip4[0] != 0 or ip4[1] != 0 or ip4[2] != 0 or ip4[3] != 0) {
+            sa6[8 + 10] = 0xff;
+            sa6[8 + 11] = 0xff;
+            @memcpy(sa6[8 + 12 .. 8 + 16], &ip4);
+        }
+        const n = @min(@as(usize, len_val), 28);
+        return as.copyToUser(&phys, addr_va, sa6[0..n]) and as.writeUserU32(&phys, len_va, 28);
+    }
+    var sa: [16]u8 = std.mem.zeroes([16]u8);
+    std.mem.writeInt(u16, sa[0..2], 2, .little);
+    std.mem.writeInt(u16, sa[2..4], port, .big);
+    @memcpy(sa[4..8], &ip4);
+    const n = @min(@as(usize, len_val), 16);
+    return as.copyToUser(&phys, addr_va, sa[0..n]) and as.writeUserU32(&phys, len_va, 16);
+}
+
 fn checkOpenFileReady(of_idx: u16, want: u32) u32 {
     if (of_idx == NO_FD) return 0x08;
     const f = &open_files[of_idx];
@@ -1722,6 +1741,14 @@ fn checkOpenFileReady(of_idx: u16, want: u32) u32 {
             const p = &pipes[f.sub_idx];
             if (p.len < PIPE_CAP) rev |= 4; // EPOLLOUT
             if (p.readers == 0) rev |= 0x08; // EPOLLERR
+        },
+        .socket_pair => {
+            const pr = &pipes[f.sub_idx];
+            if (pr.len > 0 or f.sock_shut_rd) rev |= 1; // EPOLLIN
+            if (pr.writers == 0) rev |= 0x10; // EPOLLHUP
+            const pw = &pipes[f.sub_idx_w];
+            if (!f.sock_shut_wr and pw.len < PIPE_CAP) rev |= 4; // EPOLLOUT
+            if (pw.readers == 0) rev |= 0x08; // EPOLLERR
         },
         .eventfd => {
             const ef = &eventfds[f.sub_idx];
@@ -1811,8 +1838,14 @@ fn startNextWritev(t: *Thread) bool {
             t.state = .ready;
             return false;
         };
-        if (f.kind == .pipe_write) {
-            const w = writePipe(f.sub_idx, t.io_buf[0..chunk], f.nonblock);
+        if (f.kind == .pipe_write or f.kind == .socket_pair) {
+            if (f.kind == .socket_pair and f.sock_shut_wr) {
+                t.regs.x[0] = if (t.pending_total > 0) @intCast(t.pending_total) else @bitCast(-EPIPE);
+                t.state = .ready;
+                return false;
+            }
+            const pidx = if (f.kind == .socket_pair) f.sub_idx_w else f.sub_idx;
+            const w = writePipe(pidx, t.io_buf[0..chunk], f.nonblock);
             if (w < 0) {
                 if (t.pending_total > 0) {
                     t.regs.x[0] = @intCast(t.pending_total);
@@ -2001,16 +2034,16 @@ fn memfdGetFrame(mf: *MemFd, fidx: usize, create: bool) u64 {
     if (l0_idx >= 512) return 0;
     if (mf.dir_pa == 0) {
         if (!create) return 0;
-        mf.dir_pa = phys.allocFrame();
+        mf.dir_pa = phys.allocFrame() orelse return 0;
     }
     const dir: *[512]u64 = @ptrCast(@alignCast(phys.hostPtr(mf.dir_pa)));
     if (dir[l0_idx] == 0) {
         if (!create) return 0;
-        dir[l0_idx] = phys.allocFrame();
+        dir[l0_idx] = phys.allocFrame() orelse return 0;
     }
     const l1: *[512]u64 = @ptrCast(@alignCast(phys.hostPtr(dir[l0_idx])));
     if (l1[l1_idx] == 0 and create) {
-        l1[l1_idx] = phys.allocFrame();
+        l1[l1_idx] = phys.allocFrame() orelse return 0;
     }
     return l1[l1_idx];
 }
@@ -2102,7 +2135,7 @@ fn tryOpenSynthProc(proc: *Process, path: []const u8, cloexec: bool, tmp_buf: []
         content = std.fmt.bufPrint(tmp_buf, "Name:\tkwemu\nState:\tR (running)\nTgid:\t{d}\nPid:\t{d}\nPPid:\t{d}\nVmRSS:\t{d} kB\nThreads:\t1\n", .{ target_proc.pid, target_proc.pid, target_proc.ppid, phys.usedFrames() * 4 }) catch "";
     } else if (std.mem.eql(u8, sub_path, "maps")) {
         var off: usize = 0;
-        for (target_proc.vmas) |v| {
+        for (target_proc.as.vmas) |v| {
             if (!v.used) continue;
             const r: u8 = if ((v.prot & 1) != 0) 'r' else '-';
             const w: u8 = if ((v.prot & 2) != 0) 'w' else '-';
@@ -2282,7 +2315,8 @@ fn startNextReadv(t: *Thread) bool {
                 if (got < chunk) break;
                 continue;
             },
-            .pipe_read => {
+            .pipe_read, .socket_pair => {
+                if (f.kind == .socket_pair and f.sock_shut_rd) break;
                 const p = &pipes[f.sub_idx];
                 if (p.len == 0) {
                     if (t.pending_total > 0 or p.writers == 0) break;
@@ -2453,7 +2487,6 @@ fn stepVmaSync(t: *Thread) bool {
     }
     if (t.pending_statx) {
         as.unmap(&phys, t.pending_mmap_va, t.pending_mmap_prot);
-        unmapVmas(proc, t.pending_mmap_va, t.pending_mmap_prot);
     }
     t.regs.x[0] = 0;
     t.state = .ready;
@@ -2462,8 +2495,8 @@ fn stepVmaSync(t: *Thread) bool {
 
 fn startVmaSync(t: *Thread, orig_start: u64, orig_end: u64, do_unmap: bool) bool {
     const proc = &processes[t.proc_idx];
-    for (&proc.vmas) |*v| {
-        if (!v.used or !v.shared or (v.prot & 2) == 0 or v.open_file_idx == NO_FD) continue;
+    for (proc.as.vmas) |*v| {
+        if (!v.used or !v.shared or (v.prot & 2) == 0 or v.open_file_idx == mmu_mod.NO_FILE) continue;
         if (v.start >= orig_end or v.end <= orig_start) continue;
         const s = @max(v.start, orig_start);
         const e = @min(v.end, orig_end);
@@ -2479,7 +2512,6 @@ fn startVmaSync(t: *Thread, orig_start: u64, orig_end: u64, do_unmap: bool) bool
     }
     if (do_unmap) {
         proc.as.unmap(&phys, orig_start, orig_end);
-        unmapVmas(proc, orig_start, orig_end);
     }
     t.regs.x[0] = 0;
     return false;
@@ -2585,8 +2617,13 @@ fn handleSyscall(t: *Thread) bool {
                     t.regs.x[0] = @intCast(n);
                     return false;
                 },
-                .pipe_write => {
-                    const p = &pipes[f.sub_idx];
+                .pipe_write, .socket_pair => {
+                    if (f.kind == .socket_pair and f.sock_shut_wr) {
+                        t.regs.x[0] = @bitCast(-EPIPE);
+                        return false;
+                    }
+                    const pidx = if (f.kind == .socket_pair) f.sub_idx_w else f.sub_idx;
+                    const p = &pipes[pidx];
                     if (p.readers == 0) {
                         t.regs.x[0] = @bitCast(-EPIPE);
                         return false;
@@ -2598,10 +2635,10 @@ fn handleSyscall(t: *Thread) bool {
                         }
                         t.regs.pc -= 4; // re-execute svc when woken
                         t.state = .wait_pipe;
-                        t.pipe_idx = f.sub_idx;
+                        t.pipe_idx = pidx;
                         return true;
                     }
-                    t.regs.x[0] = @bitCast(writePipe(f.sub_idx, t.io_buf[0..n], f.nonblock));
+                    t.regs.x[0] = @bitCast(writePipe(pidx, t.io_buf[0..n], f.nonblock));
                     return false;
                 },
                 .eventfd => {
@@ -2676,7 +2713,11 @@ fn handleSyscall(t: *Thread) bool {
                     t.regs.x[0] = if (as.copyToUser(&phys, a1, t.io_buf[0..n])) @intCast(n) else @bitCast(-EFAULT);
                     return false;
                 },
-                .pipe_read => {
+                .pipe_read, .socket_pair => {
+                    if (f.kind == .socket_pair and f.sock_shut_rd) {
+                        t.regs.x[0] = 0;
+                        return false;
+                    }
                     const p = &pipes[f.sub_idx];
                     if (p.len == 0) {
                         if (p.writers == 0) {
@@ -2990,7 +3031,7 @@ fn handleSyscall(t: *Thread) bool {
         },
         SYS_pipe2 => {
             const p_idx: usize = blk: {
-                for (pipes, 0..) |p, idx| {
+                for (&pipes, 0..) |*p, idx| {
                     if (!p.used) break :blk idx;
                 }
                 t.regs.x[0] = @bitCast(-EMFILE);
@@ -3032,7 +3073,7 @@ fn handleSyscall(t: *Thread) bool {
         },
         SYS_eventfd2 => {
             const e_idx: usize = blk: {
-                for (eventfds, 0..) |e, idx| {
+                for (&eventfds, 0..) |*e, idx| {
                     if (!e.used) break :blk idx;
                 }
                 t.regs.x[0] = @bitCast(-EMFILE);
@@ -3054,7 +3095,7 @@ fn handleSyscall(t: *Thread) bool {
         },
         SYS_epoll_create1 => {
             const ep_idx: usize = blk: {
-                for (epolls, 0..) |e, idx| {
+                for (&epolls, 0..) |*e, idx| {
                     if (!e.used) break :blk idx;
                 }
                 t.regs.x[0] = @bitCast(-EMFILE);
@@ -3883,7 +3924,7 @@ fn handleSyscall(t: *Thread) bool {
                 return false;
             }
             if (a1 == 0x541b) { // FIONREAD
-                const avail: u32 = if (f.kind == .pipe_read) @intCast(pipes[f.sub_idx].len) else 0;
+                const avail: u32 = if (f.kind == .pipe_read or f.kind == .socket_pair) @intCast(pipes[f.sub_idx].len) else 0;
                 t.regs.x[0] = if (as.writeUserU32(&phys, a2, avail)) 0 else @bitCast(-EFAULT);
                 return false;
             }
@@ -3935,7 +3976,10 @@ fn handleSyscall(t: *Thread) bool {
             }
             const new_brk = (a0 + mmu_mod.PAGE - 1) & ~@as(u64, mmu_mod.PAGE - 1);
             if (new_brk > as.brk) {
-                as.reserve(&phys, as.brk, new_brk, 1 | 2);
+                if (!as.reserve(&phys, as.brk, new_brk, 1 | 2)) {
+                    t.regs.x[0] = as.brk;
+                    return false;
+                }
             } else if (new_brk < as.brk) {
                 as.unmap(&phys, new_brk, as.brk);
             }
@@ -3958,18 +4002,20 @@ fn handleSyscall(t: *Thread) bool {
             const addr: u64 = if (fixed and a0 != 0) blk: {
                 const faddr = a0 & ~@as(u64, mmu_mod.PAGE - 1);
                 as.unmap(&phys, faddr, faddr + len);
-                unmapVmas(proc, faddr, faddr + len);
                 break :blk faddr;
-            } else blk: {
-                as.mmap_top -= len;
-                break :blk as.mmap_top;
+            } else as.findFreeVa(len, a0) orelse {
+                t.regs.x[0] = @bitCast(-ENOMEM);
+                return false;
             };
             const fd_signed: i64 = @bitCast(a4);
             if (!anon and fd_signed >= 0) {
                 if (getFdSlot(proc, @intCast(fd_signed))) |slot| {
                     const f = &open_files[slot.open_file_idx];
                     if (f.kind == .memfd) {
-                        as.reserve(&phys, addr, addr + len, a2 | 2);
+                        if (!as.reserve(&phys, addr, addr + len, a2 | 2)) {
+                            t.regs.x[0] = @bitCast(-ENOMEM);
+                            return false;
+                        }
                         const mf = &memfds[f.sub_idx];
                         var off: u64 = 0;
                         while (off < len) : (off += IO_CHUNK_SIZE) {
@@ -3983,14 +4029,19 @@ fn handleSyscall(t: *Thread) bool {
                         return false;
                     }
                     if (f.kind == .host) {
-                        as.reserve(&phys, addr, addr + len, a2);
-                        addFileVma(proc, addr, addr + len, a2, (a3 & 1) != 0, slot.open_file_idx, a5);
+                        if (!as.addVma(addr, addr + len, a2, (a3 & 1) != 0, slot.open_file_idx, a5)) {
+                            t.regs.x[0] = @bitCast(-ENOMEM);
+                            return false;
+                        }
                         t.regs.x[0] = addr;
                         return false;
                     }
                 }
             }
-            as.reserve(&phys, addr, addr + len, a2);
+            if (!as.reserve(&phys, addr, addr + len, a2)) {
+                t.regs.x[0] = @bitCast(-ENOMEM);
+                return false;
+            }
             t.regs.x[0] = addr;
             return false;
         },
@@ -4011,9 +4062,14 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-ENOMEM);
                 return false;
             }
-            as.mmap_top -= new_len;
-            const new_addr = as.mmap_top;
-            as.reserve(&phys, new_addr, new_addr + new_len, 1 | 2);
+            const new_addr = as.findFreeVa(new_len, 0) orelse {
+                t.regs.x[0] = @bitCast(-ENOMEM);
+                return false;
+            };
+            if (!as.reserve(&phys, new_addr, new_addr + new_len, 1 | 2)) {
+                t.regs.x[0] = @bitCast(-ENOMEM);
+                return false;
+            }
             var off: u64 = 0;
             while (off < old_len) : (off += IO_CHUNK_SIZE) {
                 const c: usize = @intCast(@min(IO_CHUNK_SIZE, old_len - off));
@@ -4367,7 +4423,9 @@ fn handleSyscall(t: *Thread) bool {
         SYS_uname => {
             var uts: [390]u8 = std.mem.zeroes([390]u8);
             @memcpy(uts[0..5], "Linux");
-            @memcpy(uts[65..74], "localhost");
+            const hname = env.AbiPlatformInfo.cstr(&host_platform.hostname);
+            const node = if (hname.len > 0) hname[0..@min(hname.len, 64)] else "localhost";
+            @memcpy(uts[65 .. 65 + node.len], node);
             @memcpy(uts[130..136], "6.6.0\x00");
             @memcpy(uts[195..209], "#1 SMP kwemu\x00\x00");
             @memcpy(uts[260..267], "aarch64");
@@ -4462,7 +4520,7 @@ fn handleSyscall(t: *Thread) bool {
         SYS_socket => {
             const domain = a0;
             const stype = a1 & 0xf;
-            if (domain != 2 or (stype != 1 and stype != 2)) { // AF_INET, SOCK_STREAM | SOCK_DGRAM
+            if ((domain != 2 and domain != 10) or (stype != 1 and stype != 2)) { // AF_INET | AF_INET6, SOCK_STREAM | SOCK_DGRAM
                 t.regs.x[0] = @bitCast(-EAFNOSUPPORT);
                 return false;
             }
@@ -4474,6 +4532,7 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EMFILE);
                 return false;
             };
+            const af: u16 = @intCast(domain);
             if (stype == 2) {
                 const d_idx: usize = blk: {
                     for (&dns_replies, 0..) |*d, idx| {
@@ -4484,18 +4543,25 @@ fn handleSyscall(t: *Thread) bool {
                     return false;
                 };
                 dns_replies[d_idx] = .{ .used = true };
-                open_files[of_idx] = .{ .refcount = 1, .kind = .socket_udp, .sub_idx = d_idx, .host_handle = std.math.maxInt(u64), .nonblock = (a1 & 0o4000) != 0 };
+                open_files[of_idx] = .{ .refcount = 1, .kind = .socket_udp, .sub_idx = d_idx, .host_handle = std.math.maxInt(u64), .nonblock = (a1 & 0o4000) != 0, .net_af = af };
             } else {
-                open_files[of_idx] = .{ .refcount = 1, .kind = .socket_tcp, .host_handle = std.math.maxInt(u64), .nonblock = (a1 & 0o4000) != 0 };
+                open_files[of_idx] = .{ .refcount = 1, .kind = .socket_tcp, .host_handle = std.math.maxInt(u64), .nonblock = (a1 & 0o4000) != 0, .net_af = af };
             }
             proc.fds[fd] = .{ .open_file_idx = of_idx, .cloexec = (a1 & 0o2000000) != 0 };
             t.regs.x[0] = @intCast(fd);
             return false;
         },
         SYS_socketpair => {
-            const p1: usize = blk: {
-                for (pipes, 0..) |p, idx| {
+            const p_a: usize = blk: {
+                for (&pipes, 0..) |*p, idx| {
                     if (!p.used) break :blk idx;
+                }
+                t.regs.x[0] = @bitCast(-EMFILE);
+                return false;
+            };
+            const p_b: usize = blk: {
+                for (&pipes, 0..) |*p, idx| {
+                    if (!p.used and idx != p_a) break :blk idx;
                 }
                 t.regs.x[0] = @bitCast(-EMFILE);
                 return false;
@@ -4508,8 +4574,12 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EMFILE);
                 return false;
             };
-            open_files[of0] = .{ .refcount = 1, .kind = .pipe_read, .sub_idx = p1, .nonblock = (a2 & 0o4000) != 0 };
-            proc.fds[fd0] = .{ .open_file_idx = of0, .cloexec = (a2 & 0o2000000) != 0 };
+            const nb = (a2 & 0o4000) != 0;
+            const ce = (a2 & 0o2000000) != 0;
+            pipes[p_a] = .{ .used = true, .readers = 1, .writers = 1 };
+            pipes[p_b] = .{ .used = true, .readers = 1, .writers = 1 };
+            open_files[of0] = .{ .refcount = 1, .kind = .socket_pair, .sub_idx = p_a, .sub_idx_w = p_b, .nonblock = nb };
+            proc.fds[fd0] = .{ .open_file_idx = of0, .cloexec = ce };
 
             const fd1 = allocFd(proc, 3) orelse {
                 closeFd(proc, fd0);
@@ -4521,10 +4591,9 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EMFILE);
                 return false;
             };
-            open_files[of1] = .{ .refcount = 1, .kind = .pipe_write, .sub_idx = p1, .nonblock = (a2 & 0o4000) != 0 };
-            proc.fds[fd1] = .{ .open_file_idx = of1, .cloexec = (a2 & 0o2000000) != 0 };
+            open_files[of1] = .{ .refcount = 1, .kind = .socket_pair, .sub_idx = p_b, .sub_idx_w = p_a, .nonblock = nb };
+            proc.fds[fd1] = .{ .open_file_idx = of1, .cloexec = ce };
 
-            pipes[p1] = .{ .used = true, .readers = 1, .writers = 1 };
             if (!as.writeUserU32(&phys, a3, @intCast(fd0)) or !as.writeUserU32(&phys, a3 + 4, @intCast(fd1))) {
                 closeFd(proc, fd0);
                 closeFd(proc, fd1);
@@ -4543,13 +4612,12 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EBADF);
                 return false;
             }
-            var sa_buf: [16]u8 = undefined;
-            if (!as.copyFromUser(&phys, &sa_buf, a1)) {
-                t.regs.x[0] = @bitCast(-EFAULT);
+            const parsed = parseSockaddr(as, a1, a2) catch |err| {
+                t.regs.x[0] = @bitCast(-sockaddrErrToErrno(err));
                 return false;
-            }
-            f.net_local_port = std.mem.readInt(u16, sa_buf[2..4], .big);
-            f.net_ip = .{ sa_buf[4], sa_buf[5], sa_buf[6], sa_buf[7] };
+            };
+            f.net_local_port = parsed.port;
+            f.net_ip = parsed.ip4;
             t.regs.x[0] = 0;
             return false;
         },
@@ -4602,20 +4670,19 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EBADF);
                 return false;
             }
-            var sa_buf: [16]u8 = undefined;
-            if (!as.copyFromUser(&phys, &sa_buf, a1)) {
-                t.regs.x[0] = @bitCast(-EFAULT);
+            const parsed = parseSockaddr(as, a1, a2) catch |err| {
+                t.regs.x[0] = @bitCast(-sockaddrErrToErrno(err));
                 return false;
-            }
-            const port = std.mem.readInt(u16, sa_buf[2..4], .big);
-            f.net_ip = .{ sa_buf[4], sa_buf[5], sa_buf[6], sa_buf[7] };
+            };
+            const port = parsed.port;
+            f.net_ip = parsed.ip4;
             f.net_port = port;
             if (f.kind == .socket_udp) {
                 f.net_state = 2;
                 t.regs.x[0] = 0;
                 return false;
             }
-            const ip_str = std.fmt.bufPrint(&t.path_buf1, "{d}.{d}.{d}.{d}", .{ sa_buf[4], sa_buf[5], sa_buf[6], sa_buf[7] }) catch {
+            const ip_str = std.fmt.bufPrint(&t.path_buf1, "{d}.{d}.{d}.{d}", .{ parsed.ip4[0], parsed.ip4[1], parsed.ip4[2], parsed.ip4[3] }) catch {
                 t.regs.x[0] = @bitCast(-EINVAL);
                 return false;
             };
@@ -4639,25 +4706,26 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EBADF);
                 return false;
             };
+            if (f.kind == .socket_pair) {
+                const len_val = as.readUserU32(&phys, a2) orelse {
+                    t.regs.x[0] = @bitCast(-EFAULT);
+                    return false;
+                };
+                var sa_un: [2]u8 = .{ 1, 0 }; // AF_UNIX
+                const n = @min(@as(usize, len_val), 2);
+                if (!as.copyToUser(&phys, a1, sa_un[0..n]) or !as.writeUserU32(&phys, a2, 2)) {
+                    t.regs.x[0] = @bitCast(-EFAULT);
+                    return false;
+                }
+                t.regs.x[0] = 0;
+                return false;
+            }
             if (f.kind != .socket_tcp and f.kind != .socket_udp) {
                 t.regs.x[0] = @bitCast(-EBADF);
                 return false;
             }
-            const len_val = as.readUserU32(&phys, a2) orelse {
-                t.regs.x[0] = @bitCast(-EFAULT);
-                return false;
-            };
-            var sa: [16]u8 = std.mem.zeroes([16]u8);
-            std.mem.writeInt(u16, sa[0..2], 2, .little); // AF_INET
-            if (nr == SYS_getpeername) {
-                std.mem.writeInt(u16, sa[2..4], f.net_port, .big);
-                @memcpy(sa[4..8], &f.net_ip);
-            } else {
-                std.mem.writeInt(u16, sa[2..4], f.net_local_port, .big);
-                @memcpy(sa[4..8], &f.net_ip);
-            }
-            const n = @min(@as(usize, len_val), 16);
-            if (!as.copyToUser(&phys, a1, sa[0..n]) or !as.writeUserU32(&phys, a2, 16)) {
+            const port = if (nr == SYS_getpeername) f.net_port else f.net_local_port;
+            if (!writeSockaddr(as, a1, a2, f.net_af, f.net_ip, port)) {
                 t.regs.x[0] = @bitCast(-EFAULT);
                 return false;
             }
@@ -4704,8 +4772,13 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @intCast(n);
                 return false;
             }
-            if (f.kind == .pipe_write) {
-                const p = &pipes[f.sub_idx];
+            if (f.kind == .pipe_write or f.kind == .socket_pair) {
+                if (f.kind == .socket_pair and f.sock_shut_wr) {
+                    t.regs.x[0] = @bitCast(-EPIPE);
+                    return false;
+                }
+                const pidx = if (f.kind == .socket_pair) f.sub_idx_w else f.sub_idx;
+                const p = &pipes[pidx];
                 if (p.readers == 0) {
                     t.regs.x[0] = @bitCast(-EPIPE);
                     return false;
@@ -4717,10 +4790,10 @@ fn handleSyscall(t: *Thread) bool {
                     }
                     t.regs.pc -= 4;
                     t.state = .wait_pipe;
-                    t.pipe_idx = f.sub_idx;
+                    t.pipe_idx = pidx;
                     return true;
                 }
-                t.regs.x[0] = @bitCast(writePipe(f.sub_idx, t.io_buf[0..n], f.nonblock));
+                t.regs.x[0] = @bitCast(writePipe(pidx, t.io_buf[0..n], f.nonblock));
                 return false;
             }
             if (f.kind != .socket_tcp or f.host_handle == std.math.maxInt(u64)) {
@@ -4766,7 +4839,11 @@ fn handleSyscall(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-EAGAIN);
                 return false;
             }
-            if (f.kind == .pipe_read) {
+            if (f.kind == .pipe_read or f.kind == .socket_pair) {
+                if (f.kind == .socket_pair and f.sock_shut_rd) {
+                    t.regs.x[0] = 0;
+                    return false;
+                }
                 const p = &pipes[f.sub_idx];
                 if (p.len == 0) {
                     if (p.writers == 0) {
@@ -4807,20 +4884,46 @@ fn handleSyscall(t: *Thread) bool {
             return true;
         },
         SYS_getsockopt => {
+            const f = getFd(proc, a0) orelse {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            };
             if (a1 == 1 and a2 == 4) { // SOL_SOCKET, SO_ERROR
-                const f = getFd(proc, a0) orelse {
-                    t.regs.x[0] = @bitCast(-EBADF);
-                    return false;
-                };
                 const err_val: u32 = @bitCast(f.net_err);
                 f.net_err = 0;
                 if (a3 != 0) _ = as.writeUserU32(&phys, a3, err_val);
+                if (a4 != 0) _ = as.writeUserU32(&phys, a4, 4);
+            } else if (a1 == 1 and a2 == 3) { // SOL_SOCKET, SO_TYPE
+                const stype: u32 = if (f.kind == .socket_udp) 2 else 1;
+                if (a3 != 0) _ = as.writeUserU32(&phys, a3, stype);
                 if (a4 != 0) _ = as.writeUserU32(&phys, a4, 4);
             }
             t.regs.x[0] = 0;
             return false;
         },
-        SYS_setsockopt, SYS_shutdown => {
+        SYS_setsockopt => {
+            t.regs.x[0] = 0;
+            return false;
+        },
+        SYS_shutdown => {
+            const f = getFd(proc, a0) orelse {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            };
+            if (f.kind == .socket_pair) {
+                if ((a1 == 0 or a1 == 2) and !f.sock_shut_rd) {
+                    f.sock_shut_rd = true;
+                    const pr = &pipes[f.sub_idx];
+                    if (pr.readers > 0) pr.readers -= 1;
+                    wakePipeWaiters(f.sub_idx);
+                }
+                if ((a1 == 1 or a1 == 2) and !f.sock_shut_wr) {
+                    f.sock_shut_wr = true;
+                    const pw = &pipes[f.sub_idx_w];
+                    if (pw.writers > 0) pw.writers -= 1;
+                    wakePipeWaiters(f.sub_idx_w);
+                }
+            }
             t.regs.x[0] = 0;
             return false;
         },
@@ -4951,8 +5054,8 @@ fn stepThread(t: *Thread) void {
             },
             kw.KW_EV_FAULT => {
                 if (proc.as.isReservedFault(&phys, cpu.ev.addr, cpu.ev.access)) {
-                    if (findFileVma(proc, cpu.ev.addr)) |vma| {
-                        if (vma.open_file_idx != NO_FD and open_files[vma.open_file_idx].kind == .host) {
+                    if (proc.as.findVma(cpu.ev.addr)) |vma| {
+                        if (vma.open_file_idx != mmu_mod.NO_FILE and open_files[vma.open_file_idx].kind == .host) {
                             const page_va = cpu.ev.addr & ~@as(u64, mmu_mod.PAGE - 1);
                             const chunk_len: usize = @intCast(@min(vma.end - page_va, IO_CHUNK_SIZE));
                             const file_off = vma.file_off + (page_va - vma.start);
@@ -5321,7 +5424,10 @@ fn processCompletedThreadOv(t: *Thread) bool {
             var off: usize = 0;
             while (off < t.pending_mmap_rem) : (off += @intCast(mmu_mod.PAGE)) {
                 const slice = if (off < n) t.io_buf[off..@min(n, off + @as(usize, @intCast(mmu_mod.PAGE)))] else &[_]u8{};
-                as.mapFilePage(&phys, t.pending_mmap_va + off, slice);
+                if (!as.mapFilePage(&phys, t.pending_mmap_va + off, slice)) {
+                    terminateProcess(t.proc_idx, 11);
+                    return true;
+                }
             }
             t.state = .ready;
         },
@@ -5536,7 +5642,20 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 return true;
             };
             if (!es.is_interp) {
-                es.new_as = AddressSpace.init(&phys);
+                const t_idx = threadIdx(t);
+                es.new_as = AddressSpace.init(&phys, &exec_vmas[t_idx]) orelse {
+                    const was_boot = es.is_boot;
+                    freeExecStage(es);
+                    if (was_boot) {
+                        _ = finishProcess(126);
+                    } else {
+                        t.regs.x[0] = @bitCast(-ENOMEM);
+                        t.state = .ready;
+                    }
+                    return true;
+                };
+                es.new_as.retain_file = retainOpenFile;
+                es.new_as.release_file = releaseOpenFile;
                 es.pie_base = if (hdr.e_type == 3) elf_mod.PIE_BASE + @as(u64, t.proc_idx) * 0x1000_0000 else 0;
                 es.e_entry = es.pie_base + hdr.e_entry;
                 es.e_phoff = hdr.e_phoff;

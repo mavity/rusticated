@@ -127,6 +127,7 @@ pub const AbiPlatformInfo = extern struct {
     appearance: [32]u8 = @splat(0),
     power_source: [32]u8 = @splat(0),
     _pad2: [4]u8 = @splat(0),
+    hostname: [64]u8 = @splat(0),
 };
 
 pub const Overlapped = extern struct {
@@ -212,7 +213,7 @@ comptime {
     if (@sizeOf(ProcessSpawnOverlapped) != 64) @compileError("ProcessSpawnOverlapped must be 64 bytes");
     if (@sizeOf(AbiStat) != 112) @compileError("AbiStat must be 112 bytes");
     if (@sizeOf(AbiMemorySlot) != 16) @compileError("AbiMemorySlot must be 16 bytes");
-    if (@sizeOf(AbiPlatformInfo) != 1264) @compileError("AbiPlatformInfo must be 1264 bytes");
+    if (@sizeOf(AbiPlatformInfo) != 1328) @compileError("AbiPlatformInfo must be 1328 bytes");
     if (@sizeOf(PalAbiTable) != 50 * 8) @compileError("PalAbiTable must be 50 slots (400 bytes)");
 }
 
@@ -220,7 +221,7 @@ test "ABI struct sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Overlapped));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(ProcessSpawnOverlapped));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(AbiStat));
-    try std.testing.expectEqual(@as(usize, 1264), @sizeOf(AbiPlatformInfo));
+    try std.testing.expectEqual(@as(usize, 1328), @sizeOf(AbiPlatformInfo));
     try std.testing.expectEqual(@as(usize, 400), @sizeOf(PalAbiTable));
     try std.testing.expectEqual(@as(usize, 0x188), @offsetOf(PalAbiTable, "system_info_wait"));
 }

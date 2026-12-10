@@ -93,6 +93,7 @@ pub const AbiPlatformInfo = extern struct {
     appearance: [32]u8 = @splat(0),
     power_source: [32]u8 = @splat(0),
     _pad2: [4]u8 = @splat(0),
+    hostname: [64]u8 = @splat(0),
 
     pub fn cstr(field: []const u8) []const u8 {
         const end = std.mem.indexOfScalar(u8, field, 0) orelse field.len;

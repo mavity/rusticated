@@ -189,89 +189,101 @@ func packTarIntoZip(zw *zip.Writer, src string, strip int) error {
 // Upstream mirror resolvers for automatic -ensure mode
 // ---------------------------------------------------------------------------
 
-func resolveAlpineMuslCRTs() ([]string, error) {
-	const base = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/"
-	rc, _, err := openSource(base + "APKINDEX.tar.gz")
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	gr, err := gzip.NewReader(rc)
-	if err != nil {
-		return nil, err
-	}
-	defer gr.Close()
-
-	var indexData []byte
-	tr := tar.NewReader(gr)
-	for {
-		th, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if th.Name == "APKINDEX" {
-			indexData, err = io.ReadAll(tr)
-			if err != nil {
-				return nil, err
-			}
-			break
-		}
-	}
-	if len(indexData) == 0 {
-		return nil, fmt.Errorf("APKINDEX not found in %sAPKINDEX.tar.gz", base)
+func resolveAlpinePackages(roots []string) ([]string, error) {
+	repos := []string{
+		"https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/",
+		"https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/aarch64/",
 	}
 
 	type apkPkg struct {
 		name     string
 		version  string
+		repoBase string
 		deps     []string
 		provides []string
 	}
 	pkgs := make(map[string]apkPkg)
 	provides := make(map[string]string)
 
-	var cur apkPkg
-	sc := bufio.NewScanner(strings.NewReader(string(indexData)))
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	flush := func() {
-		if cur.name != "" && cur.version != "" {
-			if _, exists := pkgs[cur.name]; !exists {
-				pkgs[cur.name] = cur
-				provides[cur.name] = cur.name
-				for _, pr := range cur.provides {
-					prName := strings.SplitN(pr, "=", 2)[0]
-					if prName != "" {
-						if _, ok := provides[prName]; !ok {
-							provides[prName] = cur.name
+	for _, base := range repos {
+		rc, _, err := openSource(base + "APKINDEX.tar.gz")
+		if err != nil {
+			return nil, err
+		}
+		gr, err := gzip.NewReader(rc)
+		if err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+
+		var indexData []byte
+		tr := tar.NewReader(gr)
+		for {
+			th, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = gr.Close()
+				_ = rc.Close()
+				return nil, err
+			}
+			if th.Name == "APKINDEX" {
+				indexData, err = io.ReadAll(tr)
+				if err != nil {
+					_ = gr.Close()
+					_ = rc.Close()
+					return nil, err
+				}
+				break
+			}
+		}
+		_ = gr.Close()
+		_ = rc.Close()
+		if len(indexData) == 0 {
+			return nil, fmt.Errorf("APKINDEX not found in %sAPKINDEX.tar.gz", base)
+		}
+
+		var cur apkPkg
+		sc := bufio.NewScanner(strings.NewReader(string(indexData)))
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		flush := func() {
+			if cur.name != "" && cur.version != "" {
+				if _, exists := pkgs[cur.name]; !exists {
+					cur.repoBase = base
+					pkgs[cur.name] = cur
+					provides[cur.name] = cur.name
+					for _, pr := range cur.provides {
+						prName := strings.SplitN(pr, "=", 2)[0]
+						if prName != "" {
+							if _, ok := provides[prName]; !ok {
+								provides[prName] = cur.name
+							}
 						}
 					}
 				}
 			}
+			cur = apkPkg{}
 		}
-		cur = apkPkg{}
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(line, "P:") {
+				cur.name = line[2:]
+			} else if strings.HasPrefix(line, "V:") {
+				cur.version = line[2:]
+			} else if strings.HasPrefix(line, "D:") {
+				cur.deps = strings.Fields(line[2:])
+			} else if strings.HasPrefix(line, "p:") {
+				cur.provides = strings.Fields(line[2:])
+			}
+		}
+		flush()
 	}
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, "P:") {
-			cur.name = line[2:]
-		} else if strings.HasPrefix(line, "V:") {
-			cur.version = line[2:]
-		} else if strings.HasPrefix(line, "D:") {
-			cur.deps = strings.Fields(line[2:])
-		} else if strings.HasPrefix(line, "p:") {
-			cur.provides = strings.Fields(line[2:])
-		}
-	}
-	flush()
 
-	roots := []string{"musl", "musl-dev", "libgcc", "binutils", "gcc"}
 	resolved := make(map[string]bool)
 	var order []string
 	stack := append([]string(nil), roots...)
@@ -304,9 +316,21 @@ func resolveAlpineMuslCRTs() ([]string, error) {
 	var out []string
 	for _, name := range order {
 		pkg := pkgs[name]
-		out = append(out, fmt.Sprintf("%s%s-%s.apk", base, pkg.name, pkg.version))
+		out = append(out, fmt.Sprintf("%s%s-%s.apk", pkg.repoBase, pkg.name, pkg.version))
 	}
 	return out, nil
+}
+
+func resolveAlpineMuslCRTs() ([]string, error) {
+	return resolveAlpinePackages([]string{"musl", "musl-dev", "libgcc", "binutils", "gcc", "ca-certificates-bundle"})
+}
+
+func resolvePythonUpstream() ([]string, error) {
+	return resolveAlpinePackages([]string{"python3"})
+}
+
+func resolveNodeUpstream() ([]string, error) {
+	return resolveAlpinePackages([]string{"nodejs", "npm"})
 }
 
 func resolveZigUpstream() ([]string, error) {
@@ -452,24 +476,28 @@ func main() {
 		ensure    bool
 		force     bool
 		onlyRaw   string
-		crtSrcs   multiFlag
-		zigSrcs   multiFlag
-		goSrcs    multiFlag
-		rustSrcs  multiFlag
-		zigStrip  int
-		goStrip   int
-		rustStrip int
-		crtStrip  int
+		crtSrcs    multiFlag
+		zigSrcs    multiFlag
+		goSrcs     multiFlag
+		rustSrcs   multiFlag
+		pythonSrcs multiFlag
+		nodeSrcs   multiFlag
+		zigStrip   int
+		goStrip    int
+		rustStrip  int
+		crtStrip   int
 	)
 
 	flag.StringVar(&outDir, "out", filepath.Join("release", "dist", "toolchain"), "Output directory for toolchain ZIPs")
 	flag.BoolVar(&ensure, "ensure", true, "Automatically pull upstream archives for any missing toolchain or ZIP in outDir")
 	flag.BoolVar(&force, "force", false, "Re-download and repack all selected toolchains even if already present")
-	flag.StringVar(&onlyRaw, "only", "", "Comma-separated subset of toolchains (crt-musl,zig,go,rust)")
+	flag.StringVar(&onlyRaw, "only", "", "Comma-separated subset of toolchains (crt-musl,zig,go,rust,python,node)")
 	flag.Var(&crtSrcs, "crt-musl", "Comma-separated or repeated musl CRT .apk/.tar.gz/.tar.xz sources")
 	flag.Var(&zigSrcs, "zig", "Comma-separated or repeated Zig aarch64-linux archive sources")
 	flag.Var(&goSrcs, "go", "Comma-separated or repeated Go linux-arm64 archive sources")
 	flag.Var(&rustSrcs, "rust", "Comma-separated or repeated Rust aarch64-unknown-linux-musl archive sources")
+	flag.Var(&pythonSrcs, "python", "Comma-separated or repeated Python aarch64-linux archive sources")
+	flag.Var(&nodeSrcs, "node", "Comma-separated or repeated Node.js aarch64-linux archive sources")
 	flag.IntVar(&crtStrip, "crt-strip", 0, "Path components to strip from CRT archives")
 	flag.IntVar(&zigStrip, "zig-strip", 1, "Path components to strip from Zig archives")
 	flag.IntVar(&goStrip, "go-strip", 1, "Path components to strip from Go archives")
@@ -481,7 +509,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	explicitMode := len(crtSrcs) > 0 || len(zigSrcs) > 0 || len(goSrcs) > 0 || len(rustSrcs) > 0
+	explicitMode := len(crtSrcs) > 0 || len(zigSrcs) > 0 || len(goSrcs) > 0 || len(rustSrcs) > 0 || len(pythonSrcs) > 0 || len(nodeSrcs) > 0
 	onlySet := map[string]bool{}
 	if strings.TrimSpace(onlyRaw) != "" {
 		for _, part := range strings.Split(onlyRaw, ",") {
@@ -571,6 +599,14 @@ func main() {
 	}
 	if err := packGroup("rust", rustSrcs, resolveRustUpstream, rustStrip); err != nil {
 		fmt.Fprintf(os.Stderr, "pack rust: %v\n", err)
+		os.Exit(1)
+	}
+	if err := packGroup("python", pythonSrcs, resolvePythonUpstream, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "pack python: %v\n", err)
+		os.Exit(1)
+	}
+	if err := packGroup("node", nodeSrcs, resolveNodeUpstream, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "pack node: %v\n", err)
 		os.Exit(1)
 	}
 }
