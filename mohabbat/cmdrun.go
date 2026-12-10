@@ -3,6 +3,7 @@ package mohabbat
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -24,27 +25,40 @@ var cmdOutputMu sync.Mutex
 //
 // label identifies the step for the failure header (e.g. "go build kabibi").
 func runCmd(cmd *exec.Cmd, label string, verbose bool) error {
+	_, err := runCmdWithOutput(cmd, label, verbose, false)
+	return err
+}
+
+func runCmdWithOutput(cmd *exec.Cmd, label string, verbose bool, suppressFailureOutput bool) (string, error) {
+	var buf bytes.Buffer
 	if verbose {
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return cmd.Run()
+		cmd.Stdout = io.MultiWriter(os.Stdout, &buf)
+		cmd.Stderr = io.MultiWriter(os.Stderr, &buf)
+		err := cmd.Run()
+		return buf.String(), err
 	}
 
-	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	err := cmd.Run()
-	if err != nil && buf.Len() > 0 {
-		cmdOutputMu.Lock()
-		fmt.Fprintf(os.Stderr, "🍆  --- output from %s ---\n", label)
-		os.Stderr.Write(buf.Bytes())
-		if b := buf.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
-			fmt.Fprintln(os.Stderr)
-		}
-		fmt.Fprintf(os.Stderr, "🍆  --- end output from %s ---\n", label)
-		cmdOutputMu.Unlock()
+	if err != nil && !suppressFailureOutput && buf.Len() > 0 {
+		printCapturedFailure(label, buf.Bytes())
 	}
-	return err
+	return buf.String(), err
+}
+
+func printCapturedFailure(label string, output []byte) {
+	if len(output) == 0 {
+		return
+	}
+	cmdOutputMu.Lock()
+	fmt.Fprintf(os.Stderr, "🍆  --- output from %s ---\n", label)
+	os.Stderr.Write(output)
+	if output[len(output)-1] != '\n' {
+		fmt.Fprintln(os.Stderr)
+	}
+	fmt.Fprintf(os.Stderr, "🍆  --- end output from %s ---\n", label)
+	cmdOutputMu.Unlock()
 }
 
 // vlogf prints a 🍆 progress line only in verbose mode. Successful builds are

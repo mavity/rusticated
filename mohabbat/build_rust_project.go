@@ -33,7 +33,21 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 	cmd := rustCommand("cargo", args...)
 	cmd.Env = env
 	cmd.Dir = ws
-	if err := runCmd(cmd, "cargo build "+projectName+" (wasm)", verbose); err != nil {
+	label := "cargo build " + projectName + " (wasm)"
+	out, err := runCmdWithOutput(cmd, label, verbose, true)
+	if err != nil && isStaleSysrootCacheError(out) {
+		fmt.Printf("🍆  Stale sysroot cache for %s; cleaning %s (--release) and retrying...\n", projectName, target)
+		if cleanErr := os.RemoveAll(filepath.Join(ws, "target", target, "release")); cleanErr != nil {
+			return fmt.Errorf("clean target release failed for %s: %w", projectName, cleanErr)
+		}
+		retryCmd := rustCommand("cargo", args...)
+		retryCmd.Env = env
+		retryCmd.Dir = ws
+		err = runCmd(retryCmd, label, verbose)
+	} else if err != nil && !verbose {
+		printCapturedFailure(label, []byte(out))
+	}
+	if err != nil {
 		return fmt.Errorf("cargo build failed for %s: %w", projectName, err)
 	}
 	srcWasm := filepath.Join(ws, "target", target, "release", projectName+".wasm")
@@ -45,6 +59,18 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 		return fmt.Errorf("write wasm %s: %w", outputWasm, err)
 	}
 	return nil
+}
+
+func isStaleSysrootCacheError(output string) bool {
+	if !strings.Contains(output, "E0152") && !strings.Contains(output, "E0460") {
+		return false
+	}
+	for _, crate := range []string{"std", "core", "alloc", "test", "compiler_builtins"} {
+		if strings.Contains(output, "crate `"+crate+"`") {
+			return true
+		}
+	}
+	return false
 }
 
 func cargoBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) (string, error) {
