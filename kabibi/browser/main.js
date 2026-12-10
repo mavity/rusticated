@@ -1398,7 +1398,42 @@
     }
 
     if (!hostExited && superDemo && typeof superDemo.powerOn === 'function') {
-      superDemo.powerOn();
+      const pendingToolchains = Boolean(
+        host &&
+        typeof host.isToolchainsReady === 'function' &&
+        !host.isToolchainsReady() &&
+        host.toolchainsReady &&
+        typeof host.toolchainsReady.then === 'function'
+      );
+      if (pendingToolchains) {
+        const initialToolchain = typeof host.getCurrentToolchain === 'function'
+          ? host.getCurrentToolchain()
+          : null;
+        if (typeof superDemo.setLoading === 'function') {
+          superDemo.setLoading(true, initialToolchain);
+        }
+        const unsubscribeToolchain = typeof host.onToolchainChange === 'function'
+          ? host.onToolchainChange((tcName) => {
+            if (!disposed && !disposing && typeof superDemo.setLoading === 'function' && tcName) {
+              superDemo.setLoading(true, tcName);
+            }
+          })
+          : null;
+        const finishLoading = () => {
+          if (typeof unsubscribeToolchain === 'function') {
+            unsubscribeToolchain();
+          }
+          if (typeof superDemo.setLoading === 'function') {
+            superDemo.setLoading(false);
+          }
+          if (!disposed && !disposing && !hostExited) {
+            superDemo.powerOn();
+          }
+        };
+        Promise.resolve(host.toolchainsReady).then(finishLoading, finishLoading);
+      } else {
+        superDemo.powerOn();
+      }
     }
 
     const activeMode = superDemo && typeof superDemo.isFallback === 'function' && superDemo.isFallback()
