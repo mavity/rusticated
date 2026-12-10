@@ -312,3 +312,20 @@ func TestFormatEnvironmentContextIncludesPlatformModelAndSize(t *testing.T) {
 		}
 	}
 }
+
+func TestParseChunkEventsSeparatesThoughtFromText(t *testing.T) {
+	raw := `{"channels":{"thought":"internal plan"},"content":[{"type":"thought","text":"more thinking"},{"type":"text","text":"final answer"}]}`
+	events := parseChunkEvents(raw)
+	if len(events) != 3 {
+		t.Fatalf("len(events) = %d, want 3: %#v", len(events), events)
+	}
+	if got, ok := events[0].(ThoughtEvent); !ok || got.Text != "internal plan" {
+		t.Fatalf("events[0] = %#v, want ThoughtEvent(internal plan)", events[0])
+	}
+	if got, ok := events[1].(ThoughtEvent); !ok || got.Text != "more thinking" {
+		t.Fatalf("events[1] = %#v, want ThoughtEvent(more thinking)", events[1])
+	}
+	if got, ok := events[2].(TextEvent); !ok || got.Text != "final answer" {
+		t.Fatalf("events[2] = %#v, want TextEvent(final answer)", events[2])
+	}
+}

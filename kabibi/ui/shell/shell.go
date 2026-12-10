@@ -205,6 +205,11 @@ const (
 	StatusFailure                           // Command had an error (e.g., parse error)
 )
 
+type aiBlockSegment struct {
+	isThought bool
+	text      string
+}
+
 // CommandBlock is a shell-stack widget for a banner, command, or AI turn. Its
 // CellBuf cache is internal to the shell's ANSI-composition boundary.
 type CommandBlock struct {
@@ -217,6 +222,8 @@ type CommandBlock struct {
 	inputStyles   []terminal.Style
 	submitAnim    *commandSubmitAnimation
 	Output        bytes.Buffer       // Full accumulated output from stdout/stderr or AI content
+	aiSegments    []aiBlockSegment   // Ordered thought/content segments for BlockAITurn
+	thoughtLen    int                // Total bytes of model reasoning received for this block
 	AnimLine      string             // Transient animated artifact/ticker line while Status == StatusActive
 	Status        CommandBlockStatus // Execution status
 	ExitCode      int                // Exit code (0 = success, non-zero = failure)
@@ -229,19 +236,20 @@ type CommandBlock struct {
 	renderError   string
 
 	// Cached visual rendering to avoid re-running FromANSI for unchanged blocks
-	cachedWidth    int
-	cachedHeight   int
-	cachedPrompt   string
-	cachedInput    string
-	cachedOutLen   int
-	cachedLiveGen  uint64
-	cachedAnim     string
-	cachedKind     BlockKind
-	cachedSource   CommandSource
-	cachedStatus   CommandBlockStatus
-	cachedBuf      terminal.CellBuf
-	cachedCursor   terminal.CursorPos
-	cachePopulated bool
+	cachedWidth      int
+	cachedHeight     int
+	cachedPrompt     string
+	cachedInput      string
+	cachedOutLen     int
+	cachedThoughtLen int
+	cachedLiveGen    uint64
+	cachedAnim       string
+	cachedKind       BlockKind
+	cachedSource     CommandSource
+	cachedStatus     CommandBlockStatus
+	cachedBuf        terminal.CellBuf
+	cachedCursor     terminal.CursorPos
+	cachePopulated   bool
 
 	aiTurnParentIndex int
 	hasAITurnParent   bool

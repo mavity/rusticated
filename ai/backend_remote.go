@@ -1071,6 +1071,10 @@ func (a *remoteAccumulator) consumeOpenAIResponses(event, data string) error {
 		return fmt.Errorf("OpenAI Responses: %s", item.Response.Error.Message)
 	}
 	switch item.Type {
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		if item.Delta != "" {
+			a.onEvent(ThoughtEvent{Text: item.Delta})
+		}
 	case "response.output_text.delta":
 		if item.Delta != "" {
 			a.text.WriteString(item.Delta)
@@ -1111,8 +1115,10 @@ func (a *remoteAccumulator) consumeOpenAI(data string) error {
 		} `json:"error"`
 		Choices []struct {
 			Delta struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+				ToolCalls        []struct {
 					Index    int    `json:"index"`
 					ID       string `json:"id"`
 					Function struct {
@@ -1130,6 +1136,11 @@ func (a *remoteAccumulator) consumeOpenAI(data string) error {
 		return fmt.Errorf("remote provider: %s", chunk.Error.Message)
 	}
 	for _, choice := range chunk.Choices {
+		if thought := choice.Delta.ReasoningContent; thought != "" {
+			a.onEvent(ThoughtEvent{Text: thought})
+		} else if thought := choice.Delta.Reasoning; thought != "" {
+			a.onEvent(ThoughtEvent{Text: thought})
+		}
 		if text := choice.Delta.Content; text != "" {
 			a.text.WriteString(text)
 			a.onEvent(TextEvent{Text: text})
@@ -1164,6 +1175,7 @@ func (a *remoteAccumulator) consumeAnthropic(event, data string) error {
 		Delta struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
 			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
 	}
@@ -1192,6 +1204,10 @@ func (a *remoteAccumulator) consumeAnthropic(event, data string) error {
 		}
 	case "content_block_delta":
 		switch item.Delta.Type {
+		case "thinking_delta":
+			if item.Delta.Thinking != "" {
+				a.onEvent(ThoughtEvent{Text: item.Delta.Thinking})
+			}
 		case "text_delta":
 			if item.Delta.Text != "" {
 				a.text.WriteString(item.Delta.Text)
@@ -1213,6 +1229,7 @@ func (a *remoteAccumulator) consumeGemini(data string) error {
 			Content struct {
 				Parts []struct {
 					Text         string `json:"text"`
+					Thought      bool   `json:"thought"`
 					FunctionCall *struct {
 						Name string         `json:"name"`
 						Args map[string]any `json:"args"`
@@ -1230,8 +1247,12 @@ func (a *remoteAccumulator) consumeGemini(data string) error {
 	for _, candidate := range response.Candidates {
 		for _, part := range candidate.Content.Parts {
 			if part.Text != "" {
-				a.text.WriteString(part.Text)
-				a.onEvent(TextEvent{Text: part.Text})
+				if part.Thought {
+					a.onEvent(ThoughtEvent{Text: part.Text})
+				} else {
+					a.text.WriteString(part.Text)
+					a.onEvent(TextEvent{Text: part.Text})
+				}
 			}
 			if part.FunctionCall != nil {
 				args, err := json.Marshal(part.FunctionCall.Args)

@@ -323,52 +323,82 @@ func runPipedAI(
 	var outputErr error
 	var feedbackErr error
 	var endedWithNewline bool
+	var wroteThought bool
+	var thoughtEndedWithNewline bool
 	var mu sync.Mutex
 	ephemeral := shell.NewEphemeralLineWriter(stdout)
 	startedAt := time.Now()
-	err := aiRunner.RunTurn(
-		ctx,
-		prompt,
-		func(feedback string) {
-			if feedback == "" {
-				return
+	onFeedback := func(feedback string) {
+		if feedback == "" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if verbose {
+			line := feedback
+			if index := strings.LastIndexByte(line, '\r'); index >= 0 {
+				line = line[index+1:]
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if verbose {
-				line := feedback
-				if index := strings.LastIndexByte(line, '\r'); index >= 0 {
-					line = line[index+1:]
-				}
-				line = strings.TrimSpace(line)
-				if line != "" && feedbackErr == nil {
-					_, feedbackErr = fmt.Fprintf(stderr, "[ai] %s\n", line)
-				}
+			line = strings.TrimSpace(line)
+			if line != "" && feedbackErr == nil {
+				_, feedbackErr = fmt.Fprintf(stderr, "[ai] %s\n", line)
 			}
-			if outputErr == nil {
-				outputErr = ephemeral.Feedback(feedback)
+		}
+		if outputErr == nil {
+			outputErr = ephemeral.Feedback(feedback)
+		}
+	}
+	onThought := func(thought string) {
+		if thought == "" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if outputErr == nil {
+			outputErr = ephemeral.Wipe()
+		}
+		formatted := shell.RenderThoughtANSI(thought, 80)
+		wroteThought = true
+		thoughtEndedWithNewline = strings.HasSuffix(formatted, "\n")
+		endedWithNewline = thoughtEndedWithNewline
+		if outputErr == nil && formatted != "" {
+			var n int
+			n, outputErr = io.WriteString(stdout, formatted)
+			if outputErr == nil && n != len(formatted) {
+				outputErr = io.ErrShortWrite
 			}
-		},
-		func(content string) {
-			if content == "" {
-				return
+		}
+	}
+	onContent := func(content string) {
+		if content == "" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if outputErr == nil {
+			outputErr = ephemeral.Wipe()
+		}
+		if wroteThought && !thoughtEndedWithNewline && outputErr == nil {
+			_, outputErr = io.WriteString(stdout, "\n")
+			thoughtEndedWithNewline = true
+		}
+		wroteThought = false
+		output.WriteString(content)
+		endedWithNewline = strings.HasSuffix(content, "\n")
+		if outputErr == nil {
+			var n int
+			n, outputErr = io.WriteString(stdout, content)
+			if outputErr == nil && n != len(content) {
+				outputErr = io.ErrShortWrite
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if outputErr == nil {
-				outputErr = ephemeral.Wipe()
-			}
-			output.WriteString(content)
-			endedWithNewline = strings.HasSuffix(content, "\n")
-			if outputErr == nil {
-				var n int
-				n, outputErr = io.WriteString(stdout, content)
-				if outputErr == nil && n != len(content) {
-					outputErr = io.ErrShortWrite
-				}
-			}
-		},
-	)
+		}
+	}
+	var err error
+	if thoughtRunner, ok := aiRunner.(shell.ThoughtAIRunner); ok {
+		err = thoughtRunner.RunTurnWithThought(ctx, prompt, onFeedback, onThought, onContent)
+	} else {
+		err = aiRunner.RunTurn(ctx, prompt, onFeedback, onContent)
+	}
 	mu.Lock()
 	if outputErr == nil {
 		outputErr = ephemeral.Wipe()
