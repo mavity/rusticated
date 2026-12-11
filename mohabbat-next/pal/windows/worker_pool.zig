@@ -3,7 +3,8 @@ const win = @import("win_ffi.zig");
 
 pub const DEFAULT_T_READY_NS: u64 = 50_000; // 50 us initial estimate
 pub const DEFAULT_T_IDLE_NS: u64 = 5_000_000_000; // 5 s linear retirement step
-pub const MAX_POOL_WORKERS: usize = 64;
+pub const INITIAL_POOL_SLOTS: usize = 64;
+pub const MAX_POOL_WORKERS: usize = std.math.maxInt(usize);
 pub const INITIAL_QUEUE_CAP: usize = 256;
 
 /// Implements the Spec §7 / 10.9 Thread-Spawn Pacing Law and Linear Time-Based Retirement.
@@ -70,6 +71,7 @@ pub const WorkerSlot = struct {
     thread_h: win.HANDLE = null,
     pool_ptr: usize = 0,
     slot_idx: u16 = 0,
+    next: ?*WorkerSlot = null,
 };
 
 pub const ExecWorkFn = *const fn (*anyopaque, usize) void;
@@ -90,6 +92,8 @@ pub const WinWorkerPool = struct {
     p_create_thread: ?*const fn (?*anyopaque, usize, *const fn (?*anyopaque) callconv(win.win_cc) u32, ?*anyopaque, u32, ?*u32) callconv(win.win_cc) win.HANDLE = null,
     p_close_handle: ?*const fn (win.HANDLE) callconv(win.win_cc) i32 = null,
     p_get_tick_count64: ?*const fn () callconv(win.win_cc) u64 = null,
+    p_qpc: ?*const fn (*i64) callconv(win.win_cc) i32 = null,
+    qpc_freq: u64 = 0,
     pal_heap: win.HANDLE = null,
     p_heap_alloc: ?*const fn (win.HANDLE, u32, usize) callconv(win.win_cc) ?[*]u8 = null,
     p_heap_free: ?*const fn (win.HANDLE, u32, ?*anyopaque) callconv(win.win_cc) i32 = null,
@@ -100,7 +104,9 @@ pub const WinWorkerPool = struct {
     q_cap: usize = INITIAL_QUEUE_CAP,
     q_head: usize = 0,
     q_tail: usize = 0,
-    slots: [MAX_POOL_WORKERS]WorkerSlot = @splat(.{}),
+    slots: [INITIAL_POOL_SLOTS]WorkerSlot = @splat(.{}),
+    extra_slots_head: ?*WorkerSlot = null,
+    next_slot_idx: u16 = INITIAL_POOL_SLOTS,
 
     fn queueSlice(self: *WinWorkerPool) [*]usize {
         return self.dyn_queue orelse &self.initial_queue;
@@ -135,9 +141,44 @@ pub const WinWorkerPool = struct {
         return true;
     }
 
-    fn nowNs(self: *const WinWorkerPool) u64 {
+    pub fn nowNs(self: *const WinWorkerPool) u64 {
+        if (self.p_qpc) |qpc| {
+            if (self.qpc_freq > 0) {
+                var counter: i64 = 0;
+                if (qpc(&counter) != 0 and counter >= 0) {
+                    const c: u64 = @intCast(counter);
+                    const freq = self.qpc_freq;
+                    const secs = c / freq;
+                    const rem = c % freq;
+                    const rem_ns = if (freq <= 18_000_000_000)
+                        (rem * 1_000_000_000) / freq
+                    else
+                        (rem / (freq / 1_000_000_000));
+                    return secs *% 1_000_000_000 +% rem_ns;
+                }
+            }
+        }
         if (self.p_get_tick_count64) |gtc| return gtc() * 1_000_000;
         return 0;
+    }
+
+    fn allocExtraSlotLocked(self: *WinWorkerPool) ?*WorkerSlot {
+        const bytes = @sizeOf(WorkerSlot);
+        const raw: ?[*]u8 = if (self.pal_heap != null and self.p_heap_alloc != null)
+            self.p_heap_alloc.?(self.pal_heap, 0, bytes)
+        else if (self.p_virtual_alloc) |va|
+            va(null, bytes, 0x3000, 0x04)
+        else
+            null;
+        const mem_raw = raw orelse return null;
+        const slot: *WorkerSlot = @ptrCast(@alignCast(mem_raw));
+        slot.* = .{
+            .slot_idx = self.next_slot_idx,
+            .next = self.extra_slots_head,
+        };
+        self.next_slot_idx +%= 1;
+        self.extra_slots_head = slot;
+        return slot;
     }
 
     pub fn submit(self: *WinWorkerPool, op_ptr: usize) bool {
@@ -176,7 +217,7 @@ pub const WinWorkerPool = struct {
         const rel = self.p_release_srw orelse return;
         const cth = self.p_create_thread orelse return;
         acq(&self.srw_lock);
-        var chosen: ?usize = null;
+        var chosen: ?*WorkerSlot = null;
         for (&self.slots, 0..) |*slot, idx| {
             if (!slot.used) {
                 if (slot.thread_h != null) {
@@ -186,26 +227,48 @@ pub const WinWorkerPool = struct {
                 slot.used = true;
                 slot.pool_ptr = @intFromPtr(self);
                 slot.slot_idx = @intCast(idx);
-                chosen = idx;
+                chosen = slot;
                 break;
+            }
+        }
+        if (chosen == null) {
+            var cur = self.extra_slots_head;
+            while (cur) |slot| : (cur = slot.next) {
+                if (!slot.used) {
+                    if (slot.thread_h != null) {
+                        if (self.p_close_handle) |ch| _ = ch(slot.thread_h);
+                        slot.thread_h = null;
+                    }
+                    slot.used = true;
+                    slot.pool_ptr = @intFromPtr(self);
+                    chosen = slot;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) {
+            if (self.allocExtraSlotLocked()) |slot| {
+                slot.used = true;
+                slot.pool_ptr = @intFromPtr(self);
+                chosen = slot;
             }
         }
         rel(&self.srw_lock);
 
-        const idx = chosen orelse {
+        const slot = chosen orelse {
             acq(&self.srw_lock);
             self.policy.onSpawnFailed();
             rel(&self.srw_lock);
             return;
         };
 
-        const th = cth(null, 128 * 1024, workerEntry, &self.slots[idx], 0, null);
+        const th = cth(null, 128 * 1024, workerEntry, slot, 0, null);
         acq(&self.srw_lock);
         if (th == null) {
-            self.slots[idx].used = false;
+            slot.used = false;
             self.policy.onSpawnFailed();
         } else {
-            self.slots[idx].thread_h = th;
+            slot.thread_h = th;
         }
         rel(&self.srw_lock);
     }
@@ -283,4 +346,45 @@ test "Windows PacedScalingPolicy enforces single-flight, pacing, and linear reti
     try std.testing.expect(!p.tryRetire(14_999_999_999));
     try std.testing.expect(p.tryRetire(15_000_000_000));
     try std.testing.expectEqual(@as(usize, 1), p.active_workers);
+}
+
+test "Windows WinWorkerPool uses QPC for sub-microsecond nowNs and scales past 64 slots" {
+    const QpcMock = struct {
+        var counter: i64 = 2500;
+        var extra_buf: [256]u8 align(16) = @splat(0);
+        var extra_off: usize = 0;
+        fn qpc(out: *i64) callconv(win.win_cc) i32 {
+            out.* = counter;
+            return 1;
+        }
+        fn acq(_: *usize) callconv(win.win_cc) void {}
+        fn rel(_: *usize) callconv(win.win_cc) void {}
+        fn heapAlloc(_: win.HANDLE, _: u32, bytes: usize) callconv(win.win_cc) ?[*]u8 {
+            const aligned = (extra_off + 15) & ~@as(usize, 15);
+            if (aligned + bytes > extra_buf.len) return null;
+            extra_off = aligned + bytes;
+            return extra_buf[aligned..].ptr;
+        }
+        fn createThread(_: ?*anyopaque, _: usize, _: *const fn (?*anyopaque) callconv(win.win_cc) u32, _: ?*anyopaque, _: u32, _: ?*u32) callconv(win.win_cc) win.HANDLE {
+            return @ptrFromInt(0x701);
+        }
+    };
+    QpcMock.extra_off = 0;
+    var pool: WinWorkerPool = .{};
+    pool.p_qpc = QpcMock.qpc;
+    pool.qpc_freq = 10_000_000; // 10 MHz -> 100 ns/tick
+    try std.testing.expectEqual(@as(u64, 250_000), pool.nowNs());
+
+    for (&pool.slots) |*slot| {
+        slot.used = true;
+    }
+    pool.pal_heap = @ptrFromInt(1);
+    pool.p_acquire_srw = QpcMock.acq;
+    pool.p_release_srw = QpcMock.rel;
+    pool.p_heap_alloc = QpcMock.heapAlloc;
+    pool.p_create_thread = QpcMock.createThread;
+    pool.spawnOneWorker();
+    try std.testing.expect(pool.extra_slots_head != null);
+    try std.testing.expect(pool.extra_slots_head.?.used);
+    try std.testing.expectEqual(@as(u16, INITIAL_POOL_SLOTS), pool.extra_slots_head.?.slot_idx);
 }

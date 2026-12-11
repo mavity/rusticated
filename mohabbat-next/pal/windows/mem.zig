@@ -5,6 +5,8 @@ const worker_pool = @import("worker_pool.zig");
 
 pub const HandleEntry = struct {
     used: bool = false,
+    closing: bool = false,
+    ref_count: u32 = 0,
     token: u64 = 0,
     prev: ?*HandleEntry = null,
     next: ?*HandleEntry = null,
@@ -28,6 +30,11 @@ pub const HandleEntry = struct {
     dir_first: bool = false,
     dir_find_data: win.Win32FindDataW = .{},
     seq_pos: u64 = 0,
+};
+
+pub const WSABuf = extern struct {
+    len: u32 = 0,
+    buf: ?[*]u8 = null,
 };
 
 pub const OpKind = enum(u8) {
@@ -68,14 +75,18 @@ pub const PendingOp = struct {
     used: bool = false,
     prev: ?*PendingOp = null,
     next: ?*PendingOp = null,
+    q_next: ?*PendingOp = null,
     kind: OpKind = .none,
     work_kind: WorkOpKind = .none,
     guest_ov: ?*pal_abi.Overlapped = null,
     handle_token: u64 = 0,
+    held_handle: ?*HandleEntry = null,
     sock_fd: usize = 0,
     pal_state: ?*anyopaque = null,
     buf: ?[*]u8 = null,
     len: usize = 0,
+    staging_buf: ?[*]u8 = null,
+    staging_len: usize = 0,
     buf2: ?[*]const u8 = null,
     len2: usize = 0,
     flags: u32 = 0,
@@ -87,12 +98,16 @@ pub const PendingOp = struct {
     offset: i64 = 0,
     deadline_ms: u64 = 0,
     canceled: bool = false,
+    posted: bool = false,
     native_io: bool = false,
     is_udp: bool = false,
     file_offset: u64 = 0,
     advance_seq: bool = false,
     append_write: bool = false,
     worker_handle: win.HANDLE = null,
+    wait_reg_handle: win.HANDLE = null,
+    wsa_buf: WSABuf = .{},
+    wsa_flags: u32 = 0,
     win_error: u32 = 0,
     win_ov: win.WinOverlapped = .{},
     res_ov: pal_abi.Overlapped = .{},
@@ -103,6 +118,7 @@ pub const PalState = struct {
     host: win.WindowsPlatformHost = undefined,
     kernel32: ?*anyopaque = null,
     ws2_32: ?*anyopaque = null,
+    mswsock: ?*anyopaque = null,
     crypt32: ?*anyopaque = null,
     bcrypt: ?*anyopaque = null,
     user32: ?*anyopaque = null,
@@ -114,8 +130,18 @@ pub const PalState = struct {
     stdin_thread: win.HANDLE = null,
     stdin_req_event: win.HANDLE = null,
     stdin_op: ?*PendingOp = null,
+    stdout_thread: win.HANDLE = null,
+    stdout_req_event: win.HANDLE = null,
+    stdout_q_srw: usize = 0,
+    stdout_q_head: ?*PendingOp = null,
+    stdout_q_tail: ?*PendingOp = null,
     p_create_event_w: ?*const fn (?*anyopaque, i32, i32, ?[*:0]const u16) callconv(win.win_cc) win.HANDLE = null,
     p_set_event: ?*const fn (win.HANDLE) callconv(win.win_cc) i32 = null,
+    p_register_wait: ?*const fn (*win.HANDLE, win.HANDLE, *const fn (?*anyopaque, u8) callconv(win.win_cc) void, ?*anyopaque, u32, u32) callconv(win.win_cc) i32 = null,
+    p_unregister_wait_ex: ?*const fn (win.HANDLE, win.HANDLE) callconv(win.win_cc) i32 = null,
+    p_qpc: ?*const fn (*i64) callconv(win.win_cc) i32 = null,
+    p_qpf: ?*const fn (*i64) callconv(win.win_cc) i32 = null,
+    qpc_freq: u64 = 0,
     next_token: u64 = 3,
     pal_heap: win.HANDLE = null,
     fail_alloc: bool = false,
@@ -133,6 +159,7 @@ pub const PalState = struct {
     has_system_info_hash: bool = false,
     system_info_version: u32 = 1,
     pool_ptr: ?*worker_pool.WinWorkerPool = null,
+    net_pool_ptr: ?*worker_pool.WinWorkerPool = null,
     handles_srw: usize = 0,
     ops_srw: usize = 0,
     dll_srw: usize = 0,
@@ -335,11 +362,72 @@ pub fn unlockHandles(s: *PalState) void {
     if (s.p_release_srw) |rel| rel(&s.handles_srw);
 }
 
+pub const ClosedHandleSnapshot = struct {
+    is_pty: bool = false,
+    pty_read: win.HANDLE = null,
+    pty_write: win.HANDLE = null,
+    is_dir: bool = false,
+    dir_find: win.HANDLE = win.INVALID_HANDLE_VALUE,
+    dir_path_w: ?[*:0]u16 = null,
+    is_socket: bool = false,
+    raw_handle: win.HANDLE = null,
+};
+
+pub fn closeHandleSnapshot(s: *PalState, snap: ClosedHandleSnapshot) void {
+    if (snap.is_pty) {
+        if (snap.raw_handle != null) {
+            if (resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
+                const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
+                const cpc: ClosePconFn = @ptrCast(@alignCast(p_cpc));
+                cpc(snap.raw_handle);
+            }
+        }
+        if (s.p_close_handle) |ch| {
+            if (snap.pty_read != null) _ = ch(snap.pty_read);
+            if (snap.pty_write != null) _ = ch(snap.pty_write);
+        }
+    } else if (snap.is_dir) {
+        if (snap.dir_find != win.INVALID_HANDLE_VALUE) {
+            if (s.p_find_close) |fc| {
+                _ = fc(snap.dir_find);
+            } else if (resolveKernel32(s, "FindClose")) |p_fc| {
+                const FindCloseFn = *const fn (win.HANDLE) callconv(win.win_cc) i32;
+                const fc: FindCloseFn = @ptrCast(@alignCast(p_fc));
+                _ = fc(snap.dir_find);
+            }
+        }
+        if (snap.dir_path_w) |p| {
+            freeWideAlloc(s, @ptrCast(@constCast(p)));
+        }
+    } else if (snap.is_socket) {
+        if (resolveDll(s, &s.ws2_32, "ws2_32.dll", "closesocket")) |p_cs| {
+            const CloseSockFn = *const fn (usize) callconv(win.win_cc) i32;
+            const cs: CloseSockFn = @ptrCast(@alignCast(p_cs));
+            _ = cs(@intFromPtr(snap.raw_handle));
+        }
+    } else if (snap.raw_handle != null and snap.raw_handle != win.INVALID_HANDLE_VALUE) {
+        if (s.p_close_handle) |ch| _ = ch(snap.raw_handle);
+    }
+}
+
+pub fn snapshotHandleLocked(h: *const HandleEntry) ClosedHandleSnapshot {
+    return .{
+        .is_pty = h.is_pty,
+        .pty_read = h.pty_read,
+        .pty_write = h.pty_write,
+        .is_dir = h.is_dir,
+        .dir_find = h.dir_find,
+        .dir_path_w = h.dir_path_w,
+        .is_socket = h.is_socket,
+        .raw_handle = h.handle,
+    };
+}
+
 pub fn findHandleLocked(s: *PalState, token: u64) ?*HandleEntry {
     if (token < 3) return null;
     var cur = s.active_handles_head;
     while (cur) |h| : (cur = h.next) {
-        if (h.used and h.token == token) return h;
+        if (h.used and !h.closing and h.token == token) return h;
     }
     return null;
 }
@@ -349,6 +437,31 @@ pub fn findHandle(s: *PalState, token: u64) ?*HandleEntry {
     lockHandles(s);
     defer unlockHandles(s);
     return findHandleLocked(s, token);
+}
+
+pub fn acquireHandle(s: *PalState, token: u64) ?*HandleEntry {
+    if (token < 3) return null;
+    lockHandles(s);
+    defer unlockHandles(s);
+    const h = findHandleLocked(s, token) orelse return null;
+    h.ref_count += 1;
+    return h;
+}
+
+pub fn releaseHandle(s: *PalState, h: *HandleEntry) void {
+    var snap: ?ClosedHandleSnapshot = null;
+    lockHandles(s);
+    if (h.ref_count > 0) {
+        h.ref_count -= 1;
+    }
+    if (h.used and h.closing and h.ref_count == 0) {
+        snap = snapshotHandleLocked(h);
+        freeHandleLocked(s, h);
+    }
+    unlockHandles(s);
+    if (snap) |closed| {
+        closeHandleSnapshot(s, closed);
+    }
 }
 
 pub fn allocHandleLocked(s: *PalState) ?*HandleEntry {
