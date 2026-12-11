@@ -4,6 +4,13 @@ const pal_abi = @import("pal_abi");
 const pal_bridge = @import("pal_bridge.zig");
 const guest_memory = @import("guest_memory.zig");
 const virtual_io = @import("virtual_io.zig");
+const mount_fs = @import("mount_fs.zig");
+
+var g_mounts: ?*const mount_fs.MountTable = null;
+
+pub fn setMounts(m: ?*const mount_fs.MountTable) void {
+    g_mounts = m;
+}
 
 pub const EntryKind = enum(u8) {
     none = 0,
@@ -173,6 +180,7 @@ pub const GuestContext = struct {
     child_proc: ?*virtual_io.ChildProc = null,
     args_packed: []u8 = &.{},
     args_count: u32 = 0,
+    has_args_override: bool = false,
     env_packed: []u8 = &.{},
     env_count: u32 = 0,
     has_env_override: bool = false,
@@ -316,7 +324,7 @@ fn envGetRandom(caller: *zwasm.Caller, buf_ptr: i32, buf_len: i32) void {
 fn envGetArgs(caller: *zwasm.Caller, buf_ptr: i32, buf_cap: i32) i64 {
     const ctx = caller.data(GuestContext);
     const s = guestSliceChecked(caller, buf_ptr, buf_cap);
-    if (ctx.is_root) {
+    if (ctx.is_root and !ctx.has_args_override) {
         return @bitCast(pal_bridge.abi().get_args(s.ptr, s.len));
     }
     const needed = ctx.args_packed.len;
@@ -329,7 +337,7 @@ fn envGetArgs(caller: *zwasm.Caller, buf_ptr: i32, buf_cap: i32) i64 {
 fn envGetEnv(caller: *zwasm.Caller, buf_ptr: i32, buf_cap: i32) i64 {
     const ctx = caller.data(GuestContext);
     const s = guestSliceChecked(caller, buf_ptr, buf_cap);
-    if (ctx.is_root or !ctx.has_env_override) {
+    if (!ctx.has_env_override) {
         return @bitCast(pal_bridge.abi().get_env(s.ptr, s.len));
     }
     const needed = ctx.env_packed.len;
@@ -362,10 +370,47 @@ fn envGetCwd(caller: *zwasm.Caller, buf_ptr: i32, buf_cap: i32) i64 {
     return @bitCast(@as(u64, n));
 }
 
+fn effectiveCwd(ctx: *const GuestContext, scratch: []u8) []const u8 {
+    if (ctx.cwd_buf.len > 0) return ctx.cwd_buf;
+    const got: usize = @intCast(pal_bridge.abi().get_cwd(scratch.ptr, scratch.len));
+    return scratch[0..@min(got, scratch.len)];
+}
+
 fn envSetCwd(caller: *zwasm.Caller, path_ptr: i32, path_len: i32) i32 {
     const ctx = caller.data(GuestContext);
     const s = guestSliceChecked(caller, path_ptr, path_len);
+    if (g_mounts) |mt| {
+        if (!mt.isEmpty()) {
+            var cwd_scratch: [1024]u8 = undefined;
+            const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
+            if (mt.resolve(ctx.alloc, s, cur_cwd, true)) |res| {
+                switch (res) {
+                    .found => |f| {
+                        if (f.node.kind == .dir) {
+                            const norm = mount_fs.MountTable.normalizeGuestPath(ctx.alloc, s, cur_cwd) catch return @bitCast(pal_abi.ERROR_NOMEM);
+                            if (ctx.cwd_buf.len > 0) ctx.alloc.free(ctx.cwd_buf);
+                            ctx.cwd_buf = norm;
+                            return 0;
+                        }
+                        return @bitCast(pal_abi.ERROR_NOTDIR);
+                    },
+                    .synthetic_dir => {
+                        const norm = mount_fs.MountTable.normalizeGuestPath(ctx.alloc, s, cur_cwd) catch return @bitCast(pal_abi.ERROR_NOMEM);
+                        if (ctx.cwd_buf.len > 0) ctx.alloc.free(ctx.cwd_buf);
+                        ctx.cwd_buf = norm;
+                        return 0;
+                    },
+                    .err => |e| return @bitCast(e),
+                    .not_found => {},
+                }
+            } else |_| {}
+        }
+    }
     if (ctx.is_root) {
+        if (ctx.cwd_buf.len > 0) {
+            ctx.alloc.free(ctx.cwd_buf);
+            ctx.cwd_buf = &.{};
+        }
         return @bitCast(pal_bridge.abi().set_cwd(s.ptr, s.len));
     }
     if (s.len == 0) return @bitCast(pal_abi.ERROR_INVALID);
@@ -422,8 +467,21 @@ fn envRead(caller: *zwasm.Caller, ov_ptr: i32, handle: i64, buf_ptr: i32, buf_le
                 virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
             };
         },
+        .mem_file => |mf| {
+            const is_pos = (ov.flags & pal_abi.READ_FLAG_POSITIONAL) != 0;
+            const pos: usize = if (is_pos) blk: {
+                const pos_sl = guestSliceChecked(caller, ov_ptr + @sizeOf(pal_abi.Overlapped), 8);
+                const raw_off = std.mem.readInt(i64, pos_sl[0..8], .little);
+                break :blk if (raw_off < 0) 0 else @intCast(@min(@as(u64, @intCast(raw_off)), mf.data.len));
+            } else mf.offset;
+            const avail = if (pos < mf.data.len) mf.data.len - pos else 0;
+            const n = @min(avail, s.len);
+            if (n > 0) @memcpy(s[0..n], mf.data[pos..][0..n]);
+            if (!is_pos) mf.offset = pos + n;
+            virtual_io.completeGuestOverlapped(ov, 0, 0, n);
+        },
         .null_stream => virtual_io.completeGuestOverlapped(ov, 0, 0, 0),
-        .free, .pipe_write, .pty_child_write, .child_proc => {
+        .free, .pipe_write, .pty_child_write, .child_proc, .mem_dir => {
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
         },
     }
@@ -459,7 +517,7 @@ fn envWrite(caller: *zwasm.Caller, ov_ptr: i32, handle: i64, buf_ptr: i32, buf_l
             };
         },
         .null_stream => virtual_io.completeGuestOverlapped(ov, 0, 0, s.len),
-        .free, .pipe_read, .pty_child_read, .child_proc => {
+        .free, .pipe_read, .pty_child_read, .child_proc, .mem_file, .mem_dir => {
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
         },
     }
@@ -477,8 +535,26 @@ fn envSeek(caller: *zwasm.Caller, ov_ptr: i32, handle: i64, offset: i64, whence:
         .pipe_read, .pipe_write, .pty, .pty_child_read, .pty_child_write => {
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_SPIPE, 0, 0);
         },
+        .mem_file => |mf| {
+            const base: i64 = switch (whence) {
+                0 => 0,
+                1 => @intCast(mf.offset),
+                2 => @intCast(mf.data.len),
+                else => {
+                    virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_INVALID, 0, 0);
+                    return;
+                },
+            };
+            const target = base + offset;
+            if (target < 0) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_INVALID, 0, 0);
+                return;
+            }
+            mf.offset = @intCast(target);
+            virtual_io.completeGuestOverlapped(ov, 0, 0, @intCast(target));
+        },
         .null_stream => virtual_io.completeGuestOverlapped(ov, 0, 0, 0),
-        .free, .child_proc => virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0),
+        .free, .child_proc, .mem_dir => virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0),
     }
 }
 
@@ -504,10 +580,164 @@ fn envHandleClose(caller: *zwasm.Caller, handle: i64) void {
     ctx.handles.close(@bitCast(handle), ctx, closeHostHandle);
 }
 
+fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, flags: u32) bool {
+    const mt = g_mounts orelse return false;
+    if (mt.isEmpty()) return false;
+    var cwd_scratch: [1024]u8 = undefined;
+    const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
+
+    const access_mode = flags & 3;
+    const is_write = access_mode != 0 or (flags & (pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_TRUNC | pal_abi.OPEN_FLAG_APPEND)) != 0;
+
+    const res = mt.resolve(ctx.alloc, raw, cur_cwd, true) catch return false;
+    switch (res) {
+        .found => |f| {
+            if ((flags & pal_abi.OPEN_FLAG_CREATE) != 0 and (flags & pal_abi.OPEN_FLAG_EXCL) != 0) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_EXIST, 0, 0);
+                return true;
+            }
+            if (is_write) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+                return true;
+            }
+            if (f.node.kind == .dir) {
+                const md = (mt.openDirEntries(ctx.alloc, raw, cur_cwd) catch {
+                    virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                    return true;
+                }) orelse {
+                    virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOENT, 0, 0);
+                    return true;
+                };
+                const gh = ctx.handles.allocEntry(ctx.alloc, .{ .mem_dir = md }) catch {
+                    md.deinit();
+                    virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                    return true;
+                };
+                virtual_io.completeGuestOverlapped(ov, 0, 0, gh);
+                return true;
+            }
+            if ((flags & pal_abi.OPEN_FLAG_DIRECTORY) != 0) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOTDIR, 0, 0);
+                return true;
+            }
+            const mf = ctx.alloc.create(mount_fs.OpenMemFile) catch {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return true;
+            };
+            mf.* = .{ .alloc = ctx.alloc, .data = f.node.data, .offset = 0 };
+            const gh = ctx.handles.allocEntry(ctx.alloc, .{ .mem_file = mf }) catch {
+                mf.deinit();
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return true;
+            };
+            virtual_io.completeGuestOverlapped(ov, 0, 0, gh);
+            return true;
+        },
+        .synthetic_dir => {
+            if (is_write) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+                return true;
+            }
+            const md = (mt.openDirEntries(ctx.alloc, raw, cur_cwd) catch {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return true;
+            }) orelse return false;
+            const gh = ctx.handles.allocEntry(ctx.alloc, .{ .mem_dir = md }) catch {
+                md.deinit();
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return true;
+            };
+            virtual_io.completeGuestOverlapped(ov, 0, 0, gh);
+            return true;
+        },
+        .err => |e| {
+            virtual_io.completeGuestOverlapped(ov, e, 0, 0);
+            return true;
+        },
+        .not_found => {
+            if (mt.isReadOnlyTarget(ctx.alloc, raw, cur_cwd)) {
+                virtual_io.completeGuestOverlapped(ov, if (is_write) pal_abi.ERROR_ACCES else pal_abi.ERROR_NOENT, 0, 0);
+                return true;
+            }
+            return false;
+        },
+    }
+}
+
+fn tryMountStat(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, flags: u32, out: []u8) bool {
+    const mt = g_mounts orelse return false;
+    if (mt.isEmpty()) return false;
+    if (out.len < @sizeOf(pal_abi.AbiStat)) return false;
+    var cwd_scratch: [1024]u8 = undefined;
+    const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
+    const follow = (flags & pal_abi.PATH_STAT_FLAG_NOFOLLOW) == 0;
+    const res = mt.resolve(ctx.alloc, raw, cur_cwd, follow) catch return false;
+    switch (res) {
+        .found => |f| {
+            var st: pal_abi.AbiStat = .{};
+            mount_fs.MountTable.fillStat(f.node, &st);
+            @memcpy(out[0..@sizeOf(pal_abi.AbiStat)], std.mem.asBytes(&st));
+            virtual_io.completeGuestOverlapped(ov, 0, 0, 0);
+            return true;
+        },
+        .synthetic_dir => {
+            var st: pal_abi.AbiStat = .{};
+            mount_fs.MountTable.fillSyntheticDirStat(&st);
+            @memcpy(out[0..@sizeOf(pal_abi.AbiStat)], std.mem.asBytes(&st));
+            virtual_io.completeGuestOverlapped(ov, 0, 0, 0);
+            return true;
+        },
+        .err => |e| {
+            virtual_io.completeGuestOverlapped(ov, e, 0, 0);
+            return true;
+        },
+        .not_found => return false,
+    }
+}
+
+fn tryMountReadlink(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, out: []u8) bool {
+    const mt = g_mounts orelse return false;
+    if (mt.isEmpty()) return false;
+    var cwd_scratch: [1024]u8 = undefined;
+    const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
+    const res = mt.resolve(ctx.alloc, raw, cur_cwd, false) catch return false;
+    switch (res) {
+        .found => |f| {
+            if (f.node.kind != .symlink) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_INVALID, 0, 0);
+                return true;
+            }
+            const n = @min(f.node.target.len, out.len);
+            if (n > 0) @memcpy(out[0..n], f.node.target[0..n]);
+            virtual_io.completeGuestOverlapped(ov, 0, 0, f.node.target.len);
+            return true;
+        },
+        .synthetic_dir => {
+            virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_INVALID, 0, 0);
+            return true;
+        },
+        .err => |e| {
+            virtual_io.completeGuestOverlapped(ov, e, 0, 0);
+            return true;
+        },
+        .not_found => return false,
+    }
+}
+
+fn isMountReadOnly(ctx: *const GuestContext, raw: []const u8) bool {
+    const mt = g_mounts orelse return false;
+    if (mt.isEmpty()) return false;
+    var cwd_scratch: [1024]u8 = undefined;
+    const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
+    return mt.isReadOnlyTarget(ctx.alloc, raw, cur_cwd);
+}
+
 fn envPathOpen(caller: *zwasm.Caller, ov_ptr: i32, path_ptr: i32, path_len: i32, flags: i32) void {
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
     const raw = guestSliceChecked(caller, path_ptr, path_len);
+
+    if (tryMountOpen(ctx, ov, raw, @bitCast(flags))) return;
 
     if (allocSysrootCandidate(ctx, raw) catch null) |sys_path| {
         const orig_dup = ctx.alloc.dupe(u8, raw) catch {
@@ -564,6 +794,10 @@ fn envDirRead(caller: *zwasm.Caller, ov_ptr: i32, handle: i64, buf_ptr: i32, buf
     };
     switch (entry) {
         .host => |h| pal_bridge.abi().dir_read(ov, h.token, s.ptr, s.len),
+        .mem_dir => |md| {
+            const written = md.readPacked(s);
+            virtual_io.completeGuestOverlapped(ov, 0, 0, written);
+        },
         else => virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOTDIR, 0, 0),
     }
 }
@@ -583,6 +817,8 @@ fn envPathStat(caller: *zwasm.Caller, ov_ptr: i32, path_ptr: i32, path_len: i32,
     const ov = guestOverlapped(caller, ov_ptr);
     const p = guestSliceChecked(caller, path_ptr, path_len);
     const o = guestSliceChecked(caller, out_ptr, out_cap);
+
+    if (tryMountStat(ctx, ov, p, @bitCast(flags), o)) return;
 
     if (allocSysrootCandidate(ctx, p) catch null) |sys_path| {
         const orig_dup = ctx.alloc.dupe(u8, p) catch {
@@ -630,6 +866,10 @@ fn envPathLink(caller: *zwasm.Caller, ov_ptr: i32, s_ptr: i32, s_len: i32, d_ptr
     const ov = guestOverlapped(caller, ov_ptr);
     const s = guestSliceChecked(caller, s_ptr, s_len);
     const d = guestSliceChecked(caller, d_ptr, d_len);
+    if (isMountReadOnly(ctx, d)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     const r_s = allocResolvedPath(ctx, s) catch null;
     const r_d = allocResolvedPath(ctx, d) catch null;
     if (r_s != null or r_d != null) {
@@ -655,6 +895,10 @@ fn envPathSymlink(caller: *zwasm.Caller, ov_ptr: i32, t_ptr: i32, t_len: i32, l_
     const ov = guestOverlapped(caller, ov_ptr);
     const t = guestSliceChecked(caller, t_ptr, t_len);
     const l = guestSliceChecked(caller, l_ptr, l_len);
+    if (isMountReadOnly(ctx, l)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     if (allocResolvedPath(ctx, l) catch null) |r_l| {
         const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
             ctx.alloc.free(r_l);
@@ -674,6 +918,8 @@ fn envPathReadlink(caller: *zwasm.Caller, ov_ptr: i32, p_ptr: i32, p_len: i32, o
     const ov = guestOverlapped(caller, ov_ptr);
     const p = guestSliceChecked(caller, p_ptr, p_len);
     const o = guestSliceChecked(caller, o_ptr, o_cap);
+
+    if (tryMountReadlink(ctx, ov, p, o)) return;
 
     if (allocSysrootCandidate(ctx, p) catch null) |sys_path| {
         const orig_dup = ctx.alloc.dupe(u8, p) catch {
@@ -716,6 +962,10 @@ fn envPathChmod(caller: *zwasm.Caller, ov_ptr: i32, p_ptr: i32, p_len: i32, mode
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
     const p = guestSliceChecked(caller, p_ptr, p_len);
+    if (isMountReadOnly(ctx, p)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     if (allocResolvedPath(ctx, p) catch null) |r_p| {
         const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
             ctx.alloc.free(r_p);
@@ -734,6 +984,10 @@ fn envPathSetTimes(caller: *zwasm.Caller, ov_ptr: i32, p_ptr: i32, p_len: i32, a
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
     const p = guestSliceChecked(caller, p_ptr, p_len);
+    if (isMountReadOnly(ctx, p)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     if (allocResolvedPath(ctx, p) catch null) |r_p| {
         const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
             ctx.alloc.free(r_p);
@@ -752,6 +1006,10 @@ fn envPathRemove(caller: *zwasm.Caller, ov_ptr: i32, p_ptr: i32, p_len: i32, fla
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
     const p = guestSliceChecked(caller, p_ptr, p_len);
+    if (isMountReadOnly(ctx, p)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     if (allocResolvedPath(ctx, p) catch null) |r_p| {
         const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
             ctx.alloc.free(r_p);
@@ -770,6 +1028,10 @@ fn envPathMkdir(caller: *zwasm.Caller, ov_ptr: i32, p_ptr: i32, p_len: i32, mode
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
     const p = guestSliceChecked(caller, p_ptr, p_len);
+    if (isMountReadOnly(ctx, p)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     if (allocResolvedPath(ctx, p) catch null) |r_p| {
         const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
             ctx.alloc.free(r_p);
@@ -789,6 +1051,10 @@ fn envPathRename(caller: *zwasm.Caller, ov_ptr: i32, o_ptr: i32, o_len: i32, n_p
     const ov = guestOverlapped(caller, ov_ptr);
     const o = guestSliceChecked(caller, o_ptr, o_len);
     const n = guestSliceChecked(caller, n_ptr, n_len);
+    if (isMountReadOnly(ctx, o) or isMountReadOnly(ctx, n)) {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_ACCES, 0, 0);
+        return;
+    }
     const r_o = allocResolvedPath(ctx, o) catch null;
     const r_n = allocResolvedPath(ctx, n) catch null;
     if (r_o != null or r_n != null) {

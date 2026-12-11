@@ -539,6 +539,34 @@ pub fn exportIntrinsics() void {
             while (str[i] != 0) : (i += 1) {}
             return i;
         }
+        fn _udivmodti4(a: u128, b: u128, rem: ?*u128) callconv(.c) u128 {
+            if (b == 0) {
+                if (rem) |r| r.* = 0;
+                return 0;
+            }
+            var q: u128 = 0;
+            var r: u128 = 0;
+            var i: u8 = 128;
+            while (i > 0) {
+                i -= 1;
+                r = (r << 1) | ((a >> @intCast(i)) & 1);
+                if (r >= b) {
+                    r -= b;
+                    q |= (@as(u128, 1) << @intCast(i));
+                }
+            }
+            if (rem) |rp| rp.* = r;
+            return q;
+        }
+        fn _divti3(a: i128, b: i128) callconv(.c) i128 {
+            const neg_a = a < 0;
+            const neg_b = b < 0;
+            const ua: u128 = if (neg_a) @bitCast(-%a) else @bitCast(a);
+            const ub: u128 = if (neg_b) @bitCast(-%b) else @bitCast(b);
+            const uq = _udivmodti4(ua, ub, null);
+            const q: i128 = @bitCast(uq);
+            return if (neg_a != neg_b) -%q else q;
+        }
     };
     @export(&Intrinsics._memcpy, .{ .name = "memcpy" });
     @export(&Intrinsics._memset, .{ .name = "memset" });
@@ -546,6 +574,8 @@ pub fn exportIntrinsics() void {
     @export(&Intrinsics._memcmp, .{ .name = "memcmp" });
     @export(&Intrinsics._memcmp, .{ .name = "bcmp" });
     @export(&Intrinsics._strlen, .{ .name = "strlen" });
+    @export(&Intrinsics._udivmodti4, .{ .name = "__udivmodti4" });
+    @export(&Intrinsics._divti3, .{ .name = "__divti3" });
 
     const Math = struct {
         fn _trunc(x: f64) callconv(.c) f64 {
