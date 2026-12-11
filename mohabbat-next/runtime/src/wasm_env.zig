@@ -1122,15 +1122,49 @@ fn envNetAccept(caller: *zwasm.Caller, ov_ptr: i32, listener: i64) void {
 }
 
 fn envNetLookup(caller: *zwasm.Caller, ov_ptr: i32, n_ptr: i32, n_len: i32, o_ptr: i32, o_cap: i32) void {
+    const ctx = caller.data(GuestContext);
+    const ov = guestOverlapped(caller, ov_ptr);
     const n = guestSliceChecked(caller, n_ptr, n_len);
-    const o = guestSliceChecked(caller, o_ptr, o_cap);
-    pal_bridge.abi().net_lookup(guestOverlapped(caller, ov_ptr), n.ptr, n.len, o.ptr, o.len);
+    _ = guestSliceChecked(caller, o_ptr, o_cap);
+    const name_copy = ctx.alloc.dupe(u8, n) catch {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
+        ctx.alloc.free(name_copy);
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    wop.owned_buf1 = name_copy;
+    const out = guestSliceChecked(caller, o_ptr, o_cap);
+    pal_bridge.abi().net_lookup(wop.headerPtr(), name_copy.ptr, name_copy.len, out.ptr, out.len);
+    finishWrappedOrSubmit(ctx, wop);
 }
 
 fn envNetCertVerify(caller: *zwasm.Caller, ov_ptr: i32, n_ptr: i32, n_len: i32, c_ptr: i32, c_len: i32) void {
+    const ctx = caller.data(GuestContext);
+    const ov = guestOverlapped(caller, ov_ptr);
     const n = guestSliceChecked(caller, n_ptr, n_len);
     const c = guestSliceChecked(caller, c_ptr, c_len);
-    pal_bridge.abi().net_cert_verify(guestOverlapped(caller, ov_ptr), n.ptr, n.len, c.ptr, c.len);
+    const name_copy = ctx.alloc.dupe(u8, n) catch {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    const chain_copy = ctx.alloc.dupe(u8, c) catch {
+        ctx.alloc.free(name_copy);
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
+        ctx.alloc.free(name_copy);
+        ctx.alloc.free(chain_copy);
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    wop.owned_buf1 = name_copy;
+    wop.owned_buf2 = chain_copy;
+    pal_bridge.abi().net_cert_verify(wop.headerPtr(), name_copy.ptr, name_copy.len, chain_copy.ptr, chain_copy.len);
+    finishWrappedOrSubmit(ctx, wop);
 }
 
 fn envProcessSpawn(caller: *zwasm.Caller, ov_ptr: i32, cfg_ptr: i32, cfg_len: i32) void {
@@ -1144,6 +1178,78 @@ fn envProcessSpawn(caller: *zwasm.Caller, ov_ptr: i32, cfg_ptr: i32, cfg_len: i3
     forwardHostSpawn(ctx, ov_ptr, cfg);
 }
 
+fn translateHostSpawnCfg(alloc: std.mem.Allocator, ctx: *GuestContext, cfg: []const u8) !?[]u8 {
+    // cfg layout:
+    //   prog\0 arg...\0 \0 env...\0 \0 cwd\0 \0 stdio...\0 \0
+    // If any stdio entry is "fd:<guest_tok>" where guest_tok maps to a .host handle,
+    // rewrite it to "fd:<host_tok>".
+    var pos: usize = 0;
+    const nextStr = struct {
+        fn call(buf: []const u8, p: *usize) ?[]const u8 {
+            if (p.* >= buf.len) return null;
+            const start = p.*;
+            while (p.* < buf.len and buf[p.*] != 0) : (p.* += 1) {}
+            const end = p.*;
+            if (p.* < buf.len) p.* += 1;
+            return buf[start..end];
+        }
+    }.call;
+
+    _ = nextStr(cfg, &pos) orelse return null; // prog
+    while (nextStr(cfg, &pos)) |a| {
+        if (a.len == 0) break;
+    }
+    while (nextStr(cfg, &pos)) |e| {
+        if (e.len == 0) break;
+    }
+    if (nextStr(cfg, &pos)) |c| {
+        if (c.len > 0 and pos < cfg.len and cfg[pos] == 0) pos += 1;
+    }
+    const stdio_start = pos;
+    if (stdio_start >= cfg.len) return null;
+
+    var needs_rewrite = false;
+    var scan = stdio_start;
+    while (nextStr(cfg, &scan)) |spec| {
+        if (spec.len == 0) break;
+        if (std.mem.startsWith(u8, spec, "fd:")) {
+            needs_rewrite = true;
+            break;
+        }
+    }
+    if (!needs_rewrite) return null;
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, cfg[0..stdio_start]);
+
+    var p2 = stdio_start;
+    while (nextStr(cfg, &p2)) |spec| {
+        if (spec.len == 0) {
+            try out.append(alloc, 0);
+            break;
+        }
+        if (std.mem.startsWith(u8, spec, "fd:")) {
+            const gtok = std.fmt.parseInt(u64, spec[3..], 10) catch 0;
+            if (ctx.handles.get(gtok)) |entry| {
+                switch (entry) {
+                    .host => |h| {
+                        var buf: [32]u8 = undefined;
+                        const rewritten = std.fmt.bufPrint(&buf, "fd:{d}", .{h.token}) catch spec;
+                        try out.appendSlice(alloc, rewritten);
+                        try out.append(alloc, 0);
+                        continue;
+                    },
+                    else => {},
+                }
+            }
+        }
+        try out.appendSlice(alloc, spec);
+        try out.append(alloc, 0);
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 pub fn forwardHostSpawn(ctx: *GuestContext, ov_ptr: i32, cfg: []const u8) void {
     const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .host_spawn, ctx.owner(), ov_ptr) catch {
         if (ctx.owner().overlappedAt(ov_ptr, pal_abi.Overlapped)) |ov| {
@@ -1151,7 +1257,12 @@ pub fn forwardHostSpawn(ctx: *GuestContext, ov_ptr: i32, cfg: []const u8) void {
         }
         return;
     };
-    pal_bridge.abi().process_spawn(wop.headerPtr(), cfg.ptr, cfg.len);
+    const translated = translateHostSpawnCfg(ctx.alloc, ctx, cfg) catch null;
+    if (translated) |t| {
+        wop.owned_buf1 = t;
+    }
+    const use_cfg = translated orelse cfg;
+    pal_bridge.abi().process_spawn(wop.headerPtr(), use_cfg.ptr, use_cfg.len);
     if (!pollOneWrappedOp(wop, ctx)) {
         if (g_callbacks) |cb| {
             cb.submit_wrapped_fn(cb.ptr, wop);
@@ -1164,6 +1275,32 @@ pub fn forwardHostSpawn(ctx: *GuestContext, ov_ptr: i32, cfg: []const u8) void {
 fn envProcessPipe(caller: *zwasm.Caller, ov_ptr: i32) void {
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
+    var host_ov: pal_abi.Overlapped = .{};
+    pal_bridge.abi().process_pipe(&host_ov);
+    if (@atomicLoad(u32, &host_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED != 0) {
+        if (host_ov.@"error" != 0) {
+            virtual_io.completeGuestOverlapped(ov, host_ov.@"error", host_ov.continued, 0);
+            return;
+        }
+        const host_r: u64 = host_ov.result_ext & 0xffff_ffff;
+        const host_w: u64 = host_ov.result_ext >> 32;
+        const r_h = ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = host_r, .owned = true } }) catch {
+            pal_bridge.abi().handle_close(host_r);
+            pal_bridge.abi().handle_close(host_w);
+            virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        const w_h = ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = host_w, .owned = true } }) catch {
+            ctx.handles.close(r_h, ctx, closeHostHandle);
+            pal_bridge.abi().handle_close(host_w);
+            virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        const packed_handles: u64 = (w_h << 32) | (r_h & 0xffff_ffff);
+        virtual_io.completeGuestOverlapped(ov, 0, 0, packed_handles);
+        return;
+    }
+    // Fallback to VirtualPipe if host process_pipe did not complete inline
     const pipe = virtual_io.VirtualPipe.create(ctx.alloc) catch {
         virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
         return;

@@ -132,6 +132,27 @@ func (m *tuiMockAIRunner) Close() {}
 
 // extractEmulatorLines extracts all non-empty visual lines from a vt.Emulator's
 // scrollback and active screen grid so tests can verify the exact visual screen
+func replayVTEmulator(t *testing.T, width, height int, raw string) *vt.Emulator {
+	t.Helper()
+	emu := vt.NewEmulator(width, height)
+	responsesDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, emu)
+		responsesDone <- err
+	}()
+	if _, err := emu.WriteString(raw); err != nil {
+		_ = emu.Close()
+		t.Fatalf("replay terminal output: %v", err)
+	}
+	if err := emu.Close(); err != nil {
+		t.Fatalf("close VT emulator: %v", err)
+	}
+	if err := <-responsesDone; err != nil {
+		t.Fatalf("drain VT emulator responses: %v", err)
+	}
+	return emu
+}
+
 // that a real terminal emulator displays after replaying Host's raw ANSI output.
 func extractEmulatorLines(emu *vt.Emulator, width, height int) []string {
 	var lines []string
@@ -372,10 +393,10 @@ func TestAppTUI_EndToEnd_RealFilesystemAndAIFallback(t *testing.T) {
 
 	// Verify the ordered substrings of rendered screen lines in the VT emulator
 	wantLineSubstrings := []string{
-		"wearable all-weather shell v" + shell.Version(),
+		"wearable shell v" + shell.Version(),
 		"- bash",
-		"file manager (Ctrl+O)",
-		"AI harness (ask anything in prompt)",
+		"file manager (Escape)",
+		"AI in shell prompt",
 		"፧mkdir sub && echo real_fs_content > sub/created.txt",
 		"፧cd sub && cat created.txt",
 		"real_fs_content",
@@ -496,8 +517,7 @@ func TestAppTUI_EndToEnd_ScrollbackEjectionOnSmallViewport(t *testing.T) {
 		t.Fatal("expected overflow rows to be ejected via WriteToScrollback on 80x10 viewport")
 	}
 
-	emu := vt.NewEmulator(termW, termH)
-	_, _ = emu.WriteString(rawTermOut.String())
+	emu := replayVTEmulator(t, termW, termH, rawTermOut.String())
 
 	var nonEmptyAllLines []string
 	for _, line := range extractEmulatorLines(emu, termW, termH) {
@@ -507,10 +527,10 @@ func TestAppTUI_EndToEnd_ScrollbackEjectionOnSmallViewport(t *testing.T) {
 	}
 
 	wantFullHistoryAndViewport := []string{
-		"wearable all-weather shell v" + shell.Version(),
+		"wearable shell v" + shell.Version(),
 		"- bash",
-		"file manager (Ctrl+O)",
-		"AI harness (ask anything in prompt)",
+		"file manager (Escape)",
+		"AI in shell prompt",
 		"፧echo line_1 > f.txt && cat f.txt",
 		"line_1",
 		"፧echo line_2 > f.txt && cat f.txt",
@@ -1319,8 +1339,7 @@ func TestAppTUI_ExitWithPanelsOpenRemovesPanelsAndRetainsHistory(t *testing.T) {
 	}
 
 	// Verify against VT emulator that the final screen has no blue panels
-	emu := vt.NewEmulator(termW, termH)
-	_, _ = emu.WriteString(rawTermOut.String())
+	emu := replayVTEmulator(t, termW, termH, rawTermOut.String())
 
 	var finalLines []string
 	for _, line := range extractEmulatorLines(emu, termW, termH) {

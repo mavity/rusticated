@@ -1,4 +1,4 @@
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 use std::fs::File;
 use std::io::{AsyncRead, AsyncWrite};
 use std::tty::{stdin, stdout};
