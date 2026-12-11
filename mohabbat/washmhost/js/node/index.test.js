@@ -203,8 +203,8 @@ test('get_platform_info includes the versioned system context', () => {
     host.memory = memory;
     const { env } = makeBrainImports(host, []);
     const ptr = 128;
-    assert.equal(env.get_platform_info(ptr, 1264), 0);
-    assert.equal(env.get_platform_info(ptr, 1263), 1);
+    assert.equal(env.get_platform_info(ptr, 1328), 0);
+    assert.equal(env.get_platform_info(ptr, 1327), 1);
 
     const view = new DataView(memory.buffer);
     assert.equal(view.getUint32(ptr + 936, true), 1);
@@ -1278,3 +1278,38 @@ test('path_remove removes an empty directory with flag 0x200', async () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('Windows path_stat distinguishes executable files and honors session path_chmod overrides', {
+    skip: process.platform !== 'win32',
+}, async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'washmhost-win-mode-'));
+    const txtFile = path.join(tmpDir, 'plain.txt');
+    const shFile = path.join(tmpDir, 'run.sh');
+    const shebangFile = path.join(tmpDir, 'noext');
+    fs.writeFileSync(txtFile, 'hello');
+    fs.writeFileSync(shFile, 'echo hi\n');
+    fs.writeFileSync(shebangFile, '#!/bin/sh\necho hi\n');
+    try {
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        const host = new HostState({ listenProcessSignals: false });
+        host.memory = memory;
+        const { env } = makeBrainImports(host, []);
+        const statMode = async (filePath) => {
+            const len = writeString(memory, 256, filePath);
+            env.path_stat(64, 256, len, 0, 512, 112);
+            assert.equal(await waitForHostResult(host, memory, 64), 0);
+            return new DataView(memory.buffer, 512, 112).getUint32(4, true);
+        };
+        assert.equal(await statMode(txtFile), 0o100644);
+        assert.equal(await statMode(shFile), 0o100755);
+        assert.equal(await statMode(shebangFile), 0o100644);
+
+        const len = writeString(memory, 256, txtFile);
+        env.path_chmod(64, 256, len, 0o755);
+        assert.equal(await waitForHostResult(host, memory, 64), 0);
+        assert.equal(await statMode(txtFile), 0o100755);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+

@@ -12,7 +12,7 @@ func TestVSCodeToolServerExecUsesFreshSessions(t *testing.T) {
 	initialDir := t.TempDir()
 	server := NewVSCodeToolServer(initialDir, time.Minute)
 
-	first, err := server.Dispatch(context.Background(), "exec", json.RawMessage(`{"command":"cd /"}`))
+	first, err := server.Dispatch(context.Background(), "exec", json.RawMessage(`{"command":"cd .."}`))
 	if err != nil {
 		t.Fatalf("first exec: %v", err)
 	}

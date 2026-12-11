@@ -261,7 +261,7 @@ fn expectFilled(actual: []const u8, value: u8) !void {
 }
 
 pub fn getPlatformInfo(s: *PalState, out: [*]u8, cap: usize) u32 {
-    if (cap < 1264) return pal_abi.ERROR_INVALID;
+    if (cap < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
     var info: pal_abi.AbiPlatformInfo = .{};
     info.path_separator = '\\';
     info.path_list_separator = ';';

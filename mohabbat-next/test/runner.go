@@ -862,7 +862,7 @@ var workspaceGoModules = []goModule{
 var rustWorkspacePackages = []rustPackage{
 	{Name: "rusticated", Path: "rusticated-rust"},
 	{Name: "demo", Path: "demo"},
-	{Name: "brot", Path: "mohabbat/brot", TestFeatures: []string{"rusticated-test-harness"}},
+	{Name: "brot", Path: "mohabbat/brot", UnsupportedWasm: "brot is a #![no_std] loader binary targeting wasm32-unknown-unknown without rusticated-test-harness"},
 	{Name: "nodepty", Path: "mohabbat/nodepty", UnsupportedWasm: "Node PTY addon has platform backends only for Windows, Linux, and macOS"},
 	{Name: "loch", Path: "demo/loch"},
 	{Name: "kabibi-rust", Path: "kabibi-rust"},

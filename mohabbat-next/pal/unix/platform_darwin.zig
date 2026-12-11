@@ -478,7 +478,7 @@ fn envLookup(s: *PalState, key: [*:0]const u8) ?[]const u8 {
 }
 
 fn abiGetPlatformInfo(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
-    if (cap < 1264) return pal_abi.ERROR_INVALID;
+    if (cap < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
     const s = statePtr();
     var info: pal_abi.AbiPlatformInfo = .{};
     info.path_separator = '/';

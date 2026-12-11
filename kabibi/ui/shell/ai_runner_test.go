@@ -100,11 +100,9 @@ func TestKabibiHelperSystemMessageExplainsSemanticFileSearch(t *testing.T) {
 	const taskDescription = "Inspect the browser implementation and avoid unrelated files."
 	got := kabibiHelperSystemMessage(taskDescription)
 	for _, want := range []string{
-		"find_files",
-		"find_content",
-		"Semantic content search is enabled by default",
-		"find_paths only for structural globs",
-		"read_file",
+		"meticulous and thorough helper",
+		"Use any tools necessary to carry out the task effectively",
+		"The absolute unconditional mandate:",
 		taskDescription,
 	} {
 		if !strings.Contains(got, want) {
@@ -145,7 +143,7 @@ func TestKabibiHelperUsesSemanticContentSearchForConceptDiscovery(t *testing.T) 
 		switch requests.Add(1) {
 		case 1:
 			if len(request.Messages) < 2 || request.Messages[0].Role != "system" ||
-				!strings.Contains(request.Messages[0].Content, "Semantic content search is enabled by default") ||
+				!strings.Contains(request.Messages[0].Content, "The absolute unconditional mandate:") ||
 				!strings.Contains(request.Messages[0].Content, "task-specific discovery constraints") ||
 				request.Messages[1].Role != "user" ||
 				!strings.Contains(request.Messages[1].Content, "Find the browser runtime initialization") {

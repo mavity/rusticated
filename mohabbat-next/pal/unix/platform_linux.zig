@@ -478,7 +478,7 @@ fn pollSystemContextChanged(s: *PalState) bool {
 }
 
 fn abiGetPlatformInfoFull(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
-    if (cap < 1264) return pal_abi.ERROR_INVALID;
+    if (cap < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
     var info: pal_abi.AbiPlatformInfo = .{};
     info.path_separator = '/';
     info.path_list_separator = ':';

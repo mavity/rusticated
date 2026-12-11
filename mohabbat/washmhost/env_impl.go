@@ -51,6 +51,7 @@ type HostEnv struct {
 	kwemuPayload              []byte
 	kwemuSysroot              string
 	mounts                    *MountTable
+	modeOverrides             map[string]uint32
 	jitRuntime                wazero.Runtime
 	jitMods                   map[uint32]jitSlotEntry
 }

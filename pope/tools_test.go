@@ -20,18 +20,18 @@ func TestToolsUseDeclarativeSchemas(t *testing.T) {
 	}{
 		"exec": {
 			description: "Execute a shell command on the host system and return its output.",
-			required:    []string{"command", "explanation"},
-			properties:  []string{"command", "explanation"},
+			required:    []string{"command"},
+			properties:  []string{"command"},
 		},
 		"read_file": {
 			description: "Read the contents of a local file at the specified path.",
-			required:    []string{"path", "explanation"},
-			properties:  []string{"path", "explanation"},
+			required:    []string{"path"},
+			properties:  []string{"path"},
 		},
 		"write_file": {
 			description: "Write or overwrite content to a local file at the specified path.",
-			required:    []string{"path", "content", "explanation"},
-			properties:  []string{"path", "content", "explanation"},
+			required:    []string{"path", "content"},
+			properties:  []string{"path", "content"},
 		},
 	}
 	if len(Tools) != len(want) {

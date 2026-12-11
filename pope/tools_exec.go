@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"os/exec"
-	"runtime"
+
+	"github.com/mavity/rusticated/platform"
 )
 
 type ExecInput struct {
@@ -21,7 +22,7 @@ func Exec(ctx context.Context, in ExecInput, feedback LogFeedback) (any, error) 
 		feedback(lead)
 	}
 	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
+	if platform.HostOS() == "windows" {
 		cmd = exec.CommandContext(ctx, "cmd.exe", "/c", in.Command)
 	} else {
 		cmd = exec.CommandContext(ctx, "sh", "-c", in.Command)

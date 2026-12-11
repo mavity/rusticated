@@ -284,6 +284,10 @@ async function resolvePtyProgram(program, env, cwd) {
 function translatePath(p, cwd = null) {
   if (typeof p !== 'string' || p.length === 0) return p;
   if (process.platform === 'win32') {
+    const upper = p.toUpperCase();
+    if (p === '/dev/null' || upper === 'NUL' || upper === '\\\\.\\NUL') return '\\\\.\\NUL';
+    if (upper === 'CONIN$' || upper === '\\\\.\\CONIN$') return '\\\\.\\CONIN$';
+    if (upper === 'CONOUT$' || upper === '\\\\.\\CONOUT$') return '\\\\.\\CONOUT$';
     if (p === '/') return path.win32.normalize(cwd || process.cwd());
     const guestDrivePath = p.replace(/^\/([A-Za-z]:\/)/, '$1');
     const nativePath = guestDrivePath.replace(/\//g, '\\');
@@ -325,7 +329,25 @@ const STAT_VALID_RDEV      = 1n << 9n;
 const STAT_VALID_BLKSIZE   = 1n << 10n;
 const STAT_VALID_BLOCKS    = 1n << 11n;
 
-export function marshalStat(st) {
+function isWindowsExecutableHostFile(hostPath) {
+  if (!hostPath) return false;
+  const ext = path.extname(hostPath).toLowerCase();
+  if (ext === '.sh') return true;
+  if (ext) {
+    const pathext = process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD';
+    for (const item of pathext.split(';')) {
+      if (item.trim().toLowerCase() === ext) return true;
+    }
+  }
+  return false;
+}
+
+function normalizeModeOverrideKey(hostPath) {
+  const cleaned = path.resolve(hostPath);
+  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+}
+
+export function marshalStat(st, hostPath = '', modeOverride = undefined) {
   let kind = STAT_KIND_UNKNOWN;
   if (st.isFile())               kind = STAT_KIND_FILE;
   else if (st.isDirectory())     kind = STAT_KIND_DIR;
@@ -336,7 +358,25 @@ export function marshalStat(st) {
   else if (st.isSocket())       kind = STAT_KIND_SOCKET;
 
   let mode = Number(st.mode & 0xffffffffn);
-  if (process.platform === 'win32' && kind === STAT_KIND_DIR) mode |= 0o111;
+  if (process.platform === 'win32') {
+    if (hostPath) {
+      if (kind === STAT_KIND_DIR) {
+        mode = 0o040000 | 0o755;
+      } else if (kind === STAT_KIND_SYMLINK) {
+        mode = 0o120000 | 0o777;
+      } else if (kind === STAT_KIND_FILE) {
+        const readonly = (mode & 0o200) === 0;
+        const exec = isWindowsExecutableHostFile(hostPath);
+        const perm = readonly ? (exec ? 0o555 : 0o444) : (exec ? 0o755 : 0o644);
+        mode = 0o100000 | perm;
+      }
+    } else if (kind === STAT_KIND_DIR) {
+      mode |= 0o111;
+    }
+    if (modeOverride !== undefined) {
+      mode = (mode & ~0o7777) | (Number(modeOverride) & 0o7777);
+    }
+  }
   const size = st.size;
   const blksize = st.blksize > 0n ? st.blksize : 4096n;
   const blocks = st.blocks > 0n || size === 0n ? st.blocks : (size + 511n) / 512n;
@@ -1512,10 +1552,19 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
     const statFn = noFollow ? fs.promises.lstat : fs.promises.stat;
     statFn(pathStr, { bigint: true }).then((st) => {
+      let modeOverride;
+      if (process.platform === 'win32' && hs.modeOverrides && hs.modeOverrides.size > 0) {
+        modeOverride = hs.modeOverrides.get(normalizeModeOverrideKey(pathStr));
+        if (modeOverride === undefined && !noFollow) {
+          try {
+            modeOverride = hs.modeOverrides.get(normalizeModeOverrideKey(fs.realpathSync(pathStr)));
+          } catch (_) {}
+        }
+      }
       hs.enqueue(() => {
         if (!hs.isOpActive(ovPtr, opId)) return;
         if (Number(outLen) < 112) { hs.completeOp(ovPtr, opId, wasiERANGE, 0, 112); return; }
-        guestWrite(Number(outPtr), marshalStat(st));
+        guestWrite(Number(outPtr), marshalStat(st, pathStr, modeOverride));
         hs.completeOp(ovPtr, opId, 0, 0, 112);
       });
     }).catch((e) => {
@@ -1646,6 +1695,10 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const pathStr = translatePath(rawPath, hs.cwd);
     const opId = hs.registerOp(ovPtr);
     const chmod = (targetPath) => fs.chmod(targetPath, Number(mode), (err) => {
+      if (!err && process.platform === 'win32') {
+        if (!hs.modeOverrides) hs.modeOverrides = new Map();
+        hs.modeOverrides.set(normalizeModeOverrideKey(targetPath), Number(mode) & 0o7777);
+      }
       hs.enqueue(() => hs.completeOp(ovPtr, opId, mapErrno(err), 0, 0));
     });
     if (process.platform === 'win32') {
@@ -1737,6 +1790,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         ? fs.promises.rmdir(pathStr)
         : fs.promises.unlink(pathStr);
       return removePromise.then(() => {
+        if (hs.modeOverrides) hs.modeOverrides.delete(normalizeModeOverrideKey(pathStr));
         hs.enqueue(() => hs.completeOp(ovPtr, opId, 0, 0, 0));
       });
     }).catch((err) => {
@@ -1772,6 +1826,13 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const newStr = translatePath(rawNew, hs.cwd);
     const opId = hs.registerOp(ovPtr);
     fs.rename(oldStr, newStr, (err) => {
+      if (!err && hs.modeOverrides) {
+        const oldKey = normalizeModeOverrideKey(oldStr);
+        if (hs.modeOverrides.has(oldKey)) {
+          hs.modeOverrides.set(normalizeModeOverrideKey(newStr), hs.modeOverrides.get(oldKey));
+          hs.modeOverrides.delete(oldKey);
+        }
+      }
       hs.enqueue(() => hs.completeOp(ovPtr, opId, mapErrno(err), 0, 0));
     });
   }
@@ -2734,10 +2795,9 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ptr i32, len i32) -> i32 errno
   // 1264-byte binary struct — mirrors env_utils.go layout
   function get_platform_info(ptr, maxLen) {
-    const baseSize = 1264;
     const structSize = 1328;
     const cap = Number(maxLen);
-    if (cap < baseSize) return wasiE2BIG;
+    if (cap < structSize) return wasiE2BIG;
 
     const buf = Buffer.alloc(structSize);
 
