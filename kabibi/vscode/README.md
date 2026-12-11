@@ -14,6 +14,18 @@ Copilot to a visible Kabibi, CMD, or Bash terminal.
   returned by `exec`.
 - Read and write the browser workspace at `/workspace`; Desktop and remote
   Node hosts use the workspace's actual filesystem paths.
+- Run ARM64 Linux ELF binaries via the embedded `kwemu` emulator on both Web
+  and Desktop hosts (always enabled, no extra download required).
+- Opt in to read-only toolchain and archive mounts via VS Code settings
+  (`kabibi.toolchains`, `kabibi.toolchainBaseUrl`, `kabibi.mounts`).
+
+## Settings
+
+| Setting | Default | Scope | Description |
+| --- | --- | --- | --- |
+| `kabibi.toolchains` | `[]` | Web (`vscode.dev`) | Opt-in ARM64 toolchains (`zig`, `go`, `rust`, `python`, `node`, `crt-musl`) mounted in the background and shared across terminals and Copilot tools. |
+| `kabibi.toolchainBaseUrl` | `https://assets.kabi.bi/` | Web & Desktop | Base URL for downloading opt-in toolchain ZIP archives. |
+| `kabibi.mounts` | `[]` | Desktop / Remote Node | Opt-in read-only mounts (toolchain names or `/mount/path:source` specs) loaded before shell boot and shared across terminals and Copilot tools. |
 
 Normally completed `exec` calls discard their shell session. A command that
 outlives its foreground timeout is ejected into a managed background job; its

@@ -13,6 +13,7 @@ import {
   unpackArchiveIntoMount,
   tryMountGitHTTP,
   resolveExecutableForKwemu,
+  mergeMountEnvObject,
 } from './index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -257,4 +258,21 @@ test('tryMountGitHTTP decodes Smart HTTP PACK v2 with OFS_DELTA', async () => {
   assert.equal(mt.resolve('/opt/repo/a.txt', '/', true).node.data.toString(), 'hello');
   assert.equal(mt.resolve('/opt/repo/b.sh', '/', true).node.data.toString(), 'hello!');
   assert.equal(mt.resolve('/opt/repo/b.sh', '/', true).node.mode, 0o755);
+});
+
+test('mergeMountEnvObject joins PATH using path.delimiter without corrupting Windows paths', () => {
+  const specs = [
+    { mountPath: '/opt/zig', source: 'zig', kind: 'toolchain_zig' },
+    { mountPath: '/opt/go', source: 'go', kind: 'toolchain_go' },
+  ];
+  const basePath = process.platform === 'win32'
+    ? 'C:\\Windows\\System32;C:\\Program Files\\Git\\bin'
+    : '/usr/local/bin:/usr/bin:/bin';
+  const merged = mergeMountEnvObject({ PATH: basePath }, specs);
+  const parts = merged.PATH.split(path.delimiter);
+  assert.equal(parts[0], '/opt/zig');
+  assert.equal(parts[1], '/opt/go/bin');
+  assert.equal(parts[2], process.platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/local/bin');
+  assert.equal(merged.GOROOT, '/opt/go');
+  assert.equal(merged.ZIG_GLOBAL_CACHE_DIR, '/tmp/zig-cache');
 });

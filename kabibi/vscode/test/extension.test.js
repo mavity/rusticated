@@ -197,3 +197,55 @@ test('duplicate multi-root folder names receive stable unique mount names', () =
     ['repo', 'repo-2']
   );
 });
+
+test('extensionShellArgs strips --mount flags and preserves --disable-ai', () => {
+  assert.deepEqual(
+    extension.extensionShellArgs({
+      args: ['kabibi', '--mount', 'zig', '--mount=/opt/go:go.zip', '-c', 'echo hi']
+    }),
+    ['kabibi', '-c', 'echo hi', '--disable-ai']
+  );
+});
+
+test('loadCachedKabibiBundle unpacks brain and kwemu while preserving loadCachedKabibiWasm', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kabibi-bundle-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const vegetablePath = path.join(root, 'kabibi.bat');
+  await fs.writeFile(vegetablePath, Buffer.from([9, 8, 7]));
+  const fakeExports = {
+    unpackVegetableBundle: async () => ({
+      brain: new Uint8Array([0x00, 0x61, 0x73, 0x6d]).buffer,
+      kwemu: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).buffer
+    })
+  };
+  const bundle = await extension.loadCachedKabibiBundle(
+    null,
+    null,
+    fakeExports,
+    { developmentVegetablePath: vegetablePath }
+  );
+  assert.equal(bundle.brain.byteLength, 4);
+  assert.equal(bundle.kwemu.byteLength, 8);
+  assert.ok(bundle.kwemuModule instanceof WebAssembly.Module);
+  const wasm = await extension.loadCachedKabibiWasm(
+    null,
+    null,
+    fakeExports,
+    { developmentVegetablePath: vegetablePath }
+  );
+  assert.equal(wasm.byteLength, 4);
+});
+
+test('applyEnvLayers joins PATH using provided delimiter without duplicating entries', () => {
+  const env = extension.applyEnvLayers(
+    { PATH: 'C:\\Windows\\System32;C:\\Tools' },
+    [
+      { binDirs: ['/opt/zig'], env: { ZIG_GLOBAL_CACHE_DIR: '/tmp/zig-cache' } },
+      { binDirs: ['/opt/go/bin'], env: { GOROOT: '/opt/go' } }
+    ],
+    ';'
+  );
+  assert.equal(env.PATH, '/opt/zig;/opt/go/bin;C:\\Windows\\System32;C:\\Tools');
+  assert.equal(env.ZIG_GLOBAL_CACHE_DIR, '/tmp/zig-cache');
+  assert.equal(env.GOROOT, '/opt/go');
+});
