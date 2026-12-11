@@ -665,7 +665,7 @@ func applyDialogShadow(buf *terminal.CellBuf, dlgRect terminal.Rect, theme ui.Th
 					hWeight = (1.0 - rightSteps[rightDist]) / (1.0 - rightSteps[1])
 				}
 				if hWeight > 0 {
-					factor = 1.0 - vDarkness*hWeight*0.7
+					factor = 1.0 - vDarkness*hWeight
 				}
 			}
 

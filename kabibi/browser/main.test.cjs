@@ -952,7 +952,7 @@ test('super-demo updates the page title from its startup banner version', async 
     host,
     mode: 'super-demo'
   });
-  attachedCallbacks.stdout(new TextEncoder().encode('🐚 K A B I B I : wearable all-weather shell v0.8.'));
+  attachedCallbacks.stdout(new TextEncoder().encode('🐚 K A B I B I : wearable shell v0.8.'));
   assert.equal(document.title, 'CRT Super-Demo');
   attachedCallbacks.stdout(new TextEncoder().encode('15\n   - bash\n'));
   assert.equal(document.title, 'Kabibi v0.8.15');

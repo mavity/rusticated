@@ -306,6 +306,25 @@ pub fn dirRead(s: *PalState, ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, l
     mem.completeInline(ov, 0, 0, written);
 }
 
+fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    const tail = haystack[haystack.len - suffix.len ..];
+    for (tail, suffix) |a, b| {
+        const la = if (a >= 'A' and a <= 'Z') a + 32 else a;
+        if (la != b) return false;
+    }
+    return true;
+}
+
+fn hasWindowsExecutableExtension(path: []const u8) bool {
+    return endsWithIgnoreCase(path, ".exe") or
+        endsWithIgnoreCase(path, ".bat") or
+        endsWithIgnoreCase(path, ".cmd") or
+        endsWithIgnoreCase(path, ".com") or
+        endsWithIgnoreCase(path, ".ps1") or
+        endsWithIgnoreCase(path, ".sh");
+}
+
 pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, flags: u32, out: [*]u8, cap: usize) void {
     if (cap < @sizeOf(pal_abi.AbiStat)) {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
@@ -404,8 +423,18 @@ pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
         pal_abi.STAT_KIND_DIR
     else
         pal_abi.STAT_KIND_FILE;
-    st.mode = if ((attr.attributes & 0x1) != 0) 0o444 else 0o755;
-    if (st.kind == pal_abi.STAT_KIND_DIR) st.mode |= 0o111;
+    st.mode = switch (st.kind) {
+        pal_abi.STAT_KIND_DIR => if ((attr.attributes & 0x1) != 0) @as(u32, 0o555) else 0o755,
+        pal_abi.STAT_KIND_SYMLINK => 0o777,
+        else => blk: {
+            const readonly = (attr.attributes & 0x1) != 0;
+            const is_exec = hasWindowsExecutableExtension(path[0..len]);
+            break :blk if (readonly)
+                (if (is_exec) @as(u32, 0o555) else 0o444)
+            else
+                (if (is_exec) @as(u32, 0o755) else 0o644);
+        },
+    };
     st.size = (@as(u64, attr.size_high) << 32) | attr.size_low;
     st.mtime_ns = win.fileTimeToUnixNs(attr.last_write_time);
     st.atime_ns = win.fileTimeToUnixNs(attr.last_access_time);
@@ -1404,13 +1433,27 @@ test "Windows filesystem path_stat validates output and maps file metadata" {
     const regular: *const pal_abi.AbiStat = @ptrCast(@alignCast(&out));
     try std.testing.expectEqual(pal_abi.STAT_KIND_FILE, regular.kind);
     try std.testing.expectEqual(@as(u64, 0x2_0000_0004), regular.size);
-    try std.testing.expectEqual(@as(u32, 0o755), regular.mode);
+    try std.testing.expectEqual(@as(u32, 0o644), regular.mode);
+
+    pathStat(&state, &ov, "x.exe", 5, 0, &out, size);
+    const exe_file: *const pal_abi.AbiStat = @ptrCast(@alignCast(&out));
+    try std.testing.expectEqual(@as(u32, 0o755), exe_file.mode);
+
+    pathStat(&state, &ov, "x.sh", 4, 0, &out, size);
+    const sh_file: *const pal_abi.AbiStat = @ptrCast(@alignCast(&out));
+    try std.testing.expectEqual(@as(u32, 0o755), sh_file.mode);
 
     @memset(&out, 0xcc);
     test_attr_data.attributes = 0x1;
     pathStat(&state, &ov, "x", 1, 0, &out, size);
     const read_only: *const pal_abi.AbiStat = @ptrCast(@alignCast(&out));
     try std.testing.expectEqual(@as(u32, 0o444), read_only.mode);
+
+    test_attr_data.attributes = 0x11;
+    pathStat(&state, &ov, "x", 1, 0, &out, size);
+    const ro_dir: *const pal_abi.AbiStat = @ptrCast(@alignCast(&out));
+    try std.testing.expectEqual(pal_abi.STAT_KIND_DIR, ro_dir.kind);
+    try std.testing.expectEqual(@as(u32, 0o555), ro_dir.mode);
 
     test_attr_data.attributes = 0x10;
     pathStat(&state, &ov, "x", 1, 0, &out, size);

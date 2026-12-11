@@ -696,6 +696,9 @@ func TestDefaultCacheDirAndUserHomeDirAreNativePaths(t *testing.T) {
 }
 
 func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
+	if platform.HostOS() == "windows" && platform.HostArch() == "arm64" {
+		t.Skip("LiteRT-LM 0.19.0 does not publish a windows/arm64 wheel")
+	}
 	cacheDir, err := assets.DefaultCacheDir()
 	if err != nil {
 		t.Skipf("DefaultCacheDir unavailable: %v", err)

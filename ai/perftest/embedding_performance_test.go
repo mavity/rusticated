@@ -11,11 +11,15 @@ import (
 
 	"ai"
 	"ai/assets"
+	"github.com/mavity/rusticated/platform"
 )
 
 const performanceVectorSize = 4915
 
 func TestRealEmbedderPerformanceAcceptance(t *testing.T) {
+	if platform.HostOS() == "windows" && platform.HostArch() == "arm64" {
+		t.Skip("LiteRT-LM 0.19.0 does not publish a windows/arm64 wheel")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 

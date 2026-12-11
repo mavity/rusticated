@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -131,18 +132,6 @@ func marshalAbiStat(stat AbiStat) []byte {
 
 func statModeAndKind(mode os.FileMode) (uint32, uint32) {
 	rawMode := uint32(mode.Perm())
-	if runtime.GOOS == "windows" {
-		switch {
-		case mode.IsDir():
-			rawMode = 0o755
-		case mode&os.ModeSymlink != 0:
-			rawMode = 0o777
-		case rawMode&0o444 == 0:
-			rawMode = 0o444
-		default:
-			rawMode = 0o755
-		}
-	}
 	switch {
 	case mode&os.ModeSetuid != 0:
 		rawMode |= 0o4000
@@ -824,6 +813,9 @@ func (h *HostEnv) sys_path_stat(ctx context.Context, m api.Module, stack []uint6
 			retCode = wasiERANGE
 		} else {
 			stat := createAbiStatAt(fi, hostPathStr, (flags&statFlagNoFollow) != 0)
+			if override, ok := h.lookupModeOverride(hostPathStr); ok {
+				stat.Mode = (stat.Mode &^ 0o7777) | (override & 0o7777)
+			}
 			payload = marshalAbiStat(stat)
 		}
 		h.fileOpsQueue <- func() {
@@ -993,6 +985,79 @@ func (h *HostEnv) sys_path_readlink(ctx context.Context, m api.Module, stack []u
 	}()
 }
 
+func normalizeModeOverrideKey(hostPath string) string {
+	cleaned := filepath.Clean(hostPath)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func (h *HostEnv) setModeOverride(hostPath string, mode uint32) {
+	if runtime.GOOS != "windows" || hostPath == "" {
+		return
+	}
+	target := hostPath
+	if resolved, err := filepath.EvalSymlinks(hostPath); err == nil {
+		target = resolved
+	}
+	key := normalizeModeOverrideKey(target)
+	h.mu.Lock()
+	if h.modeOverrides == nil {
+		h.modeOverrides = make(map[string]uint32)
+	}
+	h.modeOverrides[key] = mode & 0o7777
+	h.mu.Unlock()
+}
+
+func (h *HostEnv) lookupModeOverride(hostPath string) (uint32, bool) {
+	if runtime.GOOS != "windows" || hostPath == "" {
+		return 0, false
+	}
+	key := normalizeModeOverrideKey(hostPath)
+	h.mu.Lock()
+	mode, ok := h.modeOverrides[key]
+	h.mu.Unlock()
+	if ok {
+		return mode, true
+	}
+	if resolved, err := filepath.EvalSymlinks(hostPath); err == nil && resolved != hostPath {
+		rkey := normalizeModeOverrideKey(resolved)
+		h.mu.Lock()
+		mode, ok = h.modeOverrides[rkey]
+		h.mu.Unlock()
+		return mode, ok
+	}
+	return 0, false
+}
+
+func (h *HostEnv) deleteModeOverride(hostPath string) {
+	if runtime.GOOS != "windows" || hostPath == "" {
+		return
+	}
+	key := normalizeModeOverrideKey(hostPath)
+	h.mu.Lock()
+	delete(h.modeOverrides, key)
+	h.mu.Unlock()
+}
+
+func (h *HostEnv) renameModeOverride(oldPath, newPath string) {
+	if runtime.GOOS != "windows" || oldPath == "" || newPath == "" {
+		return
+	}
+	oldKey := normalizeModeOverrideKey(oldPath)
+	newKey := normalizeModeOverrideKey(newPath)
+	h.mu.Lock()
+	if mode, ok := h.modeOverrides[oldKey]; ok {
+		delete(h.modeOverrides, oldKey)
+		if h.modeOverrides == nil {
+			h.modeOverrides = make(map[string]uint32)
+		}
+		h.modeOverrides[newKey] = mode
+	}
+	h.mu.Unlock()
+}
+
 func (h *HostEnv) sys_path_chmod(ctx context.Context, m api.Module, stack []uint64) {
 	ovPtr := uint32(stack[0])
 	pathPtr := uint32(stack[1])
@@ -1010,7 +1075,11 @@ func (h *HostEnv) sys_path_chmod(ctx context.Context, m api.Module, stack []uint
 		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
 		return
 	}
-	err := os.Chmod(h.resolveGuestPathForHost(string(buf)), posixModeToGoFileMode(mode))
+	hostPath := h.resolveGuestPathForHost(string(buf))
+	err := os.Chmod(hostPath, posixModeToGoFileMode(mode))
+	if err == nil {
+		h.setModeOverride(hostPath, mode)
+	}
 	writeOverlapped(m, ovPtr, mapErrno(err), 0, 0)
 }
 
@@ -1049,6 +1118,9 @@ func (h *HostEnv) sys_path_remove(ctx context.Context, m api.Module, stack []uin
 		return
 	}
 	err = os.Remove(path)
+	if err == nil {
+		h.deleteModeOverride(path)
+	}
 	writeOverlapped(m, ovPtr, mapErrno(err), 0, 0)
 }
 
@@ -1089,7 +1161,12 @@ func (h *HostEnv) sys_path_rename(ctx context.Context, m api.Module, stack []uin
 		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
 		return
 	}
-	err := os.Rename(h.resolveGuestPathForHost(string(oldBuf)), h.resolveGuestPathForHost(string(newBuf)))
+	oldHostPath := h.resolveGuestPathForHost(string(oldBuf))
+	newHostPath := h.resolveGuestPathForHost(string(newBuf))
+	err := os.Rename(oldHostPath, newHostPath)
+	if err == nil {
+		h.renameModeOverride(oldHostPath, newHostPath)
+	}
 	writeOverlapped(m, ovPtr, mapErrno(err), 0, 0)
 }
 

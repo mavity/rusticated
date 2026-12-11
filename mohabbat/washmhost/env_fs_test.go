@@ -1067,3 +1067,71 @@ func TestMapErrnoEFBIG(t *testing.T) {
 		t.Fatalf("mapErrno(EFBIG) = %d, want %d", got, wasiEFBIG)
 	}
 }
+
+func TestWindowsHostStatModesAndChmodOverrides(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific host stat mode heuristics and chmod override test")
+	}
+	dir := t.TempDir()
+	txtPath := filepath.Join(dir, "plain.txt")
+	shPath := filepath.Join(dir, "script.sh")
+	shebangPath := filepath.Join(dir, "noext")
+	if err := os.WriteFile(txtPath, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shPath, []byte("echo hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shebangPath, []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := NewHostEnv()
+	mod := newMockModule(0x10000)
+
+	statMode := func(p string) uint32 {
+		t.Helper()
+		const ovPtr = 0x100
+		const pathPtr = 0x200
+		const statPtr = 0x400
+		if !mod.Memory().Write(ovPtr, make([]byte, 24)) || !mod.Memory().Write(pathPtr, []byte(p)) {
+			t.Fatal("failed to write stat args")
+		}
+		env.sys_path_stat(context.Background(), mod, []uint64{ovPtr, pathPtr, uint64(len(p)), 0, statPtr, 112})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		for {
+			env.Poll(ctx, mod)
+			res, _ := mod.Memory().Read(ovPtr, 24)
+			if binary.LittleEndian.Uint32(res)&1 != 0 {
+				if code := binary.LittleEndian.Uint32(res[4:8]); code != 0 {
+					t.Fatalf("path_stat(%q) failed with %d", p, code)
+				}
+				payload, _ := mod.Memory().Read(statPtr, 112)
+				return binary.LittleEndian.Uint32(payload[4:8])
+			}
+			if ctx.Err() != nil {
+				t.Fatal("timed out waiting for path_stat")
+			}
+		}
+	}
+
+	if got := statMode(txtPath); got != 0o100644 {
+		t.Fatalf("plain.txt mode = %#o, want 0100644", got)
+	}
+	if got := statMode(shPath); got != 0o100755 {
+		t.Fatalf("script.sh mode = %#o, want 0100755", got)
+	}
+	if got := statMode(shebangPath); got != 0o100644 {
+		t.Fatalf("extensionless noext mode = %#o, want 0100644", got)
+	}
+
+	if !mod.Memory().Write(0x200, []byte(txtPath)) {
+		t.Fatal("failed to write chmod path")
+	}
+	env.sys_path_chmod(context.Background(), mod, []uint64{0x100, 0x200, uint64(len(txtPath)), 0o755})
+	if got := statMode(txtPath); got != 0o100755 {
+		t.Fatalf("plain.txt mode after chmod 0755 = %#o, want 0100755", got)
+	}
+}
+
