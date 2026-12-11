@@ -264,6 +264,9 @@ func (e *concurrentEmbedder) removePendingLocked(job *embeddingJob) {
 func (e *concurrentEmbedder) run() {
 	defer close(e.workerDone)
 	for {
+		if e.ctx.Err() != nil {
+			return
+		}
 		if !e.hasPending() {
 			select {
 			case <-e.ctx.Done():

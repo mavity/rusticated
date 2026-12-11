@@ -12,11 +12,15 @@ import (
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--internal-build-go-test-wasm" {
-		if len(os.Args) != 4 {
-			fmt.Fprintln(os.Stderr, "internal WASM build requires a package directory and output path")
+		if len(os.Args) != 4 && len(os.Args) != 5 {
+			fmt.Fprintln(os.Stderr, "internal WASM build requires a package directory, output path, and optional -mod mode")
 			os.Exit(2)
 		}
-		os.Exit(buildGoTestWasm(os.Args[2], os.Args[3]))
+		modMode := ""
+		if len(os.Args) == 5 {
+			modMode = os.Args[4]
+		}
+		os.Exit(buildGoTestWasm(os.Args[2], os.Args[3], modMode))
 	}
 
 	var (

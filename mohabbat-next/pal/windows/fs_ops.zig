@@ -1,8 +1,155 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const pal_abi = @import("pal_abi");
 const win = @import("win_ffi.zig");
 const mem = @import("mem.zig");
 const PalState = mem.PalState;
+
+fn allocModeEntry(s: *PalState, bytes_needed: usize) ?*anyopaque {
+    if (s.fail_alloc) return null;
+    if (s.pal_heap != null) {
+        if (s.p_heap_alloc) |ha| {
+            return @ptrCast(ha(s.pal_heap, 0, @max(bytes_needed, 1)));
+        }
+    }
+    if (s.p_virtual_alloc) |va| {
+        return va(null, bytes_needed, 0x3000, 0x04);
+    }
+    if (builtin.is_test) {
+        const slice = std.heap.page_allocator.alloc(u8, @max(bytes_needed, 1)) catch return null;
+        return slice.ptr;
+    }
+    return null;
+}
+
+fn freeModeEntry(s: *PalState, entry: *mem.ModeOverrideEntry) void {
+    const raw: *anyopaque = @ptrCast(entry);
+    if (s.pal_heap != null) {
+        if (s.p_heap_free) |hf| {
+            _ = hf(s.pal_heap, 0, raw);
+            return;
+        }
+    }
+    if (s.p_virtual_free) |vf| {
+        _ = vf(raw, 0, 0x8000);
+        return;
+    }
+    if (builtin.is_test) {
+        const base: [*]u8 = @ptrCast(entry);
+        const total = @sizeOf(mem.ModeOverrideEntry) + entry.key_len;
+        std.heap.page_allocator.free(base[0..total]);
+    }
+}
+
+fn lockModeOverrides(s: *PalState) void {
+    if (s.p_acquire_srw) |acq| acq(&s.mode_srw);
+}
+
+fn unlockModeOverrides(s: *PalState) void {
+    if (s.p_release_srw) |rel| rel(&s.mode_srw);
+}
+
+fn modeOverrideKeyBytes(entry: *mem.ModeOverrideEntry) []u8 {
+    const base: [*]u8 = @ptrCast(entry);
+    return (base + @sizeOf(mem.ModeOverrideEntry))[0..entry.key_len];
+}
+
+fn normalizeModeKey(raw: []const u8, buf: []u8) ?[]const u8 {
+    if (raw.len == 0 or raw.len > buf.len) return null;
+    for (raw, 0..) |c, i| {
+        const slash = if (c == '/') '\\' else c;
+        buf[i] = if (slash >= 'A' and slash <= 'Z') slash + ('a' - 'A') else slash;
+    }
+    var end = raw.len;
+    while (end > 1 and buf[end - 1] == '\\') {
+        if (end == 3 and buf[1] == ':') break;
+        end -= 1;
+    }
+    return buf[0..end];
+}
+
+fn setModeOverride(s: *PalState, path: []const u8, mode: u32) void {
+    var kbuf: [1024]u8 = undefined;
+    const key = normalizeModeKey(path, &kbuf) orelse return;
+    const masked = mode & 0o7777;
+    lockModeOverrides(s);
+    defer unlockModeOverrides(s);
+    var cur = s.mode_overrides_head;
+    while (cur) |entry| {
+        if (std.mem.eql(u8, modeOverrideKeyBytes(entry), key)) {
+            entry.mode = masked;
+            return;
+        }
+        cur = entry.next;
+    }
+    const raw_mem = allocModeEntry(s, @sizeOf(mem.ModeOverrideEntry) + key.len) orelse return;
+    const entry: *mem.ModeOverrideEntry = @ptrCast(@alignCast(raw_mem));
+    entry.* = .{
+        .next = s.mode_overrides_head,
+        .key_len = key.len,
+        .mode = masked,
+    };
+    @memcpy(modeOverrideKeyBytes(entry), key);
+    s.mode_overrides_head = entry;
+}
+
+fn lookupModeOverride(s: *PalState, path: []const u8) ?u32 {
+    var kbuf: [1024]u8 = undefined;
+    const key = normalizeModeKey(path, &kbuf) orelse return null;
+    lockModeOverrides(s);
+    defer unlockModeOverrides(s);
+    var cur = s.mode_overrides_head;
+    while (cur) |entry| {
+        if (std.mem.eql(u8, modeOverrideKeyBytes(entry), key)) {
+            return entry.mode;
+        }
+        cur = entry.next;
+    }
+    return null;
+}
+
+fn clearModeOverride(s: *PalState, path: []const u8) void {
+    var kbuf: [1024]u8 = undefined;
+    const key = normalizeModeKey(path, &kbuf) orelse return;
+    lockModeOverrides(s);
+    defer unlockModeOverrides(s);
+    var prev: ?*mem.ModeOverrideEntry = null;
+    var cur = s.mode_overrides_head;
+    while (cur) |entry| {
+        if (std.mem.eql(u8, modeOverrideKeyBytes(entry), key)) {
+            if (prev) |p| p.next = entry.next else s.mode_overrides_head = entry.next;
+            freeModeEntry(s, entry);
+            return;
+        }
+        prev = entry;
+        cur = entry.next;
+    }
+}
+
+fn moveModeOverride(s: *PalState, old_path: []const u8, new_path: []const u8) void {
+    var old_buf: [1024]u8 = undefined;
+    const old_key = normalizeModeKey(old_path, &old_buf) orelse return;
+    var mode_opt: ?u32 = null;
+    {
+        lockModeOverrides(s);
+        defer unlockModeOverrides(s);
+        var prev: ?*mem.ModeOverrideEntry = null;
+        var cur = s.mode_overrides_head;
+        while (cur) |entry| {
+            if (std.mem.eql(u8, modeOverrideKeyBytes(entry), old_key)) {
+                mode_opt = entry.mode;
+                if (prev) |p| p.next = entry.next else s.mode_overrides_head = entry.next;
+                freeModeEntry(s, entry);
+                break;
+            }
+            prev = entry;
+            cur = entry.next;
+        }
+    }
+    if (mode_opt) |m| {
+        setModeOverride(s, new_path, m);
+    }
+}
 
 pub fn pathOpen(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, flags: u32) void {
     const cf = s.p_create_file_w orelse {
@@ -435,6 +582,11 @@ pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
                 (if (is_exec) @as(u32, 0o755) else 0o644);
         },
     };
+    if (st.kind != pal_abi.STAT_KIND_SYMLINK) {
+        if (lookupModeOverride(s, path[0..len])) |override_mode| {
+            st.mode = (st.mode & ~@as(u32, 0o7777)) | override_mode;
+        }
+    }
     st.size = (@as(u64, attr.size_high) << 32) | attr.size_low;
     st.mtime_ns = win.fileTimeToUnixNs(attr.last_write_time);
     st.atime_ns = win.fileTimeToUnixNs(attr.last_access_time);
@@ -501,6 +653,7 @@ pub fn pathRemove(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len:
             break :blk @ptrCast(@alignCast(p));
         };
     if (del(wpath) != 0) {
+        clearModeOverride(s, path[0..len]);
         mem.completeInline(ov, 0, 0, 0);
         return;
     }
@@ -522,6 +675,7 @@ pub fn pathRemove(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len:
             if (attributes != 0xffff_ffff and (attributes & 0x1) != 0) {
                 if (set_attr(wpath, attributes & ~@as(u32, 0x1)) != 0) {
                     if (del(wpath) != 0) {
+                        clearModeOverride(s, path[0..len]);
                         mem.completeInline(ov, 0, 0, 0);
                         return;
                     }
@@ -597,6 +751,7 @@ pub fn pathRename(s: *PalState, ov: *pal_abi.Overlapped, old_p: [*]const u8, o_l
         mem.completeInline(ov, win.mapWinError(gle()), 0, 0);
         return;
     }
+    moveModeOverride(s, old_p[0..o_len], new_p[0..n_len]);
     mem.completeInline(ov, 0, 0, 0);
 }
 
@@ -668,6 +823,7 @@ pub fn pathChmod(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: 
             return;
         }
     }
+    setModeOverride(s, path[0..len], mode);
     mem.completeInline(ov, 0, 0, 0);
 }
 
@@ -2442,3 +2598,15 @@ test "Windows filesystem path_readlink validates reparse data and bounds output"
     try std.testing.expectEqualSlices(u8, "ta", out[0..2]);
     try std.testing.expectEqualSlices(u8, &@as([10]u8, @splat(0xcc)), out[2..]);
 }
+
+test "Windows filesystem modeOverrides track chmod, rename, and remove case-insensitively" {
+    var state: PalState = .{};
+    setModeOverride(&state, "C:/Tmp/TestFile.txt", 0o666);
+    try std.testing.expectEqual(@as(?u32, 0o666), lookupModeOverride(&state, "c:\\tmp\\testfile.txt"));
+    moveModeOverride(&state, "c:\\tmp\\testfile.txt", "C:\\Tmp\\Renamed.txt");
+    try std.testing.expectEqual(@as(?u32, null), lookupModeOverride(&state, "C:/Tmp/TestFile.txt"));
+    try std.testing.expectEqual(@as(?u32, 0o666), lookupModeOverride(&state, "c:/tmp/renamed.txt"));
+    clearModeOverride(&state, "C:\\Tmp\\RENAMED.TXT");
+    try std.testing.expectEqual(@as(?u32, null), lookupModeOverride(&state, "c:/tmp/renamed.txt"));
+}
+

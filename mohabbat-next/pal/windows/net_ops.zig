@@ -276,6 +276,7 @@ pub fn netAccept(s: *PalState, ov: *pal_abi.Overlapped, listener: u64) void {
     op.native_io = true;
     op.staging_buf = addr_buf;
     op.staging_len = 64;
+    op.file_offset = accept_sock;
     op.win_ov.internal_high = accept_sock;
     var bytes_recvd: u32 = 0;
     if (accept_ex(op.sock_fd, accept_sock, addr_buf, 0, 32, 32, &bytes_recvd, &op.win_ov) == 0) {

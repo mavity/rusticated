@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ai/assets"
+	"github.com/mavity/rusticated/platform"
 )
 
 func TestValidateRemoteCredentialSendsProviderAuthentication(t *testing.T) {

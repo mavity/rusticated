@@ -43,6 +43,10 @@ func TestResolveMountGuestPath(t *testing.T) {
 	}
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
+	wantHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	widget := NewWidget(AppWidgetOptions{WorkingDir: initialDir})
 	defer widget.Close()
@@ -56,8 +60,8 @@ func TestResolveMountGuestPath(t *testing.T) {
 		want string
 	}{
 		{name: "relative", path: "mounts/../data", want: filepath.Join(activeDir, "data")},
-		{name: "home", path: "~", want: homeDir},
-		{name: "home-relative", path: "~/mounts/../data", want: filepath.Join(homeDir, "data")},
+		{name: "home", path: "~", want: wantHome},
+		{name: "home-relative", path: "~/mounts/../data", want: filepath.Join(wantHome, "data")},
 		{name: "absolute", path: filepath.Join(initialDir, "mount"), want: filepath.Join(initialDir, "mount")},
 	}
 	for _, test := range tests {
@@ -80,6 +84,9 @@ func TestResolveMountGuestPath(t *testing.T) {
 func TestResolveMountGuestPathReportsMissingHome(t *testing.T) {
 	t.Setenv("HOME", "")
 	t.Setenv("USERPROFILE", "")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		t.Skip("os.UserHomeDir is provided by host ABI")
+	}
 
 	widget := NewWidget(AppWidgetOptions{WorkingDir: t.TempDir()})
 	defer widget.Close()

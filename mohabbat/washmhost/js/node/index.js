@@ -1208,6 +1208,13 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
     if (h.type === 'socket' || h.type === 'pipe_w' || h.type === 'pty') {
       const stream = h.type === 'pty' ? h.inputStream : (h.socket || h.stream);
+      if (h.type === 'pipe_w' && (stream.destroyed || stream.writableEnded || (h.peerRead && h.peerRead.destroyed))) {
+        hs.enqueue(() => {
+          if (!hs.isOpActive(ovPtr, opId)) return;
+          hs.completeOp(ovPtr, opId, wasiEPIPE, 0, 0);
+        });
+        return;
+      }
       stream.write(dataCopy, (err) => {
         hs.enqueue(() => {
           if (!hs.isOpActive(ovPtr, opId)) return;
@@ -2538,7 +2545,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       } else if (spec.startsWith('fd:')) {
         const fh = BigInt(spec.slice(3));
         const fhItem = hs.getHandle(fh);
-        if (fhItem && fhItem.type === 'file') stdioArr.push(fs.createReadStream(fhItem.path));
+        if (fhItem && fhItem.type === 'file') {
+          stdioArr.push(i === 0
+            ? fs.createReadStream(fhItem.path)
+            : fs.createWriteStream(fhItem.path, { flags: 'a' }));
+        }
         else if (fhItem && ((i === 0 && fhItem.type === 'pipe_r') ||
             (i > 0 && fhItem.type === 'pipe_w'))) {
           const retained = hs.retainHandle(fh);
@@ -2578,8 +2589,9 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       // Wire up passthrough pipes to child stdio streams
       for (let i = 0; i < stdioArr.length; i++) {
         if (typeof stdioArr[i] !== 'string') {
-          if (i === 0 && cp.stdin)   stdioArr[i].pipe(cp.stdin);
-          else if (cp.stdio[i])      cp.stdio[i].pipe(stdioArr[i]);
+          const isSharedStdio = stdioArr[i] === hs.stdin || stdioArr[i] === hs.stdout || stdioArr[i] === hs.stderr;
+          if (i === 0 && cp.stdin)   stdioArr[i].pipe(cp.stdin, { end: !isSharedStdio });
+          else if (cp.stdio[i])      cp.stdio[i].pipe(stdioArr[i], { end: !isSharedStdio });
         }
       }
     } catch (e) {
@@ -2633,9 +2645,17 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function process_pipe(ovPtr) {
     const r = new PassThrough();
     const w = new PassThrough();
+    w.on('error', () => {});
+    r.on('close', () => {
+      if (!w.destroyed) {
+        const err = new Error('broken pipe');
+        err.code = 'EPIPE';
+        w.destroy(err);
+      }
+    });
     w.pipe(r);
     const rh = hs.allocHandle({ type: 'pipe_r', stream: r });
-    const wh = hs.allocHandle({ type: 'pipe_w', stream: w });
+    const wh = hs.allocHandle({ type: 'pipe_w', stream: w, peerRead: r });
     writeOverlapped(hs.view, ovPtr, 0, 0, (wh << 32n) | rh);
   }
 
@@ -4235,10 +4255,13 @@ if (isMain) {
     const brainWasm = fs.readFileSync(brainPath);
     const argv = cliArgs; // argv[0] = wasm path, matches washmhost convention
     if (!addonPath) {
-      addonPath = path.join(
-        path.dirname(fileURLToPath(import.meta.url)),
-        `nodepty-${process.platform}-${process.arch}.node`
-      );
+      const hostDir = path.dirname(fileURLToPath(import.meta.url));
+      const addonName = `nodepty-${process.platform}-${process.arch}.node`;
+      addonPath = path.join(hostDir, addonName);
+      if (!fs.existsSync(addonPath)) {
+        const buildAddon = path.join(hostDir, '..', '..', '..', '..', 'target', 'mohabbat-build', addonName);
+        if (fs.existsSync(buildAddon)) addonPath = buildAddon;
+      }
     }
     if (explicitAddonPath && !fs.existsSync(addonPath)) {
       throw new Error(`Node PTY addon does not exist: ${addonPath}`);
