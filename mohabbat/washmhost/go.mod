@@ -10,6 +10,8 @@ require (
 
 require (
 	github.com/ebitengine/purego v0.11.0 // indirect
+	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/ulikunitz/xz v0.5.12 // indirect
 	golang.org/x/sys v0.44.0 // indirect
 )
 

@@ -115,6 +115,11 @@ async function run() {
 
   L("[starter] payloadOff:", payloadOff, "payloadLen:", payloadLen);
   const brainWasm = pool.subarray(payloadOff, payloadOff + payloadLen);
+  const kwemuOff = Number("{{NODE_KWEMU_OFF}}");
+  const kwemuLen = Number("{{NODE_KWEMU_LEN}}");
+  const kwemuWasm = kwemuLen > 0
+    ? Buffer.from(pool.subarray(kwemuOff, kwemuOff + kwemuLen))
+    : null;
   const ptyLocation = NODE_PTY_ARTIFACTS[`${process.platform}-${process.arch}`];
   const ptyAddonBytes = ptyLocation && ptyLocation[1] > 0
     ? Buffer.from(pool.subarray(ptyLocation[0], ptyLocation[0] + ptyLocation[1]))
@@ -141,7 +146,7 @@ async function run() {
     process.exit(8);
   }
   
-  await mod.runHost(brainWasm, process.argv.slice(2), ptyAddon);
+  await mod.runHost(brainWasm, process.argv.slice(2), ptyAddon, { brotWasm: wasmBlob, kwemuWasm });
 }
 
 run().catch(err => {
