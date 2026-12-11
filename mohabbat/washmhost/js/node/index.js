@@ -430,6 +430,8 @@ function writeOverlappedExtended(view, ovPtr, errorCode, continued, resultExt, c
 class HostState {
   constructor(options = {}) {
     this.memory     = null;   // set after instantiation
+    this.instance   = null;   // set after instantiation
+    this.jitMods    = new Map();
     this.handles    = new Map();
     this.nextHandle = 3n;
     this.stdin = options.stdin || process.stdin;
@@ -535,6 +537,12 @@ class HostState {
         if (item.leftovers) item.leftovers = null;
       }
       else if (item.type === 'pipe_w') item.stream.end();
+      else if (item.type === 'stream_pipe') {
+        item.closed = true;
+        if (item.stream) item.stream.destroy();
+        if (item.inputStream) item.inputStream.end();
+        if (item.leftovers) item.leftovers = null;
+      }
       else if (item.type === 'pty') {
         item.closed = true;
         item.stream.destroy();
@@ -1010,7 +1018,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       return;
     }
 
-    if (h.type === 'socket' || h.type === 'pipe_r' || h.type === 'pty') {
+    if (h.type === 'socket' || h.type === 'pipe_r' || h.type === 'pty' || h.type === 'stream_pipe') {
       const bPtrNum = Number(bufferPtr);
       const bLenNum = Number(bufferLen);
       let cleanupWait = () => {};
@@ -1069,7 +1077,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           return;
         }
 
-        if (h.type === 'pipe_r' && h.stream.readableEnded) h.closed = true;
+        if ((h.type === 'pipe_r' || h.type === 'stream_pipe') && h.stream.readableEnded) h.closed = true;
 
         if (h.leftovers && h.leftovers.length > 0) {
           const n = Math.min(h.leftovers.length, bLenNum);
@@ -1092,7 +1100,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         }
 
         h.onData = deliver;
-        if (h.type === 'pipe_r' || h.type === 'pty') waitForPipeData();
+        if (h.type === 'pipe_r' || h.type === 'pty' || h.type === 'stream_pipe') waitForPipeData();
       };
 
       hs.setOpCanceler(ovPtr, opId, () => {
@@ -1206,8 +1214,8 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       return;
     }
 
-    if (h.type === 'socket' || h.type === 'pipe_w' || h.type === 'pty') {
-      const stream = h.type === 'pty' ? h.inputStream : (h.socket || h.stream);
+    if (h.type === 'socket' || h.type === 'pipe_w' || h.type === 'pty' || h.type === 'stream_pipe') {
+      const stream = (h.type === 'pty' || h.type === 'stream_pipe') ? h.inputStream : (h.socket || h.stream);
       if (h.type === 'pipe_w' && (stream.destroyed || stream.writableEnded || (h.peerRead && h.peerRead.destroyed))) {
         hs.enqueue(() => {
           if (!hs.isOpActive(ovPtr, opId)) return;
@@ -2278,20 +2286,46 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         let outHandle = 0n;
         let errHandle = 0n;
         let ptyHandle = 0n;
-        const hasPty = stdioSpecs.some(s => s === 'pty' || s.startsWith('pty:'));
-        if (hasPty) {
+        let ptyHandleObj = null;
+        let childTerminalSize = null;
+        let childTerminalHandles = null;
+        let childEnv = envObj;
+        const ptySpec = stdioSpecs.find(s => s === 'pty' || s.startsWith('pty:'));
+        if (ptySpec) {
+          let ptyCols = hs.terminalSize ? hs.terminalSize.cols : 80;
+          let ptyRows = hs.terminalSize ? hs.terminalSize.rows : 24;
+          if (ptySpec.startsWith('pty:')) {
+            const parts = ptySpec.slice(4).split(',');
+            if (parts.length >= 2) {
+              ptyCols = parseInt(parts[0], 10) || ptyCols;
+              ptyRows = parseInt(parts[1], 10) || ptyRows;
+            }
+            if (parts.length >= 3 && parts[2]) {
+              childEnv = { ...childEnv, TERM: parts[2] };
+            }
+          }
           const p2c = new PassThrough();
           const c2p = new PassThrough();
           stdinStream = p2c;
           stdoutStream = c2p;
           stderrStream = c2p;
-          ptyHandle = hs.allocHandle({ type: 'stream_pipe', readStream: c2p, writeStream: p2c });
+          ptyHandleObj = {
+            type: 'stream_pipe',
+            stream: c2p,
+            inputStream: p2c,
+            cols: ptyCols,
+            rows: ptyRows,
+            resize: null
+          };
+          ptyHandle = hs.allocHandle(ptyHandleObj);
           outHandle = ptyHandle;
+          childTerminalSize = { cols: ptyCols, rows: ptyRows };
+          childTerminalHandles = [0n, 1n, 2n];
         } else {
           if (stdioSpecs[0] === 'pipe') {
             const p = new PassThrough();
             stdinStream = p;
-            inHandle = hs.allocHandle({ type: 'pipe_write', stream: p });
+            inHandle = hs.allocHandle({ type: 'pipe_w', stream: p });
           } else if (stdioSpecs[0] === 'null') {
             const p = new PassThrough();
             p.end();
@@ -2300,7 +2334,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           if (stdioSpecs[1] === 'pipe') {
             const p = new PassThrough();
             stdoutStream = p;
-            outHandle = hs.allocHandle({ type: 'pipe_read', stream: p });
+            outHandle = hs.allocHandle({ type: 'pipe_r', stream: p });
           } else if (stdioSpecs[1] === 'null') {
             stdoutStream = new PassThrough();
             stdoutStream.resume();
@@ -2308,7 +2342,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           if (stdioSpecs[2] === 'pipe') {
             const p = new PassThrough();
             stderrStream = p;
-            errHandle = hs.allocHandle({ type: 'pipe_read', stream: p });
+            errHandle = hs.allocHandle({ type: 'pipe_r', stream: p });
           } else if (stdioSpecs[2] === 'null') {
             stderrStream = new PassThrough();
             stderrStream.resume();
@@ -2320,15 +2354,24 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         let exitCodeVal = 0;
         const childHost = createNodeWashmhost({
           args: kwArgs,
-          env: envObj,
+          env: childEnv,
           cwd,
           stdin: stdinStream,
           stdout: stdoutStream,
           stderr: stderrStream,
+          terminalSize: childTerminalSize || undefined,
+          terminalHandles: childTerminalHandles || undefined,
           mounts: hs.mounts,
           kwemuWasm: hs.kwemuWasm,
           brotWasm: hs.brotWasm,
         });
+        if (ptyHandleObj) {
+          ptyHandleObj.resize = (c, r) => {
+            ptyHandleObj.cols = c;
+            ptyHandleObj.rows = r;
+            childHost.resize(c, r);
+          };
+        }
         const fakeCp = {
           once(ev, fn) {
             if (ev !== 'exit') return;
@@ -2352,9 +2395,14 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
             for (const fn of exitListeners) fn(exitCodeVal, null);
             exitListeners.clear();
           },
-          () => {
+          (err) => {
             exited = true;
             exitCodeVal = 1;
+            const msg = `[washmhost/kwemu] child failed: ${err && err.message ? err.message : err}\n`;
+            console.error(msg.trimEnd());
+            if (stderrStream && typeof stderrStream.write === 'function' && !stderrStream.destroyed && !stderrStream.writableEnded) {
+              try { stderrStream.write(msg); } catch (_) {}
+            }
             if (stdoutStream !== hs.stdout && typeof stdoutStream.end === 'function') stdoutStream.end();
             if (stderrStream !== hs.stderr && stderrStream !== stdoutStream && typeof stderrStream.end === 'function') stderrStream.end();
             for (const fn of exitListeners) fn(1, null);
@@ -2774,6 +2822,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function tty_get_size(handle) {
     const h = hs.getHandle(handle);
     if (h && h.type === 'pty') return (h.cols << 16) | h.rows;
+    if (h && h.type === 'stream_pipe' && h.cols && h.rows) return (h.cols << 16) | h.rows;
     if (h && h.type === 'stdio' &&
         (h.stream.isTTY || (hs.terminalHandles && hs.terminalHandles.has(BigInt(handle))))) {
       const cols = hs.terminalSize ? hs.terminalSize.cols : (h.stream.columns || 80);
@@ -2794,6 +2843,10 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         return wasiSuccess;
       }
       return mapPtyError(status);
+    }
+    if (h.type === 'stream_pipe' && typeof h.resize === 'function') {
+      h.resize(Number(cols), Number(rows));
+      return wasiSuccess;
     }
     if (h.type === 'stdio' &&
         (h.stream.isTTY || (hs.terminalHandles && hs.terminalHandles.has(BigInt(handle))))) {
@@ -2932,6 +2985,32 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     fd_isatty,
     get_platform_info,
     rusticated_debug,
+    kw_host_jit_caps: () => 1 | 2 | 16 | 32,
+    kw_host_jit_compile: (ptr, len, slot, flags) => {
+      try {
+        const start = Number(ptr) >>> 0;
+        const size = Number(len) >>> 0;
+        const bytes = hs.u8.subarray(start, start + size).slice();
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod, {
+          kwemu: {
+            memory: hs.memory,
+            __indirect_function_table: hs.instance && hs.instance.exports.__indirect_function_table
+          }
+        });
+        hs.jitMods.set(Number(slot), inst);
+        if ((Number(flags) & 1) !== 0 && typeof inst.exports.f === 'function') {
+          inst.exports.f(0n, 0n, 0n, 0n);
+        }
+        return 0;
+      } catch (err) {
+        console.error('[washmhost/kwemu] JIT compile failed:', err);
+        return -1;
+      }
+    },
+    kw_host_jit_free: (slot) => {
+      hs.jitMods.delete(Number(slot));
+    },
   };
 
   // Aliases used by some builds
@@ -3335,7 +3414,7 @@ function marshalMountStat(node, syntheticDir) {
   return buf;
 }
 
-function mergeMountEnvObject(baseEnv, specs) {
+export function mergeMountEnvObject(baseEnv, specs) {
   const env = { ...baseEnv };
   if (!specs || specs.length === 0) return env;
   const setIfMissing = (k, v) => {
@@ -3365,9 +3444,10 @@ function mergeMountEnvObject(baseEnv, specs) {
     }
   }
   if (extraBins.length > 0) {
-    const prefix = extraBins.join(':');
+    const sep = path.delimiter;
+    const prefix = extraBins.join(sep);
     const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
-    env[pathKey] = env[pathKey] ? `${prefix}:${env[pathKey]}` : prefix;
+    env[pathKey] = env[pathKey] ? `${prefix}${sep}${env[pathKey]}` : prefix;
   }
   return env;
 }
@@ -4155,8 +4235,10 @@ export function createNodeWashmhost(options = {}) {
     running = (async () => {
       try {
         L('[host] instantiating brain wasm...');
-        const { instance } = await WebAssembly.instantiate(brainWasm, { env });
+        const instantiated = await WebAssembly.instantiate(brainWasm, { env });
+        const instance = brainWasm instanceof WebAssembly.Module ? instantiated : instantiated.instance;
         L('[host] brain wasm exports:', Object.keys(instance.exports));
+        hostState.instance = instance;
         hostState.memory = instance.exports.memory;
 
         const runFunc = instance.exports.run;
@@ -4186,6 +4268,7 @@ export function createNodeWashmhost(options = {}) {
         if (err === hostState.exitSignal) return hostState.forcedExitCode;
         throw err;
       } finally {
+        hostState.jitMods.clear();
         hostState.removeSignalListeners();
         hostState.cancelPendingOperations();
         hostState.closeHandles();

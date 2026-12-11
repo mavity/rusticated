@@ -47,6 +47,40 @@
   "browser": "./extension.js",
   "main": "./extension.js",
   "contributes": {
+    "configuration": {
+      "title": "Kabibi Shell",
+      "properties": {
+        "kabibi.toolchains": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "zig",
+              "go",
+              "rust",
+              "python",
+              "node",
+              "crt-musl"
+            ]
+          },
+          "default": [],
+          "description": "Opt-in ARM64 toolchains to mount on Web VS Code hosts (e.g. vscode.dev). Empty by default to avoid large downloads."
+        },
+        "kabibi.toolchainBaseUrl": {
+          "type": "string",
+          "default": "https://assets.kabi.bi/",
+          "description": "Base URL for downloading opt-in toolchain ZIP archives."
+        },
+        "kabibi.mounts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Opt-in read-only mounts for Desktop and remote Node hosts. Accepts toolchain names (zig, go, rust, python, node, crt-musl) or mount specs (/mount/path:source)."
+        }
+      }
+    },
     "commands": [
       {
         "command": "kabibi_openTerminal",
