@@ -1,6 +1,7 @@
 const std = @import("std");
 const pal_abi = @import("pal_abi");
 const guest_memory = @import("guest_memory.zig");
+const mount_fs = @import("mount_fs.zig");
 
 pub const GuestOwner = struct {
     ptr: *anyopaque,
@@ -476,6 +477,8 @@ pub const HandleEntry = union(enum) {
     pty_child_read: *VirtualPty,
     pty_child_write: *VirtualPty,
     child_proc: *ChildProc,
+    mem_file: *mount_fs.OpenMemFile,
+    mem_dir: *mount_fs.OpenMemDir,
     null_stream,
 };
 
@@ -566,6 +569,12 @@ pub const HandleTable = struct {
                 c.addRef();
                 break :blk .{ .child_proc = c };
             },
+            .mem_file => |mf| blk: {
+                const dup = mf.alloc.create(mount_fs.OpenMemFile) catch break :blk .null_stream;
+                dup.* = .{ .alloc = mf.alloc, .data = mf.data, .offset = mf.offset };
+                break :blk .{ .mem_file = dup };
+            },
+            .mem_dir => .null_stream,
             .null_stream => .null_stream,
         };
     }
@@ -575,6 +584,8 @@ pub const HandleTable = struct {
         slot.* = .free;
         switch (prev) {
             .free, .null_stream => {},
+            .mem_file => |mf| mf.deinit(),
+            .mem_dir => |md| md.deinit(),
             .host => |h| {
                 if (h.owned) {
                     if (close_host_fn) |cf| cf(h.token);
@@ -622,7 +633,7 @@ pub const HandleTable = struct {
                 .pty_child_read => |p| if (p.parent_to_child.cancelOp(owner_ptr, ov_off)) return true,
                 .pty_child_write => |p| if (p.child_to_parent.cancelOp(owner_ptr, ov_off)) return true,
                 .child_proc => |c| if (c.cancelWaiter(owner_ptr, ov_off)) return true,
-                .free, .host, .null_stream => {},
+                .free, .host, .null_stream, .mem_file, .mem_dir => {},
             }
         }
         return false;

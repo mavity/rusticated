@@ -20,6 +20,7 @@ type cliOptions struct {
 	command    string
 	prompt     string
 	edit       string
+	mounts     []string
 	verbose    bool
 	help       bool
 	version    bool
@@ -44,6 +45,7 @@ Flags:
   -c, --command string   Execute a command or AI prompt in batch mode and exit
   -p, --prompt string    Execute a prompt in one-shot mode and exit
       --edit string      Open a file in the editor, save on exit, and close Kabibi
+      --mount string     Mount a toolchain, archive, URL, or Git repo (WASM vegetable only, repeatable)
       --disable-ai       Disable Kabibi AI behavior in this shell process
       --vscode-tool-server  Run the VS Code terminal-tool protocol over stdio
   -v, --verbose          Verbose diagnostics (includes prompts and tool I/O; find-files progress goes to stderr)
@@ -77,6 +79,7 @@ func parseCLI(args []string, helpOut io.Writer) (cliOptions, error) {
 	fs.StringVarP(&opts.command, "command", "c", "", "Execute a command or AI prompt in batch mode and exit")
 	fs.StringVarP(&opts.prompt, "prompt", "p", "", "Execute a prompt in one-shot mode and exit")
 	fs.StringVar(&opts.edit, "edit", "", "Open a file in the editor, save on exit, and close Kabibi")
+	fs.StringArrayVar(&opts.mounts, "mount", nil, "Mount a toolchain, archive, URL, or Git repo (WASM vegetable only)")
 	fs.BoolVarP(&opts.verbose, "verbose", "v", false, "Verbose diagnostics, including prompts and tool I/O; find-files progress goes to stderr")
 	fs.BoolVar(&opts.version, "version", false, "Show the Kabibi version")
 	fs.BoolVar(&opts.disableAI, "disable-ai", false, "Disable Kabibi AI behavior in this shell process")
@@ -160,6 +163,10 @@ func runCLI(args []string, stdout, stderr io.Writer, verbose bool) int {
 	if opts.version {
 		fmt.Fprintf(stdout, "Kabibi %s\n", shell.Version())
 		return 0
+	}
+	if len(opts.mounts) > 0 {
+		fmt.Fprintln(stderr, "kabibi: --mount is only supported when running as a WASM vegetable")
+		return 2
 	}
 	if opts.toolServer {
 		if err := shell.RunVSCodeToolServer(context.Background(), os.Stdin, stdout, ""); err != nil {

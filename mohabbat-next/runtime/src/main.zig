@@ -6,6 +6,9 @@ const pal_bridge = @import("pal_bridge.zig");
 const virtual_io = @import("virtual_io.zig");
 const wasm_env = @import("wasm_env.zig");
 const kwemu_spawn = @import("kwemu_spawn.zig");
+const mount_args = @import("mount_args.zig");
+const mount_fs = @import("mount_fs.zig");
+const mount_loader = @import("mount_loader.zig");
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -53,6 +56,10 @@ const RuntimeGlobals = struct {
     wrapped_ops: std.ArrayListUnmanaged(PendingWrapped) = undefined,
     remap_ops: std.ArrayListUnmanaged(*wasm_env.PathRemapOp) = undefined,
     spawn_probes: std.ArrayListUnmanaged(*kwemu_spawn.SpawnProbe) = undefined,
+    mounts: mount_fs.MountTable = undefined,
+    mount_args_parsed: mount_args.ParsedMountArgs = undefined,
+    mount_bootstrap: ?*mount_loader.MountBootstrap = null,
+    root_started: bool = false,
     path_sep: u8 = 0,
 
     inline fn alloc(self: *RuntimeGlobals) std.mem.Allocator {
@@ -482,7 +489,7 @@ fn startSpawnFn(ptr: *anyopaque, parent_ctx: *wasm_env.GuestContext, guest_ov_of
     var parent_env_buf: []u8 = &.{};
     defer if (parent_env_buf.len > 0) alloc.free(parent_env_buf);
     var parent_env_slice: []const u8 = "";
-    if (!parent_ctx.is_root and parent_ctx.has_env_override) {
+    if (parent_ctx.has_env_override) {
         parent_env_slice = parent_ctx.env_packed;
     } else {
         var dummy: [1]u8 = undefined;
@@ -514,6 +521,7 @@ fn startSpawnFn(ptr: *anyopaque, parent_ctx: *wasm_env.GuestContext, guest_ov_of
 
     const hooks: kwemu_spawn.SpawnHooks = .{
         .ptr = g,
+        .mounts = &g.mounts,
         .has_kwemu_module_fn = hasKwemuModuleFn,
         .spawn_kwemu_fn = spawnKwemuFn,
         .forward_host_spawn_fn = forwardHostSpawnFn,
@@ -635,6 +643,60 @@ fn publishRuntimeHeader(g: *RuntimeGlobals) void {
     }
 }
 
+fn startRootGuest(g: *RuntimeGlobals) void {
+    const hdr = runtimeHeader();
+    const alloc = g.alloc();
+
+    @atomicStore(u32, &hdr.phase, 2, .release);
+    const root_ctx = alloc.create(wasm_env.GuestContext) catch panicMsg("zwasm: OOM root_ctx");
+    root_ctx.* = .{
+        .alloc = alloc,
+        .is_root = true,
+        .entry_kind = findEntryKind(&g.module, alloc),
+        .path_sep = g.path_sep,
+    };
+    if (g.mount_args_parsed.specs.items.len > 0) {
+        const fp = g.mount_args_parsed.filtered_packed orelse &.{};
+        root_ctx.args_packed = alloc.dupe(u8, fp) catch panicMsg("zwasm: OOM root args");
+        root_ctx.args_count = g.mount_args_parsed.filtered_count;
+        root_ctx.has_args_override = true;
+
+        var dummy: [1]u8 = undefined;
+        const r = pal_bridge.abi().get_env(&dummy, 0);
+        const needed: usize = @intCast(r & 0xffff_ffff);
+        var base_env: []u8 = &.{};
+        defer if (base_env.len > 0) alloc.free(base_env);
+        if (needed > 0) {
+            base_env = alloc.alloc(u8, needed) catch panicMsg("zwasm: OOM base_env");
+            _ = pal_bridge.abi().get_env(base_env.ptr, base_env.len);
+        }
+        const merged = mount_fs.buildMergedEnv(alloc, base_env, g.mount_args_parsed.specs.items) catch panicMsg("zwasm: OOM merged_env");
+        root_ctx.env_packed = merged.packed_buf;
+        root_ctx.env_count = merged.count;
+        root_ctx.has_env_override = true;
+    }
+
+    root_ctx.handles = virtual_io.HandleTable.initRoot(alloc) catch panicMsg("zwasm: OOM root handles");
+    root_ctx.linker = zwasm.Linker.init(&g.engine);
+    wasm_env.registerForContext(&root_ctx.linker, root_ctx) catch panicMsg("zwasm: Linker.registerForContext failed");
+    root_ctx.instance = root_ctx.linker.instantiate(&g.module, .{ .fuel = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
+    root_ctx.kw_jit.bind(alloc, &root_ctx.instance);
+    g.contexts.append(alloc, root_ctx) catch panicMsg("zwasm: OOM root contexts");
+    g.root_ctx = root_ctx;
+    g.root_started = true;
+
+    wasm_env.setRuntimeCallbacks(.{
+        .ptr = g,
+        .submit_wrapped_fn = submitWrappedFn,
+        .submit_remap_fn = submitRemapFn,
+        .cancel_runtime_op_fn = cancelRuntimeOpFn,
+        .start_spawn_fn = startSpawnFn,
+    });
+
+    publishRuntimeHeader(g);
+    @atomicStore(u32, &hdr.phase, 3, .release);
+}
+
 pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
     const g = globals();
     const hdr = runtimeHeader();
@@ -645,6 +707,8 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         g.wrapped_ops = .empty;
         g.remap_ops = .empty;
         g.spawn_probes = .empty;
+        g.mounts = .{};
+        g.mount_args_parsed = .{};
         g.initialized = true;
 
         const wasm_ptr = pal_bridge.abi().wasm_bytes orelse panicMsg("zwasm: wasm_bytes is null");
@@ -665,37 +729,68 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         _ = pal_bridge.abi().get_platform_info(@ptrCast(&pinfo), @sizeOf(pal_abi.AbiPlatformInfo));
         g.path_sep = if (pinfo.path_separator != 0) pinfo.path_separator else '/';
 
+        // Parse --mount flags before compiling/starting root guest.
+        var dummy_arg: [1]u8 = undefined;
+        const arg_r = pal_bridge.abi().get_args(&dummy_arg, 0);
+        const arg_needed: usize = @intCast(arg_r & 0xffff_ffff);
+        if (arg_needed > 0) {
+            const raw_args = alloc.alloc(u8, arg_needed) catch panicMsg("zwasm: OOM raw_args");
+            defer alloc.free(raw_args);
+            _ = pal_bridge.abi().get_args(raw_args.ptr, raw_args.len);
+            g.mount_args_parsed = mount_args.parsePackedArgs(alloc, raw_args) catch |err| {
+                var msg: [64]u8 = undefined;
+                const d = std.fmt.bufPrint(&msg, "kabibi: invalid --mount ({s})", .{@errorName(err)}) catch "kabibi: invalid --mount";
+                panicMsg(d);
+            };
+        }
+
         @atomicStore(u32, &hdr.phase, 1, .release);
         g.engine = zwasm.Engine.init(alloc, .{}) catch panicMsg("zwasm: Engine.init failed");
         g.module = g.engine.compile(wasm_ptr[0..wasm_len]) catch panicMsg("zwasm: Module.compile failed");
         validateImports(&g.module, alloc);
 
-        @atomicStore(u32, &hdr.phase, 2, .release);
-        const root_ctx = alloc.create(wasm_env.GuestContext) catch panicMsg("zwasm: OOM root_ctx");
-        root_ctx.* = .{
-            .alloc = alloc,
-            .is_root = true,
-            .entry_kind = findEntryKind(&g.module, alloc),
-            .path_sep = g.path_sep,
-        };
-        root_ctx.handles = virtual_io.HandleTable.initRoot(alloc) catch panicMsg("zwasm: OOM root handles");
-        root_ctx.linker = zwasm.Linker.init(&g.engine);
-        wasm_env.registerForContext(&root_ctx.linker, root_ctx) catch panicMsg("zwasm: Linker.registerForContext failed");
-        root_ctx.instance = root_ctx.linker.instantiate(&g.module, .{ .fuel = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
-        root_ctx.kw_jit.bind(alloc, &root_ctx.instance);
-        g.contexts.append(alloc, root_ctx) catch panicMsg("zwasm: OOM root contexts");
-        g.root_ctx = root_ctx;
+        if (g.mount_args_parsed.specs.items.len > 0) {
+            // Ensure rust toolchain automatically includes crt-musl at /.
+            var has_rust = false;
+            var has_c_root = false;
+            for (g.mount_args_parsed.specs.items) |sp| {
+                if (sp.kind == .toolchain_rust) has_rust = true;
+                if (sp.kind == .toolchain_c and std.mem.eql(u8, sp.mount_path, "/")) has_c_root = true;
+            }
+            if (has_rust and !has_c_root) {
+                const c_spec: mount_args.MountSpec = .{
+                    .mount_path = alloc.dupe(u8, "/") catch panicMsg("zwasm: OOM"),
+                    .source = alloc.dupe(u8, "c") catch panicMsg("zwasm: OOM"),
+                    .kind = .toolchain_c,
+                };
+                g.mount_args_parsed.specs.insert(alloc, 0, c_spec) catch panicMsg("zwasm: OOM");
+            }
+            wasm_env.setMounts(&g.mounts);
+            g.mount_bootstrap = mount_loader.MountBootstrap.create(
+                alloc,
+                &g.mounts,
+                g.mount_args_parsed.specs.items,
+                &pinfo,
+            ) catch panicMsg("zwasm: OOM MountBootstrap");
+            if (!g.mount_bootstrap.?.poll()) {
+                return;
+            }
+            if (g.mount_bootstrap.?.err_msg.len > 0) {
+                panicMsg(g.mount_bootstrap.?.err_msg);
+            }
+            g.mount_bootstrap.?.deinit();
+            g.mount_bootstrap = null;
+        }
 
-        wasm_env.setRuntimeCallbacks(.{
-            .ptr = g,
-            .submit_wrapped_fn = submitWrappedFn,
-            .submit_remap_fn = submitRemapFn,
-            .cancel_runtime_op_fn = cancelRuntimeOpFn,
-            .start_spawn_fn = startSpawnFn,
-        });
-
-        publishRuntimeHeader(g);
-        @atomicStore(u32, &hdr.phase, 3, .release);
+        startRootGuest(g);
+    } else if (g.mount_bootstrap) |mb| {
+        if (!mb.poll()) return;
+        if (mb.err_msg.len > 0) {
+            panicMsg(mb.err_msg);
+        }
+        mb.deinit();
+        g.mount_bootstrap = null;
+        startRootGuest(g);
     } else {
         @atomicStore(u32, &hdr.phase, 4, .release);
     }
