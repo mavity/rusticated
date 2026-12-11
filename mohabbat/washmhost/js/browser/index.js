@@ -2772,7 +2772,8 @@ const DEFAULT_TOOLCHAIN_BASE_URL = 'https://assets.kabi.bi/';
 const BUILTIN_TOOLCHAINS = {
   'crt-musl': {
     file: 'crt-musl.zip',
-    mountPoint: '/'
+    mountPoint: '/',
+    binDirs: ['/usr/bin']
   },
   zig: {
     file: 'zig.zip',
@@ -5153,6 +5154,10 @@ async function washmhost(params = {}) {
   if (Array.isArray(params.mounts)) {
     for (const m of params.mounts) {
       if (!m) continue;
+      if (m instanceof ZipMount) {
+        fs.addMount(m);
+        continue;
+      }
       await mountZipIntoFS(fs, m.mountPoint || '/', m.source ?? m.url, {
         fetch: params.fetch,
         caches: params.caches,
@@ -5209,31 +5214,38 @@ async function washmhost(params = {}) {
 
   // Fetch / load WASM binary or Vegetable
   let loadedWasmURL = '';
-  let wasmBinary = await resolveWasmBinary(params.wasm, params.fetch || fetch, (source) => {
-    loadedWasmURL = source;
-  });
-
-  // Check if wasmBinary is a vegetable (.bat / polyglot) instead of raw WASM
-  const headBytes = new Uint8Array(wasmBinary, 0, Math.min(wasmBinary.byteLength, 4));
-  const isRawWasm = headBytes.length >= 4 &&
-                    headBytes[0] === 0x00 &&
-                    headBytes[1] === 0x61 &&
-                    headBytes[2] === 0x73 &&
-                    headBytes[3] === 0x6D;
-
   let embeddedKwemu = null;
-  if (!isRawWasm) {
-    // Unpack payload WASM (brain) and optional embedded kwemu.wasm directly from the vegetable
-    const bundle = await unpackVegetableBundle(wasmBinary);
-    wasmBinary = bundle.brain;
-    embeddedKwemu = bundle.kwemu;
+  let wasmTarget = null;
+  if (params.wasm instanceof WebAssembly.Module) {
+    wasmTarget = params.wasm;
+  } else {
+    let wasmBinary = await resolveWasmBinary(params.wasm, params.fetch || fetch, (source) => {
+      loadedWasmURL = source;
+    });
+
+    // Check if wasmBinary is a vegetable (.bat / polyglot) instead of raw WASM
+    const headBytes = new Uint8Array(wasmBinary, 0, Math.min(wasmBinary.byteLength, 4));
+    const isRawWasm = headBytes.length >= 4 &&
+                      headBytes[0] === 0x00 &&
+                      headBytes[1] === 0x61 &&
+                      headBytes[2] === 0x73 &&
+                      headBytes[3] === 0x6D;
+
+    if (!isRawWasm) {
+      // Unpack payload WASM (brain) and optional embedded kwemu.wasm directly from the vegetable
+      const bundle = await unpackVegetableBundle(wasmBinary);
+      wasmBinary = bundle.brain;
+      embeddedKwemu = bundle.kwemu;
+    }
+    wasmTarget = wasmBinary;
   }
 
   const effectiveParams = (!params.kwemu && embeddedKwemu)
     ? { ...params, kwemu: embeddedKwemu }
     : params;
   const { env } = makeBrowserImports(hostState, fs, effectiveParams);
-  const { instance } = await WebAssembly.instantiate(wasmBinary, { env });
+  const instantiated = await WebAssembly.instantiate(wasmTarget, { env });
+  const instance = wasmTarget instanceof WebAssembly.Module ? instantiated : instantiated.instance;
 
   hostState.memory = instance.exports.memory;
 

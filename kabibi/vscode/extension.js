@@ -21,10 +21,15 @@
 
   let runtimeModulesPromise = null;
   let nodeWashmhostPromise = null;
-  let unpackedWasmPromise = null;
+  let unpackedBundlePromise = null;
   let developmentVegetablePath = null;
   let toolBridgePromise = null;
+  let sharedNodeMountsCache = null;
+  let sharedWebToolchainState = null;
+  let mountStatusReporter = null;
   const activePseudoterminals = new Set();
+
+  const DEFAULT_TOOLCHAIN_BASE_URL = 'https://assets.kabi.bi/';
 
   function isNodeExtensionHost(vscode) {
     const isWebUI = vscode.UIKind &&
@@ -35,11 +40,141 @@
   }
 
   function extensionShellArgs(options) {
-    const args = Array.isArray(options && options.args) && options.args.length > 0
+    const rawArgs = Array.isArray(options && options.args) && options.args.length > 0
       ? options.args.slice()
       : ['kabibi'];
+    const args = [];
+    for (let i = 0; i < rawArgs.length; i++) {
+      const arg = rawArgs[i];
+      if (arg === '--mount') {
+        i++;
+        continue;
+      }
+      if (typeof arg === 'string' && arg.startsWith('--mount=')) continue;
+      args.push(arg);
+    }
+    if (args.length === 0) args.push('kabibi');
     if (!args.includes('--disable-ai')) args.push('--disable-ai');
     return args;
+  }
+
+  function normalizeBaseUrl(baseUrl) {
+    const raw = String(baseUrl || DEFAULT_TOOLCHAIN_BASE_URL).trim();
+    if (!raw) return DEFAULT_TOOLCHAIN_BASE_URL;
+    return raw.endsWith('/') ? raw : `${raw}/`;
+  }
+
+  function readKabibiConfig(vscode) {
+    const cfg = vscode && vscode.workspace && typeof vscode.workspace.getConfiguration === 'function'
+      ? vscode.workspace.getConfiguration('kabibi')
+      : null;
+    const readArray = (key) => {
+      const val = cfg && typeof cfg.get === 'function' ? cfg.get(key) : null;
+      if (!Array.isArray(val)) return [];
+      return val.map((item) => String(item || '').trim()).filter(Boolean);
+    };
+    const rawBase = cfg && typeof cfg.get === 'function' ? cfg.get('toolchainBaseUrl') : '';
+    return {
+      toolchains: readArray('toolchains'),
+      toolchainBaseUrl: normalizeBaseUrl(rawBase || DEFAULT_TOOLCHAIN_BASE_URL),
+      mounts: readArray('mounts')
+    };
+  }
+
+  function resolveToolchainNames(names, builtinToolchains) {
+    const order = [];
+    const visited = new Set();
+    const unknown = [];
+    const visit = (raw) => {
+      const name = String(raw || '').trim().toLowerCase();
+      if (!name || visited.has(name)) return;
+      const tc = builtinToolchains && builtinToolchains[name];
+      if (!tc) {
+        unknown.push(name);
+        return;
+      }
+      visited.add(name);
+      if (Array.isArray(tc.depends)) {
+        for (const dep of tc.depends) visit(dep);
+      }
+      order.push(name);
+    };
+    for (const name of names || []) visit(name);
+    return { order, unknown };
+  }
+
+  function applyEnvLayers(baseEnv, layers, delimiter) {
+    const env = { ...baseEnv };
+    if (!Array.isArray(layers) || layers.length === 0) return env;
+    const setIfMissing = (key, val) => {
+      for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === key.toLowerCase()) return;
+      }
+      env[key] = String(val);
+    };
+    const extraBins = [];
+    for (const layer of layers) {
+      if (!layer) continue;
+      if (Array.isArray(layer.binDirs)) {
+        for (const bd of layer.binDirs) {
+          if (bd && !extraBins.includes(bd)) extraBins.push(bd);
+        }
+      }
+      if (layer.env && typeof layer.env === 'object') {
+        for (const [k, v] of Object.entries(layer.env)) {
+          setIfMissing(k, v);
+        }
+      }
+    }
+    if (extraBins.length > 0) {
+      const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      const existingParts = env[pathKey] ? String(env[pathKey]).split(delimiter).filter(Boolean) : [];
+      const merged = [];
+      for (const part of [...extraBins, ...existingParts]) {
+        if (!merged.includes(part)) merged.push(part);
+      }
+      env[pathKey] = merged.join(delimiter);
+    }
+    return env;
+  }
+
+  function getMountStatusReporter(vscode, context) {
+    if (mountStatusReporter) return mountStatusReporter;
+    let statusItem = null;
+    let outputChannel = null;
+    const ensureOutput = () => {
+      if (!outputChannel && vscode && vscode.window && typeof vscode.window.createOutputChannel === 'function') {
+        outputChannel = vscode.window.createOutputChannel('Kabibi');
+        if (context && Array.isArray(context.subscriptions)) context.subscriptions.push(outputChannel);
+      }
+      return outputChannel;
+    };
+    const ensureStatus = () => {
+      if (!statusItem && vscode && vscode.window && typeof vscode.window.createStatusBarItem === 'function') {
+        const alignment = vscode.StatusBarAlignment ? vscode.StatusBarAlignment.Left : 1;
+        statusItem = vscode.window.createStatusBarItem(alignment, 50);
+        if (context && Array.isArray(context.subscriptions)) context.subscriptions.push(statusItem);
+      }
+      return statusItem;
+    };
+    mountStatusReporter = {
+      setMounting(name) {
+        const item = ensureStatus();
+        if (item) {
+          item.text = `$(sync~spin) Kabibi: mounting ${name}...`;
+          item.tooltip = `Downloading and mounting Kabibi toolchain "${name}"`;
+          item.show();
+        }
+      },
+      clear() {
+        if (statusItem) statusItem.hide();
+      },
+      log(message) {
+        const out = ensureOutput();
+        if (out && typeof out.appendLine === 'function') out.appendLine(message);
+      }
+    };
+    return mountStatusReporter;
   }
 
   function normalizePath(value) {
@@ -403,8 +538,24 @@
     }
     if (!runtimeModulesPromise) {
       runtimeModulesPromise = (async () => {
-        const uri = vscode.Uri.joinPath(extensionUri, 'washmhost.js');
-        const bytes = await vscode.workspace.fs.readFile(uri);
+        let bytes;
+        if (developmentVegetablePath && extensionUri && extensionUri.fsPath) {
+          const path = require('node:path');
+          const devBrowserPath = path.resolve(
+            extensionUri.fsPath,
+            '..',
+            '..',
+            'mohabbat',
+            'washmhost',
+            'js',
+            'browser',
+            'index.js'
+          );
+          bytes = await require('node:fs/promises').readFile(devBrowserPath);
+        } else {
+          const uri = vscode.Uri.joinPath(extensionUri, 'washmhost.js');
+          bytes = await vscode.workspace.fs.readFile(uri);
+        }
         (0, eval)(new TextDecoder('utf-8').decode(bytes));
         if (!globalThis.washmhostExports) {
           throw new Error('Failed to initialize washmhostExports');
@@ -435,45 +586,186 @@
     return nodeWashmhostPromise;
   }
 
-  async function loadCachedKabibiWasm(vscode, extensionUri, washmhostExports, options = {}) {
-    if (!unpackedWasmPromise) {
-      unpackedWasmPromise = (async () => {
-        const devPath = options.developmentVegetablePath !== undefined
-          ? options.developmentVegetablePath
-          : developmentVegetablePath;
-        let rawBytes;
-        if (devPath) {
-          rawBytes = await require('node:fs/promises').readFile(devPath);
-        } else {
-          let lastError = null;
-          for (const name of ['kabibi.bat', 'kabibi.wasm']) {
-            try {
-              rawBytes = await vscode.workspace.fs.readFile(
-                vscode.Uri.joinPath(extensionUri, name)
-              );
-              if (rawBytes && rawBytes.byteLength > 0) break;
-            } catch (err) {
-              lastError = err;
-            }
-          }
-          if (!rawBytes || rawBytes.byteLength === 0) {
-            throw new Error(
-              `Unable to read packaged kabibi.bat or kabibi.wasm: ${lastError ? lastError.message : 'not found'}`
-            );
-          }
+  async function unpackKabibiBundleBytes(vscode, extensionUri, washmhostExports, options = {}) {
+    const devPath = options.developmentVegetablePath !== undefined
+      ? options.developmentVegetablePath
+      : developmentVegetablePath;
+    let rawBytes;
+    if (devPath) {
+      rawBytes = await require('node:fs/promises').readFile(devPath);
+    } else {
+      let lastError = null;
+      for (const name of ['kabibi.bat', 'kabibi.wasm']) {
+        try {
+          rawBytes = await vscode.workspace.fs.readFile(
+            vscode.Uri.joinPath(extensionUri, name)
+          );
+          if (rawBytes && rawBytes.byteLength > 0) break;
+        } catch (err) {
+          lastError = err;
         }
-        const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-        if (bytes.length >= 4 &&
-            bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) {
-          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-        }
-        return washmhostExports.unpackVegetable(bytes);
-      })().catch((err) => {
-        unpackedWasmPromise = null;
-        throw err;
-      });
+      }
+      if (!rawBytes || rawBytes.byteLength === 0) {
+        throw new Error(
+          `Unable to read packaged kabibi.bat or kabibi.wasm: ${lastError ? lastError.message : 'not found'}`
+        );
+      }
     }
-    return unpackedWasmPromise;
+    const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    let brain;
+    let kwemu = null;
+    if (bytes.length >= 4 &&
+        bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) {
+      brain = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    } else if (typeof washmhostExports.unpackVegetableBundle === 'function') {
+      const bundle = await washmhostExports.unpackVegetableBundle(bytes);
+      brain = bundle.brain;
+      kwemu = bundle.kwemu || null;
+    } else {
+      brain = await washmhostExports.unpackVegetable(bytes);
+    }
+    let kwemuModule = null;
+    if (kwemu && (kwemu instanceof ArrayBuffer || ArrayBuffer.isView(kwemu)) &&
+        typeof WebAssembly !== 'undefined' && typeof WebAssembly.compile === 'function') {
+      try {
+        kwemuModule = await WebAssembly.compile(kwemu);
+      } catch (err) {
+        console.warn('[Kabibi] Failed to precompile kwemu.wasm:', err);
+      }
+    }
+    return { brain, kwemu, kwemuModule };
+  }
+
+  async function loadCachedKabibiBundle(vscode, extensionUri, washmhostExports, options = {}) {
+    if (options && options.developmentVegetablePath !== undefined) {
+      return unpackKabibiBundleBytes(vscode, extensionUri, washmhostExports, options);
+    }
+    if (!unpackedBundlePromise) {
+      unpackedBundlePromise = unpackKabibiBundleBytes(vscode, extensionUri, washmhostExports, options)
+        .catch((err) => {
+          unpackedBundlePromise = null;
+          throw err;
+        });
+    }
+    return unpackedBundlePromise;
+  }
+
+  async function loadCachedKabibiWasm(vscode, extensionUri, washmhostExports, options = {}) {
+    const bundle = await loadCachedKabibiBundle(vscode, extensionUri, washmhostExports, options);
+    return bundle.brain;
+  }
+
+  async function getSharedNodeMounts(vscode, nodeModule, washmhostExports) {
+    const config = readKabibiConfig(vscode);
+    if (config.mounts.length === 0) {
+      return { mounts: null, envLayers: [] };
+    }
+    const cacheKey = JSON.stringify({
+      mounts: config.mounts,
+      baseUrl: config.toolchainBaseUrl
+    });
+    if (sharedNodeMountsCache && sharedNodeMountsCache.key === cacheKey) {
+      return sharedNodeMountsCache.promise;
+    }
+    const promise = (async () => {
+      const builtins = (washmhostExports && washmhostExports.BUILTIN_TOOLCHAINS) || {};
+      const resolvedSpecs = [];
+      const envLayers = [];
+      const seenBuiltins = new Set();
+      const expandBuiltin = (name) => {
+        if (seenBuiltins.has(name)) return;
+        const tc = builtins[name];
+        if (!tc) return;
+        seenBuiltins.add(name);
+        if (Array.isArray(tc.depends)) {
+          for (const dep of tc.depends) expandBuiltin(dep);
+        }
+        resolvedSpecs.push(`${tc.mountPoint}:${config.toolchainBaseUrl}${tc.file}`);
+        envLayers.push({ binDirs: tc.binDirs || [], env: tc.env || {} });
+      };
+      for (const spec of config.mounts) {
+        const lower = spec.toLowerCase();
+        if (builtins[lower]) expandBuiltin(lower);
+        else resolvedSpecs.push(spec);
+      }
+      const mounts = await nodeModule.loadMounts(resolvedSpecs);
+      return { mounts, envLayers };
+    })().catch((err) => {
+      if (sharedNodeMountsCache && sharedNodeMountsCache.key === cacheKey) {
+        sharedNodeMountsCache = null;
+      }
+      throw err;
+    });
+    sharedNodeMountsCache = { key: cacheKey, promise };
+    return promise;
+  }
+
+  function getSharedWebToolchains(vscode, context, washmhostExports) {
+    const config = readKabibiConfig(vscode);
+    const builtins = (washmhostExports && washmhostExports.BUILTIN_TOOLCHAINS) || {};
+    const { order, unknown } = resolveToolchainNames(config.toolchains, builtins);
+    const cacheKey = JSON.stringify({
+      order,
+      baseUrl: config.toolchainBaseUrl
+    });
+    if (sharedWebToolchainState && sharedWebToolchainState.key === cacheKey) {
+      return sharedWebToolchainState;
+    }
+    const envLayers = order.map((name) => ({
+      binDirs: builtins[name].binDirs || [],
+      env: builtins[name].env || {}
+    }));
+    const state = {
+      key: cacheKey,
+      order,
+      envLayers,
+      mounts: [],
+      filesystems: new Set(),
+      ready: Promise.resolve({ mounted: [], errors: [] })
+    };
+    const reporter = getMountStatusReporter(vscode, context);
+    for (const name of unknown) {
+      reporter.log(`[Kabibi] Unknown toolchain "${name}" ignored.`);
+    }
+    if (order.length > 0 &&
+        typeof washmhostExports.fetchZipBytes === 'function' &&
+        typeof washmhostExports.ZipMount === 'function') {
+      state.ready = (async () => {
+        const mounted = [];
+        const errors = [];
+        for (const name of order) {
+          const tc = builtins[name];
+          reporter.setMounting(name);
+          try {
+            const { bytes, fromCache } = await washmhostExports.fetchZipBytes(
+              `${config.toolchainBaseUrl}${tc.file}`,
+              {}
+            );
+            const zipMount = new washmhostExports.ZipMount(bytes, {
+              mountPoint: tc.mountPoint,
+              name: `${name}:${tc.file}`,
+              binDirs: tc.binDirs || [],
+              env: tc.env || {}
+            });
+            state.mounts.push(zipMount);
+            for (const fsObj of state.filesystems) {
+              try {
+                fsObj.addMount(zipMount);
+              } catch (_) {}
+            }
+            mounted.push({ name, fromCache });
+            reporter.log(`[Kabibi] Mounted toolchain "${name}" at ${tc.mountPoint}${fromCache ? ' (cached)' : ''}.`);
+          } catch (err) {
+            errors.push({ name, error: err });
+            reporter.log(`[Kabibi] Failed to mount toolchain "${name}": ${err && err.message ? err.message : err}`);
+          }
+        }
+        reporter.clear();
+        return { mounted, errors };
+      })();
+    }
+    sharedWebToolchainState = state;
+    return state;
   }
 
   function createProtocolState() {
@@ -550,9 +842,9 @@
     const fs = require('node:fs');
     const path = require('node:path');
     const { washmhostExports } = await ensureRuntimeModules(vscode, context.extensionUri);
-    const [nodeModule, wasm] = await Promise.all([
+    const [nodeModule, bundle] = await Promise.all([
       ensureNodeWashmhost(context.extensionUri.fsPath),
-      loadCachedKabibiWasm(vscode, context.extensionUri, washmhostExports)
+      loadCachedKabibiBundle(vscode, context.extensionUri, washmhostExports)
     ]);
     const addonPath = path.join(
       context.extensionUri.fsPath,
@@ -561,15 +853,25 @@
     if (!fs.existsSync(addonPath)) {
       throw new Error(`Node PTY addon is missing: ${addonPath}`);
     }
+    const { mounts, envLayers } = await getSharedNodeMounts(vscode, nodeModule, washmhostExports);
+    let env = {
+      ...process.env,
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+      HOME: process.env.HOME || require('node:os').homedir()
+    };
+    if (mounts && typeof nodeModule.mergeMountEnvObject === 'function') {
+      env = nodeModule.mergeMountEnvObject(env, mounts.specs);
+    }
+    if (envLayers.length > 0) {
+      env = applyEnvLayers(env, envLayers, path.delimiter);
+    }
     const host = nodeModule.createNodeWashmhost({
       args: options.args,
       cwd: workspaceCwd(vscode),
-      env: {
-        ...process.env,
-        TERM: 'xterm-256color',
-        COLORTERM: 'truecolor',
-        HOME: process.env.HOME || require('node:os').homedir()
-      },
+      env,
+      mounts,
+      kwemuWasm: bundle.kwemuModule || bundle.kwemu || null,
       stdin: options.stdin,
       stdout: options.stdout,
       stderr: options.stderr,
@@ -577,7 +879,7 @@
       terminalHandles: options.terminalHandles,
       ptyAddon: require(addonPath)
     });
-    return { host, wasm };
+    return { host, wasm: bundle.brain };
   }
 
   function configureNodeTerminalImports(host, getDimensions, setDimensions) {
@@ -695,32 +997,48 @@
       vscode,
       baseFS: new washmhostExports.AsyncIndexedDBFS('KabibiVSCodeToolFS')
     });
-    const wasm = await loadCachedKabibiWasm(vscode, context.extensionUri, washmhostExports);
+    const bundle = await loadCachedKabibiBundle(vscode, context.extensionUri, washmhostExports);
+    const webToolchains = getSharedWebToolchains(vscode, context, washmhostExports);
     const consume = consumeProtocolOutput(state);
+    const baseEnv = applyEnvLayers({
+      TERM: 'xterm-256color',
+      COLORTERM: 'truecolor',
+      PATH: '/usr/local/bin:/usr/bin:/bin',
+      HOME: '/home/user',
+      PWD: vfs.hasWorkspace() ? '/workspace' : '/home/user'
+    }, webToolchains.envLayers, ':');
     const host = await washmhostExports.washmhost({
-      wasm,
+      wasm: bundle.brain,
+      kwemu: bundle.kwemu || undefined,
+      kwemuModule: bundle.kwemuModule || undefined,
+      mounts: webToolchains.mounts.slice(),
       fs: vfs,
       cwd: vfs.hasWorkspace() ? '/workspace' : '/home/user',
       args: ['kabibi', '--disable-ai', '--vscode-tool-server'],
-      env: {
-        TERM: 'xterm-256color',
-        COLORTERM: 'truecolor',
-        PATH: '/bin',
-        HOME: '/home/user',
-        PWD: vfs.hasWorkspace() ? '/workspace' : '/home/user'
-      },
+      env: baseEnv,
       stdout: consume,
       stderr: (bytes) => console.error('[Kabibi tool server]', bytes),
       onExit: (code) => {
+        if (host && typeof host.getFS === 'function') {
+          webToolchains.filesystems.delete(host.getFS());
+        }
         if (!state.isClosed()) {
           state.setFailure(new Error(`Kabibi tool server exited with code ${code}`));
         }
       }
     });
+    if (host && typeof host.getFS === 'function') {
+      webToolchains.filesystems.add(host.getFS());
+    }
     return {
       state,
       send: (message) => host.pushStdin(`${JSON.stringify(message)}\n`),
-      close: () => host.terminate(0)
+      close: () => {
+        if (host && typeof host.getFS === 'function') {
+          webToolchains.filesystems.delete(host.getFS());
+        }
+        host.terminate(0);
+      }
     };
   }
 
@@ -899,7 +1217,6 @@
         }
         try {
           const { washmhostExports } = await ensureRuntimeModules(vscode, context.extensionUri);
-          const wasm = await loadCachedKabibiWasm(vscode, context.extensionUri, washmhostExports);
           const args = extensionShellArgs(options);
           if (isNodeExtensionHost(vscode)) {
             host = await createNodeTerminalHost(
@@ -912,24 +1229,30 @@
               args
             );
           } else {
+            const bundle = await loadCachedKabibiBundle(vscode, context.extensionUri, washmhostExports);
+            const webToolchains = getSharedWebToolchains(vscode, context, washmhostExports);
             const vfs = options.vfs || new VSCodeMountedFS({
               vscode,
               baseFS: new washmhostExports.AsyncIndexedDBFS('KabibiVSCodeFS')
             });
             registerBrowserEditorBridge(vscode, vfs);
             const cwd = vfs.hasWorkspace() ? '/workspace' : '/home/user';
+            const env = applyEnvLayers({
+              TERM: 'xterm-256color',
+              COLORTERM: 'truecolor',
+              PATH: '/usr/local/bin:/usr/bin:/bin',
+              HOME: '/home/user',
+              PWD: cwd
+            }, webToolchains.envLayers, ':');
             host = await washmhostExports.washmhost({
-              wasm,
+              wasm: bundle.brain,
+              kwemu: bundle.kwemu || undefined,
+              kwemuModule: bundle.kwemuModule || undefined,
+              mounts: webToolchains.mounts.slice(),
               fs: vfs,
               cwd,
               args,
-              env: {
-                TERM: 'xterm-256color',
-                COLORTERM: 'truecolor',
-                PATH: '/bin',
-                HOME: '/home/user',
-                PWD: cwd
-              },
+              env,
               stdout: emitBytes,
               stderr: emitBytes,
               getTtySize: () => ({ cols, rows }),
@@ -937,8 +1260,16 @@
                 cols = newCols;
                 rows = newRows;
               },
-              onExit: finish
+              onExit: (code) => {
+                if (host && typeof host.getFS === 'function') {
+                  webToolchains.filesystems.delete(host.getFS());
+                }
+                finish(code);
+              }
             });
+            if (host && typeof host.getFS === 'function') {
+              webToolchains.filesystems.add(host.getFS());
+            }
           }
           while (earlyInputQueue.length > 0) host.pushStdin(earlyInputQueue.shift());
           resolveReady(host);
@@ -1034,9 +1365,12 @@
       createKabibiPseudoterminal,
       extensionShellArgs,
       findDevelopmentVegetable,
+      loadCachedKabibiBundle,
       loadCachedKabibiWasm,
       ensureRuntimeModules,
       registerLanguageModelTools,
+      readKabibiConfig,
+      applyEnvLayers,
       VSCodeMountedFS,
       workspaceFolderEntries
     });
@@ -1047,9 +1381,12 @@
     createKabibiPseudoterminal,
     extensionShellArgs,
     findDevelopmentVegetable,
+    loadCachedKabibiBundle,
     loadCachedKabibiWasm,
     ensureRuntimeModules,
     registerLanguageModelTools,
+    readKabibiConfig,
+    applyEnvLayers,
     VSCodeMountedFS,
     normalizePath,
     workspaceFolderEntries,
