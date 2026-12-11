@@ -70,11 +70,6 @@ func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
 func checkTools() error {
 	tools := []string{
 		"zig",
-		"ld.lld",
-		"llvm-objcopy",
-		"llvm-readobj",
-		"llvm-nm",
-		"llvm-objdump",
 	}
 	for _, tool := range tools {
 		if _, err := exec.LookPath(tool); err != nil {
