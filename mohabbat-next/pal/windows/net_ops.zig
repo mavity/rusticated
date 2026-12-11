@@ -37,14 +37,23 @@ const AddrInfoA = extern struct {
 };
 
 fn ensureWsa(s: *PalState) bool {
-    if (s.wsa_started) return true;
+    if (@atomicLoad(bool, &s.wsa_started, .acquire)) return true;
     const p_fn = mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "WSAStartup") orelse return false;
+    if (s.p_acquire_srw) |acq| acq(&s.dll_srw);
+    defer if (s.p_release_srw) |rel| rel(&s.dll_srw);
+    if (@atomicLoad(bool, &s.wsa_started, .acquire)) return true;
     const WsaStartupFn = *const fn (u16, *WSAData) callconv(win.win_cc) i32;
     const startup: WsaStartupFn = @ptrCast(@alignCast(p_fn));
     var data: WSAData = .{};
     if (startup(0x0202, &data) != 0) return false;
-    s.wsa_started = true;
+    @atomicStore(bool, &s.wsa_started, true, .release);
     return true;
+}
+
+fn associateSocketWithIocp(s: *PalState, sock: usize) bool {
+    const iocp = s.iocp orelse return false;
+    const create_iocp = s.p_create_iocp orelse return false;
+    return create_iocp(@ptrFromInt(sock), iocp, 0, 0) != null;
 }
 
 fn parseIpv4(addr: []const u8) ?[4]u8 {
@@ -163,6 +172,7 @@ pub fn netOpen(s: *PalState, ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, add
         he.is_socket = true;
         he.is_udp = is_udp;
         he.is_listener = !is_udp;
+        he.is_overlapped = associateSocketWithIocp(s, sock);
         mem.completeInline(ov, 0, eff_port, he.token);
         return;
     }
@@ -188,40 +198,8 @@ pub fn netOpen(s: *PalState, ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, add
     he.handle = @ptrFromInt(sock);
     he.is_socket = true;
     he.is_udp = is_udp;
+    he.is_overlapped = associateSocketWithIocp(s, sock);
     mem.completeInline(ov, 0, port, he.token);
-}
-
-fn netAcceptWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
-    const op: *mem.PendingOp = @ptrCast(@alignCast(ctx.?));
-    const s: *PalState = @ptrCast(@alignCast(op.pal_state orelse return 0));
-    const pq = s.p_post_queued orelse return 0;
-    const p_gle = mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "WSAGetLastError");
-    const p_acc = mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "accept") orelse {
-        op.win_ov.internal = pal_abi.ERROR_UNSUPPORTED;
-        _ = pq(s.iocp, 0, @intFromPtr(op), &op.win_ov);
-        return 0;
-    };
-    const AcceptFn = *const fn (usize, ?*anyopaque, ?*i32) callconv(win.win_cc) usize;
-    const acc: AcceptFn = @ptrCast(@alignCast(p_acc));
-    const cli = acc(op.sock_fd, null, null);
-    if (cli == std.math.maxInt(usize)) {
-        if (p_gle) |p| {
-            const WsaGleFn = *const fn () callconv(win.win_cc) i32;
-            const wsa_gle: WsaGleFn = @ptrCast(@alignCast(p));
-            op.win_ov.internal = switch (wsa_gle()) {
-                WSAEINVAL, WSAENOTSOCK, WSAEOPNOTSUPP => pal_abi.ERROR_INVALID,
-                else => pal_abi.ERROR_IO,
-            };
-        } else {
-            op.win_ov.internal = pal_abi.ERROR_IO;
-        }
-        op.win_ov.internal_high = 0;
-    } else {
-        op.win_ov.internal = 0;
-        op.win_ov.internal_high = cli;
-    }
-    _ = pq(s.iocp, 0, @intFromPtr(op), &op.win_ov);
-    return 0;
 }
 
 pub fn netAccept(s: *PalState, ov: *pal_abi.Overlapped, listener: u64) void {
@@ -229,31 +207,92 @@ pub fn netAccept(s: *PalState, ov: *pal_abi.Overlapped, listener: u64) void {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
-    const he = mem.findHandle(s, listener) orelse {
+    const he = mem.acquireHandle(s, listener) orelse {
         mem.completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
         return;
     };
     if (!he.is_socket or !he.is_listener) {
+        mem.releaseHandle(s, he);
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
+    const p_sock = mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "socket") orelse {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+        return;
+    };
+    const p_close = mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "closesocket") orelse {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+        return;
+    };
+    const p_gle = mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "WSAGetLastError") orelse {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+        return;
+    };
+    const p_accept_ex = mem.resolveDll(s, &s.mswsock, "mswsock.dll", "AcceptEx") orelse {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+        return;
+    };
+    const SocketFn = *const fn (i32, i32, i32) callconv(win.win_cc) usize;
+    const CloseSockFn = *const fn (usize) callconv(win.win_cc) i32;
+    const WsaGleFn = *const fn () callconv(win.win_cc) i32;
+    const AcceptExFn = *const fn (usize, usize, [*]u8, u32, u32, u32, *u32, *win.WinOverlapped) callconv(win.win_cc) i32;
+
+    const sock_fn: SocketFn = @ptrCast(@alignCast(p_sock));
+    const close_fn: CloseSockFn = @ptrCast(@alignCast(p_close));
+    const wsa_gle: WsaGleFn = @ptrCast(@alignCast(p_gle));
+    const accept_ex: AcceptExFn = @ptrCast(@alignCast(p_accept_ex));
+
+    const accept_sock = sock_fn(2, 1, 6); // AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if (accept_sock == std.math.maxInt(usize)) {
+        const raw_err = wsa_gle();
+        mem.releaseHandle(s, he);
+        const mapped = if (raw_err > 0) win.mapWinError(@intCast(raw_err)) else pal_abi.ERROR_IO;
+        mem.completeInline(ov, if (mapped == 0) pal_abi.ERROR_IO else mapped, 0, 0);
+        return;
+    }
+    const addr_buf_raw = mem.allocNative(s, 64) orelse {
+        _ = close_fn(accept_sock);
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    const addr_buf: [*]u8 = @ptrCast(addr_buf_raw);
     const op = mem.allocOp(s) orelse {
+        mem.freeWideAlloc(s, addr_buf_raw);
+        _ = close_fn(accept_sock);
+        mem.releaseHandle(s, he);
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
         return;
     };
     op.kind = .accept;
     op.guest_ov = ov;
+    op.handle_token = listener;
+    op.held_handle = he;
     op.sock_fd = @intFromPtr(he.handle);
-    op.pal_state = s;
-    if (s.p_create_thread) |ct| {
-        const th = ct(null, 0, netAcceptWorker, op, 0, null);
-        if (th != null) {
-            if (s.p_close_handle) |ch| _ = ch(th);
+    op.native_io = true;
+    op.staging_buf = addr_buf;
+    op.staging_len = 64;
+    op.win_ov.internal_high = accept_sock;
+    var bytes_recvd: u32 = 0;
+    if (accept_ex(op.sock_fd, accept_sock, addr_buf, 0, 32, 32, &bytes_recvd, &op.win_ov) == 0) {
+        const raw_err = wsa_gle();
+        if (raw_err != 997) { // ERROR_IO_PENDING
+            mem.freeWideAlloc(s, addr_buf_raw);
+            mem.freeOp(s, op);
+            _ = close_fn(accept_sock);
+            mem.releaseHandle(s, he);
+            const mapped = switch (raw_err) {
+                WSAEINVAL, WSAENOTSOCK, WSAEOPNOTSUPP => pal_abi.ERROR_INVALID,
+                else => if (raw_err > 0) win.mapWinError(@intCast(raw_err)) else pal_abi.ERROR_IO,
+            };
+            mem.completeInline(ov, if (mapped == 0) pal_abi.ERROR_IO else mapped, 0, 0);
             return;
         }
     }
-    mem.freeOp(s, op);
-    mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
 }
 
 const NetLookupAddress = struct {
@@ -705,9 +744,11 @@ fn netTestConnect(_: usize, _: *const SockAddrIn, _: i32) callconv(win.win_cc) i
     return net_test_connect_result;
 }
 
-fn netTestAccept(_: usize, _: ?*anyopaque, _: ?*i32) callconv(win.win_cc) usize {
+var net_test_accept_ex_result: i32 = 1;
+
+fn netTestAcceptEx(_: usize, _: usize, _: [*]u8, _: u32, _: u32, _: u32, _: *u32, _: *win.WinOverlapped) callconv(win.win_cc) i32 {
     net_test_accept_calls += 1;
-    return net_test_accept_result;
+    return net_test_accept_ex_result;
 }
 
 fn netTestPostQueued(_: win.HANDLE, _: u32, _: usize, ov: ?*win.WinOverlapped) callconv(win.win_cc) i32 {
@@ -791,7 +832,7 @@ fn netTestGetProcAddress(_: ?*anyopaque, name: [*:0]const u8) callconv(win.win_c
     if (std.mem.eql(u8, symbol, "bind")) return @ptrCast(@constCast(&netTestBind));
     if (std.mem.eql(u8, symbol, "listen")) return @ptrCast(@constCast(&netTestListen));
     if (std.mem.eql(u8, symbol, "connect")) return @ptrCast(@constCast(&netTestConnect));
-    if (std.mem.eql(u8, symbol, "accept")) return @ptrCast(@constCast(&netTestAccept));
+    if (std.mem.eql(u8, symbol, "AcceptEx")) return @ptrCast(@constCast(&netTestAcceptEx));
     if (std.mem.eql(u8, symbol, "getaddrinfo")) return @ptrCast(@constCast(&netTestGetAddrInfo));
     if (std.mem.eql(u8, symbol, "freeaddrinfo")) return @ptrCast(@constCast(&netTestFreeAddrInfo));
     if (std.mem.eql(u8, symbol, "CertOpenStore")) return @ptrCast(@constCast(&netTestOpenStore));
@@ -827,6 +868,7 @@ fn initNetTestState(s: *PalState) void {
     net_test_gai_name = @splat(0);
     net_test_free_addr_calls = 0;
     net_test_accept_result = 0x51;
+    net_test_accept_ex_result = 1;
     net_test_accept_calls = 0;
     net_test_post_calls = 0;
     net_test_post_internal = 0;
@@ -1073,37 +1115,16 @@ test "Windows net accept validates handles and dispatches native accept results"
     state.fail_alloc = false;
 
     initNetTestState(&state);
-    const no_thread_listener = mem.allocHandle(&state).?;
-    no_thread_listener.is_socket = true;
-    no_thread_listener.is_listener = true;
-    state.p_create_thread = null;
-    ov = .{};
-    netAccept(&state, &ov, no_thread_listener.token);
-    try expectNetResult(&ov, pal_abi.ERROR_IO, 0, 0);
-    try std.testing.expectEqual(@as(usize, 0), state.pending_count);
-
-    initNetTestState(&state);
-    const failed_thread_listener = mem.allocHandle(&state).?;
-    failed_thread_listener.is_socket = true;
-    failed_thread_listener.is_listener = true;
-    net_test_thread_success = false;
-    ov = .{};
-    netAccept(&state, &ov, failed_thread_listener.token);
-    try expectNetResult(&ov, pal_abi.ERROR_IO, 0, 0);
-    try std.testing.expectEqual(@as(usize, 0), state.pending_count);
-
-    initNetTestState(&state);
     const missing_accept_listener = mem.allocHandle(&state).?;
     missing_accept_listener.is_socket = true;
     missing_accept_listener.is_listener = true;
     missing_accept_listener.handle = @ptrFromInt(0x44);
     state.ws2_32 = @ptrFromInt(1);
-    net_test_missing_symbol = "accept";
+    net_test_missing_symbol = "AcceptEx";
     ov = .{};
     netAccept(&state, &ov, missing_accept_listener.token);
-    try std.testing.expectEqual(@as(u32, 0), @atomicLoad(u32, &ov.flags, .acquire));
-    try std.testing.expectEqual(@as(usize, 1), net_test_post_calls);
-    try std.testing.expectEqual(@as(usize, pal_abi.ERROR_UNSUPPORTED), net_test_post_internal);
+    try expectNetResult(&ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_count);
 
     initNetTestState(&state);
     const accepted_listener = mem.allocHandle(&state).?;
@@ -1111,15 +1132,20 @@ test "Windows net accept validates handles and dispatches native accept results"
     accepted_listener.is_listener = true;
     accepted_listener.handle = @ptrFromInt(0x44);
     state.ws2_32 = @ptrFromInt(1);
+    net_test_accept_ex_result = 0;
+    net_test_socket_error = 997; // WSA_IO_PENDING
     ov = .{};
     netAccept(&state, &ov, accepted_listener.token);
     try std.testing.expectEqual(@as(u32, 0), @atomicLoad(u32, &ov.flags, .acquire));
     try std.testing.expectEqual(@as(usize, 1), net_test_accept_calls);
-    try std.testing.expectEqual(@as(usize, 1), net_test_thread_calls);
-    try std.testing.expectEqual(@as(usize, 1), net_test_post_calls);
-    try std.testing.expectEqual(@as(usize, 0), net_test_post_internal);
-    try std.testing.expectEqual(@as(usize, 0x51), net_test_post_high);
-    try std.testing.expectEqual(@as(usize, 1), net_test_thread_close_calls);
+    try std.testing.expectEqual(@as(usize, 0), net_test_thread_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.pending_count);
+    const pending_accept = state.active_ops_head.?;
+    try std.testing.expect(pending_accept.native_io);
+    try std.testing.expectEqual(@as(usize, 0x40), pending_accept.win_ov.internal_high);
+    if (pending_accept.staging_buf) |sb| mem.freeWideAlloc(&state, @ptrCast(sb));
+    mem.freeOp(&state, pending_accept);
+    mem.releaseHandle(&state, accepted_listener);
 
     initNetTestState(&state);
     const failed_accept_listener = mem.allocHandle(&state).?;
@@ -1127,11 +1153,13 @@ test "Windows net accept validates handles and dispatches native accept results"
     failed_accept_listener.is_listener = true;
     failed_accept_listener.handle = @ptrFromInt(0x44);
     state.ws2_32 = @ptrFromInt(1);
-    net_test_accept_result = std.math.maxInt(usize);
+    net_test_accept_ex_result = 0;
+    net_test_socket_error = 10054;
     ov = .{};
     netAccept(&state, &ov, failed_accept_listener.token);
-    try std.testing.expectEqual(@as(usize, pal_abi.ERROR_IO), net_test_post_internal);
-    try std.testing.expectEqual(@as(usize, 0), net_test_post_high);
+    try expectNetResult(&ov, pal_abi.ERROR_IO, 0, 0);
+    try std.testing.expectEqual(@as(usize, 1), net_test_close_calls);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_count);
 
     inline for (.{ WSAEINVAL, WSAENOTSOCK, WSAEOPNOTSUPP }) |wsa_error| {
         initNetTestState(&state);
@@ -1140,11 +1168,11 @@ test "Windows net accept validates handles and dispatches native accept results"
         invalid_accept_listener.is_listener = true;
         invalid_accept_listener.handle = @ptrFromInt(0x44);
         state.ws2_32 = @ptrFromInt(1);
-        net_test_accept_result = std.math.maxInt(usize);
+        net_test_accept_ex_result = 0;
         net_test_socket_error = wsa_error;
         ov = .{};
         netAccept(&state, &ov, invalid_accept_listener.token);
-        try std.testing.expectEqual(@as(usize, pal_abi.ERROR_INVALID), net_test_post_internal);
+        try expectNetResult(&ov, pal_abi.ERROR_INVALID, 0, 0);
     }
 }
 

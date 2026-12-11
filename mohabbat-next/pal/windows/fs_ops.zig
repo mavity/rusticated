@@ -144,10 +144,11 @@ pub fn pathOpen(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
 }
 
 pub fn seek(s: *PalState, ov: *pal_abi.Overlapped, handle: u64, offset: i64, whence: u32) void {
-    const he = mem.findHandle(s, handle) orelse {
+    const he = mem.acquireHandle(s, handle) orelse {
         mem.completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
         return;
     };
+    defer mem.releaseHandle(s, he);
     if (he.is_pipe or he.is_socket) {
         mem.completeInline(ov, pal_abi.ERROR_SPIPE, 0, 0);
         return;
@@ -191,10 +192,11 @@ pub fn handleTruncate(s: *PalState, ov: *pal_abi.Overlapped, handle: u64, size: 
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
-    const he = mem.findHandle(s, handle) orelse {
+    const he = mem.acquireHandle(s, handle) orelse {
         mem.completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
         return;
     };
+    defer mem.releaseHandle(s, he);
     const sfp = s.p_set_file_pointer_ex orelse {
         mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
         return;
@@ -227,10 +229,11 @@ pub fn handleTruncate(s: *PalState, ov: *pal_abi.Overlapped, handle: u64, size: 
 }
 
 pub fn dirRead(s: *PalState, ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) void {
-    const he = mem.findHandle(s, handle) orelse {
+    const he = mem.acquireHandle(s, handle) orelse {
         mem.completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
         return;
     };
+    defer mem.releaseHandle(s, he);
     if (!he.is_dir or he.dir_path_w == null) {
         mem.completeInline(ov, pal_abi.ERROR_NOTDIR, 0, 0);
         return;
