@@ -124,17 +124,23 @@ fn processWaitWorker(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
     }
 
     if (op.win_error == 0) {
+        var hpcon_to_close: win.HANDLE = null;
+        mem.lockHandles(s);
         if (he.pty_token != 0) {
-            if (mem.findHandle(s, he.pty_token)) |pty_he| {
+            if (mem.findHandleLocked(s, he.pty_token)) |pty_he| {
                 if (pty_he.is_pty and pty_he.handle != null) {
-                    if (mem.resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
-                        const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
-                        @as(ClosePconFn, @ptrCast(@alignCast(p_cpc)))(pty_he.handle);
-                    }
+                    hpcon_to_close = pty_he.handle;
                     pty_he.handle = null;
                 }
             }
             he.pty_token = 0;
+        }
+        mem.unlockHandles(s);
+        if (hpcon_to_close != null) {
+            if (mem.resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
+                const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
+                @as(ClosePconFn, @ptrCast(@alignCast(p_cpc)))(hpcon_to_close);
+            }
         }
         const get_exit = mem.resolveKernel32(s, "GetExitCodeProcess") orelse {
             op.win_error = pal_abi.ERROR_UNSUPPORTED;
@@ -428,9 +434,6 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
     };
 
     var pipe_sa: win.SecurityAttributes = .{ .inherit_handle = 1 };
-    const input_pipe: ?ChildPipe = null;
-    const output_pipe: ?ChildPipe = null;
-    const error_pipe: ?ChildPipe = null;
 
     var child_in: win.HANDLE = null;
     var child_out: win.HANDLE = null;
@@ -439,7 +442,6 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
     var pty_read_handle: win.HANDLE = null;
     var pty_write_handle: win.HANDLE = null;
     var hpcon: win.HANDLE = null;
-    var pty_enabled = false;
 
     if (pty_spec != null) {
         const p_cp_fn = mem.resolveKernel32(s, "CreatePipe") orelse {
@@ -528,7 +530,6 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
             return;
         }
 
-        pty_enabled = true;
         pty_read_handle = out_r;
         pty_write_handle = in_w;
 
@@ -579,6 +580,13 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
         proc_he.is_process = true;
 
         const pty_he = mem.allocHandle(s) orelse {
+            mem.freeHandle(s, proc_he);
+            if (s.p_close_handle) |ch| _ = ch(pi.process);
+            if (p_close_pcon) |cpc| @as(ClosePconFn, @ptrCast(@alignCast(cpc)))(hpcon);
+            if (s.p_close_handle) |ch| {
+                _ = ch(in_w);
+                _ = ch(out_r);
+            }
             mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
@@ -656,11 +664,12 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
     };
     var pi: win.ProcessInformation = .{};
 
-    // CREATE_NO_WINDOW = 0x08000000
-    var ok = create_proc(wprog, @constCast(wcmd), null, null, 1, 0x0800_0000, null, wcwd, &si, &pi);
+    // CREATE_NO_WINDOW (0x08000000) | CREATE_UNICODE_ENVIRONMENT (0x00000400)
+    const cflags: u32 = 0x0800_0000 | if (env_block_u16 != null) @as(u32, 0x0000_0400) else 0;
+    var ok = create_proc(wprog, @constCast(wcmd), null, null, 1, cflags, env_block_u16, wcwd, &si, &pi);
     if (ok == 0) {
         @memset(std.mem.asBytes(&pi), 0);
-        ok = create_proc(null, @constCast(wcmd), null, null, 1, 0x0800_0000, null, wcwd, &si, &pi);
+        ok = create_proc(null, @constCast(wcmd), null, null, 1, cflags, env_block_u16, wcwd, &si, &pi);
     }
     if (ok == 0) {
         @memset(std.mem.asBytes(&pi), 0);
@@ -669,7 +678,7 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
             mem.freeWideAlloc(s, @ptrCast(@constCast(b)));
         };
         if (bare_cmd) |b| {
-            ok = create_proc(b, @constCast(wcmd), null, null, 1, 0x0800_0000, null, wcwd, &si, &pi);
+            ok = create_proc(b, @constCast(wcmd), null, null, 1, cflags, env_block_u16, wcwd, &si, &pi);
         }
     }
     if (s.p_close_handle) |ch| {
@@ -677,19 +686,9 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
             for (dup_to_close) |dh| {
                 if (dh != null) _ = ch(dh);
             }
-            if (pty_enabled) {
-                if (child_in != null) _ = ch(child_in);
-                if (child_out != null) _ = ch(child_out);
-                if (child_err != null and child_err != child_out) _ = ch(child_err);
-            }
         }
     }
     if (ok == 0) {
-        if (!has_stdio) {
-            if (input_pipe) |pipe| closeChildPipe(s, pipe);
-            if (output_pipe) |pipe| closeChildPipe(s, pipe);
-            if (error_pipe) |pipe| closeChildPipe(s, pipe);
-        }
         const gle = s.p_get_last_error orelse {
             mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
             return;
@@ -702,11 +701,6 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
 
     const proc_he = mem.allocHandle(s) orelse {
         if (s.p_close_handle) |close| _ = close(pi.process);
-        if (!has_stdio) {
-            if (input_pipe) |pipe| closeChildPipe(s, pipe);
-            if (output_pipe) |pipe| closeChildPipe(s, pipe);
-            if (error_pipe) |pipe| closeChildPipe(s, pipe);
-        }
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
         return;
     };
@@ -716,27 +710,9 @@ pub fn processSpawn(s: *PalState, ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8,
     const pso: *pal_abi.ProcessSpawnOverlapped = @ptrCast(@alignCast(ov));
     pso.child_handle = proc_he.token;
     pso.pty_handle = 0;
-    if (pty_enabled) {
-        const pty_he = mem.allocHandle(s) orelse {
-            mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
-            return;
-        };
-        pty_he.is_pty = true;
-        pty_he.pty_read = pty_read_handle;
-        pty_he.pty_write = pty_write_handle;
-        pso.pty_handle = pty_he.token;
-        pso.in_handle = 0;
-        pso.out_handle = pty_he.token;
-        pso.err_handle = 0;
-    } else if (!has_stdio) {
-        pso.in_handle = 0;
-        pso.out_handle = 0;
-        pso.err_handle = 0;
-    } else {
-        pso.in_handle = 0;
-        pso.out_handle = 0;
-        pso.err_handle = 0;
-    }
+    pso.in_handle = 0;
+    pso.out_handle = 0;
+    pso.err_handle = 0;
     mem.completeInline(ov, 0, 0, proc_he.token);
 }
 
@@ -748,34 +724,6 @@ pub fn processWait(s: *PalState, ov: *pal_abi.Overlapped, proc_handle: u64) void
     if (!he.is_process) {
         mem.completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
         return;
-    }
-    if (mem.resolveKernel32(s, "WaitForSingleObject")) |p_wait| {
-        if (mem.resolveKernel32(s, "GetExitCodeProcess")) |p_exit| {
-            const WaitFn = *const fn (win.HANDLE, u32) callconv(win.win_cc) u32;
-            const GetExitFn = *const fn (win.HANDLE, *u32) callconv(win.win_cc) i32;
-            const wait_fn: WaitFn = @ptrCast(@alignCast(p_wait));
-            const get_exit: GetExitFn = @ptrCast(@alignCast(p_exit));
-            var code: u32 = 0;
-            const result = wait_fn(he.handle, 100);
-            if (result == 0) {
-                if (he.pty_token != 0) {
-                    if (mem.findHandle(s, he.pty_token)) |pty_he| {
-                        if (pty_he.is_pty and pty_he.handle != null) {
-                            if (mem.resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
-                                const ClosePconFn = *const fn (win.HANDLE) callconv(win.win_cc) void;
-                                @as(ClosePconFn, @ptrCast(@alignCast(p_cpc)))(pty_he.handle);
-                            }
-                            pty_he.handle = null;
-                        }
-                    }
-                    he.pty_token = 0;
-                }
-                if (get_exit(he.handle, &code) != 0) {
-                    mem.completeInline(ov, 0, 0, code);
-                    return;
-                }
-            }
-        }
     }
     const op = mem.allocOp(s) orelse {
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -1239,6 +1187,7 @@ var spawn_last_command: [2048]u16 = @splat(0);
 var spawn_last_cwd: [512]u16 = @splat(0);
 var spawn_last_has_application: bool = false;
 var spawn_last_has_cwd: bool = false;
+var spawn_last_has_env: bool = false;
 var spawn_last_flags: u32 = 0;
 var spawn_last_startup_flags: u32 = 0;
 var spawn_last_stdin: win.HANDLE = null;
@@ -1286,7 +1235,7 @@ fn processTestCreateProcess(
     _: ?*anyopaque,
     _: i32,
     flags: u32,
-    _: ?*anyopaque,
+    env: ?*anyopaque,
     cwd: ?[*:0]const u16,
     startup: *win.StartupInfoW,
     info: *win.ProcessInformation,
@@ -1294,6 +1243,7 @@ fn processTestCreateProcess(
     spawn_calls += 1;
     spawn_last_has_application = app != null;
     spawn_last_has_cwd = cwd != null;
+    spawn_last_has_env = env != null;
     copyWideForTest(&spawn_last_application, app);
     copyWideForTest(&spawn_last_command, if (command) |cmd| @ptrCast(cmd) else null);
     copyWideForTest(&spawn_last_cwd, cwd);
@@ -1339,6 +1289,7 @@ fn resetSpawnTest(state: *PalState) void {
     spawn_last_cwd = @splat(0);
     spawn_last_has_application = false;
     spawn_last_has_cwd = false;
+    spawn_last_has_env = false;
     spawn_last_flags = 0;
     spawn_last_startup_flags = 0;
     spawn_last_stdin = null;
@@ -1575,17 +1526,23 @@ fn newProcessHandle(state: *PalState) *mem.HandleEntry {
     return entry;
 }
 
-test "Windows process wait completes synchronously with the child exit code" {
+test "Windows process wait always dispatches asynchronously even if child exited" {
     var state: PalState = .{};
     resetWaitTest(&state);
     const process = newProcessHandle(&state);
+    wait_result = 0;
     wait_exit_code = 37;
     var ov: pal_abi.Overlapped = .{};
     processWait(&state, &ov, process.token);
-    try std.testing.expectEqual(@as(u32, 0), ov.@"error");
-    try std.testing.expectEqual(@as(u64, 37), ov.result_ext);
-    try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov.flags);
-    try std.testing.expectEqual(@as(usize, 0), wait_thread_calls);
+    try std.testing.expectEqual(@as(usize, 1), wait_thread_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.pending_count);
+    try std.testing.expectEqual(@as(u32, 0), ov.flags);
+    try std.testing.expect(wait_worker != null);
+    _ = wait_worker.?(wait_worker_ctx);
+    const op = state.active_ops_head.?;
+    try std.testing.expectEqual(@as(u32, 0), op.win_error);
+    try std.testing.expectEqual(@as(usize, 37), op.win_ov.internal_high);
+    try std.testing.expectEqual(@as(usize, 1), wait_post_calls);
 }
 
 test "Windows process wait falls back to a worker while the child is running" {
@@ -1624,24 +1581,7 @@ test "Windows process wait maps worker creation failure" {
     try std.testing.expectEqual(@as(usize, 0), state.pending_count);
 }
 
-test "Windows process wait falls back when the native wait API is unavailable" {
-    var state: PalState = .{};
-    resetWaitTest(&state);
-    const process = newProcessHandle(&state);
-    state.host.get_proc_address = struct {
-        fn lookup(_: ?*anyopaque, name: [*:0]const u8) callconv(win.win_cc) ?*anyopaque {
-            if (std.mem.eql(u8, std.mem.sliceTo(name, 0), "GetExitCodeProcess")) {
-                return @ptrCast(@constCast(&waitTestGetExit));
-            }
-            return null;
-        }
-    }.lookup;
-    var ov: pal_abi.Overlapped = .{};
-    processWait(&state, &ov, process.token);
-    try std.testing.expectEqual(@as(usize, 1), wait_thread_calls);
-}
-
-test "Windows process wait falls back when exit-code retrieval fails" {
+test "Windows process wait worker reports error when exit-code retrieval fails" {
     var state: PalState = .{};
     resetWaitTest(&state);
     const process = newProcessHandle(&state);
@@ -1650,7 +1590,27 @@ test "Windows process wait falls back when exit-code retrieval fails" {
     var ov: pal_abi.Overlapped = .{};
     processWait(&state, &ov, process.token);
     try std.testing.expectEqual(@as(usize, 1), wait_thread_calls);
+    _ = wait_worker.?(wait_worker_ctx);
+    const op = state.active_ops_head.?;
+    try std.testing.expectEqual(pal_abi.ERROR_ACCES, op.win_error);
     try std.testing.expectEqual(@as(usize, 1), wait_exit_calls);
+    try std.testing.expectEqual(@as(usize, 1), wait_post_calls);
+}
+
+test "Windows non-PTY process spawn passes environment block and CREATE_UNICODE_ENVIRONMENT" {
+    var state: PalState = .{};
+    resetSpawnTest(&state);
+    state.p_heap_alloc = struct {
+        fn ha(_: win.HANDLE, _: u32, bytes: usize) callconv(win.win_cc) ?[*]u8 {
+            return @ptrCast(processTestAlloc(bytes) orelse return null);
+        }
+    }.ha;
+    const config = "tool.exe\x00\x00FOO=bar\x00\x00\x00";
+    var ov: pal_abi.ProcessSpawnOverlapped = .{};
+    processSpawn(&state, @ptrCast(&ov), config, config.len);
+    try std.testing.expectEqual(@as(u32, 0), ov.header.@"error");
+    try std.testing.expect(spawn_last_has_env);
+    try std.testing.expect((spawn_last_flags & 0x0000_0400) != 0);
 }
 
 test "Windows process wait worker retries timeout before collecting exit status" {
@@ -1683,7 +1643,7 @@ test "Windows process wait worker propagates cancellation without waiting" {
     op.canceled = true;
     _ = wait_worker.?(wait_worker_ctx);
     try std.testing.expectEqual(pal_abi.ERROR_CANCELED, op.win_error);
-    try std.testing.expectEqual(@as(usize, 1), wait_calls);
+    try std.testing.expectEqual(@as(usize, 0), wait_calls);
     try std.testing.expectEqual(@as(usize, 1), wait_post_calls);
 }
 
