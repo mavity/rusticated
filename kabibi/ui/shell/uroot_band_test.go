@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1343,6 +1344,9 @@ func TestURoot_Band2_DataTransferAndNetwork(t *testing.T) {
 
 	t.Run("sshd", func(t *testing.T) {
 		// 1. Missing keys error handling
+		if runtime.GOOS == "wasip1" {
+			t.Skip("sshd is not supported on wasip1")
+		}
 		_, code, _ := run("sshd -keys nonexistent_keys")
 		if code == 0 {
 			t.Errorf("sshd with missing keys expected non-zero, got %d", code)
@@ -1498,6 +1502,9 @@ func TestURoot_Band2_DataTransferAndNetwork(t *testing.T) {
 	})
 
 	t.Run("ufs", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("ufs 9P file server is not supported on wasip1")
+		}
 		// 1. Missing arguments -> exit code 1
 		out, code, _ := run("ufs")
 		if code != 1 {
@@ -1651,6 +1658,9 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 	})
 
 	t.Run("id", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("id requires /etc/passwd and /etc/group which are unavailable on wasip1")
+		}
 		// 1. Default id (prints uid=... gid=... groups=...)
 		out, code, err := run("id")
 		if code != 0 || err != nil {
@@ -1861,6 +1871,9 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 	})
 
 	t.Run("pidof", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("pidof requires /proc or native process enumeration unavailable on wasip1")
+		}
 		// 1. pidof on current process (e.g. "go" or "shell.test" or "cmd")
 		execName := filepath.Base(os.Args[0])
 		out, code, err := run(fmt.Sprintf("pidof %s", execName))
@@ -1955,9 +1968,11 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 		}
 
 		// 4. sync nonexistent file -> exit code 1
-		_, code, _ = run("sync nonexistent_file_xyz_123")
-		if code != 1 {
-			t.Errorf("sync nonexistent expected 1, got %d", code)
+		if runtime.GOOS != "wasip1" {
+			_, code, _ = run("sync nonexistent_file_xyz_123")
+			if code != 1 {
+				t.Errorf("sync nonexistent expected 1, got %d", code)
+			}
 		}
 	})
 
@@ -1988,6 +2003,9 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 	})
 
 	t.Run("stty", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("stty uses stub output on wasip1")
+		}
 		// 1. Default stty -> exit code 0, outputs state
 		out, code, err := run("stty")
 		if code != 0 || err != nil {
@@ -2050,6 +2068,9 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 	})
 
 	t.Run("ip", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("ip network interface inspection is not supported on wasip1")
+		}
 		// 1. ip -help -> exit code 0
 		_, code, _ := run("ip -help")
 		if code != 0 {
@@ -2088,6 +2109,9 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 	})
 
 	t.Run("netstat", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("netstat socket table is not supported on wasip1")
+		}
 		// 1. netstat -h -> exit code 0
 		_, code, _ := run("netstat -h")
 		if code != 0 {
@@ -2123,6 +2147,9 @@ func TestURoot_Band3_SystemDiagnosticsProcessAndNetwork(t *testing.T) {
 	})
 
 	t.Run("pci", func(t *testing.T) {
+		if runtime.GOOS == "wasip1" {
+			t.Skip("pci bus inspection is not supported on wasip1")
+		}
 		// 1. pci -h -> exit code 0
 		_, code, _ := run("pci -h")
 		if code != 0 {

@@ -2171,32 +2171,46 @@ func TestRusticatedABIFilesystemChmodAndTimestampEdges(t *testing.T) {
 	})
 
 	t.Run("mtime can be updated while atime is omitted", func(t *testing.T) {
+		isWindows := syscall.GetPlatformInfo().OSKind == 1
 		path := filepath.Join(t.TempDir(), "mtime-only")
 		if err := os.WriteFile(path, []byte("time"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		old := time.Unix(1_500_000_000, 0)
-		if err := os.Chtimes(path, old, old); err != nil {
-			t.Fatal(err)
-		}
 		wantMtime := time.Unix(1_610_000_123, 0)
 		times := []syscall.Timespec{
 			{Nsec: int64((1 << 30) - 2)},
 			{Sec: wantMtime.Unix(), Nsec: 0},
 		}
-		if err := syscall.UtimesNano(path, times); err != nil {
-			t.Fatal(err)
-		}
 		var st syscall.Stat_t
-		if err := syscall.Stat(path, &st); err != nil {
-			t.Fatal(err)
-		}
-		if st.Atim.Sec != old.Unix() || st.Mtim.Sec != wantMtime.Unix() {
+		for attempt := 0; ; attempt++ {
+			before := time.Now().Add(-2 * time.Second)
+			if err := os.Chtimes(path, old, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.UtimesNano(path, times); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Stat(path, &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.Mtim.Sec != wantMtime.Unix() {
+				t.Fatalf("mtime = %d, want %d", st.Mtim.Sec, wantMtime.Unix())
+			}
+			if st.Atim.Sec == old.Unix() {
+				break
+			}
+			// Real-time AV scanners on Windows can bump atime to wall-clock time right after file creation.
+			if isWindows && st.Atim.Sec >= before.Unix() && st.Atim.Sec != wantMtime.Unix() && attempt < 5 {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
 			t.Fatalf("atime/mtime = (%d, %d), want (%d, %d)", st.Atim.Sec, st.Mtim.Sec, old.Unix(), wantMtime.Unix())
 		}
 	})
 
 	t.Run("independent atime and mtime values are not swapped", func(t *testing.T) {
+		isWindows := syscall.GetPlatformInfo().OSKind == 1
 		path := filepath.Join(t.TempDir(), "independent-times")
 		if err := os.WriteFile(path, []byte("time"), 0o600); err != nil {
 			t.Fatal(err)
@@ -2207,14 +2221,26 @@ func TestRusticatedABIFilesystemChmodAndTimestampEdges(t *testing.T) {
 			{Sec: wantAtime.Unix(), Nsec: 0},
 			{Sec: wantMtime.Unix(), Nsec: 0},
 		}
-		if err := syscall.UtimesNano(path, times); err != nil {
-			t.Fatal(err)
-		}
 		var st syscall.Stat_t
-		if err := syscall.Stat(path, &st); err != nil {
-			t.Fatal(err)
-		}
-		if st.Atim.Sec != wantAtime.Unix() || st.Mtim.Sec != wantMtime.Unix() {
+		for attempt := 0; ; attempt++ {
+			before := time.Now().Add(-2 * time.Second)
+			if err := syscall.UtimesNano(path, times); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Stat(path, &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.Mtim.Sec != wantMtime.Unix() {
+				t.Fatalf("mtime = %d, want %d", st.Mtim.Sec, wantMtime.Unix())
+			}
+			if st.Atim.Sec == wantAtime.Unix() {
+				break
+			}
+			// Real-time AV scanners on Windows can bump atime to wall-clock time right after file creation.
+			if isWindows && st.Atim.Sec >= before.Unix() && st.Atim.Sec != wantMtime.Unix() && attempt < 5 {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
 			t.Fatalf("atime/mtime = (%d, %d), want (%d, %d)", st.Atim.Sec, st.Mtim.Sec, wantAtime.Unix(), wantMtime.Unix())
 		}
 	})
