@@ -50,6 +50,7 @@ type HostEnv struct {
 	embedded                  bool
 	kwemuPayload              []byte
 	kwemuSysroot              string
+	mounts                    *MountTable
 	jitRuntime                wazero.Runtime
 	jitMods                   map[uint32]jitSlotEntry
 }
@@ -255,6 +256,21 @@ func (h *HostEnv) setCwd(p string) error {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
 		return os.ErrInvalid
+	}
+	if !h.mounts.IsEmpty() {
+		res := h.mounts.Resolve(trimmed, h.currentCwd(), true)
+		if res.errno != 0 {
+			return syscall.ENOTDIR
+		}
+		if res.found {
+			if res.syntheticDir || (res.node != nil && res.node.kind == vfsNodeDir) {
+				h.mu.Lock()
+				h.cwd = normalizeGuestPosixPath(trimmed, h.cwd)
+				h.mu.Unlock()
+				return nil
+			}
+			return syscall.ENOTDIR
+		}
 	}
 	resolved := h.resolveGuestPathForHost(trimmed)
 	info, err := os.Stat(resolved)

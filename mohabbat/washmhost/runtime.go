@@ -177,9 +177,14 @@ func RunWasm(ctx context.Context, payload []byte, args []string) (int, error) {
 	debugLog("WASM compile succeeded: duration=%s", time.Since(compileStarted))
 
 	// 2. Register Host Environment
+	mounts, err := loadMounts(washmhostMountSpecs)
+	if err != nil {
+		return 1, fmt.Errorf("failed to load mounts: %w", err)
+	}
 	hEnv := NewHostEnv()
 	defer hEnv.Close()
 	hEnv.args = args
+	hEnv.mounts = mounts
 	if washmhostKwemuWasm != "" {
 		kwBytes, err := os.ReadFile(washmhostKwemuWasm)
 		if err != nil {
@@ -187,6 +192,11 @@ func RunWasm(ctx context.Context, payload []byte, args []string) (int, error) {
 		}
 		hEnv.kwemuPayload = kwBytes
 		hEnv.kwemuSysroot = washmhostKwemuRoot
+	}
+	runtimeEnv := guestRuntimeEnvForWasm(os.Environ())
+	if mounts != nil && len(mounts.specs) > 0 {
+		runtimeEnv = mergeMountEnv(runtimeEnv, mounts.specs)
+		hEnv.envOverrides = runtimeEnv
 	}
 	debugLog("host environment created: cwd=%q stdin_tty=%t stdout_tty=%t",
 		hEnv.currentCwd(), term.IsTerminal(int(os.Stdin.Fd())), term.IsTerminal(int(os.Stdout.Fd())))
@@ -206,7 +216,7 @@ func RunWasm(ctx context.Context, payload []byte, args []string) (int, error) {
 		WithStderr(os.Stderr).
 		WithStdin(os.Stdin)
 
-	for _, env := range guestRuntimeEnvForWasm(os.Environ()) {
+	for _, env := range runtimeEnv {
 		parts := strings.SplitN(env, "=", 2)
 		if len(parts) == 2 && parts[0] != "" {
 			cfg = cfg.WithEnv(parts[0], parts[1])

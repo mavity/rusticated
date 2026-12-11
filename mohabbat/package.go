@@ -146,6 +146,8 @@ func assembleVegetable(ws, brainPath, buildDir, outputPath string) error {
 			s = strings.ReplaceAll(s, "\"{{NODE_WASHMHOST_LEN}}\"", fmt.Sprintf("%-23d", whLens[nodeIdx]))
 			s = strings.ReplaceAll(s, "\"{{NODE_PAYLOAD_OFF}}\"", fmt.Sprintf("%-21d", payloadOffset))
 			s = strings.ReplaceAll(s, "\"{{NODE_PAYLOAD_LEN}}\"", fmt.Sprintf("%-21d", payloadLen))
+			s = strings.ReplaceAll(s, "\"{{NODE_KWEMU_OFF}}\"", fmt.Sprintf("%-19d", kwemuOffset))
+			s = strings.ReplaceAll(s, "\"{{NODE_KWEMU_LEN}}\"", fmt.Sprintf("%-19d", kwemuLen))
 			s = strings.ReplaceAll(s, "{{NODE_PTY_ARTIFACTS}}", nodePtyLiteral.String())
 
 			dummyS := s
@@ -187,6 +189,8 @@ func assembleVegetable(ws, brainPath, buildDir, outputPath string) error {
 				s = strings.ReplaceAll(s, "\"{{NODE_WASHMHOST_LEN}}\"", fmt.Sprintf("%-23d", whLens[nodeIdx]))
 				s = strings.ReplaceAll(s, "\"{{NODE_PAYLOAD_OFF}}\"", fmt.Sprintf("%-21d", payloadOffset))
 				s = strings.ReplaceAll(s, "\"{{NODE_PAYLOAD_LEN}}\"", fmt.Sprintf("%-21d", payloadLen))
+				s = strings.ReplaceAll(s, "\"{{NODE_KWEMU_OFF}}\"", fmt.Sprintf("%-19d", kwemuOffset))
+				s = strings.ReplaceAll(s, "\"{{NODE_KWEMU_LEN}}\"", fmt.Sprintf("%-19d", kwemuLen))
 				s = strings.ReplaceAll(s, "{{NODE_PTY_ARTIFACTS}}", nodePtyLiteral.String())
 
 				dummyS := s

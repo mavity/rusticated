@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import process from 'node:process';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const L = (...args) => process.env.MOHABBAT_VERBOSE === '1' && console.error(...args);
 
@@ -396,6 +397,9 @@ class HostState {
     this.stderr = options.stderr || process.stderr;
     this.cwd = path.resolve(options.cwd || process.cwd());
     this.env = { ...(options.env || process.env) };
+    this.mounts = options.mounts || null;
+    this.kwemuWasm = options.kwemuWasm || null;
+    this.brotWasm = options.brotWasm || null;
     const before = BigInt(Date.now()) * 1_000_000n;
     const monotonic = process.hrtime.bigint();
     const after = BigInt(Date.now()) * 1_000_000n;
@@ -791,6 +795,17 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function set_cwd(ptr, len) {
     const guestPath = Buffer.from(hs.getGuestSlice(ptr, len)).toString().trim();
     if (guestPath.length === 0) return wasiEINVAL;
+    if (hs.mounts && !hs.mounts.isEmpty()) {
+      const res = hs.mounts.resolve(guestPath, hs.cwd, true);
+      if (res.errno) return res.errno;
+      if (res.found) {
+        if (res.syntheticDir || (res.node && res.node.kind === 'dir')) {
+          hs.cwd = normalizeGuestPosixPath(guestPath, hs.cwd);
+          return wasiSuccess;
+        }
+        return wasiENOTDIR;
+      }
+    }
     const hostPath = translatePath(guestPath, hs.cwd);
     try {
       if (!fs.statSync(hostPath).isDirectory()) return wasiENOTDIR;
@@ -844,7 +859,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
     const h = hs.getHandle(handle);
     if (!h) { writeOverlapped(view, ovPtrNum, wasiEBADF, 0, 0); return; }
-    if (positioned && h.type !== 'file') {
+    if (positioned && h.type !== 'file' && h.type !== 'mem_file') {
       writeOverlapped(view, ovPtrNum, wasiESPIPE, 0, 0);
       return;
     }
@@ -853,6 +868,16 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const bPtr = Number(bufferPtr) >>> 0;
     if (bPtr + bLen > view.byteLength) {
       writeOverlapped(view, ovPtrNum, wasiEINVAL, 0, 0);
+      return;
+    }
+
+    if (h.type === 'mem_file') {
+      const pos = positioned ? position : h.position;
+      const avail = pos < h.data.length ? h.data.length - pos : 0;
+      const n = Math.min(avail, bLen);
+      if (n > 0) guestWrite(bPtr, h.data.subarray(pos, pos + n));
+      if (!positioned) h.position = pos + n;
+      writeOverlapped(view, ovPtrNum, 0, 0, n);
       return;
     }
     const opId = hs.registerOp(ovPtrNum);
@@ -1208,13 +1233,50 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // flags: O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=64, O_EXCL=128, O_TRUNC=512, O_APPEND=1024
   function path_open(ovPtr, pathPtr, pathLen, flags) {
     const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
-    const pathStr  = translatePath(rawPath, hs.cwd);
     const iFlags   = Number(flags);
     const access   = iFlags & 3;
     const isCreate = (iFlags & 64)   !== 0;
     const isExcl   = (iFlags & 128)  !== 0;
     const isTrunc  = (iFlags & 512)  !== 0;
     const isAppend = (iFlags & 1024) !== 0;
+
+    if (hs.mounts && !hs.mounts.isEmpty()) {
+      const isWrite = access !== 0 || isCreate || isTrunc || isAppend;
+      const res = hs.mounts.resolve(rawPath, hs.cwd, true);
+      if (res.errno) {
+        writeOverlapped(hs.view, Number(ovPtr), res.errno, 0, 0);
+        return;
+      }
+      if (res.found) {
+        if (isCreate && isExcl) {
+          writeOverlapped(hs.view, Number(ovPtr), wasiEEXIST, 0, 0);
+          return;
+        }
+        if (isWrite) {
+          writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+          return;
+        }
+        if (res.syntheticDir || (res.node && res.node.kind === 'dir')) {
+          const entries = hs.mounts.dirEntries(rawPath, hs.cwd) || [];
+          const h = hs.allocHandle({ type: 'mem_dir', entries, cursor: 0 });
+          writeOverlapped(hs.view, Number(ovPtr), 0, 0, h);
+          return;
+        }
+        if ((iFlags & 0x2000) !== 0) {
+          writeOverlapped(hs.view, Number(ovPtr), wasiENOTDIR, 0, 0);
+          return;
+        }
+        const h = hs.allocHandle({ type: 'mem_file', data: res.node.data, position: 0 });
+        writeOverlapped(hs.view, Number(ovPtr), 0, 0, h);
+        return;
+      }
+      if (hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
+        writeOverlapped(hs.view, Number(ovPtr), isWrite ? wasiEROFS : wasiENOENT, 0, 0);
+        return;
+      }
+    }
+
+    const pathStr  = translatePath(rawPath, hs.cwd);
 
     let nodeFlags;
     if (isCreate) {
@@ -1249,7 +1311,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function seek(ovPtr, handle, offset, whence) {
     const ptr = Number(ovPtr) >>> 0;
     const h = hs.getHandle(handle);
-    if (!h || h.type !== 'file') {
+    if (!h || (h.type !== 'file' && h.type !== 'mem_file')) {
       writeOverlapped(hs.view, ptr, wasiEBADF, 0, 0);
       return;
     }
@@ -1262,6 +1324,22 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const origin = Number(whence);
     if (origin !== 0 && origin !== 1 && origin !== 2) {
       writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+      return;
+    }
+
+    if (h.type === 'mem_file') {
+      const base = origin === 0 ? 0n : origin === 1 ? BigInt(h.position) : BigInt(h.data.length);
+      const next = base + seekOffset;
+      if (next < 0n) {
+        writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+        return;
+      }
+      if (next > BigInt(Number.MAX_SAFE_INTEGER)) {
+        writeOverlapped(hs.view, ptr, wasiEOVERFLOW, 0, 0);
+        return;
+      }
+      h.position = Number(next);
+      writeOverlapped(hs.view, ptr, wasiSuccess, 0, next);
       return;
     }
 
@@ -1313,6 +1391,23 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const bPtr = Number(bufferPtr);
     const h = hs.getHandle(handle);
     if (!h) { writeOverlapped(hs.view, ovPtr, wasiEBADF, 0, 0); return; }
+
+    if (h.type === 'mem_dir') {
+      let written = 0;
+      const chunks = [];
+      while (h.cursor < h.entries.length) {
+        const ent = h.entries[h.cursor];
+        const nameBuf = Buffer.from(ent.name);
+        const need = 1 + nameBuf.length + 1;
+        if (written + need > bLen) break;
+        chunks.push(Buffer.from([ent.kind]), nameBuf, Buffer.from([0]));
+        written += need;
+        h.cursor++;
+      }
+      if (written > 0) guestWrite(bPtr, Buffer.concat(chunks));
+      writeOverlapped(hs.view, ovPtr, 0, 0, written);
+      return;
+    }
 
     const opId = hs.registerOp(ovPtr);
 
@@ -1394,8 +1489,25 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ovPtr i32, pathPtr i32, pathLen i32, flags i32, outPtr i32, outLen i32)
   // flags bit 0 = STAT_FLAG_NO_FOLLOW (use lstat)
   function path_stat(ovPtr, pathPtr, pathLen, flags, outPtr, outLen) {
-    const pathStr = translatePath(Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString(), hs.cwd);
+    const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
     const noFollow = (Number(flags) & 1) !== 0;
+    if (hs.mounts && !hs.mounts.isEmpty()) {
+      const res = hs.mounts.resolve(rawPath, hs.cwd, !noFollow);
+      if (res.errno) {
+        writeOverlapped(hs.view, Number(ovPtr), res.errno, 0, 0);
+        return;
+      }
+      if (res.found) {
+        if (Number(outLen) < 112) {
+          writeOverlapped(hs.view, Number(ovPtr), wasiERANGE, 0, 112);
+          return;
+        }
+        guestWrite(Number(outPtr), marshalMountStat(res.node, res.syntheticDir));
+        writeOverlapped(hs.view, Number(ovPtr), 0, 0, 112);
+        return;
+      }
+    }
+    const pathStr = translatePath(rawPath, hs.cwd);
     const opId = hs.registerOp(ovPtr);
 
     const statFn = noFollow ? fs.promises.lstat : fs.promises.stat;
@@ -1413,8 +1525,13 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
   // ── path_link ────────────────────────────────────────────────────────────────
   function path_link(ovPtr, sourcePtr, sourceLen, newPathPtr, newPathLen, flags) {
+    const rawNew = Buffer.from(hs.getGuestSlice(Number(newPathPtr), Number(newPathLen))).toString();
+    if (hs.mounts && hs.mounts.isReadOnlyTarget(rawNew, hs.cwd)) {
+      writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+      return;
+    }
     const sourcePath = translatePath(Buffer.from(hs.getGuestSlice(Number(sourcePtr), Number(sourceLen))).toString(), hs.cwd);
-    const newPath = translatePath(Buffer.from(hs.getGuestSlice(Number(newPathPtr), Number(newPathLen))).toString(), hs.cwd);
+    const newPath = translatePath(rawNew, hs.cwd);
     const flagBits = Number(flags);
     const opId = hs.registerOp(ovPtr);
     if ((flagBits & ~1) !== 0) {
@@ -1444,8 +1561,13 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
   // ── path_symlink ────────────────────────────────────────────────────────────
   function path_symlink(ovPtr, targetPtr, targetLen, linkPathPtr, linkPathLen, targetKind) {
+    const rawLink = Buffer.from(hs.getGuestSlice(Number(linkPathPtr), Number(linkPathLen))).toString();
+    if (hs.mounts && hs.mounts.isReadOnlyTarget(rawLink, hs.cwd)) {
+      writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+      return;
+    }
     const target = Buffer.from(hs.getGuestSlice(Number(targetPtr), Number(targetLen))).toString();
-    const linkPath = translatePath(Buffer.from(hs.getGuestSlice(Number(linkPathPtr), Number(linkPathLen))).toString(), hs.cwd);
+    const linkPath = translatePath(rawLink, hs.cwd);
     const kind = Number(targetKind);
     const opId = hs.registerOp(ovPtr);
     if (kind < 0 || kind > 2 || !Number.isInteger(kind)) {
@@ -1472,8 +1594,30 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
   // ── path_readlink ───────────────────────────────────────────────────────────
   function path_readlink(ovPtr, pathPtr, pathLen, outPtr, outLen) {
-    const pathStr = translatePath(Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString(), hs.cwd);
+    const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
     const output = hs.getGuestSlice(Number(outPtr), Number(outLen));
+    if (hs.mounts && !hs.mounts.isEmpty()) {
+      const res = hs.mounts.resolve(rawPath, hs.cwd, false);
+      if (res.errno) {
+        writeOverlapped(hs.view, Number(ovPtr), res.errno, 0, 0);
+        return;
+      }
+      if (res.found) {
+        if (res.syntheticDir || !res.node || res.node.kind !== 'symlink') {
+          writeOverlapped(hs.view, Number(ovPtr), wasiEINVAL, 0, 0);
+          return;
+        }
+        const target = Buffer.from(res.node.target);
+        if (target.length > output.length) {
+          writeOverlapped(hs.view, Number(ovPtr), wasiERANGE, 0, target.length);
+          return;
+        }
+        output.set(target);
+        writeOverlapped(hs.view, Number(ovPtr), wasiSuccess, 0, target.length);
+        return;
+      }
+    }
+    const pathStr = translatePath(rawPath, hs.cwd);
     const opId = hs.registerOp(ovPtr);
     fs.promises.readlink(pathStr, { encoding: 'buffer' }).then((target) => {
       if (target.length > output.length) {
@@ -1494,7 +1638,12 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ovPtr i32, pathPtr i32, pathLen i32, mode i32)
   // Go impl is synchronous for chmod; mirror that.
   function path_chmod(ovPtr, pathPtr, pathLen, mode) {
-    const pathStr = translatePath(Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString(), hs.cwd);
+    const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
+    if (hs.mounts && hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
+      writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+      return;
+    }
+    const pathStr = translatePath(rawPath, hs.cwd);
     const opId = hs.registerOp(ovPtr);
     const chmod = (targetPath) => fs.chmod(targetPath, Number(mode), (err) => {
       hs.enqueue(() => hs.completeOp(ovPtr, opId, mapErrno(err), 0, 0));
@@ -1563,7 +1712,12 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // ── path_remove ──────────────────────────────────────────────────────────────
   // Signature: (ovPtr i32, pathPtr i32, pathLen i32, flags i32)
   function path_remove(ovPtr, pathPtr, pathLen, flags = 0) {
-    const pathStr = translatePath(Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString(), hs.cwd);
+    const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
+    if (hs.mounts && hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
+      writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+      return;
+    }
+    const pathStr = translatePath(rawPath, hs.cwd);
     const flagBits = Number(flags);
     const opId = hs.registerOp(ovPtr);
     if (flagBits !== 0 && flagBits !== 0x200) {
@@ -1593,7 +1747,12 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // ── path_mkdir ───────────────────────────────────────────────────────────────
   // Signature: (ovPtr i32, pathPtr i32, pathLen i32, mode i32)
   function path_mkdir(ovPtr, pathPtr, pathLen, mode) {
-    const pathStr = translatePath(Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString(), hs.cwd);
+    const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
+    if (hs.mounts && hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
+      writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+      return;
+    }
+    const pathStr = translatePath(rawPath, hs.cwd);
     const opId = hs.registerOp(ovPtr);
     fs.mkdir(pathStr, { mode: Number(mode) }, (err) => {
       hs.enqueue(() => hs.completeOp(ovPtr, opId, mapErrno(err), 0, 0));
@@ -1603,8 +1762,14 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // ── path_rename ──────────────────────────────────────────────────────────────
   // Signature: (ovPtr i32, oldPtr i32, oldLen i32, newPtr i32, newLen i32)
   function path_rename(ovPtr, oldPtr, oldLen, newPtr, newLen) {
-    const oldStr = translatePath(Buffer.from(hs.getGuestSlice(Number(oldPtr), Number(oldLen))).toString(), hs.cwd);
-    const newStr = translatePath(Buffer.from(hs.getGuestSlice(Number(newPtr), Number(newLen))).toString(), hs.cwd);
+    const rawOld = Buffer.from(hs.getGuestSlice(Number(oldPtr), Number(oldLen))).toString();
+    const rawNew = Buffer.from(hs.getGuestSlice(Number(newPtr), Number(newLen))).toString();
+    if (hs.mounts && (hs.mounts.isReadOnlyTarget(rawOld, hs.cwd) || hs.mounts.isReadOnlyTarget(rawNew, hs.cwd))) {
+      writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+      return;
+    }
+    const oldStr = translatePath(rawOld, hs.cwd);
+    const newStr = translatePath(rawNew, hs.cwd);
     const opId = hs.registerOp(ovPtr);
     fs.rename(oldStr, newStr, (err) => {
       hs.enqueue(() => hs.completeOp(ovPtr, opId, mapErrno(err), 0, 0));
@@ -2033,6 +2198,116 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       if (eq > 0) envObj[kv.slice(0, eq)] = kv.slice(eq + 1);
     }
     envObj = guestRuntimeEnvForWasm(envObj);
+
+    if (hs.kwemuWasm) {
+      const resolvedKw = resolveExecutableForKwemu(program, spawnArgs, cwd, envObj, hs.mounts);
+      if (resolvedKw.isArm64) {
+        const kwArgs = [resolvedKw.program, ...resolvedKw.args];
+        let stdinStream = hs.stdin;
+        let stdoutStream = hs.stdout;
+        let stderrStream = hs.stderr;
+        let inHandle = 0n;
+        let outHandle = 0n;
+        let errHandle = 0n;
+        let ptyHandle = 0n;
+        const hasPty = stdioSpecs.some(s => s === 'pty' || s.startsWith('pty:'));
+        if (hasPty) {
+          const p2c = new PassThrough();
+          const c2p = new PassThrough();
+          stdinStream = p2c;
+          stdoutStream = c2p;
+          stderrStream = c2p;
+          ptyHandle = hs.allocHandle({ type: 'stream_pipe', readStream: c2p, writeStream: p2c });
+          outHandle = ptyHandle;
+        } else {
+          if (stdioSpecs[0] === 'pipe') {
+            const p = new PassThrough();
+            stdinStream = p;
+            inHandle = hs.allocHandle({ type: 'pipe_write', stream: p });
+          } else if (stdioSpecs[0] === 'null') {
+            const p = new PassThrough();
+            p.end();
+            stdinStream = p;
+          }
+          if (stdioSpecs[1] === 'pipe') {
+            const p = new PassThrough();
+            stdoutStream = p;
+            outHandle = hs.allocHandle({ type: 'pipe_read', stream: p });
+          } else if (stdioSpecs[1] === 'null') {
+            stdoutStream = new PassThrough();
+            stdoutStream.resume();
+          }
+          if (stdioSpecs[2] === 'pipe') {
+            const p = new PassThrough();
+            stderrStream = p;
+            errHandle = hs.allocHandle({ type: 'pipe_read', stream: p });
+          } else if (stdioSpecs[2] === 'null') {
+            stderrStream = new PassThrough();
+            stderrStream.resume();
+          }
+        }
+
+        const exitListeners = new Set();
+        let exited = false;
+        let exitCodeVal = 0;
+        const childHost = createNodeWashmhost({
+          args: kwArgs,
+          env: envObj,
+          cwd,
+          stdin: stdinStream,
+          stdout: stdoutStream,
+          stderr: stderrStream,
+          mounts: hs.mounts,
+          kwemuWasm: hs.kwemuWasm,
+          brotWasm: hs.brotWasm,
+        });
+        const fakeCp = {
+          once(ev, fn) {
+            if (ev !== 'exit') return;
+            if (exited) { queueMicrotask(() => fn(exitCodeVal, null)); return; }
+            exitListeners.add(fn);
+          },
+          removeListener(ev, fn) {
+            if (ev === 'exit') exitListeners.delete(fn);
+          },
+          kill() {
+            childHost.requestExit(130);
+          }
+        };
+        const childHandle = hs.allocHandle({ type: 'child', cp: fakeCp });
+        childHost.run(hs.kwemuWasm).then(
+          (code) => {
+            exited = true;
+            exitCodeVal = Number(code) || 0;
+            if (stdoutStream !== hs.stdout && typeof stdoutStream.end === 'function') stdoutStream.end();
+            if (stderrStream !== hs.stderr && stderrStream !== stdoutStream && typeof stderrStream.end === 'function') stderrStream.end();
+            for (const fn of exitListeners) fn(exitCodeVal, null);
+            exitListeners.clear();
+          },
+          () => {
+            exited = true;
+            exitCodeVal = 1;
+            if (stdoutStream !== hs.stdout && typeof stdoutStream.end === 'function') stdoutStream.end();
+            if (stderrStream !== hs.stderr && stderrStream !== stdoutStream && typeof stderrStream.end === 'function') stderrStream.end();
+            for (const fn of exitListeners) fn(1, null);
+            exitListeners.clear();
+          }
+        );
+        hs.enqueue(() => {
+          if (!hs.isOpActive(ovPtr, opId)) return;
+          hs.activeOps.delete(ovPtr);
+          hs.pendingCount--;
+          const v = hs.view;
+          writeOverlapped(v, Number(ovPtr), 0, 0, childHandle);
+          v.setBigUint64(Number(ovPtr) + 24, childHandle, true);
+          v.setBigUint64(Number(ovPtr) + 32, ptyHandle, true);
+          v.setBigUint64(Number(ovPtr) + 40, inHandle, true);
+          v.setBigUint64(Number(ovPtr) + 48, outHandle, true);
+          v.setBigUint64(Number(ovPtr) + 56, errHandle, true);
+        });
+        return;
+      }
+    }
 
     const ptySpec = stdioSpecs.find(spec => spec === 'pty' || spec.startsWith('pty:'));
     if (ptySpec) {
@@ -2592,6 +2867,1202 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// --mount: Archive, Toolchain, and Micro-Git In-Memory Overlay VFS
+// ─────────────────────────────────────────────────────────────────────────────
+
+function isWindowsDrivePath(s) {
+  return s.length >= 3 && /^[A-Za-z]:[\\/]/.test(s);
+}
+
+function hasUrlScheme(s) {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s);
+}
+
+function classifyMountSource(source) {
+  if (source === 'go' || source === 'golang') return 'toolchain_go';
+  if (source === 'rust') return 'toolchain_rust';
+  if (source === 'c') return 'toolchain_c';
+  if (source === 'zig') return 'toolchain_zig';
+  if (hasUrlScheme(source)) return 'url';
+  return 'local_file';
+}
+
+function normalizePosixMountPath(raw) {
+  if (!raw) throw new Error('empty mount path');
+  const stack = [];
+  for (const seg of String(raw).split(/[\\/]/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) throw new Error(`mount path escapes root: ${raw}`);
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack.length === 0 ? '/' : '/' + stack.join('/');
+}
+
+function normalizeGuestPosixPath(raw, cwd = '/') {
+  if (!raw) return '';
+  const normRaw = String(raw).replace(/\\/g, '/');
+  const joined = normRaw.startsWith('/')
+    ? normRaw
+    : `${String(cwd || '/').replace(/\\/g, '/')}/${normRaw}`;
+  const stack = [];
+  for (const seg of joined.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack.length === 0 ? '/' : '/' + stack.join('/');
+}
+
+function stripCompressionExtensions(name) {
+  const exts = [
+    '.tar.gz', '.tar.xz', '.tar.zst', '.tar.bz2',
+    '.tgz', '.txz', '.tzst', '.tbz2',
+    '.zip', '.apk', '.tar', '.gz', '.xz', '.zst', '.bz2', '.git',
+  ];
+  const low = name.toLowerCase();
+  for (const ext of exts) {
+    if (low.endsWith(ext) && name.length > ext.length) {
+      return name.slice(0, name.length - ext.length);
+    }
+  }
+  return name;
+}
+
+function defaultMountPath(source, kind) {
+  if (kind === 'toolchain_go') return '/opt/go';
+  if (kind === 'toolchain_rust') return '/opt/rust';
+  if (kind === 'toolchain_zig') return '/opt/zig';
+  if (kind === 'toolchain_c') return '/';
+  let s = source;
+  if (kind === 'url') {
+    const q = s.indexOf('?');
+    if (q >= 0) s = s.slice(0, q);
+    const h = s.indexOf('#');
+    if (h >= 0) s = s.slice(0, h);
+  }
+  s = s.replace(/[\\/]+$/, '');
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  const base = idx >= 0 ? s.slice(idx + 1) : s;
+  const stripped = stripCompressionExtensions(base);
+  return `/opt/${stripped || 'mount'}`;
+}
+
+export function parseMountParam(param) {
+  if (!param) throw new Error('empty --mount parameter');
+  let explicitMount = null;
+  let sourceRaw = param;
+  if (!isWindowsDrivePath(param) && !hasUrlScheme(param)) {
+    const colon = param.indexOf(':');
+    if (colon >= 0) {
+      const left = param.slice(0, colon);
+      const right = param.slice(colon + 1);
+      if (!left || !right) throw new Error(`invalid --mount parameter: ${param}`);
+      explicitMount = left;
+      sourceRaw = right;
+    }
+  }
+  const kind = classifyMountSource(sourceRaw);
+  const mountPath = explicitMount ? normalizePosixMountPath(explicitMount) : defaultMountPath(sourceRaw, kind);
+  return { mountPath, source: sourceRaw, kind };
+}
+
+export function splitMountArgs(argv) {
+  const specs = [];
+  const filtered = [];
+  let passthrough = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (i === 0) {
+      filtered.push(arg);
+      continue;
+    }
+    if (!passthrough && arg === '--') {
+      passthrough = true;
+      filtered.push(arg);
+      continue;
+    }
+    if (!passthrough && arg === '--mount') {
+      if (i + 1 >= argv.length) throw new Error('missing argument after --mount');
+      specs.push(argv[++i]);
+      continue;
+    }
+    if (!passthrough && arg.startsWith('--mount=')) {
+      specs.push(arg.slice('--mount='.length));
+      continue;
+    }
+    filtered.push(arg);
+  }
+  return { mountSpecs: specs, filteredArgs: filtered };
+}
+
+export class MountTable {
+  constructor() {
+    this.mounts = [];
+    this.specs = [];
+  }
+
+  isEmpty() {
+    return this.mounts.length === 0;
+  }
+
+  addMount(mountPath) {
+    const norm = normalizePosixMountPath(mountPath);
+    const entry = {
+      mountPath: norm,
+      root: { kind: 'dir', mode: 0o755, mtimeNs: 0n, children: new Map() },
+      covers(p) {
+        return norm === '/' || p === norm || (p.length > norm.length && p.startsWith(norm) && p[norm.length] === '/');
+      },
+      relPath(p) {
+        if (!this.covers(p)) return null;
+        if (norm === '/') return p.length <= 1 ? '' : p.slice(1);
+        return p.length === norm.length ? '' : p.slice(norm.length + 1);
+      },
+      lookupDirect(rel) {
+        let cur = this.root;
+        if (!rel) return cur;
+        for (const seg of rel.split('/')) {
+          if (!seg || seg === '.') continue;
+          if (cur.kind !== 'dir' || !cur.children) return null;
+          cur = cur.children.get(seg);
+          if (!cur) return null;
+        }
+        return cur;
+      }
+    };
+    this.mounts.push(entry);
+    return entry;
+  }
+
+  static _ensureParentDir(root, rel, mtimeNs) {
+    let cur = root;
+    let leaf = '';
+    for (const seg of rel.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (leaf) {
+        let next = cur.children.get(leaf);
+        if (!next) {
+          next = { kind: 'dir', mode: 0o755, mtimeNs, children: new Map() };
+          cur.children.set(leaf, next);
+        } else if (next.kind !== 'dir') {
+          return { parent: null, leaf: '' };
+        }
+        cur = next;
+      }
+      leaf = seg;
+    }
+    return { parent: cur, leaf };
+  }
+
+  static insertDir(m, relPath, mode = 0o755, mtimeNs = 0n) {
+    const trimmed = relPath.replace(/^\/+|\/+$/g, '');
+    if (!trimmed) return;
+    const { parent, leaf } = MountTable._ensureParentDir(m.root, trimmed, mtimeNs);
+    if (!parent || !leaf) return;
+    const existing = parent.children.get(leaf);
+    if (existing) {
+      if (existing.kind === 'dir' && mode) existing.mode = mode;
+      return;
+    }
+    parent.children.set(leaf, { kind: 'dir', mode: mode || 0o755, mtimeNs, children: new Map() });
+  }
+
+  static insertFile(m, relPath, data, mode = 0o644, mtimeNs = 0n) {
+    const trimmed = relPath.replace(/^\/+|\/+$/g, '');
+    if (!trimmed) return;
+    const { parent, leaf } = MountTable._ensureParentDir(m.root, trimmed, mtimeNs);
+    if (!parent || !leaf) return;
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    parent.children.set(leaf, { kind: 'file', mode: mode || 0o644, mtimeNs, data: buf });
+  }
+
+  static insertSymlink(m, relPath, target, mode = 0o777, mtimeNs = 0n) {
+    const trimmed = relPath.replace(/^\/+|\/+$/g, '');
+    if (!trimmed) return;
+    const { parent, leaf } = MountTable._ensureParentDir(m.root, trimmed, mtimeNs);
+    if (!parent || !leaf) return;
+    parent.children.set(leaf, { kind: 'symlink', mode: mode || 0o777, mtimeNs, target: String(target) });
+  }
+
+  _lookupDirectAny(normPath) {
+    for (let i = this.mounts.length - 1; i >= 0; i--) {
+      const m = this.mounts[i];
+      const rel = m.relPath(normPath);
+      if (rel !== null) {
+        const n = m.lookupDirect(rel);
+        if (n) return n;
+      }
+    }
+    return null;
+  }
+
+  _isAncestorOfAnyMount(normPath) {
+    if (normPath === '/') return this.mounts.length > 0;
+    for (const m of this.mounts) {
+      if (m.mountPath === normPath) return true;
+      if (m.mountPath.length > normPath.length && m.mountPath.startsWith(normPath) && m.mountPath[normPath.length] === '/') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  resolve(rawPath, cwd = '/', followFinal = true) {
+    if (this.mounts.length === 0) return { found: false };
+    let curPath = normalizeGuestPosixPath(rawPath, cwd);
+    if (!curPath) return { found: false };
+
+    for (let hops = 0; hops <= 40;) {
+      if (curPath === '/') {
+        const n = this._lookupDirectAny('/');
+        if (n) return { found: true, node: n, syntheticDir: false };
+        if (this._isAncestorOfAnyMount('/')) return { found: true, node: null, syntheticDir: true };
+        return { found: false };
+      }
+
+      const segs = curPath.slice(1).split('/');
+      let prefix = '';
+      let restarted = false;
+      let finalNode = null;
+
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
+        if (!seg) continue;
+        prefix += '/' + seg;
+        const hasMore = i < segs.length - 1;
+        const node = this._lookupDirectAny(prefix);
+        if (node) {
+          if (node.kind === 'symlink' && (hasMore || followFinal)) {
+            if (++hops > 40) return { found: false, errno: wasiELOOP };
+            const parent = prefix.slice(0, prefix.lastIndexOf('/')) || '/';
+            const targetPath = node.target.startsWith('/')
+              ? normalizeGuestPosixPath(node.target, '/')
+              : normalizeGuestPosixPath(node.target, parent);
+            if (hasMore) {
+              const rest = segs.slice(i + 1).join('/');
+              curPath = normalizeGuestPosixPath(targetPath === '/' ? `/${rest}` : `${targetPath}/${rest}`, '/');
+            } else {
+              curPath = targetPath;
+            }
+            restarted = true;
+            break;
+          }
+          if (hasMore && node.kind !== 'dir') return { found: false, errno: wasiENOTDIR };
+          if (!hasMore) finalNode = node;
+        } else {
+          finalNode = null;
+        }
+      }
+      if (restarted) continue;
+      if (finalNode) return { found: true, node: finalNode, syntheticDir: false };
+      if (this._isAncestorOfAnyMount(curPath)) return { found: true, node: null, syntheticDir: true };
+      return { found: false };
+    }
+    return { found: false, errno: wasiELOOP };
+  }
+
+  isReadOnlyTarget(rawPath, cwd = '/') {
+    if (this.mounts.length === 0) return false;
+    const norm = normalizeGuestPosixPath(rawPath, cwd);
+    for (const m of this.mounts) {
+      if (m.mountPath === '/') {
+        const rel = m.relPath(norm);
+        if (rel !== null && m.lookupDirect(rel) !== null) return true;
+      } else if (m.covers(norm)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  dirEntries(rawPath, cwd = '/') {
+    if (this.mounts.length === 0) return null;
+    const norm = normalizeGuestPosixPath(rawPath, cwd);
+    const seen = new Map();
+    let matchedAny = false;
+
+    for (let i = this.mounts.length - 1; i >= 0; i--) {
+      const m = this.mounts[i];
+      const rel = m.relPath(norm);
+      if (rel !== null) {
+        const node = m.lookupDirect(rel);
+        if (node && node.kind === 'dir') {
+          matchedAny = true;
+          for (const [name, child] of node.children.entries()) {
+            if (!seen.has(name)) {
+              const kind = child.kind === 'dir' ? STAT_KIND_DIR
+                : child.kind === 'symlink' ? STAT_KIND_SYMLINK
+                : STAT_KIND_FILE;
+              seen.set(name, kind);
+            }
+          }
+        }
+      }
+    }
+
+    for (const m of this.mounts) {
+      if (m.mountPath === '/') continue;
+      let rest = null;
+      if (norm === '/') rest = m.mountPath.slice(1);
+      else if (m.mountPath.length > norm.length && m.mountPath.startsWith(norm) && m.mountPath[norm.length] === '/') {
+        rest = m.mountPath.slice(norm.length + 1);
+      }
+      if (rest) {
+        const sl = rest.indexOf('/');
+        const child = sl >= 0 ? rest.slice(0, sl) : rest;
+        if (child) {
+          matchedAny = true;
+          if (!seen.has(child)) seen.set(child, STAT_KIND_DIR);
+        }
+      }
+    }
+
+    if (!matchedAny) return null;
+    return Array.from(seen.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([name, kind]) => ({ name, kind }));
+  }
+}
+
+function marshalMountStat(node, syntheticDir) {
+  const buf = Buffer.alloc(112);
+  if (syntheticDir) {
+    buf.writeUInt32LE(STAT_KIND_DIR, 0);
+    buf.writeUInt32LE(0o040755, 4);
+    buf.writeBigUInt64LE(1n, 56);
+    buf.writeBigInt64LE(4096n, 88);
+    buf.writeBigUInt64LE((1n << 6n) | (1n << 10n), 104);
+    return buf;
+  }
+  const kind = node.kind === 'dir' ? STAT_KIND_DIR : node.kind === 'symlink' ? STAT_KIND_SYMLINK : STAT_KIND_FILE;
+  const typeBits = node.kind === 'dir' ? 0o040000 : node.kind === 'symlink' ? 0o120000 : 0o100000;
+  const size = BigInt(node.kind === 'file' ? node.data.length : node.kind === 'symlink' ? Buffer.byteLength(node.target) : 0);
+  buf.writeUInt32LE(kind, 0);
+  buf.writeUInt32LE((node.mode & 0o777) | typeBits, 4);
+  buf.writeBigUInt64LE(size, 16);
+  buf.writeBigInt64LE(BigInt(node.mtimeNs || 0), 24);
+  buf.writeBigUInt64LE(1n, 56);
+  buf.writeBigInt64LE(4096n, 88);
+  buf.writeBigInt64LE((size + 511n) / 512n, 96);
+  buf.writeBigUInt64LE((1n << 3n) | (1n << 6n) | (1n << 10n) | (1n << 11n), 104);
+  return buf;
+}
+
+function mergeMountEnvObject(baseEnv, specs) {
+  const env = { ...baseEnv };
+  if (!specs || specs.length === 0) return env;
+  const setIfMissing = (k, v) => {
+    for (const ek of Object.keys(env)) {
+      if (ek.toLowerCase() === k.toLowerCase()) return;
+    }
+    env[k] = v;
+  };
+  const extraBins = [];
+  for (const sp of specs) {
+    const mp = sp.mountPath.replace(/\/+$/, '');
+    if (sp.kind === 'toolchain_zig') {
+      extraBins.push(sp.mountPath);
+      setIfMissing('ZIG_GLOBAL_CACHE_DIR', '/tmp/zig-cache');
+    } else if (sp.kind === 'toolchain_go') {
+      extraBins.push(`${mp}/bin`);
+      setIfMissing('GOROOT', sp.mountPath);
+      setIfMissing('CGO_ENABLED', '0');
+      setIfMissing('GOCACHE', '/tmp/go-cache');
+      setIfMissing('GOPATH', '/home/user/go');
+    } else if (sp.kind === 'toolchain_rust') {
+      extraBins.push(`${mp}/bin`, '/usr/bin');
+      setIfMissing('CARGO_HOME', '/home/user/.cargo');
+      setIfMissing('LD_LIBRARY_PATH', `/lib:/usr/lib:${mp}/lib`);
+    } else if (sp.kind === 'toolchain_c') {
+      extraBins.push(mp ? `${mp}/usr/bin` : '/usr/bin');
+    }
+  }
+  if (extraBins.length > 0) {
+    const prefix = extraBins.join(':');
+    const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
+    env[pathKey] = env[pathKey] ? `${prefix}:${env[pathKey]}` : prefix;
+  }
+  return env;
+}
+
+function stripArchivePath(raw, strip) {
+  const stack = [];
+  for (const seg of String(raw).replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  if (stack.length <= strip) return '';
+  return stack.slice(strip).join('/');
+}
+
+function detectArchiveFormat(buf) {
+  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b &&
+      ((buf[2] === 3 && buf[3] === 4) || (buf[2] === 5 && buf[3] === 6))) return 'zip';
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return 'gzip';
+  if (buf.length >= 6 && buf[0] === 0xfd && buf[1] === 0x37 && buf[2] === 0x7a &&
+      buf[3] === 0x58 && buf[4] === 0x5a && buf[5] === 0x00) return 'xz';
+  if (buf.length >= 4 && buf[0] === 0x28 && buf[1] === 0xb5 && buf[2] === 0x2f && buf[3] === 0xfd) return 'zstd';
+  if (buf.length >= 263 && buf.subarray(257, 262).toString('ascii') === 'ustar') return 'tar';
+  return 'unknown';
+}
+
+async function decompressViaBrotWasm(brotWasm, exportName, data) {
+  if (!brotWasm) throw new Error(`brotli.wasm unavailable for ${exportName}`);
+  const { instance } = await WebAssembly.instantiate(brotWasm, {});
+  const { memory, brot_alloc, brot_free } = instance.exports;
+  const fn = instance.exports[exportName];
+  if (!fn || !brot_alloc || !memory) throw new Error(`brotli.wasm missing ${exportName}`);
+  const inPtr = brot_alloc(data.length);
+  new Uint8Array(memory.buffer, inPtr, data.length).set(data);
+  const packed = fn(inPtr, data.length);
+  if (brot_free) brot_free(inPtr, data.length);
+  if (packed === 0n) throw new Error(`${exportName} decompression failed`);
+  const outPtr = Number(packed & 0xffffffffn);
+  const outLen = Number(packed >> 32n);
+  const out = Buffer.from(new Uint8Array(memory.buffer, outPtr, outLen));
+  if (brot_free) brot_free(outPtr, outLen);
+  return out;
+}
+
+function unpackZipIntoMount(m, bytes, strip = 0) {
+  if (bytes.length < 22) throw new Error('invalid ZIP');
+  const minScan = Math.max(0, bytes.length - 65557);
+  let eocd = -1;
+  for (let p = bytes.length - 22; p >= minScan; p--) {
+    if (bytes.readUInt32LE(p) === 0x06054b50) { eocd = p; break; }
+  }
+  if (eocd < 0) throw new Error('ZIP EOCD not found');
+  const total = bytes.readUInt16LE(eocd + 10);
+  let cur = bytes.readUInt32LE(eocd + 16);
+  for (let i = 0; i < total; i++) {
+    if (cur + 46 > bytes.length || bytes.readUInt32LE(cur) !== 0x02014b50) throw new Error('corrupt ZIP CD');
+    const madeBy = bytes.readUInt16LE(cur + 4);
+    const method = bytes.readUInt16LE(cur + 10);
+    const compSize = bytes.readUInt32LE(cur + 20);
+    const nameLen = bytes.readUInt16LE(cur + 28);
+    const extraLen = bytes.readUInt16LE(cur + 30);
+    const commentLen = bytes.readUInt16LE(cur + 32);
+    const extAttrs = bytes.readUInt32LE(cur + 38);
+    const lfhOff = bytes.readUInt32LE(cur + 42);
+    const rawName = bytes.subarray(cur + 46, cur + 46 + nameLen).toString('utf8');
+    cur += 46 + nameLen + extraLen + commentLen;
+
+    const rel = stripArchivePath(rawName, strip);
+    if (!rel) continue;
+    const unixMode = (madeBy >> 8) === 3 ? (extAttrs >>> 16) : 0;
+    const isSymlink = (unixMode & 0o170000) === 0o120000;
+    const isDir = rawName.endsWith('/') || rawName.endsWith('\\') || (unixMode & 0o170000) === 0o040000;
+    const perm = (unixMode & 0o777) || (isDir ? 0o755 : 0o644);
+    if (isDir) {
+      MountTable.insertDir(m, rel, perm, 0n);
+      continue;
+    }
+    if (lfhOff + 30 > bytes.length || bytes.readUInt32LE(lfhOff) !== 0x04034b50) throw new Error('corrupt ZIP LFH');
+    const lfhNameLen = bytes.readUInt16LE(lfhOff + 26);
+    const lfhExtraLen = bytes.readUInt16LE(lfhOff + 28);
+    const dataOff = lfhOff + 30 + lfhNameLen + lfhExtraLen;
+    const comp = bytes.subarray(dataOff, dataOff + compSize);
+    const raw = method === 0 ? Buffer.from(comp) : method === 8 ? zlib.inflateRawSync(comp) : (() => { throw new Error(`unsupported ZIP method ${method}`); })();
+    if (isSymlink) MountTable.insertSymlink(m, rel, raw.toString('utf8'), 0o777, 0n);
+    else MountTable.insertFile(m, rel, raw, perm, 0n);
+  }
+}
+
+function parseTarOctal(buf) {
+  const s = buf.toString('ascii').replace(/\0.*$/, '').trim();
+  return s ? parseInt(s, 8) : 0;
+}
+
+function parseTarSize(buf) {
+  if (buf.length === 12 && (buf[0] & 0x80) !== 0) {
+    return buf[0] === 0x80 ? Number(buf.readBigUInt64BE(4)) : 0;
+  }
+  return parseTarOctal(buf);
+}
+
+function unpackTarIntoMount(m, tarBytes, strip = 0) {
+  let off = 0;
+  let longName = null;
+  let longLink = null;
+  while (off + 512 <= tarBytes.length) {
+    const hdr = tarBytes.subarray(off, off + 512);
+    off += 512;
+    let allZero = true;
+    for (let i = 0; i < 512; i++) { if (hdr[i] !== 0) { allZero = false; break; } }
+    if (allZero) break;
+
+    const size = parseTarSize(hdr.subarray(124, 136));
+    const payload = tarBytes.subarray(off, off + size);
+    off += Math.min((size + 511) & ~511, tarBytes.length - off);
+    const typeflag = hdr[156];
+
+    if (typeflag === 0x4c) { // 'L'
+      longName = payload.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+    if (typeflag === 0x4b) { // 'K'
+      longLink = payload.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+    if (typeflag === 0x78) { // 'x' PAX
+      let p = 0;
+      const txt = payload.toString('utf8');
+      while (p < txt.length) {
+        const sp = txt.indexOf(' ', p);
+        if (sp < 0) break;
+        const rlen = parseInt(txt.slice(p, sp), 10);
+        if (!rlen || p + rlen > txt.length) break;
+        const rec = txt.slice(sp + 1, p + rlen).replace(/\n$/, '');
+        const eq = rec.indexOf('=');
+        if (eq > 0) {
+          const k = rec.slice(0, eq);
+          const v = rec.slice(eq + 1);
+          if (k === 'path') longName = v;
+          else if (k === 'linkpath') longLink = v;
+        }
+        p += rlen;
+      }
+      continue;
+    }
+    if (typeflag === 0x67) continue; // 'g'
+
+    let rawName = longName;
+    longName = null;
+    if (!rawName) {
+      const namePart = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+      const prefixPart = hdr.subarray(257, 262).toString('ascii') === 'ustar'
+        ? hdr.subarray(345, 500).toString('utf8').replace(/\0.*$/, '')
+        : '';
+      rawName = prefixPart ? `${prefixPart}/${namePart}` : namePart;
+    }
+    const rawLink = longLink ?? hdr.subarray(157, 257).toString('utf8').replace(/\0.*$/, '');
+    longLink = null;
+
+    const rel = stripArchivePath(rawName, strip);
+    if (!rel || rel.startsWith('.PKGINFO') || rel.startsWith('.SIGN.')) continue;
+    const mode = parseTarOctal(hdr.subarray(100, 108)) & 0o777;
+    const mtimeNs = BigInt(parseTarOctal(hdr.subarray(136, 148))) * 1_000_000_000n;
+
+    if (typeflag === 0x35) { // '5' dir
+      MountTable.insertDir(m, rel, mode || 0o755, mtimeNs);
+    } else if (typeflag === 0x32) { // '2' symlink
+      MountTable.insertSymlink(m, rel, rawLink, 0o777, mtimeNs);
+    } else if (typeflag === 0x31) { // '1' hardlink
+      const targetRel = stripArchivePath(rawLink, strip);
+      if (targetRel) {
+        const base = m.mountPath.replace(/\/+$/, '');
+        MountTable.insertSymlink(m, rel, base ? `${base}/${targetRel}` : `/${targetRel}`, 0o777, mtimeNs);
+      }
+    } else if (typeflag === 0 || typeflag === 0x30 || typeflag === 0x37) {
+      MountTable.insertFile(m, rel, Buffer.from(payload), mode || 0o644, mtimeNs);
+    }
+  }
+}
+
+export async function unpackArchiveIntoMount(m, data, strip = 0, opts = {}) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const fmt = detectArchiveFormat(buf);
+  if (fmt === 'zip') {
+    unpackZipIntoMount(m, buf, strip);
+    return;
+  }
+  if (fmt === 'tar') {
+    unpackTarIntoMount(m, buf, strip);
+    return;
+  }
+  if (fmt === 'gzip') {
+    const raw = zlib.gunzipSync(buf);
+    unpackTarIntoMount(m, raw, strip);
+    return;
+  }
+  if (fmt === 'zstd') {
+    const raw = typeof zlib.zstdDecompressSync === 'function'
+      ? zlib.zstdDecompressSync(buf)
+      : await decompressViaBrotWasm(opts.brotWasm, 'brot_decompress_zstd', buf);
+    unpackTarIntoMount(m, raw, strip);
+    return;
+  }
+  if (fmt === 'xz') {
+    const raw = await decompressViaBrotWasm(opts.brotWasm, 'brot_decompress_xz', buf);
+    unpackTarIntoMount(m, raw, strip);
+    return;
+  }
+  throw new Error('unsupported archive format');
+}
+
+function parseGitAdvertisement(body) {
+  let headRef = null;
+  let firstBranch = null;
+  let pos = 0;
+  while (pos + 4 <= body.length) {
+    const pktLen = parseInt(body.subarray(pos, pos + 4).toString('ascii'), 16);
+    if (Number.isNaN(pktLen)) return null;
+    pos += 4;
+    if (pktLen === 0) continue;
+    if (pktLen < 4 || pos + (pktLen - 4) > body.length) return null;
+    const payload = body.subarray(pos, pos + pktLen - 4).toString('utf8').replace(/[\r\n]+$/, '');
+    pos += pktLen - 4;
+    if (!payload || payload[0] === '#') continue;
+    const nul = payload.indexOf('\0');
+    const refPart = nul >= 0 ? payload.slice(0, nul) : payload;
+    const sp = refPart.indexOf(' ');
+    if (sp !== 40) continue;
+    const oidHex = refPart.slice(0, 40);
+    const refName = refPart.slice(41);
+    if (!/^[0-9a-fA-F]{40}$/.test(oidHex)) continue;
+    if (refName === 'HEAD') headRef = { oidHex, oid: Buffer.from(oidHex, 'hex') };
+    else if (!firstBranch && refName.startsWith('refs/heads/')) firstBranch = { oidHex, oid: Buffer.from(oidHex, 'hex') };
+  }
+  return headRef || firstBranch;
+}
+
+function pktLine(s) {
+  return (Buffer.byteLength(s) + 4).toString(16).padStart(4, '0') + s;
+}
+
+function buildGitUploadPackRequest(oidHex) {
+  return Buffer.from(
+    pktLine(`want ${oidHex} side-band-64k ofs-delta shallow no-progress\n`) +
+    pktLine('deepen 1\n') +
+    '0000' +
+    pktLine('done\n')
+  );
+}
+
+function demuxGitSideband(body) {
+  if (body.length >= 4 && body.subarray(0, 4).toString('ascii') === 'PACK') return body;
+  const chunks = [];
+  let pos = 0;
+  while (pos + 4 <= body.length) {
+    const pktLen = parseInt(body.subarray(pos, pos + 4).toString('ascii'), 16);
+    if (Number.isNaN(pktLen)) throw new Error('invalid git pkt-line');
+    pos += 4;
+    if (pktLen === 0) continue;
+    if (pktLen < 4 || pos + (pktLen - 4) > body.length) throw new Error('truncated git pkt-line');
+    const payload = body.subarray(pos, pos + pktLen - 4);
+    pos += pktLen - 4;
+    if (payload.length === 0) continue;
+    if (chunks.length === 0) {
+      const txt = payload.toString('ascii', 0, Math.min(10, payload.length));
+      if (txt.startsWith('NAK') || txt.startsWith('shallow ') || txt.startsWith('unshallow ')) continue;
+    }
+    if (payload[0] === 1) chunks.push(payload.subarray(1));
+    else if (payload[0] === 3) throw new Error(`git remote error: ${payload.subarray(1).toString('utf8').trim()}`);
+  }
+  return Buffer.concat(chunks);
+}
+
+function computeGitOID(kind, data) {
+  const typeName = kind === 1 ? 'commit' : kind === 2 ? 'tree' : kind === 3 ? 'blob' : 'tag';
+  const h = crypto.createHash('sha1');
+  h.update(`${typeName} ${data.length}\0`);
+  h.update(data);
+  return h.digest('hex');
+}
+
+function applyGitDelta(base, delta) {
+  let pos = 0;
+  const readVarint = () => {
+    let val = 0, shift = 0;
+    while (pos < delta.length) {
+      const b = delta[pos++];
+      val |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return val;
+      shift += 7;
+    }
+    throw new Error('truncated git delta');
+  };
+  const baseLen = readVarint();
+  if (baseLen !== base.length) throw new Error('git delta base size mismatch');
+  const outLen = readVarint();
+  const out = Buffer.alloc(outLen);
+  let outPos = 0;
+  while (pos < delta.length) {
+    const cmd = delta[pos++];
+    if (cmd & 0x80) {
+      let off = 0, sz = 0;
+      if (cmd & 0x01) off |= delta[pos++];
+      if (cmd & 0x02) off |= delta[pos++] << 8;
+      if (cmd & 0x04) off |= delta[pos++] << 16;
+      if (cmd & 0x08) off |= delta[pos++] << 24;
+      if (cmd & 0x10) sz |= delta[pos++];
+      if (cmd & 0x20) sz |= delta[pos++] << 8;
+      if (cmd & 0x40) sz |= delta[pos++] << 16;
+      if (sz === 0) sz = 0x10000;
+      base.copy(out, outPos, off, off + sz);
+      outPos += sz;
+    } else if (cmd !== 0) {
+      delta.copy(out, outPos, pos, pos + cmd);
+      pos += cmd;
+      outPos += cmd;
+    } else {
+      throw new Error('invalid git delta opcode');
+    }
+  }
+  if (outPos !== outLen) throw new Error('git delta output size mismatch');
+  return out;
+}
+
+function inflatePackObjectNode(pack, state) {
+  const res = zlib.inflateSync(pack.subarray(state.pos), { info: true });
+  state.pos += res.engine.bytesWritten;
+  return res.buffer;
+}
+
+function unpackGitPackIntoMount(pack, headOidHex, m) {
+  if (pack.length < 12 || pack.subarray(0, 4).toString('ascii') !== 'PACK') throw new Error('invalid PACK');
+  if (pack.readUInt32BE(4) !== 2) throw new Error('unsupported PACK version');
+  const numObjs = pack.readUInt32BE(8);
+
+  const oidMap = new Map();
+  const offsetMap = new Map();
+  const pending = [];
+  const state = { pos: 12 };
+
+  for (let i = 0; i < numObjs; i++) {
+    const objOffset = state.pos;
+    let b = pack[state.pos++];
+    const kind = (b >> 4) & 7;
+    while (b & 0x80) b = pack[state.pos++];
+    if (kind >= 1 && kind <= 4) {
+      const data = inflatePackObjectNode(pack, state);
+      const oid = computeGitOID(kind, data);
+      oidMap.set(oid, { kind, data });
+      offsetMap.set(objOffset, oid);
+    } else if (kind === 6) {
+      let ob = pack[state.pos++];
+      let backOff = ob & 0x7f;
+      while (ob & 0x80) {
+        ob = pack[state.pos++];
+        backOff = ((backOff + 1) << 7) | (ob & 0x7f);
+      }
+      const delta = inflatePackObjectNode(pack, state);
+      const baseOid = offsetMap.get(objOffset - backOff);
+      const baseObj = oidMap.get(baseOid);
+      const resolved = applyGitDelta(baseObj.data, delta);
+      const oid = computeGitOID(baseObj.kind, resolved);
+      oidMap.set(oid, { kind: baseObj.kind, data: resolved });
+      offsetMap.set(objOffset, oid);
+    } else if (kind === 7) {
+      const baseOid = pack.subarray(state.pos, state.pos + 20).toString('hex');
+      state.pos += 20;
+      const delta = inflatePackObjectNode(pack, state);
+      const baseObj = oidMap.get(baseOid);
+      if (baseObj) {
+        const resolved = applyGitDelta(baseObj.data, delta);
+        const oid = computeGitOID(baseObj.kind, resolved);
+        oidMap.set(oid, { kind: baseObj.kind, data: resolved });
+        offsetMap.set(objOffset, oid);
+      } else {
+        pending.push({ baseOid, delta, objOffset });
+      }
+    } else {
+      throw new Error(`unsupported PACK object type ${kind}`);
+    }
+  }
+
+  while (pending.length > 0) {
+    let progressed = false;
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const p = pending[i];
+      const baseObj = oidMap.get(p.baseOid);
+      if (baseObj) {
+        const resolved = applyGitDelta(baseObj.data, p.delta);
+        const oid = computeGitOID(baseObj.kind, resolved);
+        oidMap.set(oid, { kind: baseObj.kind, data: resolved });
+        offsetMap.set(p.objOffset, oid);
+        pending.splice(i, 1);
+        progressed = true;
+      }
+    }
+    if (!progressed) throw new Error('unresolved REF_DELTA base');
+  }
+
+  const commit = oidMap.get(headOidHex.toLowerCase());
+  if (!commit || commit.kind !== 1) throw new Error('missing HEAD commit');
+  const treeLine = commit.data.toString('utf8').split('\n').find(l => l.startsWith('tree '));
+  if (!treeLine) throw new Error('commit missing tree');
+  const rootTreeHex = treeLine.slice(5, 45).toLowerCase();
+
+  const checkout = (treeHex, prefix) => {
+    const tree = oidMap.get(treeHex);
+    if (!tree || tree.kind !== 2) throw new Error('missing tree object');
+    const data = tree.data;
+    let p = 0;
+    while (p < data.length) {
+      const sp = data.indexOf(0x20, p);
+      const modeStr = data.subarray(p, sp).toString('ascii');
+      const nul = data.indexOf(0, sp + 1);
+      const name = data.subarray(sp + 1, nul).toString('utf8');
+      const childHex = data.subarray(nul + 1, nul + 21).toString('hex');
+      p = nul + 21;
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (modeStr === '40000' || modeStr === '040000') {
+        MountTable.insertDir(m, rel, 0o755, 0n);
+        checkout(childHex, rel);
+      } else if (modeStr === '120000') {
+        const blob = oidMap.get(childHex);
+        MountTable.insertSymlink(m, rel, blob.data.toString('utf8'), 0o777, 0n);
+      } else {
+        const blob = oidMap.get(childHex);
+        MountTable.insertFile(m, rel, blob.data, modeStr === '100755' ? 0o755 : 0o644, 0n);
+      }
+    }
+  };
+  checkout(rootTreeHex, '');
+}
+
+export async function tryMountGitHTTP(rawUrl, m, fetchImpl = fetch) {
+  const base = rawUrl.replace(/\/+$/, '');
+  const candidates = base.endsWith('.git') ? [base] : [base, `${base}.git`];
+  for (const cand of candidates) {
+    let resp;
+    try {
+      resp = await fetchImpl(`${cand}/info/refs?service=git-upload-pack`, {
+        headers: { Accept: 'application/x-git-upload-pack-advertisement' },
+      });
+    } catch { continue; }
+    if (!resp.ok) continue;
+    const ct = resp.headers.get('content-type') || '';
+    if (!ct.startsWith('application/x-git-upload-pack-advertisement')) continue;
+    const advBody = Buffer.from(await resp.arrayBuffer());
+    const head = parseGitAdvertisement(advBody);
+    if (!head) continue;
+
+    const postResp = await fetchImpl(`${cand}/git-upload-pack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-git-upload-pack-request' },
+      body: buildGitUploadPackRequest(head.oidHex),
+    });
+    if (!postResp.ok) throw new Error(`git-upload-pack HTTP ${postResp.status}`);
+    const packResp = Buffer.from(await postResp.arrayBuffer());
+    const pack = demuxGitSideband(packResp);
+    unpackGitPackIntoMount(pack, head.oidHex, m);
+    return true;
+  }
+  return false;
+}
+
+function getMountCacheBaseDir() {
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'kabibi', 'mounts');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Caches', 'kabibi', 'mounts');
+  }
+  const base = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+  return path.join(base, 'kabibi', 'mounts');
+}
+
+async function fetchCachedArchiveNode(tcName, dl, fetchImpl = fetch) {
+  const cacheDir = path.join(getMountCacheBaseDir(), tcName);
+  const fname = (dl.url.split('?')[0].split('/').pop()) || 'archive.bin';
+  const cacheFile = path.join(cacheDir, fname);
+  const shaFile = `${cacheFile}.sha256`;
+
+  try {
+    const savedSha = fs.readFileSync(shaFile, 'utf8').trim();
+    if (savedSha.length === 64 && (!dl.expectedSha256 || savedSha.toLowerCase() === dl.expectedSha256.toLowerCase())) {
+      const cached = fs.readFileSync(cacheFile);
+      const actual = crypto.createHash('sha256').update(cached).digest('hex');
+      if (actual === savedSha.toLowerCase()) return cached;
+    }
+  } catch {}
+
+  const resp = await fetchImpl(dl.url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${dl.url}`);
+  const data = Buffer.from(await resp.arrayBuffer());
+  const actual = crypto.createHash('sha256').update(data).digest('hex');
+  if (dl.expectedSha256 && actual !== dl.expectedSha256.toLowerCase()) {
+    throw new Error(`SHA-256 mismatch for ${dl.url}`);
+  }
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const tmp = `${cacheFile}.tmp`;
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, cacheFile);
+    fs.writeFileSync(shaFile, actual);
+  } catch {}
+  return data;
+}
+
+async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
+  if (kind === 'toolchain_zig') {
+    const r = await fetchImpl('https://ziglang.org/download/index.json');
+    if (!r.ok) throw new Error(`HTTP ${r.status} zig index`);
+    const idx = await r.json();
+    let bestVer = [-1, -1, -1];
+    let best = null;
+    for (const [ver, rel] of Object.entries(idx)) {
+      if (ver === 'master') continue;
+      const parts = ver.split('.').map(Number);
+      if (parts.length !== 3 || parts.some(Number.isNaN)) continue;
+      const tgt = rel['aarch64-linux'];
+      if (!tgt || !tgt.tarball) continue;
+      if (parts[0] > bestVer[0] || (parts[0] === bestVer[0] && parts[1] > bestVer[1]) ||
+          (parts[0] === bestVer[0] && parts[1] === bestVer[1] && parts[2] > bestVer[2])) {
+        bestVer = parts;
+        best = { url: tgt.tarball, expectedSha256: tgt.shasum || '', strip: 1 };
+      }
+    }
+    if (!best) throw new Error('no aarch64-linux zig tarball found');
+    return [best];
+  }
+  if (kind === 'toolchain_go') {
+    const r = await fetchImpl('https://go.dev/dl/?mode=json');
+    if (!r.ok) throw new Error(`HTTP ${r.status} go index`);
+    const releases = await r.json();
+    for (const rel of releases) {
+      if (!rel.stable) continue;
+      for (const f of (rel.files || [])) {
+        if (f.os === 'linux' && f.arch === 'arm64' && f.kind === 'archive' && f.filename.endsWith('.tar.gz')) {
+          return [{ url: `https://go.dev/dl/${f.filename}`, expectedSha256: f.sha256 || '', strip: 1 }];
+        }
+      }
+    }
+    throw new Error('no stable linux-arm64 go archive found');
+  }
+  if (kind === 'toolchain_rust') {
+    const r = await fetchImpl('https://static.rust-lang.org/dist/channel-rust-stable.toml');
+    if (!r.ok) throw new Error(`HTTP ${r.status} rust channel`);
+    const txt = await r.text();
+    const secs = [
+      '[pkg.rustc.target.aarch64-unknown-linux-musl]',
+      '[pkg.rust-std.target.aarch64-unknown-linux-musl]',
+      '[pkg.cargo.target.aarch64-unknown-linux-musl]',
+    ];
+    const urls = new Map();
+    const hashes = new Map();
+    let cur = '';
+    for (const rawLine of txt.split('\n')) {
+      const line = rawLine.trim();
+      if (line.startsWith('[') && line.endsWith(']')) { cur = line; continue; }
+      if (line.startsWith('xz_url')) {
+        const eq = line.indexOf('=');
+        if (eq > 0) urls.set(cur, line.slice(eq + 1).trim().replace(/^"|"$/g, ''));
+      } else if (line.startsWith('xz_hash')) {
+        const eq = line.indexOf('=');
+        if (eq > 0) hashes.set(cur, line.slice(eq + 1).trim().replace(/^"|"$/g, ''));
+      }
+    }
+    return secs.map(s => {
+      const u = urls.get(s);
+      if (!u) throw new Error(`missing xz_url for ${s}`);
+      return { url: u, expectedSha256: hashes.get(s) || '', strip: 2 };
+    });
+  }
+  if (kind === 'toolchain_c') {
+    const repos = [
+      'https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/',
+      'https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/aarch64/',
+    ];
+    const pkgs = new Map();
+    const provides = new Map();
+    for (const base of repos) {
+      const r = await fetchImpl(`${base}APKINDEX.tar.gz`);
+      if (!r.ok) throw new Error(`HTTP ${r.status} APKINDEX`);
+      const tarBytes = zlib.gunzipSync(Buffer.from(await r.arrayBuffer()));
+      let idxTxt = '';
+      let off = 0;
+      while (off + 512 <= tarBytes.length) {
+        const hdr = tarBytes.subarray(off, off + 512);
+        off += 512;
+        const name = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+        const sz = parseTarSize(hdr.subarray(124, 136));
+        if (name === 'APKINDEX') { idxTxt = tarBytes.subarray(off, off + sz).toString('utf8'); break; }
+        off += (sz + 511) & ~511;
+      }
+      let cur = { name: '', ver: '', deps: [], prov: [] };
+      const flush = () => {
+        if (cur.name && cur.ver && !pkgs.has(cur.name)) {
+          pkgs.set(cur.name, { ...cur, base });
+          if (!provides.has(cur.name)) provides.set(cur.name, cur.name);
+          for (const pr of cur.prov) {
+            const pn = pr.split('=')[0];
+            if (pn && !provides.has(pn)) provides.set(pn, cur.name);
+          }
+        }
+        cur = { name: '', ver: '', deps: [], prov: [] };
+      };
+      for (const rawLine of idxTxt.split('\n')) {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line) { flush(); continue; }
+        if (line.startsWith('P:')) cur.name = line.slice(2);
+        else if (line.startsWith('V:')) cur.ver = line.slice(2);
+        else if (line.startsWith('D:')) cur.deps = line.slice(2).split(/\s+/).filter(Boolean);
+        else if (line.startsWith('p:')) cur.prov = line.slice(2).split(/\s+/).filter(Boolean);
+      }
+      flush();
+    }
+    const stack = ['musl', 'musl-dev', 'libgcc', 'binutils', 'gcc', 'ca-certificates-bundle'];
+    const resolved = new Set();
+    const out = [];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (resolved.has(n)) continue;
+      const pkg = pkgs.get(n);
+      if (!pkg) continue;
+      resolved.add(n);
+      out.push({ url: `${pkg.base}${pkg.name}-${pkg.ver}.apk`, expectedSha256: '', strip: 0 });
+      for (const dep of pkg.deps) {
+        if (dep.startsWith('!')) continue;
+        const dname = dep.split(/[=<>~]/)[0];
+        const target = provides.get(dname);
+        if (target && !resolved.has(target)) stack.push(target);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+export async function loadMounts(rawSpecs, opts = {}) {
+  if (!rawSpecs || rawSpecs.length === 0) return null;
+  const specs = rawSpecs.map(parseMountParam);
+  const hasRust = specs.some(s => s.kind === 'toolchain_rust');
+  const hasCRoot = specs.some(s => s.kind === 'toolchain_c' && s.mountPath === '/');
+  if (hasRust && !hasCRoot) {
+    specs.unshift({ mountPath: '/', source: 'c', kind: 'toolchain_c' });
+  }
+  const table = new MountTable();
+  table.specs = specs;
+  const fetchImpl = opts.fetch || fetch;
+
+  for (const sp of specs) {
+    const m = table.addMount(sp.mountPath);
+    if (sp.kind === 'local_file') {
+      const data = fs.readFileSync(sp.source);
+      await unpackArchiveIntoMount(m, data, 0, opts);
+    } else if (sp.kind === 'url') {
+      const isGit = await tryMountGitHTTP(sp.source, m, fetchImpl);
+      if (!isGit) {
+        const resp = await fetchImpl(sp.source);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${sp.source}`);
+        const data = Buffer.from(await resp.arrayBuffer());
+        await unpackArchiveIntoMount(m, data, 0, opts);
+      }
+    } else {
+      const tcName = sp.kind.replace('toolchain_', '');
+      const dls = await resolveToolchainDownloadsNode(sp.kind, fetchImpl);
+      for (const dl of dls) {
+        const data = await fetchCachedArchiveNode(tcName, dl, fetchImpl);
+        await unpackArchiveIntoMount(m, data, dl.strip, opts);
+      }
+    }
+  }
+  return table;
+}
+
+function isArm64ElfBytes(hdr) {
+  return hdr && hdr.length >= 20 &&
+    hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46 &&
+    hdr[4] === 2 && hdr[5] === 1 && hdr.readUInt16LE(18) === 183;
+}
+
+function parseShebangBuf(buf) {
+  if (!buf || buf.length < 2 || buf[0] !== 0x23 || buf[1] !== 0x21) return null;
+  const line = buf.subarray(2).toString('utf8').split(/\r?\n/)[0].trim();
+  if (!line) return null;
+  const parts = line.split(/\s+/);
+  return { interp: parts[0], arg: parts.slice(1).join(' ') };
+}
+
+function readExecHeader(p, mounts, cwd) {
+  if (mounts && !mounts.isEmpty()) {
+    const res = mounts.resolve(p, cwd, true);
+    if (res.found && !res.syntheticDir && res.node && res.node.kind === 'file') {
+      return res.node.data.subarray(0, Math.min(256, res.node.data.length));
+    }
+  }
+  try {
+    const fd = fs.openSync(p, 'r');
+    try {
+      const buf = Buffer.alloc(256);
+      const n = fs.readSync(fd, buf, 0, 256, 0);
+      return buf.subarray(0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function lookupExecutableNode(program, cwd, envObj, mounts) {
+  if (!program) return '';
+  const isMountFile = (cand) => {
+    if (!mounts || mounts.isEmpty()) return false;
+    const res = mounts.resolve(cand, cwd, true);
+    return res.found && !res.syntheticDir && res.node && res.node.kind === 'file';
+  };
+  const isHostFile = (cand) => {
+    try { return fs.statSync(cand).isFile(); } catch { return false; }
+  };
+  if (program.includes('/') || program.includes('\\')) {
+    if (isMountFile(program)) return normalizeGuestPosixPath(program, cwd);
+    const abs = path.isAbsolute(program) ? program : path.join(cwd || process.cwd(), program);
+    return isHostFile(abs) ? abs : '';
+  }
+  const pathKey = Object.keys(envObj || {}).find(k => k.toLowerCase() === 'path');
+  const pathVal = pathKey ? String(envObj[pathKey] || '') : '';
+  const dirs = [];
+  for (const seg of pathVal.split(path.delimiter)) {
+    if (!seg) continue;
+    if (path.delimiter !== ':' && seg.startsWith('/') && seg.includes(':')) dirs.push(...seg.split(':'));
+    else dirs.push(seg);
+  }
+  for (const dir of dirs) {
+    if (!dir) continue;
+    if (dir.startsWith('/')) {
+      const mcand = `${dir.replace(/\/+$/, '')}/${program}`;
+      if (isMountFile(mcand)) return mcand;
+    }
+    const cand = path.join(dir, program);
+    if (isHostFile(cand)) return cand;
+  }
+  return '';
+}
+
+export function resolveExecutableForKwemu(program, args, cwd, envObj, mounts) {
+  const resolved = lookupExecutableNode(program, cwd, envObj, mounts);
+  if (!resolved) return { program, args, isArm64: false };
+  let curPath = resolved;
+  let curArgs = [...args];
+  for (let hop = 0; hop < 4; hop++) {
+    const hdr = readExecHeader(curPath, mounts, cwd);
+    if (!hdr) return { program: curPath, args: curArgs, isArm64: false };
+    if (isArm64ElfBytes(hdr)) return { program: curPath, args: curArgs, isArm64: true };
+    const sb = parseShebangBuf(hdr);
+    if (!sb) return { program: curPath, args: curArgs, isArm64: false };
+    if ((sb.interp === '/usr/bin/env' || sb.interp.endsWith('/env')) && sb.arg) {
+      const fields = sb.arg.split(/\s+/);
+      const next = lookupExecutableNode(fields[0], cwd, envObj, mounts);
+      if (!next) return { program: curPath, args: curArgs, isArm64: false };
+      curArgs = [...fields.slice(1), curPath, ...curArgs];
+      curPath = next;
+      continue;
+    }
+    const next = lookupExecutableNode(sb.interp, cwd, envObj, mounts);
+    if (!next) return { program: curPath, args: curArgs, isArm64: false };
+    curArgs = sb.arg ? [sb.arg, curPath, ...curArgs] : [curPath, ...curArgs];
+    curPath = next;
+  }
+  return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(readExecHeader(curPath, mounts, cwd)) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // runHost — instantiates and drives the WASM brain
 // ─────────────────────────────────────────────────────────────────────────────
 export function createNodeWashmhost(options = {}) {
@@ -2665,10 +4136,17 @@ export function createNodeWashmhost(options = {}) {
   };
 }
 
-export async function runHost(brainWasm, argv, ptyAddon = null) {
+export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
+  const { mountSpecs, filteredArgs } = splitMountArgs(argv || []);
+  const mounts = await loadMounts(mountSpecs, { brotWasm: extra.brotWasm || null });
+  const env = mounts ? mergeMountEnvObject(process.env, mounts.specs) : undefined;
   return createNodeWashmhost({
-    args: argv,
+    args: filteredArgs,
+    env,
     ptyAddon,
+    mounts,
+    kwemuWasm: extra.kwemuWasm || null,
+    brotWasm: extra.brotWasm || null,
     listenProcessSignals: true
   }).run(brainWasm);
 }

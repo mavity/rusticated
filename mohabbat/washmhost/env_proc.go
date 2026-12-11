@@ -102,7 +102,7 @@ func (h *HostEnv) sys_process_spawn(ctx context.Context, m api.Module, stack []u
 
 		// Auto-dispatch ARM64 ELF binaries (and #! scripts resolving to them) to kwemu.wasm.
 		if len(h.kwemuPayload) > 0 {
-			if resolvedProg, resolvedArgs, isArm64 := resolveExecutableForKwemu(program, args, cmd.Dir, cmd.Env, h.kwemuSysroot); isArm64 {
+			if resolvedProg, resolvedArgs, isArm64 := resolveExecutableForKwemu(program, args, cmd.Dir, cmd.Env, h.kwemuSysroot, h.mounts); isArm64 {
 				var (
 					stdinR      io.Reader = os.Stdin
 					stdoutW     io.Writer = os.Stdout
@@ -260,6 +260,7 @@ func (h *HostEnv) sys_process_spawn(ctx context.Context, m api.Module, stack []u
 						closers:      closers,
 						kwemuWasm:    h.kwemuPayload,
 						kwemuSysroot: h.kwemuSysroot,
+						mounts:       h.mounts,
 					})
 					entry.mu.Lock()
 					entry.exitCode = code

@@ -25,6 +25,7 @@ var (
 	BuildPlatform        = "unknown"
 	washmhostKwemuWasm   = ""
 	washmhostKwemuRoot   = ""
+	washmhostMountSpecs  []string
 )
 
 func ensurePosixOutputRunnable(args []string) {
@@ -108,7 +109,17 @@ func splitWashmhostArgs(args []string) (platform string, cwd string, guestArgs [
 				washmhostKwemuRoot = raw[i+1]
 			}
 			i++
+		case "--mount":
+			if i+1 >= len(raw) {
+				return "", "", nil, fmt.Errorf("missing argument after --mount")
+			}
+			washmhostMountSpecs = append(washmhostMountSpecs, raw[i+1])
+			i++
 		default:
+			if strings.HasPrefix(arg, "--mount=") {
+				washmhostMountSpecs = append(washmhostMountSpecs, strings.TrimPrefix(arg, "--mount="))
+				continue
+			}
 			guestArgs = append(guestArgs, arg)
 		}
 	}
@@ -192,9 +203,12 @@ func relaunchForPlatform(goos, goarch string, cwd string, guestArgs []string) er
 		return err
 	}
 
-	args := make([]string, 0, len(guestArgs)+1)
+	args := make([]string, 0, len(guestArgs)+1+len(washmhostMountSpecs)*2)
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
+	}
+	for _, ms := range washmhostMountSpecs {
+		args = append(args, "--mount", ms)
 	}
 	if len(guestArgs) > 1 {
 		args = append(args, guestArgs[1:]...)

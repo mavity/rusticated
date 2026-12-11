@@ -90,6 +90,17 @@ pub extern "C" fn brot_alloc(size: u32) -> u32 {
 
 #[cfg(target_family = "wasm")]
 #[unsafe(no_mangle)]
+pub extern "C" fn brot_free(ptr: u32, size: u32) {
+    if ptr == 0 || size == 0 {
+        return;
+    }
+    if let Ok(layout) = core::alloc::Layout::from_size_align(size as usize, 8) {
+        unsafe { alloc::alloc::dealloc(ptr as *mut u8, layout) };
+    }
+}
+
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
 pub extern "C" fn brot_decompress(in_ptr: u32, in_len: u32, out_len: u32) -> u64 {
     let input = unsafe { core::slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
     let mut decompressed_pool = alloc::vec![0u8; out_len as usize];
@@ -105,6 +116,34 @@ pub extern "C" fn brot_decompress(in_ptr: u32, in_len: u32, out_len: u32) -> u64
     core::mem::forget(boxed);
     
     // Return (len << 32) | ptr
+    (out_len << 32) | out_ptr
+}
+
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn brot_decompress_zstd(in_ptr: u32, in_len: u32) -> u64 {
+    let input = unsafe { core::slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
+    let Ok(vec) = decompress::decompress_zstd_vec(input) else {
+        return 0;
+    };
+    let out_len = vec.len() as u64;
+    let boxed = vec.into_boxed_slice();
+    let out_ptr = boxed.as_ptr() as u64;
+    core::mem::forget(boxed);
+    (out_len << 32) | out_ptr
+}
+
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn brot_decompress_xz(in_ptr: u32, in_len: u32) -> u64 {
+    let input = unsafe { core::slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
+    let Ok(vec) = decompress::decompress_xz_vec(input) else {
+        return 0;
+    };
+    let out_len = vec.len() as u64;
+    let boxed = vec.into_boxed_slice();
+    let out_ptr = boxed.as_ptr() as u64;
+    core::mem::forget(boxed);
     (out_len << 32) | out_ptr
 }
 

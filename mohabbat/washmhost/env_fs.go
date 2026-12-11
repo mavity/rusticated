@@ -521,6 +521,56 @@ func (h *HostEnv) sys_path_open(ctx context.Context, m api.Module, stack []uint6
 		return
 	}
 	rawPath := string(buf)
+	if !h.mounts.IsEmpty() {
+		cwd := h.currentCwd()
+		isWrite := (flags&3) != 0 || (flags&(0x40|0x200|0x400)) != 0
+		res := h.mounts.Resolve(rawPath, cwd, true)
+		if res.errno != 0 {
+			writeOverlapped(m, ovPtr, res.errno, 0, 0)
+			return
+		}
+		if res.found {
+			if (flags&0x40) != 0 && (flags&0x80) != 0 {
+				writeOverlapped(m, ovPtr, wasiEEXIST, 0, 0)
+				return
+			}
+			if isWrite {
+				writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+				return
+			}
+			if res.syntheticDir || (res.node != nil && res.node.kind == vfsNodeDir) {
+				entries, _ := h.mounts.DirEntries(rawPath, cwd)
+				scan := &DirScan{Entries: entries}
+				h.mu.Lock()
+				handle := h.nextHandle
+				h.nextHandle++
+				h.handles[handle] = scan
+				h.mu.Unlock()
+				writeOverlapped(m, ovPtr, 0, 0, handle)
+				return
+			}
+			if (flags & 0x2000) != 0 {
+				writeOverlapped(m, ovPtr, wasiENOTDIR, 0, 0)
+				return
+			}
+			mf := &memFileHandle{data: res.node.data}
+			h.mu.Lock()
+			handle := h.nextHandle
+			h.nextHandle++
+			h.handles[handle] = mf
+			h.mu.Unlock()
+			writeOverlapped(m, ovPtr, 0, 0, handle)
+			return
+		}
+		if h.mounts.IsReadOnlyTarget(rawPath, cwd) {
+			if isWrite {
+				writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+			} else {
+				writeOverlapped(m, ovPtr, wasiENOENT, 0, 0)
+			}
+			return
+		}
+	}
 	hostPathStr := h.resolveGuestPathForHost(rawPath)
 
 	// WASM flag mapping (standard for Go's wasip1/js):
@@ -644,7 +694,7 @@ func (h *HostEnv) sys_dir_read(ctx context.Context, m api.Module, stack []uint64
 			scan.mu.Lock()
 			// Refill if necessary
 			for len(scan.Leftovers) < int(lenBytes) {
-				if len(scan.Entries) == 0 {
+				if len(scan.Entries) == 0 && scan.File != nil {
 					// Use ReadDir to get kind information without individual stats
 					des, err := scan.File.ReadDir(32)
 					if err != nil {
@@ -732,7 +782,28 @@ func (h *HostEnv) sys_path_stat(ctx context.Context, m api.Module, stack []uint6
 		writeOverlapped(m, ovPtr, wasiEINVAL, 0, 0)
 		return
 	}
-	hostPathStr := h.resolveGuestPathForHost(string(buf))
+	rawPath := string(buf)
+	if !h.mounts.IsEmpty() {
+		res := h.mounts.Resolve(rawPath, h.currentCwd(), (flags&statFlagNoFollow) == 0)
+		if res.errno != 0 {
+			writeOverlapped(m, ovPtr, res.errno, 0, 0)
+			return
+		}
+		if res.found {
+			if outLen < 112 {
+				writeOverlapped(m, ovPtr, wasiERANGE, 0, 112)
+				return
+			}
+			payload := marshalAbiStat(makeMountAbiStat(res.node, res.syntheticDir))
+			if !mem.Write(outPtr, payload) {
+				writeOverlapped(m, ovPtr, wasiEINVAL, 0, 0)
+				return
+			}
+			writeOverlapped(m, ovPtr, 0, 0, 112)
+			return
+		}
+	}
+	hostPathStr := h.resolveGuestPathForHost(rawPath)
 
 	state := h.RegisterOp(ovPtr, nil)
 	go func() {
@@ -785,6 +856,10 @@ func (h *HostEnv) sys_path_link(ctx context.Context, m api.Module, stack []uint6
 		return
 	}
 
+	if !h.mounts.IsEmpty() && h.mounts.IsReadOnlyTarget(string(newPathBytes), h.currentCwd()) {
+		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+		return
+	}
 	source := h.resolveGuestPathForHost(string(sourceBytes))
 	newPath := h.resolveGuestPathForHost(string(newPathBytes))
 	state := h.RegisterOp(ovPtr, nil)
@@ -826,6 +901,10 @@ func (h *HostEnv) sys_path_symlink(ctx context.Context, m api.Module, stack []ui
 		return
 	}
 
+	if !h.mounts.IsEmpty() && h.mounts.IsReadOnlyTarget(string(linkPathBytes), h.currentCwd()) {
+		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+		return
+	}
 	target := string(targetBytes)
 	linkPath := h.resolveGuestPathForHost(string(linkPathBytes))
 	state := h.RegisterOp(ovPtr, nil)
@@ -859,7 +938,32 @@ func (h *HostEnv) sys_path_readlink(ctx context.Context, m api.Module, stack []u
 		return
 	}
 
-	hostPath := h.resolveGuestPathForHost(string(pathBytes))
+	rawPath := string(pathBytes)
+	if !h.mounts.IsEmpty() {
+		res := h.mounts.Resolve(rawPath, h.currentCwd(), false)
+		if res.errno != 0 {
+			writeOverlapped(m, ovPtr, res.errno, 0, 0)
+			return
+		}
+		if res.found {
+			if res.syntheticDir || res.node == nil || res.node.kind != vfsNodeSymlink {
+				writeOverlapped(m, ovPtr, wasiEINVAL, 0, 0)
+				return
+			}
+			payload := []byte(res.node.target)
+			if uint64(len(payload)) > uint64(outLen) {
+				writeOverlapped(m, ovPtr, wasiERANGE, 0, uint64(len(payload)))
+				return
+			}
+			if len(payload) > 0 && !m.Memory().Write(outPtr, payload) {
+				writeOverlapped(m, ovPtr, wasiEINVAL, 0, 0)
+				return
+			}
+			writeOverlapped(m, ovPtr, 0, 0, uint64(len(payload)))
+			return
+		}
+	}
+	hostPath := h.resolveGuestPathForHost(rawPath)
 	state := h.RegisterOp(ovPtr, nil)
 	go func() {
 		target, err := os.Readlink(hostPath)
@@ -902,6 +1006,10 @@ func (h *HostEnv) sys_path_chmod(ctx context.Context, m api.Module, stack []uint
 		return
 	}
 
+	if !h.mounts.IsEmpty() && h.mounts.IsReadOnlyTarget(string(buf), h.currentCwd()) {
+		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+		return
+	}
 	err := os.Chmod(h.resolveGuestPathForHost(string(buf)), posixModeToGoFileMode(mode))
 	writeOverlapped(m, ovPtr, mapErrno(err), 0, 0)
 }
@@ -922,6 +1030,10 @@ func (h *HostEnv) sys_path_remove(ctx context.Context, m api.Module, stack []uin
 		return
 	}
 
+	if !h.mounts.IsEmpty() && h.mounts.IsReadOnlyTarget(string(buf), h.currentCwd()) {
+		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+		return
+	}
 	path := h.resolveGuestPathForHost(string(buf))
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -951,6 +1063,10 @@ func (h *HostEnv) sys_path_mkdir(ctx context.Context, m api.Module, stack []uint
 		writeOverlapped(m, ovPtr, wasiEINVAL, 0, 0) // EINVAL
 		return
 	}
+	if !h.mounts.IsEmpty() && h.mounts.IsReadOnlyTarget(string(buf), h.currentCwd()) {
+		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
+		return
+	}
 	err := os.Mkdir(h.resolveGuestPathForHost(string(buf)), os.FileMode(mode))
 	writeOverlapped(m, ovPtr, mapErrno(err), 0, 0)
 }
@@ -967,6 +1083,10 @@ func (h *HostEnv) sys_path_rename(ctx context.Context, m api.Module, stack []uin
 	newBuf, ok2 := mem.Read(newPtr, newLen)
 	if !ok1 || !ok2 {
 		writeOverlapped(m, ovPtr, wasiEINVAL, 0, 0) // EINVAL
+		return
+	}
+	if !h.mounts.IsEmpty() && (h.mounts.IsReadOnlyTarget(string(oldBuf), h.currentCwd()) || h.mounts.IsReadOnlyTarget(string(newBuf), h.currentCwd())) {
+		writeOverlapped(m, ovPtr, wasiEROFS, 0, 0)
 		return
 	}
 	err := os.Rename(h.resolveGuestPathForHost(string(oldBuf)), h.resolveGuestPathForHost(string(newBuf)))

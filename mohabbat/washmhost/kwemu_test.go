@@ -85,7 +85,7 @@ func TestKwemuRunArm64ElfDirect(t *testing.T) {
 func TestKwemuResolveShebangAndElf(t *testing.T) {
 	_, helloElf := loadBuiltKwemuArtifacts(t)
 
-	if !isArm64ElfFile(helloElf) {
+	if !isArm64ElfFile(helloElf, nil, "") {
 		t.Fatalf("expected %s to be detected as ARM64 ELF", helloElf)
 	}
 
@@ -96,7 +96,7 @@ func TestKwemuResolveShebangAndElf(t *testing.T) {
 		t.Fatalf("write shebang script: %v", err)
 	}
 
-	prog, args, isArm64 := resolveExecutableForKwemu(scriptPath, []string{"extra"}, tmpDir, nil, "")
+	prog, args, isArm64 := resolveExecutableForKwemu(scriptPath, []string{"extra"}, tmpDir, nil, "", nil)
 	if !isArm64 {
 		t.Fatalf("expected shebang script to resolve to ARM64 ELF, got prog=%q isArm64=false", prog)
 	}
@@ -111,7 +111,7 @@ func TestKwemuResolveShebangAndElf(t *testing.T) {
 	if err := os.WriteFile(plainPath, []byte("not an elf\n"), 0o644); err != nil {
 		t.Fatalf("write plain file: %v", err)
 	}
-	if _, _, isArm64 := resolveExecutableForKwemu(plainPath, nil, tmpDir, nil, ""); isArm64 {
+	if _, _, isArm64 := resolveExecutableForKwemu(plainPath, nil, tmpDir, nil, "", nil); isArm64 {
 		t.Fatalf("expected plain text file not to be detected as ARM64 ELF")
 	}
 }
