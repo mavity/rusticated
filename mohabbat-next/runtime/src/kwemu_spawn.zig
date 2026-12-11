@@ -2,6 +2,7 @@ const std = @import("std");
 const pal_abi = @import("pal_abi");
 const pal_bridge = @import("pal_bridge.zig");
 const virtual_io = @import("virtual_io.zig");
+const mount_fs = @import("mount_fs.zig");
 
 pub const StdioKind = enum {
     inherit,
@@ -199,6 +200,7 @@ pub const PlatformPaths = struct {
 
 pub const SpawnHooks = struct {
     ptr: *anyopaque,
+    mounts: ?*const mount_fs.MountTable = null,
     has_kwemu_module_fn: *const fn (*anyopaque) bool,
     spawn_kwemu_fn: *const fn (
         *anyopaque,
@@ -383,7 +385,15 @@ pub const SpawnProbe = struct {
             var it = std.mem.splitScalar(u8, path_val, self.paths.list_sep);
             while (it.next()) |dir| {
                 if (dir.len == 0) continue;
-                try self.candidates.append(self.alloc, try joinPath(self.alloc, dir, program, self.paths.sep));
+                if (self.paths.list_sep != ':' and dir[0] == '/' and std.mem.indexOfScalar(u8, dir, ':') != null) {
+                    var pit = std.mem.splitScalar(u8, dir, ':');
+                    while (pit.next()) |pdir| {
+                        if (pdir.len == 0) continue;
+                        try self.candidates.append(self.alloc, try joinPath(self.alloc, pdir, program, '/'));
+                    }
+                } else {
+                    try self.candidates.append(self.alloc, try joinPath(self.alloc, dir, program, self.paths.sep));
+                }
             }
         }
         if (self.sysroot.len > 0) {
@@ -397,15 +407,54 @@ pub const SpawnProbe = struct {
     }
 
     fn startNextCandidate(self: *SpawnProbe) void {
-        if (self.cand_idx >= self.candidates.items.len) {
-            self.fallbackToHost();
+        while (true) {
+            if (self.cand_idx >= self.candidates.items.len) {
+                self.fallbackToHost();
+                return;
+            }
+            self.cur_cand = self.candidates.items[self.cand_idx];
+            self.cand_idx += 1;
+
+            if (self.hooks.mounts) |mt| {
+                if (!mt.isEmpty()) {
+                    if (mt.resolve(self.alloc, self.cur_cand, self.effective_cwd, true) catch null) |res| {
+                        switch (res) {
+                            .found => |f| {
+                                if (f.node.kind == .file) {
+                                    const hdr_len = @min(f.node.data.len, 256);
+                                    const hdr = f.node.data[0..hdr_len];
+                                    if (isArm64ElfHeader(hdr)) {
+                                        if (self.hooks.has_kwemu_module_fn(self.hooks.ptr)) {
+                                            self.dispatchKwemu();
+                                        } else {
+                                            self.fallbackToHost();
+                                        }
+                                        return;
+                                    }
+                                    if (self.hop < 4) {
+                                        if (parseShebang(hdr)) |sb| {
+                                            self.followShebang(sb) catch {
+                                                self.fallbackToHost();
+                                                return;
+                                            };
+                                            continue;
+                                        }
+                                    }
+                                    self.fallbackToHost();
+                                    return;
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            }
+
+            self.ov = .{};
+            self.phase = .cand_open;
+            pal_bridge.abi().path_open(&self.ov, self.cur_cand.ptr, self.cur_cand.len, 0);
             return;
         }
-        self.cur_cand = self.candidates.items[self.cand_idx];
-        self.cand_idx += 1;
-        self.ov = .{};
-        self.phase = .cand_open;
-        pal_bridge.abi().path_open(&self.ov, self.cur_cand.ptr, self.cur_cand.len, 0);
     }
 
     fn fallbackToHost(self: *SpawnProbe) void {
