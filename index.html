@@ -46,7 +46,7 @@
       const toolchainsParam = params.get('toolchains');
       const toolchains = toolchainsParam === 'none'
         ? []
-        : (toolchainsParam ? toolchainsParam.split(',').map((s) => s.trim()).filter(Boolean) : ['zig', 'go', 'rust']);
+        : (toolchainsParam ? toolchainsParam.split(',').map((s) => s.trim()).filter(Boolean) : ['zig', 'go', 'rust', 'python', 'node']);
 
       ensureWashmhostLoaded()
         .then((washmhostExports) => washmhostExports.loadVegetable(candidates, {
