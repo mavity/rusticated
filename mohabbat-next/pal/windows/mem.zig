@@ -60,6 +60,8 @@ pub const WorkOpKind = enum(u8) {
     handle_truncate = 12,
     seek = 13,
     net_cert_verify = 14,
+    net_open = 15,
+    net_lookup = 16,
 };
 
 pub const PendingOp = struct {
@@ -133,6 +135,7 @@ pub const PalState = struct {
     pool_ptr: ?*worker_pool.WinWorkerPool = null,
     handles_srw: usize = 0,
     ops_srw: usize = 0,
+    dll_srw: usize = 0,
     p_acquire_srw: ?*const fn (*usize) callconv(win.win_cc) void = null,
     p_release_srw: ?*const fn (*usize) callconv(win.win_cc) void = null,
     p_heap_create: ?*const fn (u32, usize, usize) callconv(win.win_cc) win.HANDLE = null,
@@ -199,19 +202,26 @@ pub fn resolveKernel32(s: *PalState, name: [*:0]const u8) ?*anyopaque {
 
 pub fn resolveDll(s: *PalState, mod_slot: *?*anyopaque, dll: [*:0]const u8, name: [*:0]const u8) ?*anyopaque {
     if (s.p_get_proc_address == null and s.host.get_proc_address == null) return null;
-    if (mod_slot.* == null) {
-        if (s.p_load_library_a) |lla| {
-            mod_slot.* = lla(dll);
-        } else if (s.host.load_library) |ll| {
-            mod_slot.* = ll(dll);
-        } else {
-            return null;
+    var m = @atomicLoad(?*anyopaque, mod_slot, .acquire);
+    if (m == null) {
+        if (s.p_acquire_srw) |acq| acq(&s.dll_srw);
+        defer if (s.p_release_srw) |rel| rel(&s.dll_srw);
+        m = @atomicLoad(?*anyopaque, mod_slot, .acquire);
+        if (m == null) {
+            const loaded = if (s.p_load_library_a) |lla|
+                lla(dll)
+            else if (s.host.load_library) |ll|
+                ll(dll)
+            else
+                null;
+            @atomicStore(?*anyopaque, mod_slot, loaded, .release);
+            m = loaded;
         }
     }
-    const m = mod_slot.* orelse return null;
-    if (s.p_get_proc_address) |gp| return gp(m, name);
+    const mod = m orelse return null;
+    if (s.p_get_proc_address) |gp| return gp(mod, name);
     const gp = s.host.get_proc_address orelse return null;
-    return gp(m, name);
+    return gp(mod, name);
 }
 
 pub fn completeInline(ov: *pal_abi.Overlapped, err: u32, continued: u64, result_ext: u64) void {
@@ -325,15 +335,20 @@ pub fn unlockHandles(s: *PalState) void {
     if (s.p_release_srw) |rel| rel(&s.handles_srw);
 }
 
-pub fn findHandle(s: *PalState, token: u64) ?*HandleEntry {
+pub fn findHandleLocked(s: *PalState, token: u64) ?*HandleEntry {
     if (token < 3) return null;
-    lockHandles(s);
-    defer unlockHandles(s);
     var cur = s.active_handles_head;
     while (cur) |h| : (cur = h.next) {
         if (h.used and h.token == token) return h;
     }
     return null;
+}
+
+pub fn findHandle(s: *PalState, token: u64) ?*HandleEntry {
+    if (token < 3) return null;
+    lockHandles(s);
+    defer unlockHandles(s);
+    return findHandleLocked(s, token);
 }
 
 pub fn allocHandleLocked(s: *PalState) ?*HandleEntry {

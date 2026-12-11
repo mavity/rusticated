@@ -200,14 +200,14 @@ pub const WinWorkerPool = struct {
         };
 
         const th = cth(null, 128 * 1024, workerEntry, &self.slots[idx], 0, null);
+        acq(&self.srw_lock);
         if (th == null) {
-            acq(&self.srw_lock);
             self.slots[idx].used = false;
             self.policy.onSpawnFailed();
-            rel(&self.srw_lock);
-            return;
+        } else {
+            self.slots[idx].thread_h = th;
         }
-        self.slots[idx].thread_h = th;
+        rel(&self.srw_lock);
     }
 
     fn workerEntry(ctx: ?*anyopaque) callconv(win.win_cc) u32 {
