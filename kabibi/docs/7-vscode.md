@@ -1,8 +1,9 @@
 # Kabibi Shell Extension for VS Code
 
-This document defines the intended first release of Kabibi for VS Code. It is
-the product and implementation contract for the extension, not a record of the
-design discussion.
+This document defines the product and implementation contract for Kabibi for
+VS Code, including `kwemu` ARM64 ELF execution and opt-in toolchain/mount
+support. It is the contract for the extension, not a record of the design
+discussion.
 
 ## VS Code API target
 
@@ -188,25 +189,28 @@ while browser-only VS Code still uses the browser entry point.
 The Web extension host uses the `VSCodeMountedFS` mapping embedded directly in
 `extension.js` because it has no direct access to the user's filesystem. Do not
 split this small extension-specific adapter into a separately loaded `vfs.js`
-asset. Desktop and remote Node hosts must use real host paths and the actual
-workspace cwd, just like a native terminal. Do not create temporary workspace
-symlinks, mount projections, or `/workspace` path translations for Node. In
-multi-root workspaces, choose a real folder as the initial cwd; the other roots
-remain accessible by their actual filesystem paths.
+asset. Base-first shadowing in `createBrowserFilesystem` is deliberate; do not
+add a special `renameEntry` `EROFS` bypass check for `VSCodeMountedFS`. Desktop
+and remote Node hosts must use real host paths and the actual workspace cwd,
+just like a native terminal. Do not create temporary workspace symlinks, mount
+projections, or `/workspace` path translations for Node. In multi-root
+workspaces, choose a real folder as the initial cwd; the other roots remain
+accessible by their actual filesystem paths.
 
 Shell state isolation does not imply filesystem isolation: visible terminals,
 one-shot `exec` invocations, and ejected jobs can all read and modify the same
 real workspace files. A completed `exec` does not carry its cwd or environment
 into another invocation.
 
-The browser host does not provide arbitrary OS process spawning. Its available
-commands are therefore determined by Kabibi's interpreter, built-ins, and the
-browser host capabilities. Node hosts use the Node washmhost implementation in
-the extension process for process compatibility. `process_spawn` may still
-create child processes requested by the guest; those are command processes, not
-a second Node process hosting washmhost. This is an intentional host
-distinction, not a reason to replace the browser runtime with a webview or a
-remote shell.
+The browser host does not provide arbitrary native OS process spawning, and Node
+hosts use the Node washmhost implementation in the extension process for
+process compatibility. On **both** hosts, `process_spawn` also supports
+executing ARM64 Linux ELF binaries (such as mounted toolchains or user binaries)
+through the embedded `kwemu.wasm` emulator. `process_spawn` may still create
+native child processes requested by the guest on Node; those are command
+processes, not a second Node process hosting washmhost. This is an intentional
+host distinction, not a reason to replace the browser runtime with a webview or
+a remote shell.
 
 The extension executes shell commands and modifies workspace files. Declare
 and test an explicit Workspace Trust policy; do not imply that tool approval or
@@ -222,13 +226,17 @@ Preserve the VS Code terminal-provider approach and Copilot tool surface.
 
 At activation, the Node extension host detects the repository layout
 `kabibi/vscode` using the repository `go.mod` and extension `package.json`
-markers. In that case select `../../release/dist/kabibi.bat` and the Node
-washmhost source at `../../mohabbat/washmhost/js/node/index.js`. The development
-vegetable path is selected even before the file has been built; a missing or
-invalid development artifact must be reported rather than silently falling back
-to a stale packaged copy. Otherwise, load `kabibi.bat` (or `kabibi.wasm`) and
-`washmhost-node.mjs` from the extension package. Browser-only hosts cannot read
-a local checkout artifact and always use the packaged assets.
+markers. In that case select `../../release/dist/kabibi.bat`, the Node
+washmhost source at `../../mohabbat/washmhost/js/node/index.js`, and the
+browser washmhost source at `../../mohabbat/washmhost/js/browser/index.js`
+rather than reading a stale staged `kabibi/vscode/washmhost.js`. The
+development vegetable path is selected even before the file has been built; a
+missing or invalid development artifact must be reported rather than silently
+falling back to a stale packaged copy. Otherwise, load `kabibi.bat` (or
+`kabibi.wasm`), `washmhost.js`, and `washmhost-node.mjs` from the extension
+package. Browser-only hosts cannot read a local checkout artifact and always use
+the packaged assets. Extension Node tests must also work from a clean source
+checkout without requiring prior asset staging via `go run ./release`.
 
 #### Build and launch from the source checkout
 
@@ -353,6 +361,53 @@ local `pid_id`. Dispose a normally completed invocation session. The extension
 must not attach Copilot to a visible terminal or reimplement Kabibi's underlying
 execution/ejection behavior.
 
+### `kwemu`, toolchains, and mounts
+
+`kabibi.bat` embeds both `brain` and `kwemu` WASM modules. `extension.js` must
+unpack the vegetable bundle once via `unpackVegetableBundle` and cache
+`{ brain, kwemu }` (preserving the `loadCachedKabibiWasm` contract or updating
+its tests accordingly), then pass `kwemu` / `kwemuWasm` on all four runtime
+paths: Desktop terminal, Desktop tool bridge, Web terminal, and Web tool
+bridge. Because `washmhost()` only auto-extracts an embedded `kwemu` when given
+a raw vegetable rather than an already-unpacked `brain` buffer, `kwemu` must be
+passed explicitly. Do not expect `unpackVegetableBundle` to supply a Node-usable
+archive decompressor: the browser-slot decompressor exports only
+`brot_decompress`, whereas Node `.tar.xz`/`.tar.zst` mounting requires
+`brot_decompress_xz`/`brot_decompress_zstd` (or `zlib.zstdDecompressSync`).
+
+`kwemu` execution is always enabled on both Web and Desktop because it requires
+no additional download. For Node hosts:
+
+- `mohabbat/washmhost/js/node/index.js` must provide `kw_host_jit_caps`
+  (matching the browser host's `1 | 2 | 16 | 32` capabilities),
+  `kw_host_jit_compile`, and `kw_host_jit_free` imports for `kwemu.wasm` child
+  instances, and must report child instantiation failures rather than silently
+  swallowing them with exit code `1`.
+- `kwemu` child PTY spawns (`pty` / `pty:cols,rows,term`) must receive
+  `terminalSize` and `terminalHandles: [0n, 1n, 2n]` and forward `tty_set_size`
+  to `childHost.resize(...)`.
+- `mergeMountEnvObject` must join `PATH` entries with `path.delimiter` (`;` on
+  Windows, `:` on POSIX) so POSIX mount paths coexist with Windows drive paths,
+  and export the helper for testing.
+
+Toolchain and archive mounts are **opt-in** via VS Code configuration
+(`contributes.configuration`):
+
+- **Web (`vscode.dev`):** `kabibi.toolchains` defaults to `[]` (no automatic
+  download, since `zig` + `go` + `rust` + `crt-musl` total ~525 MB), and
+  `kabibi.toolchainBaseUrl` defaults to `https://assets.kabi.bi/`.
+- **Desktop / Remote Node:** `kabibi.mounts` defaults to `[]`. When configured,
+  mounts load before shell boot and reuse `assets.kabi.bi` ZIPs via Node's URL
+  mount path (applying the `BUILTIN_TOOLCHAINS` env/`PATH` layers, since
+  `mergeMountEnvObject` only handles `toolchain_*` kinds).
+- Never forward `--mount` in guest arguments to `kabibi`; `kabibi/main.go`
+  rejects it.
+- Share one compiled `kwemu` `WebAssembly.Module` and one read-only `MountTable`
+  / ZIP cache across terminals and the tool bridge in the extension host, while
+  keeping each terminal's writable workspace/IndexedDB layer isolated.
+- Surface background toolchain download/mount progress cleanly (such as via a
+  status bar item or output channel) without polluting terminal byte streams.
+
 ## Packaging and Marketplace release
 
 The extension package must contain every runtime asset it loads. The release
@@ -366,9 +421,12 @@ manifest; do not point the Marketplace manifest at the SVG.
 
 Before publishing, complete and validate:
 
-- Extension-local README, LICENSE, and CHANGELOG.
+- Extension-local README, LICENSE, and CHANGELOG kept in sync with
+  `package.json` (documenting `kwemu` ARM64 ELF execution, toolchain/mount
+  settings, and Web vs Desktop behavior).
 - Manifest license, keywords, a Marketplace-supported category, gallery
-  presentation metadata, supported VS Code engine version, and icon.
+  presentation metadata, supported VS Code engine version, `contributes.configuration`
+  settings for opt-in toolchains/mounts, and icon.
 - Language Model Tool contributions and Agent-mode discoverability metadata
   (`toolReferenceName` and `canBeReferencedInPrompt`) for all four tools.
 - Explicit Workspace Trust support metadata. The public Marketplace category
@@ -404,10 +462,12 @@ separate from building and validating the release artifact.
 - Resizing and input are forwarded through the terminal-provider API.
 - Workspace reads and writes work for single-root and multi-root workspaces.
 - Web tests run through browser washmhost without bundling or invoking Kabibi's
-  terminal renderer.
+  terminal renderer, and verify `kwemu` ARM64 ELF execution with shared
+  read-only mounts.
 - Desktop tests verify in-process Node washmhost instantiation, external
-  command spawning through the Rusticated ABI, real-path workspace access, and
-  isolation between concurrent washmhost instances.
+  command spawning and `kwemu` ARM64 ELF execution through the Rusticated ABI,
+  Windows `PATH` delimiter preservation in `mergeMountEnvObject`, real-path
+  workspace access, and isolation between concurrent washmhost instances.
 
 ### Copilot tool behavior
 
@@ -429,8 +489,10 @@ separate from building and validating the release artifact.
 - Idle expiry terminates an abandoned ejected execution; extension deactivation
   terminates all remaining executions and visible-terminal hosts.
 
-Run the extension's Node tests, the relevant Kabibi tests and documented
-Rusticated/custom-sysroot builds, the web-host smoke tests, and `vsce package`.
+Run the extension's Node tests (without requiring staged assets in source
+checkouts), the relevant Kabibi tests and documented Rusticated/custom-sysroot
+builds, `start-web` with an opt-in toolchain enabled, a real `vscode.dev`
+verification (Cache API and CSP `connect-src` behavior), and `vsce package`.
 Inspect the resulting VSIX rather than relying only on tests that map staged
 asset reads back to source files. Test against VS Code 1.99 or newer, and
 include a current stable release in the release gate.
