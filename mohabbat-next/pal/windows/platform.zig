@@ -368,82 +368,6 @@ fn dispatchStdinRead(s: *PalState, op: *mem.PendingOp) bool {
     return true;
 }
 
-fn stdHandleWriteOnce(s: *PalState, op: *mem.PendingOp) void {
-    const pq = s.p_post_queued orelse return;
-    if (@atomicLoad(bool, &op.canceled, .acquire)) {
-        op.win_error = pal_abi.ERROR_CANCELED;
-        _ = pq(s.iocp, 0, @intFromPtr(op), &op.win_ov);
-        return;
-    }
-    const wf = s.p_write_file orelse {
-        op.win_error = pal_abi.ERROR_UNSUPPORTED;
-        _ = pq(s.iocp, 0, @intFromPtr(op), &op.win_ov);
-        return;
-    };
-    const h = if (op.handle_token == 1) s.stdout_h else s.stderr_h;
-    const io_buf = op.staging_buf orelse op.buf;
-    var n: u32 = 0;
-    if (wf(h, io_buf, @intCast(@min(op.len, 0x7fff_ffff)), &n, null) == 0) {
-        const err = if (s.p_get_last_error) |gle| gle() else 5;
-        op.win_error = win.mapWinError(err);
-    } else {
-        op.win_error = 0;
-    }
-    _ = pq(s.iocp, n, @intFromPtr(op), &op.win_ov);
-}
-
-fn stdHandleWriteLoop(_: ?*anyopaque) callconv(win.win_cc) u32 {
-    const s = statePtr();
-    const wait = s.p_wait_single orelse return 0;
-    const ev = s.stdout_req_event orelse return 0;
-    while (true) {
-        if (wait(ev, 0xffff_ffff) != 0) break;
-        while (true) {
-            if (s.p_acquire_srw) |acq| acq(&s.stdout_q_srw);
-            const op = s.stdout_q_head;
-            if (op) |head| {
-                s.stdout_q_head = head.q_next;
-                if (s.stdout_q_head == null) s.stdout_q_tail = null;
-                head.q_next = null;
-            }
-            if (s.p_release_srw) |rel| rel(&s.stdout_q_srw);
-            const item = op orelse break;
-            stdHandleWriteOnce(s, item);
-        }
-    }
-    return 0;
-}
-
-fn dispatchStdioWrite(s: *PalState, op: *mem.PendingOp) bool {
-    if (s.stdout_thread == null) {
-        const ce = s.p_create_event_w orelse return false;
-        const ct = s.p_create_thread orelse return false;
-        if (s.p_set_event == null or s.p_wait_single == null) return false;
-        const ev = ce(null, 0, 0, null);
-        if (ev == null) return false;
-        s.stdout_req_event = ev;
-        const th = ct(null, 0, stdHandleWriteLoop, null, 0, null);
-        if (th == null) {
-            if (s.p_close_handle) |ch| _ = ch(ev);
-            s.stdout_req_event = null;
-            return false;
-        }
-        s.stdout_thread = th;
-    }
-    if (s.p_acquire_srw) |acq| acq(&s.stdout_q_srw);
-    op.q_next = null;
-    if (s.stdout_q_tail) |tail| {
-        tail.q_next = op;
-        s.stdout_q_tail = op;
-    } else {
-        s.stdout_q_head = op;
-        s.stdout_q_tail = op;
-    }
-    if (s.p_release_srw) |rel| rel(&s.stdout_q_srw);
-    if (s.p_set_event.?(s.stdout_req_event) == 0) return false;
-    return true;
-}
-
 const WsaGleFn = *const fn () callconv(win.win_cc) i32;
 
 fn mapWsaErrorFromFn(p_gle: ?*anyopaque) u32 {
@@ -662,9 +586,7 @@ fn abiWrite(ov: *pal_abi.Overlapped, handle: u64, buf: [*]const u8, len: usize) 
             return;
         }
         const h = if (handle == 1) s.stdout_h else s.stderr_h;
-        const is_char = if (s.p_get_file_type) |gft| gft(h) == 2 else false;
-        if (is_char and s.p_write_file != null) {
-            const wf = s.p_write_file.?;
+        if (s.p_write_file) |wf| {
             var n: u32 = 0;
             if (wf(h, buf, @intCast(@min(len, 0x7fff_ffff)), &n, null) == 0) {
                 const err = if (s.p_get_last_error) |gle| gle() else 5;
@@ -674,25 +596,6 @@ fn abiWrite(ov: *pal_abi.Overlapped, handle: u64, buf: [*]const u8, len: usize) 
             }
             return;
         }
-        const op = mem.allocOp(s) orelse {
-            mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
-            return;
-        };
-        op.kind = .write;
-        op.guest_ov = ov;
-        op.handle_token = handle;
-        op.buf = @ptrCast(@constCast(buf));
-        op.len = len;
-        if (allocStagingBuf(s, len)) |sb| {
-            @memcpy(sb[0..len], buf[0..len]);
-            op.staging_buf = sb;
-            op.staging_len = len;
-        }
-        if (dispatchStdioWrite(s, op)) {
-            return;
-        }
-        freeStagingBuf(s, op.staging_buf);
-        mem.freeOp(s, op);
         mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
         return;
     }
@@ -1602,7 +1505,16 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
         if (s.p_get_queued_ex.?(s.iocp, &entries, entries.len, &removed, timeout_ms, 0) != 0) {
             for (entries[0..removed]) |e| {
                 const win_ov = e.overlapped orelse continue;
-                const op: *mem.PendingOp = @fieldParentPtr("win_ov", win_ov);
+                var matched_op: ?*mem.PendingOp = null;
+                var scan_op = s.active_ops_head;
+                while (scan_op) |candidate| {
+                    if (@intFromPtr(&candidate.win_ov) == @intFromPtr(win_ov)) {
+                        matched_op = candidate;
+                        break;
+                    }
+                    scan_op = candidate.next;
+                }
+                const op = matched_op orelse continue;
                 if (!op.used) continue;
 
                 var transferred = e.bytes_transferred;
@@ -1641,7 +1553,7 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                 const guest_len = op.len;
                 const staging_buf = op.staging_buf;
                 const staging_len = op.staging_len;
-                const raw_sock = op.win_ov.internal_high;
+                const raw_sock = if (kind == .accept and op.file_offset != 0) op.file_offset else op.win_ov.internal_high;
                 const worker_handle = op.worker_handle;
                 const wait_reg_handle = op.wait_reg_handle;
                 if (op.advance_seq and !canceled) {
@@ -3291,59 +3203,6 @@ test "Windows ABI overlapped ConPTY read and write use native_io without spawnin
     }
 }
 
-test "Windows ABI serialized stdio writer reuses one persistent thread and preserves FIFO order" {
-    var state: PalState = .{};
-    test_state = &state;
-    defer test_state = null;
-
-    const Hooks = struct {
-        var thread_creates: usize = 0;
-        var set_events: usize = 0;
-        fn createEvent(_: ?*anyopaque, _: i32, _: i32, _: ?[*:0]const u16) callconv(win.win_cc) win.HANDLE {
-            return @ptrFromInt(0x401);
-        }
-        fn setEvent(_: win.HANDLE) callconv(win.win_cc) i32 {
-            set_events += 1;
-            return 1;
-        }
-        fn waitSingle(_: win.HANDLE, _: u32) callconv(win.win_cc) u32 {
-            return 0;
-        }
-        fn createThread(_: ?*anyopaque, _: usize, _: *const fn (?*anyopaque) callconv(win.win_cc) u32, _: ?*anyopaque, _: u32, _: ?*u32) callconv(win.win_cc) win.HANDLE {
-            thread_creates += 1;
-            return @ptrFromInt(0x402);
-        }
-        fn fileType(_: win.HANDLE) callconv(win.win_cc) u32 {
-            return 3; // FILE_TYPE_PIPE
-        }
-    };
-    Hooks.thread_creates = 0;
-    Hooks.set_events = 0;
-    state.stdout_h = @ptrFromInt(0x101);
-    state.p_get_file_type = Hooks.fileType;
-    state.p_create_event_w = Hooks.createEvent;
-    state.p_set_event = Hooks.setEvent;
-    state.p_wait_single = Hooks.waitSingle;
-    state.p_create_thread = Hooks.createThread;
-
-    const table = testAbiTable(&state, null, 0);
-    var ov1: pal_abi.Overlapped = .{};
-    var ov2: pal_abi.Overlapped = .{};
-    const m1 = "first";
-    const m2 = "second";
-    table.write(&ov1, 1, m1.ptr, m1.len);
-    table.write(&ov2, 1, m2.ptr, m2.len);
-    try std.testing.expectEqual(@as(usize, 1), Hooks.thread_creates);
-    try std.testing.expectEqual(@as(usize, 2), Hooks.set_events);
-    try std.testing.expect(state.stdout_q_head != null);
-    try std.testing.expectEqual(@as(?*pal_abi.Overlapped, &ov1), state.stdout_q_head.?.guest_ov);
-    try std.testing.expectEqual(@as(?*pal_abi.Overlapped, &ov2), state.stdout_q_tail.?.guest_ov);
-
-    while (state.active_ops_head) |op| {
-        mem.freeOp(&state, op);
-    }
-}
-
 test "Windows ABI mapWsaErrorFromFn never turns error 0 into fake EOF" {
     const ZeroGle = struct {
         fn gle() callconv(win.win_cc) i32 {
@@ -3405,7 +3264,7 @@ test "Windows ABI net_lookup and net_open isolate into net_pool_ptr when configu
     }
 }
 
-test "Windows ABI write on non-char stdout pipe dispatches asynchronously for small buffers" {
+test "Windows ABI write on non-char stdout pipe completes inline" {
     var state: PalState = .{};
     test_state = &state;
     defer test_state = null;
@@ -3422,11 +3281,11 @@ test "Windows ABI write on non-char stdout pipe dispatches asynchronously for sm
     const table = testAbiTable(&state, null, 0);
     var ov: pal_abi.Overlapped = .{};
     const msg = "hello";
-    // With p_create_thread == null, a pipe must not take the inline WriteFile fast-path.
     table.write(&ov, 1, msg.ptr, msg.len);
-    try std.testing.expectEqual(@as(usize, 0), abi_test_write_calls);
+    try std.testing.expectEqual(@as(usize, 1), abi_test_write_calls);
     try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov.flags);
-    try std.testing.expectEqual(pal_abi.ERROR_IO, ov.@"error");
+    try std.testing.expectEqual(@as(u32, 0), ov.@"error");
+    try std.testing.expectEqual(@as(u64, 17), ov.result_ext);
 }
 
 test "Windows ABI net_lookup and net_open route through worker pool when available" {

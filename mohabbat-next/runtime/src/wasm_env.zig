@@ -1332,7 +1332,14 @@ fn envProcessWait(caller: *zwasm.Caller, ov_ptr: i32, proc_handle: i64) void {
     };
     switch (entry) {
         .child_proc => |cp| cp.waitAsync(ctx.owner(), ov_ptr),
-        .host => |h| pal_bridge.abi().process_wait(ov, h.token),
+        .host => |h| {
+            const wop = virtual_io.WrappedHostOp.create(ctx.alloc, .generic_async, ctx.owner(), ov_ptr) catch {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            pal_bridge.abi().process_wait(wop.headerPtr(), h.token);
+            finishWrappedOrSubmit(ctx, wop);
+        },
         else => virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0),
     }
 }

@@ -430,7 +430,7 @@ fn spawnKwemuFn(
     errdefer if (linker_init) child_ctx.linker.deinit();
 
     wasm_env.registerForContext(&child_ctx.linker, child_ctx) catch return false;
-    child_ctx.instance = child_ctx.linker.instantiate(&g.kwemu_module, .{ .fuel = .unmetered, .engine = .jit }) catch return false;
+    child_ctx.instance = child_ctx.linker.instantiate(&g.kwemu_module, .{ .fuel = .unmetered, .max_memory_pages = .unmetered, .engine = .jit }) catch return false;
     var inst_init = true;
     errdefer if (inst_init) child_ctx.instance.deinit();
 
@@ -679,7 +679,7 @@ fn startRootGuest(g: *RuntimeGlobals) void {
     root_ctx.handles = virtual_io.HandleTable.initRoot(alloc) catch panicMsg("zwasm: OOM root handles");
     root_ctx.linker = zwasm.Linker.init(&g.engine);
     wasm_env.registerForContext(&root_ctx.linker, root_ctx) catch panicMsg("zwasm: Linker.registerForContext failed");
-    root_ctx.instance = root_ctx.linker.instantiate(&g.module, .{ .fuel = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
+    root_ctx.instance = root_ctx.linker.instantiate(&g.module, .{ .fuel = .unmetered, .max_memory_pages = .unmetered, .engine = .jit }) catch panicMsg("zwasm: Linker.instantiate failed");
     root_ctx.kw_jit.bind(alloc, &root_ctx.instance);
     g.contexts.append(alloc, root_ctx) catch panicMsg("zwasm: OOM root contexts");
     g.root_ctx = root_ctx;

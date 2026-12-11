@@ -71,11 +71,16 @@ pub const WorkOpKind = enum(u8) {
     net_lookup = 16,
 };
 
+pub const ModeOverrideEntry = struct {
+    next: ?*ModeOverrideEntry = null,
+    key_len: usize = 0,
+    mode: u32 = 0,
+};
+
 pub const PendingOp = struct {
     used: bool = false,
     prev: ?*PendingOp = null,
     next: ?*PendingOp = null,
-    q_next: ?*PendingOp = null,
     kind: OpKind = .none,
     work_kind: WorkOpKind = .none,
     guest_ov: ?*pal_abi.Overlapped = null,
@@ -130,11 +135,6 @@ pub const PalState = struct {
     stdin_thread: win.HANDLE = null,
     stdin_req_event: win.HANDLE = null,
     stdin_op: ?*PendingOp = null,
-    stdout_thread: win.HANDLE = null,
-    stdout_req_event: win.HANDLE = null,
-    stdout_q_srw: usize = 0,
-    stdout_q_head: ?*PendingOp = null,
-    stdout_q_tail: ?*PendingOp = null,
     p_create_event_w: ?*const fn (?*anyopaque, i32, i32, ?[*:0]const u16) callconv(win.win_cc) win.HANDLE = null,
     p_set_event: ?*const fn (win.HANDLE) callconv(win.win_cc) i32 = null,
     p_register_wait: ?*const fn (*win.HANDLE, win.HANDLE, *const fn (?*anyopaque, u8) callconv(win.win_cc) void, ?*anyopaque, u32, u32) callconv(win.win_cc) i32 = null,
@@ -161,6 +161,8 @@ pub const PalState = struct {
     pool_ptr: ?*worker_pool.WinWorkerPool = null,
     net_pool_ptr: ?*worker_pool.WinWorkerPool = null,
     handles_srw: usize = 0,
+    mode_srw: usize = 0,
+    mode_overrides_head: ?*ModeOverrideEntry = null,
     ops_srw: usize = 0,
     dll_srw: usize = 0,
     p_acquire_srw: ?*const fn (*usize) callconv(win.win_cc) void = null,

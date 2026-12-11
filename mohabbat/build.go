@@ -148,7 +148,7 @@ func ModeTest(ws, projectDir string, extraArgs []string, platform string, verbos
 		return fmt.Errorf("prebuild: %w", err)
 	}
 
-	if err := buildGoTestWasm(ws, absProject, wasmPath, verbose); err != nil {
+	if err := buildGoTestWasm(ws, absProject, wasmPath, "", verbose); err != nil {
 		return err
 	}
 

@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"text/template"
@@ -180,7 +179,7 @@ func TestAssembleVegetableBashHandoff(t *testing.T) {
 
 	var command string
 	var args []string
-	if runtime.GOOS == "windows" || (len(bundle) >= 2 && bundle[1] == ':') {
+	if isWindowsHost() {
 		wsl, err := exec.LookPath("wsl.exe")
 		if err != nil {
 			t.Skipf("Bash handoff execution requires WSL on Windows: %v", err)
@@ -211,9 +210,6 @@ func TestAssembleVegetableBashHandoff(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatalf("synthetic Bash handoff returned success; expected exit 23; output: %s", output)
-	}
-	if bytes.Contains(bytes.ReplaceAll(output, []byte{0}, nil), []byte("Nested virtualization is not supported")) {
-		t.Skip("WSL2 nested virtualization is not supported on this machine")
 	}
 	exitErr, ok := err.(*exec.ExitError)
 	if !ok {

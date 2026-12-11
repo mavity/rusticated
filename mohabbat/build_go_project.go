@@ -92,6 +92,11 @@ func buildGoProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) erro
 // BuildGoTestWasm generates the Go stdlib overlay if needed and compiles a Go
 // package's tests (`go test -c -buildmode=c-shared`) to a rusticated WASM binary.
 func BuildGoTestWasm(ws, absProjectDir, outputWasm string, verbose bool) error {
+	return BuildGoTestWasmWithMod(ws, absProjectDir, outputWasm, "", verbose)
+}
+
+// BuildGoTestWasmWithMod is like BuildGoTestWasm, passing an optional -mod=<mode> flag.
+func BuildGoTestWasmWithMod(ws, absProjectDir, outputWasm, modMode string, verbose bool) error {
 	goroot, _, err := resolveGoroot(ws)
 	if err != nil {
 		return fmt.Errorf("cannot resolve GOROOT: %w", err)
@@ -99,11 +104,11 @@ func BuildGoTestWasm(ws, absProjectDir, outputWasm string, verbose bool) error {
 	if err := generateGoOverlay(ws, goroot, verbose); err != nil {
 		return fmt.Errorf("generate Go overlay: %w", err)
 	}
-	return buildGoTestWasm(ws, absProjectDir, outputWasm, verbose)
+	return buildGoTestWasm(ws, absProjectDir, outputWasm, modMode, verbose)
 }
 
 // buildGoTestWasm compiles a Go project's tests to rusticated WASM.
-func buildGoTestWasm(ws, absProjectDir, outputWasm string, verbose bool) error {
+func buildGoTestWasm(ws, absProjectDir, outputWasm, modMode string, verbose bool) error {
 	overlayPath := filepath.Join(ws, "target", "overlay.json")
 	goroot, rootSource, err := resolveGoroot(ws)
 	if err != nil {
@@ -149,6 +154,9 @@ func buildGoTestWasm(ws, absProjectDir, outputWasm string, verbose bool) error {
 	args := []string{"test", "-c", "-buildmode=c-shared",
 		"-overlay", effectiveOverlay,
 		"-trimpath", "-ldflags=-s -w"}
+	if modMode != "" {
+		args = append(args, "-mod="+modMode)
+	}
 	if verbose {
 		args = append(args, "-tags=verbose")
 	}

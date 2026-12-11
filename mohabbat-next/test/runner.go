@@ -324,12 +324,16 @@ func (r *testRun) runWasmGo() {
 			r.fail(pkg.ImportPath, "locate test launcher executable: "+err.Error())
 			continue
 		}
+		buildArgs := []string{launcherPath, "--internal-build-go-test-wasm", pkg.Dir, wasmPath}
+		if pkg.Mod != "" {
+			buildArgs = append(buildArgs, pkg.Mod)
+		}
 		if err := r.runCommand(commandSpec{
 			Runner: "build",
 			Target: "rusticated-wasm",
 			Suite:  "compile " + pkg.ImportPath,
 			Dir:    r.root,
-			Args:   []string{launcherPath, "--internal-build-go-test-wasm", pkg.Dir, wasmPath},
+			Args:   buildArgs,
 			Parse:  outputEvents("build", "rusticated-wasm"),
 		}); err != nil {
 			continue
@@ -392,7 +396,10 @@ func (r *testRun) listTestPackages(module goModule, env []string) ([]wasmTestPac
 	for _, line := range strings.Split(string(output), "\n") {
 		fields := strings.SplitN(strings.TrimSpace(line), "|", 2)
 		if len(fields) == 2 && fields[0] != "" && fields[1] != "" {
-			pkg := wasmTestPackage{ImportPath: fields[0], Dir: fields[1]}
+			if strings.HasPrefix(fields[0], "mohabbat/rusticated-go/") {
+				continue
+			}
+			pkg := wasmTestPackage{ImportPath: fields[0], Dir: fields[1], Mod: module.Mod}
 			if r.matches(pkg.ImportPath) || r.matchesWholeModule(module.Path) {
 				packages = append(packages, pkg)
 			}
@@ -451,13 +458,13 @@ func (r *testRun) matchesModuleOrPackage(modulePath string) bool {
 	return false
 }
 
-func buildGoTestWasm(packageDir, outputPath string) int {
+func buildGoTestWasm(packageDir, outputPath, modMode string) int {
 	root, err := findWorkspaceRoot()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := mohabbat.BuildGoTestWasm(root, packageDir, outputPath, true); err != nil {
+	if err := mohabbat.BuildGoTestWasmWithMod(root, packageDir, outputPath, modMode, true); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -467,6 +474,7 @@ func buildGoTestWasm(packageDir, outputPath string) int {
 type wasmTestPackage struct {
 	ImportPath string
 	Dir        string
+	Mod        string
 }
 
 func (r *testRun) runRustWasm() {
