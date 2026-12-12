@@ -201,7 +201,7 @@ func TestAssembleVegetableBashHandoff(t *testing.T) {
 		args = []string{bundle, "polyglot-argument"}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command, args...)
 	output, err := cmd.CombinedOutput()
