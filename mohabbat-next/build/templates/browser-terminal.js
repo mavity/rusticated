@@ -1618,6 +1618,7 @@
       ? global.washmhostExports.getActiveHost()
       : null;
     const url = (host && typeof host.getLoadedWasmURL === 'function' && host.getLoadedWasmURL()) ||
+      (typeof global.__mohabbatArtifactUrl === 'string' && global.__mohabbatArtifactUrl) ||
       (global.location && typeof global.location.href === 'string' ? global.location.href : '');
     if (typeof url !== 'string' || url.length === 0) {
       throw new Error('Mohabbat browser artifact URL is unavailable');
