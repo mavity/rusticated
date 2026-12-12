@@ -1260,20 +1260,24 @@ class HostState {
 
   pumpStdinReads() {
     if (this.pendingStdinReads.length === 0 || this.stdinBuffer.length === 0) return;
-    const { ovPtr, opId, ptr, len } = this.pendingStdinReads.shift();
-    if (!this.isOpActive(ovPtr, opId)) {
+    const { ovPtr, opId, ptr, len, targetHost } = this.pendingStdinReads.shift();
+    const host = targetHost || this;
+    if (!host.isOpActive(ovPtr, opId)) {
       this.pumpStdinReads();
       return;
     }
     const toRead = Math.min(len, this.stdinBuffer.length);
     const chunk = this.stdinBuffer.splice(0, toRead);
     if (toRead > 0) this.stdinConsumed = true;
-    const guestBuf = this.getGuestSlice(ptr, toRead);
+    const guestBuf = host.getGuestSlice(ptr, toRead);
     guestBuf.set(chunk);
 
-    this.enqueue(() => {
-      this.completeOp(ovPtr, opId, 0, 0, toRead);
+    host.enqueue(() => {
+      host.completeOp(ovPtr, opId, 0, 0, toRead);
     });
+    if (targetHost) {
+      host.wakeScheduler();
+    }
   }
 
   // ── Signals ────────────────────────────────────────────────────────────────
@@ -4717,11 +4721,8 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
           childHost.getGuestSlice(ptr, toRead).set(chunk);
           childHost.enqueue(() => childHost.completeOp(ovPtr, opId, 0, 0, toRead));
         } else {
-          const waiter = { ovPtr, opId, ptr, len };
+          const waiter = { ovPtr, opId, ptr, len, targetHost: childHost };
           parentHost.pendingStdinReads.push(waiter);
-          // Forward parent stdin push to childHost
-          const origGetSlice = parentHost.getGuestSlice.bind(parentHost);
-          void origGetSlice;
           childHost.setOpCancel(ovPtr, opId, () => {
             const idx = parentHost.pendingStdinReads.indexOf(waiter);
             if (idx >= 0) parentHost.pendingStdinReads.splice(idx, 1);
