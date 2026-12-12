@@ -161,7 +161,22 @@ async function run() {
     process.exit(9);
   }
 
-  const exitCode = await mod.runHost(brainWasm, [vegPath, ...appArgs], ptyAddon, {
+  const defaultMountFlags = [];
+  const appConfigBytes = entries.get('app-config.json');
+  if (appConfigBytes) {
+    try {
+      const cfg = JSON.parse(new TextDecoder().decode(appConfigBytes));
+      if (cfg && Array.isArray(cfg.defaultMounts)) {
+        for (const dm of cfg.defaultMounts) {
+          if (typeof dm === 'string' && dm.trim()) {
+            defaultMountFlags.push('--mount=' + dm.trim());
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  const exitCode = await mod.runHost(brainWasm, [vegPath, ...defaultMountFlags, ...appArgs], ptyAddon, {
     kwemuWasm: kwemuWasm ? Buffer.from(kwemuWasm) : null,
   });
   if (typeof exitCode === 'number' && exitCode !== 0) {

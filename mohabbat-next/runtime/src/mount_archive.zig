@@ -33,9 +33,25 @@ pub fn detectFormat(bytes: []const u8) ArchiveFormat {
 }
 
 pub fn inflateBytes(alloc: std.mem.Allocator, comp: []const u8, container: std.compress.flate.Container) ![]u8 {
-    var in_reader = std.Io.Reader.fixed(comp);
-    var dec = std.compress.flate.Decompress.init(&in_reader, container, &.{});
-    return dec.reader.allocRemaining(alloc, .unlimited);
+    if (container != .gzip) {
+        var in_reader = std.Io.Reader.fixed(comp);
+        var dec = std.compress.flate.Decompress.init(&in_reader, container, &.{});
+        return dec.reader.allocRemaining(alloc, .unlimited);
+    }
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var pos: usize = 0;
+    while (pos < comp.len) {
+        var in_reader = std.Io.Reader.fixed(comp[pos..]);
+        var dec = std.compress.flate.Decompress.init(&in_reader, .gzip, &.{});
+        const part = try dec.reader.allocRemaining(alloc, .unlimited);
+        defer alloc.free(part);
+        try out.appendSlice(alloc, part);
+        if (in_reader.seek == 0) break;
+        pos += in_reader.seek;
+        if (pos + 2 > comp.len or comp[pos] != 0x1f or comp[pos + 1] != 0x8b) break;
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 pub fn decompressXz(alloc: std.mem.Allocator, comp: []const u8) ![]u8 {
@@ -230,7 +246,7 @@ pub fn unpackTarIntoMount(
                 break;
             }
         }
-        if (all_zero) break;
+        if (all_zero) continue;
 
         const size_u64 = parseTarSize(hdr[124..136]);
         const size: usize = std.math.cast(usize, size_u64) orelse return error.TarEntryTooLarge;

@@ -107,8 +107,9 @@ type AssemblyAssets struct {
 }
 
 type poolItem struct {
-	name string
-	path string
+	name     string
+	path     string
+	override []byte
 }
 
 func encodeSharedPool(items []poolItem) ([]byte, error) {
@@ -123,9 +124,15 @@ func encodeSharedPool(items []poolItem) ([]byte, error) {
 		if len(item.name) > 32 {
 			return nil, fmt.Errorf("pool entry name exceeds 32 bytes: %s", item.name)
 		}
-		data, err := os.ReadFile(item.path)
-		if err != nil {
-			return nil, fmt.Errorf("read pool asset %s (%s): %w", item.name, item.path, err)
+		var data []byte
+		if item.override != nil {
+			data = item.override
+		} else {
+			var err error
+			data, err = os.ReadFile(item.path)
+			if err != nil {
+				return nil, fmt.Errorf("read pool asset %s (%s): %w", item.name, item.path, err)
+			}
 		}
 		if len(data) == 0 {
 			return nil, fmt.Errorf("pool asset is empty: %s (%s)", item.name, item.path)
@@ -160,6 +167,19 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		return nil, fmt.Errorf("kwemu WASM is required")
 	}
 
+	brainItem := poolItem{name: "brain.wasm", path: assets.BrainWasm}
+	if assets.AppConfigJson != "" {
+		cfgBytes, err := os.ReadFile(assets.AppConfigJson)
+		if err != nil {
+			return nil, fmt.Errorf("read app-config.json (%s): %w", assets.AppConfigJson, err)
+		}
+		brainBytes, err := os.ReadFile(assets.BrainWasm)
+		if err != nil {
+			return nil, fmt.Errorf("read brain.wasm (%s): %w", assets.BrainWasm, err)
+		}
+		brainItem.override = appendWasmCustomSection(brainBytes, "mohabbat.config", cfgBytes)
+	}
+
 	items := []poolItem{
 		{name: "platform-windows-x86_64", path: assets.PlatformWindowsX86_64},
 		{name: "platform-windows-aarch64", path: assets.PlatformWindowsAarch64},
@@ -169,7 +189,7 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "platform-darwin-aarch64", path: assets.PlatformDarwinAarch64},
 		{name: "runtime-x86_64", path: assets.RuntimeX86_64},
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
-		{name: "brain.wasm", path: assets.BrainWasm},
+		brainItem,
 		{name: "kwemu.wasm", path: assets.KwemuWasm},
 	}
 

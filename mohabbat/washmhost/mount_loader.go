@@ -288,10 +288,13 @@ func resolveAlpineMuslDownloads() ([]resolvedDownload, error) {
 }
 
 func mountCacheBaseDir() string {
-	if base, err := os.UserCacheDir(); err == nil && base != "" {
-		return filepath.Join(base, "kabibi", "mounts")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".cache", "mohabbat", "mounts")
 	}
-	return filepath.Join(os.TempDir(), "kabibi-mounts")
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		return filepath.Join(base, "mohabbat", "mounts")
+	}
+	return filepath.Join(os.TempDir(), "mohabbat-mounts")
 }
 
 func sha256HexString(data []byte) string {

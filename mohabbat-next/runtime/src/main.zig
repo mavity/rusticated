@@ -58,6 +58,7 @@ const RuntimeGlobals = struct {
     spawn_probes: std.ArrayListUnmanaged(*kwemu_spawn.SpawnProbe) = undefined,
     mounts: mount_fs.MountTable = undefined,
     mount_args_parsed: mount_args.ParsedMountArgs = undefined,
+    has_explicit_mounts: bool = false,
     mount_bootstrap: ?*mount_loader.MountBootstrap = null,
     root_started: bool = false,
     path_sep: u8 = 0,
@@ -698,6 +699,92 @@ fn startRootGuest(g: *RuntimeGlobals) void {
     @atomicStore(u32, &hdr.phase, 3, .release);
 }
 
+fn readUleb128(bytes: []const u8, pos: *usize) ?u32 {
+    var result: u32 = 0;
+    var shift: u5 = 0;
+    while (pos.* < bytes.len) {
+        const b = bytes[pos.*];
+        pos.* += 1;
+        result |= @as(u32, b & 0x7f) << shift;
+        if ((b & 0x80) == 0) return result;
+        if (shift >= 28) return null;
+        shift += 7;
+    }
+    return null;
+}
+
+fn readWasmCustomSection(wasm: []const u8, target_name: []const u8) ?[]const u8 {
+    if (wasm.len < 8 or !std.mem.eql(u8, wasm[0..4], "\x00asm")) return null;
+    var pos: usize = 8;
+    while (pos < wasm.len) {
+        const sec_id = wasm[pos];
+        pos += 1;
+        const sec_len = readUleb128(wasm, &pos) orelse return null;
+        if (pos + sec_len > wasm.len) return null;
+        const sec_end = pos + sec_len;
+        if (sec_id == 0) {
+            var name_pos = pos;
+            if (readUleb128(wasm, &name_pos)) |name_len| {
+                if (name_pos + name_len <= sec_end) {
+                    const sec_name = wasm[name_pos .. name_pos + name_len];
+                    if (std.mem.eql(u8, sec_name, target_name)) {
+                        return wasm[name_pos + name_len .. sec_end];
+                    }
+                }
+            }
+        }
+        pos = sec_end;
+    }
+    return null;
+}
+
+fn appendDefaultMountsFromWasm(alloc: std.mem.Allocator, wasm: []const u8, parsed_args: *mount_args.ParsedMountArgs) void {
+    const cfg_bytes = readWasmCustomSection(wasm, "mohabbat.config") orelse return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, cfg_bytes, .{}) catch return;
+    defer parsed.deinit();
+    const root_obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return,
+    };
+    const dm_val = root_obj.get("defaultMounts") orelse return;
+    const dm_arr = switch (dm_val) {
+        .array => |a| a,
+        else => return,
+    };
+    for (dm_arr.items) |item| {
+        const s = switch (item) {
+            .string => |str| str,
+            else => continue,
+        };
+        if (s.len == 0) continue;
+        var spec = mount_args.parseMountParam(alloc, s) catch continue;
+        var dup = false;
+        for (parsed_args.specs.items) |existing| {
+            if (existing.kind == spec.kind and std.mem.eql(u8, existing.mount_path, spec.mount_path)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            spec.deinit(alloc);
+            continue;
+        }
+        parsed_args.specs.append(alloc, spec) catch {
+            spec.deinit(alloc);
+        };
+    }
+}
+
+fn finishMountBootstrap(g: *RuntimeGlobals, err_msg: []const u8) void {
+    if (err_msg.len > 0) {
+        if (g.has_explicit_mounts) {
+            panicMsg(err_msg);
+        }
+        g.mounts.deinit(g.alloc());
+        g.mounts = .{};
+    }
+}
+
 pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
     const g = globals();
     const hdr = runtimeHeader();
@@ -751,15 +838,18 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         g.module = g.engine.compile(wasm_ptr[0..wasm_len]) catch panicMsg("zwasm: Module.compile failed");
         validateImports(&g.module, alloc);
 
+        g.has_explicit_mounts = g.mount_args_parsed.specs.items.len > 0;
+        appendDefaultMountsFromWasm(alloc, wasm_ptr[0..wasm_len], &g.mount_args_parsed);
+
         if (g.mount_args_parsed.specs.items.len > 0) {
-            // Ensure rust toolchain automatically includes crt-musl at /.
-            var has_rust = false;
+            // Ensure rust, python, and node toolchains automatically include crt-musl at /.
+            var needs_c = false;
             var has_c_root = false;
             for (g.mount_args_parsed.specs.items) |sp| {
-                if (sp.kind == .toolchain_rust) has_rust = true;
+                if (sp.kind == .toolchain_rust or sp.kind == .toolchain_python or sp.kind == .toolchain_node) needs_c = true;
                 if (sp.kind == .toolchain_c and std.mem.eql(u8, sp.mount_path, "/")) has_c_root = true;
             }
-            if (has_rust and !has_c_root) {
+            if (needs_c and !has_c_root) {
                 const c_spec: mount_args.MountSpec = .{
                     .mount_path = alloc.dupe(u8, "/") catch panicMsg("zwasm: OOM"),
                     .source = alloc.dupe(u8, "c") catch panicMsg("zwasm: OOM"),
@@ -777,9 +867,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
             if (!g.mount_bootstrap.?.poll()) {
                 return;
             }
-            if (g.mount_bootstrap.?.err_msg.len > 0) {
-                panicMsg(g.mount_bootstrap.?.err_msg);
-            }
+            finishMountBootstrap(g, g.mount_bootstrap.?.err_msg);
             g.mount_bootstrap.?.deinit();
             g.mount_bootstrap = null;
         }
@@ -787,9 +875,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         startRootGuest(g);
     } else if (g.mount_bootstrap) |mb| {
         if (!mb.poll()) return;
-        if (mb.err_msg.len > 0) {
-            panicMsg(mb.err_msg);
-        }
+        finishMountBootstrap(g, mb.err_msg);
         mb.deinit();
         g.mount_bootstrap = null;
         startRootGuest(g);

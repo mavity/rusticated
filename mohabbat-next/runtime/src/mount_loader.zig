@@ -29,14 +29,10 @@ pub fn buildCacheBaseDir(alloc: std.mem.Allocator, pinfo: *const pal_abi.AbiPlat
     const sep = if (pinfo.path_separator != 0) pinfo.path_separator else '/';
     if (home.len > 0) {
         const trimmed = std.mem.trimEnd(u8, home, "/\\");
-        return switch (pinfo.os_kind) {
-            pal_abi.OS_KIND_WINDOWS => std.fmt.allocPrint(alloc, "{s}{c}AppData{c}Local{c}kabibi{c}mounts", .{ trimmed, sep, sep, sep, sep }),
-            pal_abi.OS_KIND_DARWIN => std.fmt.allocPrint(alloc, "{s}/Library/Caches/kabibi/mounts", .{trimmed}),
-            else => std.fmt.allocPrint(alloc, "{s}/.cache/kabibi/mounts", .{trimmed}),
-        };
+        return std.fmt.allocPrint(alloc, "{s}{c}.cache{c}mohabbat{c}mounts", .{ trimmed, sep, sep, sep });
     }
     const base_tmp = if (tmp.len > 0) std.mem.trimEnd(u8, tmp, "/\\") else "/tmp";
-    return std.fmt.allocPrint(alloc, "{s}{c}kabibi-mounts", .{ base_tmp, sep });
+    return std.fmt.allocPrint(alloc, "{s}{c}mohabbat-mounts", .{ base_tmp, sep });
 }
 
 fn sha256Hex(bytes: []const u8) [64]u8 {
@@ -243,6 +239,7 @@ pub fn parseAlpineApkIndex(
     alloc: std.mem.Allocator,
     main_tar_gz: []const u8,
     comm_tar_gz: []const u8,
+    roots: []const []const u8,
 ) ![]ResolvedDownload {
     const repos = [_]struct { base: []const u8, gz: []const u8 }{
         .{ .base = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/", .gz = main_tar_gz },
@@ -288,7 +285,7 @@ pub fn parseAlpineApkIndex(
                 zero = false;
                 break;
             };
-            if (zero) break;
+            if (zero) continue;
             const n_end = std.mem.indexOfScalar(u8, hdr[0..100], 0) orelse 100;
             const name = hdr[0..n_end];
             const sz_s = std.mem.trim(u8, hdr[124..136], " \x00");
@@ -364,7 +361,6 @@ pub fn parseAlpineApkIndex(
         try flushPkg(alloc, &pkgs, &provides, repo.base, cur_name, cur_ver, cur_deps, cur_prov);
     }
 
-    const roots = [_][]const u8{ "musl", "musl-dev", "libgcc", "binutils", "gcc", "ca-certificates-bundle" };
     var stack: std.ArrayListUnmanaged([]const u8) = .empty;
     defer stack.deinit(alloc);
     for (roots) |r| try stack.append(alloc, r);
@@ -729,7 +725,7 @@ pub const MountBootstrap = struct {
                     return;
                 };
             },
-            .toolchain_c => {
+            .toolchain_c, .toolchain_python, .toolchain_node => {
                 self.task = .tc_resolve;
                 self.http = pal_http.HttpFetch.create(self.alloc, "GET", "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/APKINDEX.tar.gz", "", "") catch {
                     self.fail("OOM alpine main");
@@ -752,6 +748,8 @@ pub const MountBootstrap = struct {
             .toolchain_zig => "zig",
             .toolchain_rust => "rust",
             .toolchain_c => "c",
+            .toolchain_python => "python",
+            .toolchain_node => "node",
             else => "other",
         };
         const fname = basenameOfUrl(dl.url);
@@ -820,11 +818,15 @@ pub const MountBootstrap = struct {
                     const fr = self.file_read.?;
                     if (!fr.poll()) return false;
                     if (fr.phase == .failed) {
-                        self.fail("failed reading local mount file");
+                        var msg_buf: [512]u8 = undefined;
+                        const detail = std.fmt.bufPrint(&msg_buf, "failed reading local mount file '{s}' (mount point '{s}')", .{ sp.source, sp.mount_path }) catch "failed reading local mount file";
+                        self.fail(detail);
                         return true;
                     }
                     mount_archive.unpackArchiveIntoMount(self.alloc, self.cur_mount.?, fr.buf.items, 0) catch {
-                        self.fail("failed unpacking local mount archive");
+                        var msg_buf: [512]u8 = undefined;
+                        const detail = std.fmt.bufPrint(&msg_buf, "failed unpacking local mount archive '{s}' (mount point '{s}')", .{ sp.source, sp.mount_path }) catch "failed unpacking local mount archive";
+                        self.fail(detail);
                         return true;
                     };
                     self.spec_idx += 1;
@@ -950,7 +952,7 @@ pub const MountBootstrap = struct {
                                 return true;
                             };
                         },
-                        .toolchain_c => {
+                        .toolchain_c, .toolchain_python, .toolchain_node => {
                             self.alpine_main_gz = self.alloc.dupe(u8, body) catch {
                                 self.fail("OOM");
                                 return true;
@@ -977,7 +979,15 @@ pub const MountBootstrap = struct {
                         self.fail("alpine community index fetch failed");
                         return true;
                     }
-                    self.downloads = parseAlpineApkIndex(self.alloc, self.alpine_main_gz, h.response.?.body) catch {
+                    const c_roots = [_][]const u8{ "musl", "musl-dev", "libgcc", "binutils", "gcc", "ca-certificates-bundle" };
+                    const py_roots = [_][]const u8{ "python3", "ca-certificates-bundle" };
+                    const node_roots = [_][]const u8{ "nodejs", "npm", "ca-certificates-bundle" };
+                    const roots: []const []const u8 = switch (sp.kind) {
+                        .toolchain_python => &py_roots,
+                        .toolchain_node => &node_roots,
+                        else => &c_roots,
+                    };
+                    self.downloads = parseAlpineApkIndex(self.alloc, self.alpine_main_gz, h.response.?.body, roots) catch {
                         self.fail("parse alpine APKINDEX failed");
                         return true;
                     };
