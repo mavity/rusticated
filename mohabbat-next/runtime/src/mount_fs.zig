@@ -560,7 +560,7 @@ pub const MergedEnv = struct {
     }
 };
 
-pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, specs: []const mount_args.MountSpec) !MergedEnv {
+pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, specs: []const mount_args.MountSpec, path_list_sep: u8) !MergedEnv {
     var keys: std.ArrayListUnmanaged([]const u8) = .empty;
     defer keys.deinit(alloc);
     var vals: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -650,12 +650,12 @@ pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, spe
         var new_path: std.ArrayListUnmanaged(u8) = .empty;
         defer new_path.deinit(alloc);
         for (extra_bins.items, 0..) |eb, bi| {
-            if (bi > 0) try new_path.append(alloc, ':');
+            if (bi > 0) try new_path.append(alloc, path_list_sep);
             try new_path.appendSlice(alloc, eb);
         }
         if (path_idx) |pi| {
             if (vals.items[pi].len > 0) {
-                try new_path.append(alloc, ':');
+                try new_path.append(alloc, path_list_sep);
                 try new_path.appendSlice(alloc, vals.items[pi]);
             }
             const owned = try new_path.toOwnedSlice(alloc);
@@ -722,4 +722,21 @@ test "MountTable overlay, symlinks, synthetic dirs, and EROFS" {
     var buf: [512]u8 = undefined;
     const n = dir.readPacked(&buf);
     try std.testing.expect(n > 0);
+}
+
+test "buildMergedEnv uses platform PATH list separator" {
+    const alloc = std.testing.allocator;
+    var specs = [_]mount_args.MountSpec{
+        .{
+            .mount_path = try alloc.dupe(u8, "/opt/go"),
+            .source = try alloc.dupe(u8, "go"),
+            .kind = .toolchain_go,
+        },
+    };
+    defer for (&specs) |*sp| sp.deinit(alloc);
+
+    var merged = try buildMergedEnv(alloc, "PATH=C:\\Windows\\System32;C:\\Tools\x00", &specs, ';');
+    defer merged.deinit(alloc);
+
+    try std.testing.expect(std.mem.indexOf(u8, merged.packed_buf, "PATH=/opt/go/bin;C:\\Windows\\System32;C:\\Tools\x00") != null);
 }
