@@ -268,25 +268,24 @@ inline fn guardedRegionsSlice() []GuardedRegion {
     return ptr[0..guardedRegionsCap()];
 }
 
+fn growCodeRegions() Error!void {
+    @branchHint(.cold);
+    if (!is_freestanding or code_regions_heap != null) return Error.RegistryFull;
+    const new_cap: usize = max_code_regions;
+    const byte_len: usize = max_code_regions * @sizeOf(CodeRegion);
+    const raw = freestanding_trap_alloc.mohabbat_raw_alloc(byte_len, @alignOf(CodeRegion)) orelse return Error.RegistryFull;
+    const new_ptr: [*]CodeRegion = @ptrCast(@alignCast(raw));
+    @memcpy(new_ptr[0..code_regions_len], code_regions_inline[0..code_regions_len]);
+    code_regions_heap = new_ptr;
+    code_regions_heap_cap = new_cap;
+}
+
 /// Register a published JIT code region. ` + "`funcs`" + ` must be sorted
 /// ascending by ` + "`code_off`" + ` and outlive the registration.
 pub fn registerCodeRegion(start: usize, end: usize, funcs: []const FuncEntry) Error!void {
     std.debug.assert(start < end);
-    const cur_cap = codeRegionsCap();
-    if (code_regions_len == cur_cap) {
-        if (!is_freestanding or cur_cap >= max_code_regions) return Error.RegistryFull;
-        const new_cap = @min(max_code_regions, @max(@as(usize, 64), cur_cap * 2));
-        const raw = freestanding_trap_alloc.mohabbat_raw_alloc(new_cap * @sizeOf(CodeRegion), @alignOf(CodeRegion)) orelse return Error.RegistryFull;
-        const new_ptr: [*]CodeRegion = @ptrCast(@alignCast(raw));
-        const old_slice = codeRegionsSlice();
-        @memcpy(new_ptr[0..code_regions_len], old_slice[0..code_regions_len]);
-        const old_heap = code_regions_heap;
-        const old_cap = code_regions_heap_cap;
-        code_regions_heap = new_ptr;
-        code_regions_heap_cap = new_cap;
-        if (old_heap) |oh| {
-            freestanding_trap_alloc.mohabbat_raw_free(@ptrCast(oh), old_cap * @sizeOf(CodeRegion));
-        }
+    if (code_regions_len == codeRegionsCap()) {
+        try @call(.never_inline, growCodeRegions, .{});
     }
     const regions = codeRegionsSlice();
     regions[code_regions_len] = .{ .start = start, .end = end, .funcs = funcs };
@@ -335,19 +334,14 @@ pub fn registerGuarded(base: usize, end: usize) Error!void {
     std.debug.assert(base < end);
     const cur_cap = guardedRegionsCap();
     if (guarded_regions_len == cur_cap) {
-        if (!is_freestanding or cur_cap >= max_guarded_regions) return Error.RegistryFull;
-        const new_cap = @min(max_guarded_regions, @max(@as(usize, 64), cur_cap * 2));
-        const raw = freestanding_trap_alloc.mohabbat_raw_alloc(new_cap * @sizeOf(GuardedRegion), @alignOf(GuardedRegion)) orelse return Error.RegistryFull;
+        if (!is_freestanding or guarded_regions_heap != null) return Error.RegistryFull;
+        const new_cap: usize = max_guarded_regions;
+        const byte_len: usize = max_guarded_regions * @sizeOf(GuardedRegion);
+        const raw = freestanding_trap_alloc.mohabbat_raw_alloc(byte_len, @alignOf(GuardedRegion)) orelse return Error.RegistryFull;
         const new_ptr: [*]GuardedRegion = @ptrCast(@alignCast(raw));
-        const old_slice = guardedRegionsSlice();
-        @memcpy(new_ptr[0..guarded_regions_len], old_slice[0..guarded_regions_len]);
-        const old_heap = guarded_regions_heap;
-        const old_cap = guarded_regions_heap_cap;
+        @memcpy(new_ptr[0..guarded_regions_len], guarded_regions_inline[0..guarded_regions_len]);
         guarded_regions_heap = new_ptr;
         guarded_regions_heap_cap = new_cap;
-        if (old_heap) |oh| {
-            freestanding_trap_alloc.mohabbat_raw_free(@ptrCast(oh), old_cap * @sizeOf(GuardedRegion));
-        }
     }
     const regions = guardedRegionsSlice();
     regions[guarded_regions_len] = .{ .base = base, .end = end };

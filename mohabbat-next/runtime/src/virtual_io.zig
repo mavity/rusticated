@@ -35,10 +35,36 @@ pub fn completeGuestOverlapped(ov: *pal_abi.Overlapped, err: u32, continued: u64
     @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
 }
 
+pub const HostRef = struct {
+    alloc: std.mem.Allocator,
+    refs: u32 = 1,
+    token: u64,
+
+    pub fn create(alloc: std.mem.Allocator, token: u64) !*HostRef {
+        const hr = try alloc.create(HostRef);
+        hr.* = .{ .alloc = alloc, .refs = 1, .token = token };
+        return hr;
+    }
+
+    pub fn addRef(self: *HostRef) void {
+        self.refs += 1;
+    }
+
+    pub fn release(self: *HostRef, close_host_fn: ?*const fn (u64) void) void {
+        if (self.refs > 0) self.refs -= 1;
+        if (self.refs == 0) {
+            const tok = self.token;
+            self.alloc.destroy(self);
+            if (close_host_fn) |cf| cf(tok);
+        }
+    }
+};
+
 pub const HostHandle = struct {
     token: u64,
     owned: bool = true,
     is_tty: bool = false,
+    ref: ?*HostRef = null,
 };
 
 pub const PendingPipeOp = struct {
@@ -521,6 +547,14 @@ pub const HandleTable = struct {
         return @intCast(idx);
     }
 
+    pub fn allocOwnedHost(self: *HandleTable, alloc: std.mem.Allocator, token: u64, is_tty: bool) !u64 {
+        const hr = try HostRef.create(alloc, token);
+        errdefer alloc.destroy(hr);
+        return self.allocEntry(alloc, .{
+            .host = .{ .token = token, .owned = true, .is_tty = is_tty, .ref = hr },
+        });
+    }
+
     pub fn setFixed(self: *HandleTable, idx: usize, entry: HandleEntry, owner_ptr: *anyopaque, close_host_fn: ?*const fn (u64) void) void {
         if (idx >= self.entries.items.len) return;
         releaseEntry(&self.entries.items[idx], owner_ptr, close_host_fn);
@@ -542,7 +576,13 @@ pub const HandleTable = struct {
     pub fn cloneForChild(entry: HandleEntry) HandleEntry {
         return switch (entry) {
             .free => .free,
-            .host => |h| .{ .host = .{ .token = h.token, .owned = false, .is_tty = h.is_tty } },
+            .host => |h| blk: {
+                if (h.ref) |hr| {
+                    hr.addRef();
+                    break :blk .{ .host = .{ .token = h.token, .owned = true, .is_tty = h.is_tty, .ref = hr } };
+                }
+                break :blk .{ .host = .{ .token = h.token, .owned = false, .is_tty = h.is_tty } };
+            },
             .pipe_read => |p| blk: {
                 p.addReadRef();
                 break :blk .{ .pipe_read = p };
@@ -587,7 +627,9 @@ pub const HandleTable = struct {
             .mem_file => |mf| mf.deinit(),
             .mem_dir => |md| md.deinit(),
             .host => |h| {
-                if (h.owned) {
+                if (h.ref) |hr| {
+                    hr.release(close_host_fn);
+                } else if (h.owned) {
                     if (close_host_fn) |cf| cf(h.token);
                 }
             },
@@ -782,4 +824,37 @@ test "VirtualPty resize, packed size, and ChildProc wait/signal" {
     try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov.flags);
     try std.testing.expectEqual(@as(u64, 42), ov.result_ext);
     cp.releaseRef();
+}
+
+test "HostRef keeps cloned host handle open until both parent and child close" {
+    const alloc = std.testing.allocator;
+    const Tracker = struct {
+        var closed_count: u32 = 0;
+        var last_closed: u64 = 0;
+        fn closeFn(tok: u64) void {
+            closed_count += 1;
+            last_closed = tok;
+        }
+    };
+    Tracker.closed_count = 0;
+    Tracker.last_closed = 0;
+
+    var parent_ht = try HandleTable.initRoot(alloc);
+    defer parent_ht.deinit(alloc, &parent_ht, Tracker.closeFn);
+
+    var child_ht = try HandleTable.initEmptyStdio(alloc);
+    defer child_ht.deinit(alloc, &child_ht, Tracker.closeFn);
+
+    const p_tok = try parent_ht.allocOwnedHost(alloc, 77, false);
+    const cloned = HandleTable.cloneForChild(parent_ht.get(p_tok).?);
+    child_ht.setFixed(1, cloned, &child_ht, Tracker.closeFn);
+
+    // Parent closes its copy -> host token 77 must NOT be closed yet.
+    parent_ht.close(p_tok, &parent_ht, Tracker.closeFn);
+    try std.testing.expectEqual(@as(u32, 0), Tracker.closed_count);
+
+    // Child closes its copy -> host token 77 is closed now.
+    child_ht.close(1, &child_ht, Tracker.closeFn);
+    try std.testing.expectEqual(@as(u32, 1), Tracker.closed_count);
+    try std.testing.expectEqual(@as(u64, 77), Tracker.last_closed);
 }

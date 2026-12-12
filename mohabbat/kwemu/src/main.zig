@@ -534,7 +534,102 @@ var tty_termios: [60]u8 = init: {
 };
 var ov_sigint: env.Overlapped = .{};
 var ov_sigwinch: env.Overlapped = .{};
+var ov_tty_echo: env.Overlapped = .{};
 var sigs_armed: bool = false;
+
+var tty_edit_buf: [4096]u8 = undefined;
+var tty_edit_len: usize = 0;
+var tty_ready_buf: [4096]u8 = undefined;
+var tty_ready_len: usize = 0;
+var tty_pending_eof: bool = false;
+
+fn ttyEchoBytes(bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    ov_tty_echo.reset();
+    env.write(&ov_tty_echo, 1, bytes.ptr, @intCast(bytes.len));
+}
+
+fn ttyPushReady(b: u8) void {
+    if (tty_ready_len < tty_ready_buf.len) {
+        tty_ready_buf[tty_ready_len] = b;
+        tty_ready_len += 1;
+    }
+}
+
+fn ttyFlushEditToReady() void {
+    for (tty_edit_buf[0..tty_edit_len]) |b| {
+        ttyPushReady(b);
+    }
+    tty_edit_len = 0;
+}
+
+fn ttyProcessInput(raw: []const u8) void {
+    const c_iflag = std.mem.readInt(u32, tty_termios[0..4], .little);
+    const c_lflag = std.mem.readInt(u32, tty_termios[12..16], .little);
+    const is_canon = (c_lflag & 2) != 0;
+    const do_echo = (c_lflag & 8) != 0;
+    const do_icrnl = (c_iflag & 0x0100) != 0;
+
+    if (!is_canon) {
+        ttyFlushEditToReady();
+        for (raw) |b| {
+            const ch = if (do_icrnl and b == '\r') @as(u8, '\n') else b;
+            ttyPushReady(ch);
+        }
+        return;
+    }
+
+    for (raw) |b| {
+        if (b == 0x7f or b == 0x08) {
+            if (tty_edit_len > 0) {
+                tty_edit_len -= 1;
+                if (do_echo) ttyEchoBytes("\x08 \x08");
+            }
+            continue;
+        }
+        if (b == 0x04) { // VEOF
+            if (tty_edit_len > 0) {
+                ttyFlushEditToReady();
+            } else {
+                tty_pending_eof = true;
+            }
+            continue;
+        }
+        const ch = if (do_icrnl and b == '\r') @as(u8, '\n') else b;
+        if (tty_edit_len < tty_edit_buf.len) {
+            tty_edit_buf[tty_edit_len] = ch;
+            tty_edit_len += 1;
+        }
+        if (do_echo) {
+            if (ch == '\n') {
+                ttyEchoBytes("\r\n");
+            } else if (ch >= 0x20) {
+                ttyEchoBytes(&.{ch});
+            }
+        }
+        if (ch == '\n') {
+            ttyFlushEditToReady();
+        }
+    }
+}
+
+fn ttyDrainReady(dst: []u8) ?usize {
+    if (tty_ready_len > 0) {
+        const n = @min(dst.len, tty_ready_len);
+        @memcpy(dst[0..n], tty_ready_buf[0..n]);
+        const rem = tty_ready_len - n;
+        if (rem > 0) {
+            std.mem.copyForwards(u8, tty_ready_buf[0..rem], tty_ready_buf[n..tty_ready_len]);
+        }
+        tty_ready_len = rem;
+        return n;
+    }
+    if (tty_pending_eof) {
+        tty_pending_eof = false;
+        return 0;
+    }
+    return null;
+}
 
 fn initPhysMem() []align(4096) u8 {
     if (phys_initialized) return phys.mem;
@@ -1781,11 +1876,26 @@ fn checkOpenFileReady(of_idx: u16, want: u32) u32 {
         .host => {
             if (f.is_stdio) {
                 if (f.host_handle == 0) {
-                    if ((want & 1) != 0) armReadAhead(of_idx);
-                    if (f.ra_idx != NO_FD) {
-                        const ra = &read_aheads[f.ra_idx];
-                        if (ra.pos < ra.len or ra.eof) rev |= 1;
-                        if (ra.err != 0) rev |= 0x08;
+                    if (env.fd_isatty(0) != 0) {
+                        if (f.ra_idx != NO_FD) {
+                            const ra = &read_aheads[f.ra_idx];
+                            if (ra.pos < ra.len) {
+                                ttyProcessInput(ra.buf[ra.pos..ra.len]);
+                                ra.pos = 0;
+                                ra.len = 0;
+                            }
+                            if (ra.eof) rev |= 1;
+                            if (ra.err != 0) rev |= 0x08;
+                        }
+                        if (tty_ready_len > 0 or tty_pending_eof) rev |= 1;
+                        if ((want & 1) != 0 and tty_ready_len == 0 and !tty_pending_eof) armReadAhead(of_idx);
+                    } else {
+                        if ((want & 1) != 0) armReadAhead(of_idx);
+                        if (f.ra_idx != NO_FD) {
+                            const ra = &read_aheads[f.ra_idx];
+                            if (ra.pos < ra.len or ra.eof) rev |= 1;
+                            if (ra.err != 0) rev |= 0x08;
+                        }
                     }
                 } else {
                     rev |= 4;
@@ -2790,7 +2900,19 @@ fn handleSyscall(t: *Thread) bool {
                     return false;
                 },
                 .host, .socket_tcp => {
-                    if (drainReadAhead(f, t.io_buf[0..n])) |got| {
+                    if (f.kind == .host and f.is_stdio and f.host_handle == 0 and env.fd_isatty(0) != 0) {
+                        if (drainReadAhead(f, t.io_buf[0..n])) |ra_got| {
+                            if (ra_got > 0) ttyProcessInput(t.io_buf[0..ra_got]);
+                        }
+                        if (ttyDrainReady(t.io_buf[0..n])) |got| {
+                            if (got > 0 and !as.copyToUser(&phys, a1, t.io_buf[0..got])) {
+                                t.regs.x[0] = @bitCast(-EFAULT);
+                            } else {
+                                t.regs.x[0] = @intCast(got);
+                            }
+                            return false;
+                        }
+                    } else if (drainReadAhead(f, t.io_buf[0..n])) |got| {
                         if (got > 0 and !as.copyToUser(&phys, a1, t.io_buf[0..got])) {
                             t.regs.x[0] = @bitCast(-EFAULT);
                         } else {
@@ -2798,6 +2920,7 @@ fn handleSyscall(t: *Thread) bool {
                         }
                         return false;
                     }
+                    t.pending_fd = @intCast(a0);
                     t.pending_va = a1;
                     t.pending_len = n;
                     t.ov.base.reset();
@@ -5311,7 +5434,20 @@ fn processCompletedThreadOv(t: *Thread) bool {
                 t.regs.x[0] = @bitCast(-env.wasiToLinuxErrno(t.ov.base.err));
             } else {
                 const n: usize = @intCast(t.ov.base.result_ext);
-                t.regs.x[0] = if (as.copyToUser(&phys, t.pending_va, t.io_buf[0..n])) @intCast(n) else @bitCast(-EFAULT);
+                const f_opt = getFd(proc, t.pending_fd);
+                const is_tty_stdin = if (f_opt) |f| (f.kind == .host and f.is_stdio and f.host_handle == 0 and env.fd_isatty(0) != 0) else false;
+                if (is_tty_stdin and n > 0) {
+                    ttyProcessInput(t.io_buf[0..n]);
+                    if (ttyDrainReady(t.io_buf[0..t.pending_len])) |got| {
+                        t.regs.x[0] = if (got == 0 or as.copyToUser(&phys, t.pending_va, t.io_buf[0..got])) @intCast(got) else @bitCast(-EFAULT);
+                    } else {
+                        t.ov.base.reset();
+                        env.read(&t.ov.base, 0, &t.io_buf, @intCast(t.pending_len));
+                        return false;
+                    }
+                } else {
+                    t.regs.x[0] = if (as.copyToUser(&phys, t.pending_va, t.io_buf[0..n])) @intCast(n) else @bitCast(-EFAULT);
+                }
             }
             t.state = .ready;
         },
