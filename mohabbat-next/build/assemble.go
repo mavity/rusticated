@@ -96,6 +96,7 @@ type AssemblyAssets struct {
 	AddonFitJs             string
 	AddonUnicodeGraphemesJs string
 	AddonWebglJs           string
+	AppConfigJson           string
 	NodePtyLinuxX64        string
 	NodePtyLinuxArm64      string
 	NodePtyDarwinX64       string
@@ -184,6 +185,7 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "addon-fit.js", path: assets.AddonFitJs},
 		{name: "addon-unicode-graphemes.js", path: assets.AddonUnicodeGraphemesJs},
 		{name: "addon-webgl.js", path: assets.AddonWebglJs},
+		{name: "app-config.json", path: assets.AppConfigJson},
 		{name: "nodepty-linux-x64.node", path: assets.NodePtyLinuxX64},
 		{name: "nodepty-linux-arm64.node", path: assets.NodePtyLinuxArm64},
 		{name: "nodepty-darwin-x64.node", path: assets.NodePtyDarwinX64},

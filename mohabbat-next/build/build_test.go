@@ -980,3 +980,36 @@ try {
 	}
 }
 
+func TestReadAppDefaultMounts(t *testing.T) {
+	goDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module demo\n\n// mohabbat:default_mounts=python, node\n\ngo 1.27.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goMounts, err := readAppDefaultMounts(goDir)
+	if err != nil {
+		t.Fatalf("readAppDefaultMounts(goDir): %v", err)
+	}
+	if strings.Join(goMounts, ",") != "python,node" {
+		t.Fatalf("goMounts = %v, want [python node]", goMounts)
+	}
+
+	rustDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rustDir, "Cargo.toml"), []byte("[package]\nname = \"demo\"\n\n[package.metadata.mohabbat]\ndefault_mounts = [\"zig\", \"python\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rustMounts, err := readAppDefaultMounts(rustDir)
+	if err != nil {
+		t.Fatalf("readAppDefaultMounts(rustDir): %v", err)
+	}
+	if strings.Join(rustMounts, ",") != "zig,python" {
+		t.Fatalf("rustMounts = %v, want [zig python]", rustMounts)
+	}
+
+	emptyDir := t.TempDir()
+	none, err := readAppDefaultMounts(emptyDir)
+	if err != nil || len(none) != 0 {
+		t.Fatalf("emptyDir = (%v, %v), want empty", none, err)
+	}
+}
+
+

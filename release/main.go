@@ -35,17 +35,17 @@ type BuiltArtifact struct {
 }
 
 var allTargets = []Target{
-	{ProjectDir: ".", OutputName: "mohab.sh", Language: "Go", Desc: "Self-hosting Mohabbat compiler and vegetable orchestrator"},
-	{ProjectDir: "kabibi", OutputName: "kabibi.sh", Language: "Go", Desc: "Flagship interactive shell with built-in AI assistant"},
-	{ProjectDir: "demo", OutputName: "demo.sh", Language: "Rust", Desc: "Rust asynchronous I/O, terminal control, and cancellation demo"},
-	{ProjectDir: "demo/loch", OutputName: "loch.sh", Language: "Rust", Desc: "Dual-panel terminal file manager built on Ratatui"},
-	{ProjectDir: "kabibi-rust", OutputName: "kabibi-rust.sh", Language: "Rust", Desc: "Rust prototype of the interactive shell and side-panel interface"},
-	{ProjectDir: "demo-go", OutputName: "demo-go.sh", Language: "Go", Desc: "Go asynchronous file operations and cancelable network requests"},
-	{ProjectDir: "demo-go/trivial", OutputName: "trivial.sh", Language: "Go", Desc: "Minimal hello-world showing baseline vegetable startup footprint"},
-	{ProjectDir: "demo-go/curl", OutputName: "curl.sh", Language: "Go", Desc: "Universal HTTP/HTTPS client running inside rusticated WASM"},
-	{ProjectDir: "demo-go/server", OutputName: "server.sh", Language: "Go", Desc: "Lightweight HTTP server running inside rusticated WASM"},
-	{ProjectDir: "ocr4", OutputName: "ocr4.sh", Language: "Go", Desc: "OCR image processing engine with neural model runtime"},
-	{ProjectDir: "pope", OutputName: "pope.sh", Language: "Go", Desc: "Terminal agent runner and automated tool invocation engine"},
+	{ProjectDir: ".", OutputName: "mohab.html", Language: "Go", Desc: "Self-hosting Mohabbat compiler and vegetable orchestrator"},
+	{ProjectDir: "kabibi", OutputName: "kabibi.html", Language: "Go", Desc: "Flagship interactive shell with built-in AI assistant"},
+	{ProjectDir: "demo", OutputName: "demo.html", Language: "Rust", Desc: "Rust asynchronous I/O, terminal control, and cancellation demo"},
+	{ProjectDir: "demo/loch", OutputName: "loch.html", Language: "Rust", Desc: "Dual-panel terminal file manager built on Ratatui"},
+	{ProjectDir: "kabibi-rust", OutputName: "kabibi-rust.html", Language: "Rust", Desc: "Rust prototype of the interactive shell and side-panel interface"},
+	{ProjectDir: "demo-go", OutputName: "demo-go.html", Language: "Go", Desc: "Go asynchronous file operations and cancelable network requests"},
+	{ProjectDir: "demo-go/trivial", OutputName: "trivial.html", Language: "Go", Desc: "Minimal hello-world showing baseline vegetable startup footprint"},
+	{ProjectDir: "demo-go/curl", OutputName: "curl.html", Language: "Go", Desc: "Universal HTTP/HTTPS client running inside rusticated WASM"},
+	{ProjectDir: "demo-go/server", OutputName: "server.html", Language: "Go", Desc: "Lightweight HTTP server running inside rusticated WASM"},
+	{ProjectDir: "ocr4", OutputName: "ocr4.html", Language: "Go", Desc: "OCR image processing engine with neural model runtime"},
+	{ProjectDir: "pope", OutputName: "pope.html", Language: "Go", Desc: "Terminal agent runner and automated tool invocation engine"},
 }
 
 func printHelp(version string) {
@@ -53,8 +53,8 @@ func printHelp(version string) {
 Orchestrates building all workspace projects into self-contained vegetables
 	and staging a complete website distribution in release/dist/.
 
-Mohabbat turns Go and Rust projects into single-file polyglot executables (*.sh)
-capable of running across Linux, Windows, macOS, and in browsers via washmhost.
+Mohabbat turns Go and Rust projects into single-file polyglot executables (*.html)
+capable of running across Linux, Windows, macOS, and in browsers.
 This tool executes the build pipeline sequentially to populate release/dist/.
 The first build error immediately halts the batch.
 
@@ -183,7 +183,7 @@ func main() {
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "index.js"), dst: filepath.Join(distDir, "washmhost.js")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost.js")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "node", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost-node.mjs")},
-		{src: filepath.Join(distDir, "kabibi.sh"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.sh")},
+		{src: filepath.Join(distDir, "kabibi.html"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.html")},
 	}
 	for _, name := range []string{
 		"linux-x64",

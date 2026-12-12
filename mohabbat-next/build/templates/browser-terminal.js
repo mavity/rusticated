@@ -1627,7 +1627,14 @@
     }
     const anchor = global.document.createElement('a');
     anchor.href = url;
-    anchor.download = isWindowsBrowser() ? 'kabibi.exe' : 'kabibi.sh';
+    let baseName = 'vegetable';
+    try {
+      const cleanPath = String(url).split(/[?#]/)[0].replace(/\/+$/, '');
+      const lastSeg = cleanPath.slice(cleanPath.lastIndexOf('/') + 1);
+      const stripped = lastSeg.replace(/\.(html?|exe|sh|bat)$/i, '');
+      if (stripped) baseName = stripped;
+    } catch (_) {}
+    anchor.download = baseName + (isWindowsBrowser() ? '.exe' : '.sh');
     anchor.style.display = 'none';
     global.document.body.appendChild(anchor);
     try {

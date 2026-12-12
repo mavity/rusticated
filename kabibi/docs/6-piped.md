@@ -202,7 +202,7 @@ Slash commands share a registry and literal-argument parser. In TTY mode, matchi
 - Custom endpoints support OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini generateContent, and GitHub Copilot protocols. Kabibi detects a protocol when the URL path identifies one; otherwise it asks before collecting credentials. API keys are optional when the endpoint permits unauthenticated access, and credentials are stored per endpoint and protocol.
 - `/panels` toggles file panels in TTY mode. `/edit` and `/panels` report that the TUI is required in piped mode.
 - `/copy`, `/move`, `/rename`, `/delete`, and `/remove` accept paths in either mode; `/edit` is TUI-only. In TTY mode, no paths use the selected panel item; if the panels are hidden, these file actions show them first. Piped copy/move commands take one or more sources followed by a destination directory; `/rename` takes a source and destination; `/delete` requires `--yes` followed by one or more paths. Piped copy and move fail on destination collisions.
-- `/remove` aliases `/delete`; `/download` is browser-only and downloads the exact `kabibi.bat` URL that successfully loaded the running artifact.
+- `/remove` aliases `/delete`; `/download` is browser-only and downloads the running vegetable as `kabibi.exe` on Windows or `kabibi.sh` on Linux/macOS (detected from browser platform/user-agent signals).
 
 Quoted paths are supported, but shell operators, redirections, and expansions are rejected in slash-command invocations. Absolute executable paths continue through normal shell routing.
 

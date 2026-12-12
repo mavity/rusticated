@@ -23,10 +23,10 @@ In super-demo mode, the page title is updated to `Kabibi v<version>` when the
 startup banner arrives; disposing the terminal restores the title that was
 present before Kabibi mounted.
 
-The repository root `index.html` boots `washmhost` (`./washmhost.js` in packaged distributions, falling back to `./mohabbat/washmhost/js/browser/index.js` in a dev checkout), sets `window.__super_demo__ = true`, and loads `./kabibi.bat` or `./release/dist/kabibi.bat`. From the repository root, build the vegetable with:
+The repository root `index.html` boots `washmhost` (`./washmhost.js` in packaged distributions, falling back to `./mohabbat/washmhost/js/browser/index.js` in a dev checkout), sets `window.__super_demo__ = true`, and loads `./kabibi.html` or `./release/dist/kabibi.html` (with `./release` producing `*.html` polyglot vegetables). From the repository root, build the release distribution with:
 
 ```powershell
-go run . kabibi -o release/dist/kabibi.bat
+go run ./release
 ```
 
 Use the existing Rusticated Go server project to serve the repository (in a separate terminal):

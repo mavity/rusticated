@@ -17,8 +17,10 @@
   function classifySource(source) {
     if (source === 'go' || source === 'golang') return 'toolchain_go';
     if (source === 'rust') return 'toolchain_rust';
-    if (source === 'c') return 'toolchain_c';
+    if (source === 'c' || source === 'crt-musl') return 'toolchain_c';
     if (source === 'zig') return 'toolchain_zig';
+    if (source === 'python') return 'toolchain_python';
+    if (source === 'node') return 'toolchain_node';
     if (hasUrlScheme(source)) return 'url';
     return 'local_file';
   }
@@ -62,7 +64,10 @@
       case 'toolchain_go': return '/opt/go';
       case 'toolchain_rust': return '/opt/rust';
       case 'toolchain_zig': return '/opt/zig';
-      case 'toolchain_c': return '/';
+      case 'toolchain_c':
+      case 'toolchain_python':
+      case 'toolchain_node':
+        return '/';
       default: {
         let s = String(source || '');
         if (kind === 'url') {

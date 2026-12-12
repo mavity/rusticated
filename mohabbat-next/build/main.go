@@ -152,6 +152,7 @@ func main() {
 	}
 
 	var brainWasmPath string
+	var appConfigJsonPath string
 	if !runnerMode {
 		targetDir := filepath.Join(repoRoot, filepath.FromSlash(targetName))
 		brainName := filepath.Base(targetDir)
@@ -159,6 +160,11 @@ func main() {
 		fmt.Printf("🍆  Compiling WASM brain %s -> %s...\n", targetName, brainWasmPath)
 		if err := mohabbat.BuildProjectToWasm(repoRoot, targetDir, brainWasmPath, verbose); err != nil {
 			fmt.Fprintf(os.Stderr, "Error building %s.wasm: %v\n", targetName, err)
+			os.Exit(1)
+		}
+		appConfigJsonPath, err = writeAppConfigIfNeeded(targetDir, filepath.Join(componentsDir, brainName+".app-config.json"))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading app metadata in %s: %v\n", targetDir, err)
 			os.Exit(1)
 		}
 	}
@@ -500,6 +506,7 @@ func main() {
 			AddonFitJs:              filepath.Join(nextDir, "build", "vendor", "xterm", "addon-fit.js"),
 			AddonUnicodeGraphemesJs: filepath.Join(nextDir, "build", "vendor", "xterm", "addon-unicode-graphemes.js"),
 			AddonWebglJs:            filepath.Join(nextDir, "build", "vendor", "xterm", "addon-webgl.js"),
+			AppConfigJson:           appConfigJsonPath,
 			NodePtyLinuxX64:         builtBins["nodepty-linux-x64.node"],
 			NodePtyLinuxArm64:      builtBins["nodepty-linux-arm64.node"],
 			NodePtyDarwinX64:       builtBins["nodepty-darwin-x64.node"],
