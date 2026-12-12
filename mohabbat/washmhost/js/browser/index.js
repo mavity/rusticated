@@ -1124,6 +1124,7 @@ class HostState {
     // Stdin FIFO and pending read requests
     this.stdinBuffer = [];
     this.pendingStdinReads = []; // { ovPtr, opId, ptr, len }
+    this.stdinConsumed = false;
 
     this.cwd = '/home/user';
     this.forcedExitCode = -1;
@@ -1266,6 +1267,7 @@ class HostState {
     }
     const toRead = Math.min(len, this.stdinBuffer.length);
     const chunk = this.stdinBuffer.splice(0, toRead);
+    if (toRead > 0) this.stdinConsumed = true;
     const guestBuf = this.getGuestSlice(ptr, toRead);
     guestBuf.set(chunk);
 
@@ -3162,6 +3164,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
         if (hostState.stdinBuffer.length > 0) {
           const toRead = Math.min(uLen, hostState.stdinBuffer.length);
           const chunk = hostState.stdinBuffer.splice(0, toRead);
+          if (toRead > 0) hostState.stdinConsumed = true;
           hostState.getGuestSlice(uPtr, toRead).set(chunk);
           hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, toRead));
         } else {
@@ -5253,7 +5256,7 @@ async function washmhost(params = {}) {
   if (Array.isArray(params.mounts)) {
     for (const m of params.mounts) {
       if (!m) continue;
-      if (m instanceof ZipMount) {
+      if (m instanceof ZipMount || (typeof m.covers === 'function' && typeof m.readdir === 'function')) {
         fs.addMount(m);
         continue;
       }
@@ -5355,6 +5358,7 @@ async function washmhost(params = {}) {
 
   const controller = {
     pushStdin: (data) => hostState.pushStdin(data),
+    hasConsumedStdin: () => Boolean(hostState.stdinConsumed),
     triggerSignal: (signum) => hostState.triggerSignal(signum),
     hasTerminal: () => Boolean(hostState.terminalAttached),
     attachTerminal: (terminalCallbacks = {}) => {

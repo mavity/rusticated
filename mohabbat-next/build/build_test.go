@@ -1,11 +1,15 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -661,7 +665,7 @@ func TestPolyglotHtmlTokenizer(t *testing.T) {
 		}
 	}
 
-	wantTags := []string{"meta", "noembed", "/noembed", "noembed#z", "/noembed", "noembed#p", "/noembed", "script", "/script", "plaintext"}
+	wantTags := []string{"meta", "body", "noembed", "/noembed", "noembed#z", "/noembed", "noembed#p", "/noembed", "script", "/script", "plaintext"}
 	if strings.Join(tags, ",") != strings.Join(wantTags, ",") {
 		t.Fatalf("HTML token sequence = %v, want %v", tags, wantTags)
 	}
@@ -716,27 +720,36 @@ func TestZstdWasmNodeAndBrowserHtmlE2E(t *testing.T) {
 		return p
 	}
 
+	vendorXtermDir := filepath.Join(nextDir, "build", "vendor", "xterm")
 	assets := AssemblyAssets{
-		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
-		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
-		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
-		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
-		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
-		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
-		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
-		PlatformLinuxX86_64:    writeAsset("platform-linux-x86_64"),
-		PlatformLinuxAarch64:   writeAsset("platform-linux-aarch64"),
-		PlatformDarwinX86_64:   writeAsset("platform-darwin-x86_64"),
-		PlatformDarwinAarch64:  writeAsset("platform-darwin-aarch64"),
-		RuntimeX86_64:          writeAsset("runtime-x86_64"),
-		RuntimeAarch64:         writeAsset("runtime-aarch64"),
-		BrainWasm:              demoWasm,
-		KwemuWasm:              writeAsset("kwemu.wasm"),
-		NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
-		NodeZstdWasm:           zstdWasmPath,
-		WashmhostNodeJs:        nodeHostJs,
-		WashmhostBrowserJs:     browserHostJs,
-		BrowserBootJs:          browserBootJs,
+		BrotLinuxX86_64:         writeAsset("brot-linux-x86_64"),
+		BrotLinuxAarch64:        writeAsset("brot-linux-aarch64"),
+		BrotAndroidAarch64:      writeAsset("brot-android-aarch64"),
+		BrotDarwinX86_64:        writeAsset("brot-darwin-x86_64"),
+		BrotDarwinAarch64:       writeAsset("brot-darwin-aarch64"),
+		PlatformWindowsX86_64:   writeAsset("platform-windows-x86_64"),
+		PlatformWindowsAarch64:  writeAsset("platform-windows-aarch64"),
+		PlatformLinuxX86_64:     writeAsset("platform-linux-x86_64"),
+		PlatformLinuxAarch64:    writeAsset("platform-linux-aarch64"),
+		PlatformDarwinX86_64:    writeAsset("platform-darwin-x86_64"),
+		PlatformDarwinAarch64:   writeAsset("platform-darwin-aarch64"),
+		RuntimeX86_64:           writeAsset("runtime-x86_64"),
+		RuntimeAarch64:          writeAsset("runtime-aarch64"),
+		BrainWasm:               demoWasm,
+		KwemuWasm:               writeAsset("kwemu.wasm"),
+		NodeStarterJs:           filepath.Join(nextDir, "brot", "node", "starter.js"),
+		NodeZstdWasm:            zstdWasmPath,
+		WashmhostNodeJs:         nodeHostJs,
+		WashmhostBrowserJs:      browserHostJs,
+		BrowserBootJs:           browserBootJs,
+		BrowserTerminalJs:       filepath.Join(templatesDir, "browser-terminal.js"),
+		BrowserCrtJs:            filepath.Join(templatesDir, "browser-crt.js"),
+		BrowserMountJs:          filepath.Join(templatesDir, "browser-mount.js"),
+		XtermJs:                 filepath.Join(vendorXtermDir, "xterm.js"),
+		XtermCss:                filepath.Join(vendorXtermDir, "xterm.css"),
+		AddonFitJs:              filepath.Join(vendorXtermDir, "addon-fit.js"),
+		AddonUnicodeGraphemesJs: filepath.Join(vendorXtermDir, "addon-unicode-graphemes.js"),
+		AddonWebglJs:            filepath.Join(vendorXtermDir, "addon-webgl.js"),
 	}
 
 	outHtml := filepath.Join(workDir, "veg.html")
@@ -783,28 +796,186 @@ func TestZstdWasmNodeAndBrowserHtmlE2E(t *testing.T) {
 		}
 	}
 	if browserBin != "" {
+		nodeBin, err := exec.LookPath("node")
+		if err != nil {
+			t.Skipf("node not found for CDP browser E2E: %v", err)
+		}
+
+		// Build a .tar.gz fixture and serve veg.html + test.tar.gz over local HTTP
+		var tarGzBuf bytes.Buffer
+		gzw := gzip.NewWriter(&tarGzBuf)
+		tw := tar.NewWriter(gzw)
+		content := []byte("from-http-tar-gz\n")
+		if err := tw.WriteHeader(&tar.Header{
+			Name: "hello.txt",
+			Mode: 0o644,
+			Size: int64(len(content)),
+		}); err != nil {
+			t.Fatalf("write tar header: %v", err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("write tar body: %v", err)
+		}
+		_ = tw.Close()
+		_ = gzw.Close()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/test.tar.gz" {
+				w.Header().Set("Content-Type", "application/gzip")
+				_, _ = w.Write(tarGzBuf.Bytes())
+				return
+			}
+			if r.URL.Path == "/veg.html" {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write(assembled)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		cdpScript := filepath.Join(workDir, "cdp_verify.mjs")
+		cdpCode := `
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const browserBin = process.argv[2];
+const userDataDir = process.argv[3];
+const fileUrl = process.argv[4];
+const httpUrl = process.argv[5];
+
+const proc = spawn(browserBin, [
+  '--headless=new', '--no-sandbox', '--disable-gpu',
+  '--remote-debugging-port=0',
+  '--user-data-dir=' + userDataDir,
+  'about:blank'
+], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+let wsUrl = null;
+const startTime = Date.now();
+while (!wsUrl && Date.now() - startTime < 15000) {
+  await new Promise(r => setTimeout(r, 150));
+  const portFile = path.join(userDataDir, 'DevToolsActivePort');
+  if (fs.existsSync(portFile)) {
+    const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+    if (lines[0]) {
+      const resp = await fetch('http://127.0.0.1:' + lines[0] + '/json/list');
+      const list = await resp.json();
+      const page = list.find(x => x.type === 'page');
+      if (page) wsUrl = page.webSocketDebuggerUrl;
+    }
+  }
+}
+if (!wsUrl) { proc.kill(); throw new Error('Timed out waiting for CDP'); }
+
+const ws = new WebSocket(wsUrl);
+await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+let seq = 1;
+const pending = new Map();
+const errors = [];
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(ev.data);
+  if (msg.id && pending.has(msg.id)) {
+    const { res, rej } = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) rej(new Error(msg.error.message));
+    else res(msg.result);
+  } else if (msg.method === 'Runtime.exceptionThrown') {
+    errors.push('exceptionThrown: ' + JSON.stringify(msg.params.exceptionDetails));
+  } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+    errors.push('console.error: ' + JSON.stringify(msg.params.args));
+  }
+};
+const cdp = (method, params = {}) => new Promise((res, rej) => {
+  const id = seq++;
+  pending.set(id, { res, rej });
+  ws.send(JSON.stringify({ id, method, params }));
+});
+await cdp('Page.enable');
+await cdp('Runtime.enable');
+
+async function evalJs(expression) {
+  const r = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error('eval error: ' + JSON.stringify(r.exceptionDetails));
+  return r.result ? r.result.value : undefined;
+}
+
+async function runPageCheck(url, expectFlat) {
+  errors.length = 0;
+  await cdp('Page.navigate', { url });
+  let ready = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 250));
+    ready = await evalJs('(() => {' +
+      'const m = window.__kabibiMountedBrowser;' +
+      'if (!m || !m.term) return null;' +
+      'const buf = m.term.buffer.active;' +
+      'const lines = [];' +
+      'for (let y = 0; y < buf.length; y++) {' +
+      '  const l = buf.getLine(y);' +
+      '  if (l) { const t = l.translateToString(true); if (t) lines.push(t); }' +
+      '}' +
+      'const text = lines.join("\\n");' +
+      'if (!text.includes("Calling stat on .")) return null;' +
+      'return {' +
+      '  compatMode: document.compatMode,' +
+      '  hasMz: document.body.innerHTML.includes("MZ=1;"),' +
+      '  hasNoembed: document.body.innerHTML.includes("<noembed"),' +
+      '  hasXterm: Boolean(document.querySelector(".xterm")),' +
+      '  mode: m.mode,' +
+      '  consumedStdin: m.host && m.host.hasConsumedStdin ? m.host.hasConsumedStdin() : null,' +
+      '  text' +
+      '};' +
+    '})()');
+    if (ready) break;
+  }
+  if (!ready) {
+    const bodyHtml = await evalJs('document.body ? document.body.innerHTML.slice(0, 600) : ""');
+    throw new Error('Timed out waiting for xterm output on ' + url + '; errors=' + JSON.stringify(errors) + '; body=' + bodyHtml);
+  }
+  if (errors.length > 0) throw new Error('Browser console/runtime errors on ' + url + ': ' + JSON.stringify(errors));
+  if (ready.compatMode !== 'CSS1Compat') throw new Error('Expected CSS1Compat, got ' + ready.compatMode);
+  if (ready.hasMz || ready.hasNoembed) throw new Error('Polyglot preamble still in DOM');
+  if (!ready.hasXterm) throw new Error('.xterm not mounted');
+  if (expectFlat && ready.mode !== 'default') throw new Error('Expected flat mode default, got ' + ready.mode);
+  if (ready.consumedStdin !== false) throw new Error('Expected consumedStdin=false for demo-go, got ' + ready.consumedStdin);
+  return ready;
+}
+
+try {
+  await runPageCheck(fileUrl, false);
+  await runPageCheck(httpUrl, true);
+  const mountedTxt = await evalJs('(async () => {' +
+    'const m = window.__kabibiMountedBrowser;' +
+    'const ent = await m.host.getFS().getEntry("/work/hello.txt");' +
+    'return ent ? new TextDecoder().decode(ent.content) : null;' +
+  '})()');
+  if (mountedTxt !== 'from-http-tar-gz\n') {
+    throw new Error('Expected /work/hello.txt content from ?mount=, got ' + JSON.stringify(mountedTxt));
+  }
+  console.log('CDP_E2E_OK');
+} finally {
+  ws.close();
+  proc.kill();
+}
+`
+		if err := os.WriteFile(cdpScript, []byte(cdpCode), 0o644); err != nil {
+			t.Fatalf("write cdp_verify.mjs: %v", err)
+		}
+		userDataDir := filepath.Join(workDir, "cdp-profile")
 		fileURL := "file:///" + filepath.ToSlash(outHtml)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		httpURL := fmt.Sprintf("%s/veg.html?flat&verbose&name=world&_=pos1&mount=/work:%s/test.tar.gz", srv.URL, srv.URL)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, browserBin,
-			"--headless=new", "--disable-gpu", "--no-sandbox",
-			"--virtual-time-budget=3000", "--dump-dom", fileURL)
+		cmd := exec.CommandContext(ctx, nodeBin, cdpScript, browserBin, userDataDir, fileURL, httpURL)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("headless browser E2E failed: %v\n%s", err, string(out))
+			t.Fatalf("CDP browser E2E failed: %v\n%s", err, string(out))
 		}
-		dom := string(out)
-		if strings.Contains(dom, "MZ=1;") {
-			t.Fatalf("browser DOM still contains MZ=1; prefix after takeover:\n%s", dom)
-		}
-		if strings.Contains(dom, "<noembed") {
-			t.Fatalf("browser DOM still contains <noembed> after takeover:\n%s", dom)
-		}
-		if !strings.Contains(dom, `<div id="term">`) {
-			t.Fatalf("browser DOM missing #term after takeover:\n%s", dom)
-		}
-		if strings.Contains(dom, "Mohabbat HTML boot failed") {
-			t.Fatalf("browser HTML boot failed:\n%s", dom)
+		if !strings.Contains(string(out), "CDP_E2E_OK") {
+			t.Fatalf("CDP browser E2E did not report CDP_E2E_OK:\n%s", string(out))
 		}
 	}
 }

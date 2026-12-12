@@ -1,9 +1,5 @@
 package browser
 
-import _ "embed"
+// Terminal, 3D CRT, on-screen keyboard, and directory mount adapter are owned
+// by the mohabbat-next HTML loader (globalThis.MohabbatBrowser).
 
-//go:embed main.js
-var mainJS string
-
-//go:embed super-demo.js
-var superDemoJS string
