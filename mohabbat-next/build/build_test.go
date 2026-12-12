@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,8 +13,10 @@ import (
 	"testing"
 	"text/template"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
+	xhtml "golang.org/x/net/html"
 )
 
 func TestZstandardRoundTrip(t *testing.T) {
@@ -440,8 +444,12 @@ func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
 	if got := string(assembled[starterOff : starterOff+starterLen]); got != "fixture-starter.js" {
 		t.Fatalf("starter.js slice = %q, want %q", got, "fixture-starter.js")
 	}
-	if got := string(assembled[zstdOff : zstdOff+zstdLen]); got != "fixture-zstd.wasm" {
-		t.Fatalf("zstd.wasm slice = %q, want %q", got, "fixture-zstd.wasm")
+	decodedZstd, err := base64.StdEncoding.DecodeString(string(assembled[zstdOff : zstdOff+zstdLen]))
+	if err != nil {
+		t.Fatalf("decode Base64 zstd.wasm slice: %v", err)
+	}
+	if string(decodedZstd) != "fixture-zstd.wasm" {
+		t.Fatalf("zstd.wasm slice = %q, want %q", string(decodedZstd), "fixture-zstd.wasm")
 	}
 
 	dec, err := zstd.NewReader(nil)
@@ -450,7 +458,11 @@ func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
 	}
 	defer dec.Close()
 
-	rawPool, err := dec.DecodeAll(assembled[poolOff:poolOff+poolLen], nil)
+	poolCompressed, err := decodeBase122h(assembled[poolOff : poolOff+poolLen])
+	if err != nil {
+		t.Fatalf("decode Base122h pool: %v", err)
+	}
+	rawPool, err := dec.DecodeAll(poolCompressed, nil)
 	if err != nil {
 		t.Fatalf("decompress pool: %v", err)
 	}
@@ -472,3 +484,328 @@ func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
 		t.Fatal("rendered bootstrap script missing --platform or run_node dispatch")
 	}
 }
+
+func TestBase122hRoundTripAndInvariants(t *testing.T) {
+	cases := [][]byte{
+		{},
+		{0x00},
+		{0x0D},
+		{0x3C},
+		{0xFF},
+		{0x00, 0x0D, 0x3C, 0xFF},
+		{0xFF, 0x3C},
+		{0x3C, 0x0D, 0x00},
+		bytes.Repeat([]byte{0x00, 0x0D, 0x3C, 0x80, 0xFF, 0x7F, 0x3E, 0x2F}, 128),
+	}
+	for n := 0; n <= 33; n++ {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte((i*37 + 13) & 0xFF)
+		}
+		cases = append(cases, buf)
+	}
+
+	for idx, orig := range cases {
+		enc := encodeBase122h(orig)
+		if !utf8.Valid(enc) {
+			t.Fatalf("case %d: encoded output is not valid UTF-8", idx)
+		}
+		for _, forbidden := range []byte{0x00, 0x0D, 0x3C} {
+			if bytes.IndexByte(enc, forbidden) != -1 {
+				t.Fatalf("case %d: encoded output contains forbidden byte 0x%02x", idx, forbidden)
+			}
+		}
+		dec, err := decodeBase122h(enc)
+		if err != nil {
+			t.Fatalf("case %d: decodeBase122h failed: %v", idx, err)
+		}
+		if !bytes.Equal(orig, dec) {
+			t.Fatalf("case %d: round-trip mismatch: got %x, want %x", idx, dec, orig)
+		}
+	}
+}
+
+func TestValidatePolyglotRejections(t *testing.T) {
+	// 1. Reject peOffset < 0x5D
+	smallPE := make([]byte, 256)
+	smallPE[0], smallPE[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(smallPE[0x3c:0x40], 0x50)
+	copy(smallPE[0x50:], []byte{'P', 'E', 0, 0})
+	if err := validatePolyglot(smallPE, len(smallPE)); err == nil {
+		t.Fatal("expected validatePolyglot to reject peOffset < 0x5D")
+	}
+
+	// Valid base
+	valid := make([]byte, 256)
+	valid[0], valid[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(valid[0x3c:0x40], 0x80)
+	copy(valid[0x40:], htmlMetaNoembed)
+	copy(valid[0x80:], []byte{'P', 'E', 0, 0})
+	if err := validatePolyglot(valid, len(valid)); err != nil {
+		t.Fatalf("expected valid polyglot to pass: %v", err)
+	}
+
+	// 2. Reject '<' in 0x00..0x3F
+	badLT := append([]byte(nil), valid...)
+	badLT[10] = '<'
+	if err := validatePolyglot(badLT, len(badLT)); err == nil {
+		t.Fatal("expected validatePolyglot to reject '<' in 0x00..0x3F")
+	}
+
+	// 3. Reject </noembed> variants in raw binary span
+	for _, seq := range []string{"</noembed>", "</NOEMBED ", "</NoEmBeD/", "</noembed\t"} {
+		badClose := append([]byte(nil), valid...)
+		copy(badClose[0xA0:], seq)
+		if err := validatePolyglot(badClose, len(badClose)); err == nil {
+			t.Fatalf("expected validatePolyglot to reject %q in raw binary span", seq)
+		}
+	}
+}
+
+func TestPolyglotHtmlTokenizer(t *testing.T) {
+	nextDir, err := findMohabbatNextDir()
+	if err != nil {
+		t.Fatalf("locate mohabbat-next: %v", err)
+	}
+	workDir := t.TempDir()
+	hostExe := filepath.Join(workDir, "host.exe")
+	host := make([]byte, 256)
+	host[0], host[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(host[0x3c:0x40], 0x80)
+	copy(host[0x80:], []byte{'P', 'E', 0, 0})
+	if err := os.WriteFile(hostExe, host, 0o644); err != nil {
+		t.Fatalf("write synthetic host PE: %v", err)
+	}
+
+	writeAsset := func(name string) string {
+		t.Helper()
+		p := filepath.Join(workDir, name)
+		if err := os.WriteFile(p, []byte("fixture-"+name), 0o644); err != nil {
+			t.Fatalf("write fixture %s: %v", name, err)
+		}
+		return p
+	}
+
+	assets := AssemblyAssets{
+		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
+		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
+		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
+		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
+		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
+		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
+		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
+		PlatformLinuxX86_64:    writeAsset("platform-linux-x86_64"),
+		PlatformLinuxAarch64:   writeAsset("platform-linux-aarch64"),
+		PlatformDarwinX86_64:   writeAsset("platform-darwin-x86_64"),
+		PlatformDarwinAarch64:  writeAsset("platform-darwin-aarch64"),
+		RuntimeX86_64:          writeAsset("runtime-x86_64"),
+		RuntimeAarch64:         writeAsset("runtime-aarch64"),
+		BrainWasm:              writeAsset("brain.wasm"),
+		KwemuWasm:              writeAsset("kwemu.wasm"),
+		NodeStarterJs:          writeAsset("starter.js"),
+		NodeZstdWasm:           writeAsset("zstd.wasm"),
+	}
+
+	outHtml := filepath.Join(workDir, "veg.html")
+	templatesDir := filepath.Join(nextDir, "build", "templates")
+	if err := assembleVegetable(hostExe, assets, templatesDir, outHtml); err != nil {
+		t.Fatalf("assembleVegetable failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(outHtml)
+	if err != nil {
+		t.Fatalf("read veg.html: %v", err)
+	}
+
+	z := xhtml.NewTokenizer(bytes.NewReader(raw))
+	var tags []string
+	var zText, pText string
+	var curID string
+	for {
+		tt := z.Next()
+		if tt == xhtml.ErrorToken {
+			break
+		}
+		switch tt {
+		case xhtml.StartTagToken:
+			tn, hasAttr := z.TagName()
+			name := string(tn)
+			id := ""
+			if hasAttr {
+				for {
+					k, v, more := z.TagAttr()
+					if string(k) == "id" {
+						id = string(v)
+					}
+					if !more {
+						break
+					}
+				}
+			}
+			curID = id
+			if id != "" {
+				tags = append(tags, name+"#"+id)
+			} else {
+				tags = append(tags, name)
+			}
+		case xhtml.EndTagToken:
+			tn, _ := z.TagName()
+			tags = append(tags, "/"+string(tn))
+			curID = ""
+		case xhtml.TextToken:
+			if curID == "z" {
+				zText += string(z.Raw())
+			} else if curID == "p" {
+				pText += string(z.Raw())
+			}
+		}
+	}
+
+	wantTags := []string{"meta", "noembed", "/noembed", "noembed#z", "/noembed", "noembed#p", "/noembed", "script", "/script", "plaintext"}
+	if strings.Join(tags, ",") != strings.Join(wantTags, ",") {
+		t.Fatalf("HTML token sequence = %v, want %v", tags, wantTags)
+	}
+	zBytes, err := base64.StdEncoding.DecodeString(zText)
+	if err != nil || string(zBytes) != "fixture-zstd.wasm" {
+		t.Fatalf("noembed#z decoded = %q (err=%v), want fixture-zstd.wasm", string(zBytes), err)
+	}
+	pBytes, err := decodeBase122h([]byte(pText))
+	if err != nil || len(pBytes) == 0 {
+		t.Fatalf("noembed#p decode failed: %v", err)
+	}
+}
+
+func TestZstdWasmNodeAndBrowserHtmlE2E(t *testing.T) {
+	if _, err := exec.LookPath("zig"); err != nil {
+		t.Skipf("zig not found: %v", err)
+	}
+	nextDir, err := findMohabbatNextDir()
+	if err != nil {
+		t.Fatalf("locate mohabbat-next: %v", err)
+	}
+	repoRoot := filepath.Dir(nextDir)
+	demoWasm := filepath.Join(nextDir, ".build", "components", "demo-go.wasm")
+	if _, err := os.Stat(demoWasm); err != nil {
+		t.Skipf("demo-go.wasm not built (%s): %v", demoWasm, err)
+	}
+	browserHostJs := filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "browser", "index.js")
+	nodeHostJs := filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "node", "index.js")
+	templatesDir := filepath.Join(nextDir, "build", "templates")
+	browserBootJs := filepath.Join(templatesDir, "browser-boot.js")
+
+	workDir := t.TempDir()
+	zstdWasmPath, err := buildZigZstdWasm(nextDir, workDir, false)
+	if err != nil {
+		t.Fatalf("buildZigZstdWasm failed: %v", err)
+	}
+
+	hostExe := filepath.Join(workDir, "host.exe")
+	host := make([]byte, 256)
+	host[0], host[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(host[0x3c:0x40], 0x80)
+	copy(host[0x80:], []byte{'P', 'E', 0, 0})
+	if err := os.WriteFile(hostExe, host, 0o644); err != nil {
+		t.Fatalf("write synthetic host PE: %v", err)
+	}
+	writeAsset := func(name string) string {
+		t.Helper()
+		p := filepath.Join(workDir, name)
+		if err := os.WriteFile(p, []byte("fixture-"+name), 0o644); err != nil {
+			t.Fatalf("write fixture %s: %v", name, err)
+		}
+		return p
+	}
+
+	assets := AssemblyAssets{
+		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
+		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
+		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
+		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
+		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
+		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
+		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
+		PlatformLinuxX86_64:    writeAsset("platform-linux-x86_64"),
+		PlatformLinuxAarch64:   writeAsset("platform-linux-aarch64"),
+		PlatformDarwinX86_64:   writeAsset("platform-darwin-x86_64"),
+		PlatformDarwinAarch64:  writeAsset("platform-darwin-aarch64"),
+		RuntimeX86_64:          writeAsset("runtime-x86_64"),
+		RuntimeAarch64:         writeAsset("runtime-aarch64"),
+		BrainWasm:              demoWasm,
+		KwemuWasm:              writeAsset("kwemu.wasm"),
+		NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
+		NodeZstdWasm:           zstdWasmPath,
+		WashmhostNodeJs:        nodeHostJs,
+		WashmhostBrowserJs:     browserHostJs,
+		BrowserBootJs:          browserBootJs,
+	}
+
+	outHtml := filepath.Join(workDir, "veg.html")
+	if err := assembleVegetable(hostExe, assets, templatesDir, outHtml); err != nil {
+		t.Fatalf("assembleVegetable failed: %v", err)
+	}
+
+	assembled, err := os.ReadFile(outHtml)
+	if err != nil {
+		t.Fatalf("read veg.html: %v", err)
+	}
+	trailers := assembled[len(assembled)-64:]
+	starterOff := binary.LittleEndian.Uint64(trailers[0:8])
+	starterLen := binary.LittleEndian.Uint64(trailers[8:16])
+	zstdOff := binary.LittleEndian.Uint64(trailers[16:24])
+	zstdLen := binary.LittleEndian.Uint64(trailers[24:32])
+	poolOff := binary.LittleEndian.Uint64(trailers[40:48])
+	poolLen := binary.LittleEndian.Uint64(trailers[48:56])
+
+	if nodeBin, err := exec.LookPath("node"); err == nil {
+		starterCopy := filepath.Join(workDir, "run-starter.mjs")
+		if err := os.WriteFile(starterCopy, assembled[starterOff:starterOff+starterLen], 0o644); err != nil {
+			t.Fatalf("write run-starter.mjs: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, nodeBin, starterCopy, outHtml,
+			fmt.Sprintf("%d", poolOff), fmt.Sprintf("%d", poolLen),
+			fmt.Sprintf("%d", zstdOff), fmt.Sprintf("%d", zstdLen))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Node starter.js E2E failed: %v\n%s", err, string(out))
+		}
+	}
+
+	var browserBin string
+	for _, cand := range []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+	} {
+		if _, err := os.Stat(cand); err == nil {
+			browserBin = cand
+			break
+		}
+	}
+	if browserBin != "" {
+		fileURL := "file:///" + filepath.ToSlash(outHtml)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, browserBin,
+			"--headless=new", "--disable-gpu", "--no-sandbox",
+			"--virtual-time-budget=3000", "--dump-dom", fileURL)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("headless browser E2E failed: %v\n%s", err, string(out))
+		}
+		dom := string(out)
+		if strings.Contains(dom, "MZ=1;") {
+			t.Fatalf("browser DOM still contains MZ=1; prefix after takeover:\n%s", dom)
+		}
+		if strings.Contains(dom, "<noembed") {
+			t.Fatalf("browser DOM still contains <noembed> after takeover:\n%s", dom)
+		}
+		if !strings.Contains(dom, `<div id="term">`) {
+			t.Fatalf("browser DOM missing #term after takeover:\n%s", dom)
+		}
+		if strings.Contains(dom, "Mohabbat HTML boot failed") {
+			t.Fatalf("browser HTML boot failed:\n%s", dom)
+		}
+	}
+}
+

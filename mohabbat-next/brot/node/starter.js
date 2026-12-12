@@ -99,25 +99,32 @@ async function run() {
   L('[starter] vegPath:', vegPath, 'pool:', poolOff, poolLen, 'zstd:', zstdOff, zstdLen);
 
   const fd = fs.openSync(vegPath, 'r');
-  const zstdWasm = Buffer.alloc(zstdLen);
-  const compressedPool = Buffer.alloc(poolLen);
+  const zstdB64 = Buffer.alloc(zstdLen);
+  const encodedPool = Buffer.alloc(poolLen);
   try {
-    fs.readSync(fd, zstdWasm, 0, zstdLen, zstdOff);
-    fs.readSync(fd, compressedPool, 0, poolLen, poolOff);
+    fs.readSync(fd, zstdB64, 0, zstdLen, zstdOff);
+    fs.readSync(fd, encodedPool, 0, poolLen, poolOff);
   } finally {
     fs.closeSync(fd);
   }
 
-  const { instance } = await WebAssembly.instantiate(zstdWasm, {});
-  const { memory, zstd_alloc, zstd_decompress } = instance.exports;
-  const inPtr = zstd_alloc(compressedPool.length);
+  const zstdWasm = Buffer.from(zstdB64.toString('ascii'), 'base64');
+  const { instance } = await WebAssembly.instantiate(zstdWasm, { env: { js_eval() {} } });
+  const { memory, zstd_alloc, b122_decode_inplace, zstd_decompress } = instance.exports;
+  const inPtr = zstd_alloc(encodedPool.length);
   if (!inPtr) {
     console.error('[mohabbat] zstd_alloc failed');
     process.exit(6);
   }
-  new Uint8Array(memory.buffer, inPtr >>> 0, compressedPool.length).set(compressedPool);
+  new Uint8Array(memory.buffer, inPtr >>> 0, encodedPool.length).set(encodedPool);
 
-  const packed = zstd_decompress(inPtr, compressedPool.length);
+  const decodedLen = b122_decode_inplace(inPtr, encodedPool.length);
+  if (!decodedLen) {
+    console.error('[mohabbat] base122h decode failed');
+    process.exit(6);
+  }
+
+  const packed = zstd_decompress(inPtr, decodedLen);
   if (packed === 0n) {
     console.error('[mohabbat] zstd decompression failed');
     process.exit(7);
