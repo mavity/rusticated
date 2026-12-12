@@ -144,9 +144,7 @@ pub const PathRemapOp = struct {
                 if (self.host_ov.@"error" != 0) {
                     virtual_io.completeGuestOverlapped(ov, self.host_ov.@"error", self.host_ov.continued, 0);
                 } else {
-                    const gh = self.ctx.handles.allocEntry(self.alloc, .{
-                        .host = .{ .token = self.host_ov.result_ext, .owned = true },
-                    }) catch {
+                    const gh = self.ctx.handles.allocOwnedHost(self.alloc, self.host_ov.result_ext, false) catch {
                         pal_bridge.abi().handle_close(self.host_ov.result_ext);
                         virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
                         self.owner.wake();
@@ -1287,13 +1285,13 @@ fn envProcessPipe(caller: *zwasm.Caller, ov_ptr: i32) void {
         }
         const host_r: u64 = host_ov.result_ext & 0xffff_ffff;
         const host_w: u64 = host_ov.result_ext >> 32;
-        const r_h = ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = host_r, .owned = true } }) catch {
+        const r_h = ctx.handles.allocOwnedHost(ctx.alloc, host_r, false) catch {
             pal_bridge.abi().handle_close(host_r);
             pal_bridge.abi().handle_close(host_w);
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
-        const w_h = ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = host_w, .owned = true } }) catch {
+        const w_h = ctx.handles.allocOwnedHost(ctx.alloc, host_w, false) catch {
             ctx.handles.close(r_h, ctx, closeHostHandle);
             pal_bridge.abi().handle_close(host_w);
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -1445,9 +1443,7 @@ pub fn pollOneWrappedOp(wop: *virtual_io.WrappedHostOp, ctx: *GuestContext) bool
             if (hdr.@"error" != 0) {
                 virtual_io.completeGuestOverlapped(ov, hdr.@"error", hdr.continued, 0);
             } else {
-                const gh = ctx.handles.allocEntry(ctx.alloc, .{
-                    .host = .{ .token = hdr.result_ext, .owned = true },
-                }) catch {
+                const gh = ctx.handles.allocOwnedHost(ctx.alloc, hdr.result_ext, false) catch {
                     closeHostHandle(hdr.result_ext);
                     virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
                     wop.owner.wake();
@@ -1463,18 +1459,14 @@ pub fn pollOneWrappedOp(wop: *virtual_io.WrappedHostOp, ctx: *GuestContext) bool
             } else {
                 const r_tok = hdr.result_ext & 0xffff_ffff;
                 const w_tok = hdr.result_ext >> 32;
-                const gr = ctx.handles.allocEntry(ctx.alloc, .{
-                    .host = .{ .token = r_tok, .owned = true },
-                }) catch {
+                const gr = ctx.handles.allocOwnedHost(ctx.alloc, r_tok, false) catch {
                     closeHostHandle(r_tok);
                     closeHostHandle(w_tok);
                     virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
                     wop.owner.wake();
                     return true;
                 };
-                const gw = ctx.handles.allocEntry(ctx.alloc, .{
-                    .host = .{ .token = w_tok, .owned = true },
-                }) catch {
+                const gw = ctx.handles.allocOwnedHost(ctx.alloc, w_tok, false) catch {
                     ctx.handles.close(gr, ctx, closeHostHandle);
                     closeHostHandle(w_tok);
                     virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -1492,26 +1484,26 @@ pub fn pollOneWrappedOp(wop: *virtual_io.WrappedHostOp, ctx: *GuestContext) bool
             } else {
                 const src = &wop.host_ov;
                 const g_child = if (src.child_handle != 0)
-                    (ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = src.child_handle, .owned = true } }) catch 0)
+                    (ctx.handles.allocOwnedHost(ctx.alloc, src.child_handle, false) catch 0)
                 else
                     0;
                 const g_pty = if (src.pty_handle != 0)
-                    (ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = src.pty_handle, .owned = true, .is_tty = true } }) catch 0)
+                    (ctx.handles.allocOwnedHost(ctx.alloc, src.pty_handle, true) catch 0)
                 else
                     0;
                 const g_in = if (src.in_handle != 0)
-                    (ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = src.in_handle, .owned = true } }) catch 0)
+                    (ctx.handles.allocOwnedHost(ctx.alloc, src.in_handle, false) catch 0)
                 else
                     0;
                 const g_out = if (src.out_handle != 0)
                     (if (src.out_handle == src.pty_handle and g_pty != 0)
                         g_pty
                     else
-                        (ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = src.out_handle, .owned = true } }) catch 0))
+                        (ctx.handles.allocOwnedHost(ctx.alloc, src.out_handle, false) catch 0))
                 else
                     0;
                 const g_err = if (src.err_handle != 0)
-                    (ctx.handles.allocEntry(ctx.alloc, .{ .host = .{ .token = src.err_handle, .owned = true } }) catch 0)
+                    (ctx.handles.allocOwnedHost(ctx.alloc, src.err_handle, false) catch 0)
                 else
                     0;
                 gov.child_handle = g_child;
