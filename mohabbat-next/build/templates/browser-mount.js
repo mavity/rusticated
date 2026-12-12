@@ -1,7 +1,7 @@
 (function (global) {
   'use strict';
 
-  const LOADER_PARAMS = new Set(['mount', 'flat', 'super_demo']);
+  const LOADER_PARAMS = new Set(['mount', 'flat', 'super_demo', 'artifact', 'wasm']);
 
   function isWindowsDrivePath(s) {
     return typeof s === 'string' && s.length >= 3 && /^[A-Za-z]:[\\/]/.test(s);

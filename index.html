@@ -5,57 +5,45 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Kabibi</title>
   <style>
-    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; overflow: clip; background: #07090e; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; overflow: clip; background: #000; color: #000; }
   </style>
   <link rel='icon' type='image/svg+xml' href="kabibi/kabibi.svg">
 </head>
 <body>
-  <script src="./washmhost.js"></script>
   <script>
-    (function () {
+    (async function () {
       'use strict';
 
-      function ensureWashmhostLoaded() {
-        if (window.washmhostExports && typeof window.washmhostExports.loadVegetable === 'function') {
-          return Promise.resolve(window.washmhostExports);
-        }
-        return new Promise((resolve, reject) => {
-          const script = document.createElement('script');
-          script.src = './mohabbat/washmhost/js/browser/index.js';
-          script.onload = () => {
-            if (window.washmhostExports && typeof window.washmhostExports.loadVegetable === 'function') {
-              resolve(window.washmhostExports);
-            } else {
-              reject(new Error('washmhost loaded but did not expose loadVegetable'));
-            }
-          };
-          script.onerror = () => reject(new Error('Failed to load ./mohabbat/washmhost/js/browser/index.js'));
-          document.head.appendChild(script);
-        });
-      }
-
       const params = new URLSearchParams(location.search);
-      window.__super_demo__ = params.get('super_demo') !== '0';
-
       const customArtifact = params.get('artifact') || params.get('wasm');
       const candidates = customArtifact
         ? [customArtifact]
         : ['./kabibi.html', './release/dist/kabibi.html'];
 
-      const toolchainBaseUrl = params.get('toolchain_url') || 'https://assets.kabi.bi/';
-      const toolchainsParam = params.get('toolchains');
-      const toolchains = toolchainsParam === 'none'
-        ? []
-        : (toolchainsParam ? toolchainsParam.split(',').map((s) => s.trim()).filter(Boolean) : ['zig', 'go', 'rust', 'python', 'node']);
+      let lastError = null;
+      for (const candidate of candidates) {
+        try {
+          const res = await fetch(candidate);
+          if (!res.ok) {
+            lastError = new Error('HTTP ' + res.status + ' fetching ' + candidate);
+            continue;
+          }
+          const html = await res.text();
+          window.__mohabbatArtifactUrl = new URL(candidate, location.href).href;
+          document.open();
+          document.write(html);
+          document.close();
+          return;
+        } catch (err) {
+          lastError = err;
+        }
+      }
 
-      ensureWashmhostLoaded()
-        .then((washmhostExports) => washmhostExports.loadVegetable(candidates, {
-          toolchains,
-          toolchainBaseUrl
-        }))
-        .catch((error) => {
-          console.error('Kabibi failed to start:', error);
-        });
+      const msg = lastError && lastError.message ? lastError.message : String(lastError || 'Failed to load vegetable');
+      document.body.style.color = '#eee';
+      document.body.style.fontFamily = 'monospace';
+      document.body.style.padding = '16px';
+      document.body.textContent = 'Failed to load Kabibi: ' + msg;
     })();
   </script>
 </body>
