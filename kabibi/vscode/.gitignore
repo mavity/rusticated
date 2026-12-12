@@ -1,6 +1,7 @@
 /node_modules/
 /.vscode-test-web/
-/kabibi.bat
+/kabibi.sh
+/kabibi.exe
 /washmhost.js
 /washmhost-node.mjs
 /icon.png

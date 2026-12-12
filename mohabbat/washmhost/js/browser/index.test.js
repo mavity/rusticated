@@ -816,6 +816,14 @@ test('Virtual eval dylib evaluates sync, async Promise, handles errors and overf
 test('Vegetable unpacker unpacks payload WASM using embedded decompressor', async () => {
   // Use trivial.bat or mohab.bat from repository root
   const vegCandidates = [
+    'kabibi.sh',
+    'trivial.sh',
+    'mohab.sh',
+    'demo.sh',
+    path.join('release', 'dist', 'kabibi.sh'),
+    path.join('release', 'dist', 'trivial.sh'),
+    path.join('release', 'dist', 'mohab.sh'),
+    path.join('release', 'dist', 'demo.sh'),
     'trivial.bat',
     'mohab.bat',
     'demo.bat',
@@ -1216,8 +1224,8 @@ test('path_set_times rejects invalid values and unsupported symlink updates', as
 });
 
 test('loadVegetable tries relative candidate first and falls back to release/dist, and supports late terminal attachment', async () => {
-  assert.deepEqual(Array.from(normalizeVegetableCandidates('kabibi.bat')), ['./kabibi.bat', './release/dist/kabibi.bat']);
-  assert.deepEqual(Array.from(normalizeVegetableCandidates('./kabibi.bat')), ['./kabibi.bat', './release/dist/kabibi.bat']);
+  assert.deepEqual(Array.from(normalizeVegetableCandidates('kabibi.sh')), ['./kabibi.sh', './release/dist/kabibi.sh']);
+  assert.deepEqual(Array.from(normalizeVegetableCandidates('./kabibi.sh')), ['./kabibi.sh', './release/dist/kabibi.sh']);
 
   // Minimal valid WASM module exporting memory (1 page) and a no-op run() function
   const minimalWasm = new Uint8Array([
@@ -1234,10 +1242,10 @@ test('loadVegetable tries relative candidate first and falls back to release/dis
   const requestedUrls = [];
   const fakeFetch = async (url) => {
     requestedUrls.push(url);
-    if (url === './kabibi.bat') {
+    if (url === './kabibi.sh') {
       return { ok: false, status: 404 };
     }
-    if (url === './release/dist/kabibi.bat') {
+    if (url === './release/dist/kabibi.sh') {
       return {
         ok: true,
         status: 200,
@@ -1249,10 +1257,10 @@ test('loadVegetable tries relative candidate first and falls back to release/dis
     throw new Error(`unexpected URL ${url}`);
   };
 
-  const controller = await loadVegetable('kabibi.bat', { fetch: fakeFetch });
-  assert.deepEqual(requestedUrls, ['./kabibi.bat', './release/dist/kabibi.bat']);
+  const controller = await loadVegetable('kabibi.sh', { fetch: fakeFetch });
+  assert.deepEqual(requestedUrls, ['./kabibi.sh', './release/dist/kabibi.sh']);
   assert.equal(getActiveHost(), controller);
-  assert.equal(controller.getLoadedWasmURL(), './release/dist/kabibi.bat');
+  assert.equal(controller.getLoadedWasmURL(), './release/dist/kabibi.sh');
   assert.equal(controller.hasTerminal(), false);
   const filesystem = controller.getFS();
   assert.equal(typeof controller.mountDirectory, 'undefined');
