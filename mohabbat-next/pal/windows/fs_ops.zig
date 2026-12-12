@@ -472,6 +472,23 @@ fn hasWindowsExecutableExtension(path: []const u8) bool {
         endsWithIgnoreCase(path, ".sh");
 }
 
+fn statViaFindFirst(s: *PalState, wpath: [*:0]const u16, attr: *win.Win32FileAttributeData) bool {
+    const find_first = s.p_find_first_file_w orelse return false;
+    var find_data: win.Win32FindDataW = .{};
+    const fh = find_first(wpath, &find_data);
+    if (fh == win.INVALID_HANDLE_VALUE or fh == null) return false;
+    if (s.p_find_close) |fc| _ = fc(fh);
+    attr.* = .{
+        .attributes = find_data.attributes,
+        .creation_time = find_data.creation_time,
+        .last_access_time = find_data.last_access_time,
+        .last_write_time = find_data.last_write_time,
+        .size_high = find_data.size_high,
+        .size_low = find_data.size_low,
+    };
+    return true;
+}
+
 pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: usize, flags: u32, out: [*]u8, cap: usize) void {
     if (cap < @sizeOf(pal_abi.AbiStat)) {
         mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
@@ -519,8 +536,13 @@ pub fn pathStat(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: u
             mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
             return;
         };
-        mem.completeInline(ov, win.mapWinError(gle()), 0, 0);
-        return;
+        const err_code = gle();
+        // Kernel-locked files (e.g. pagefile.sys, hiberfil.sys) fail GetFileAttributesExW
+        // with ERROR_SHARING_VIOLATION (32); fall back to FindFirstFileW like native Windows stat.
+        if (err_code != 32 or !statViaFindFirst(s, wpath, &attr)) {
+            mem.completeInline(ov, win.mapWinError(err_code), 0, 0);
+            return;
+        }
     }
     if ((flags & pal_abi.PATH_STAT_FLAG_NOFOLLOW) == 0 and (attr.attributes & 0x400) != 0) {
         const create_file = s.p_create_file_w orelse {
@@ -1681,6 +1703,19 @@ test "Windows filesystem path_stat validates output and maps file metadata" {
     test_native_error = 2;
     pathStat(&state, &ov, "x", 1, 0, &out, size);
     try std.testing.expectEqual(pal_abi.ERROR_NOENT, ov.@"error");
+
+    test_native_error = 32;
+    state.p_find_first_file_w = testFindFirst;
+    test_find_count = 1;
+    test_find_entries[0] = makeFindEntry("pagefile.sys", 0x26);
+    test_find_entries[0].size_low = 4096;
+    pathStat(&state, &ov, "C:\\pagefile.sys", 15, 0, &out, size);
+    try std.testing.expectEqual(@as(u32, 0), ov.@"error");
+    const locked_stat: *const pal_abi.AbiStat = @ptrCast(@alignCast(&out));
+    try std.testing.expectEqual(pal_abi.STAT_KIND_FILE, locked_stat.kind);
+    try std.testing.expectEqual(@as(u64, 4096), locked_stat.size);
+    test_find_count = 0;
+    state.p_find_first_file_w = null;
     test_attr_success = true;
 
     @memset(&out, 0xcc);

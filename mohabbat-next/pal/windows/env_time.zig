@@ -75,6 +75,27 @@ pub fn getEnv(s: *PalState, buf: [*]u8, cap: usize) u64 {
                     buf[off + n] = 0;
                     off += n + 1;
                 }
+            } else if (s.p_wide_to_mb) |wb| {
+                const is_insufficient = if (s.p_get_last_error) |gle| gle() == 122 else true;
+                if (is_insufficient) {
+                    const req_raw = wb(65001, 0, env_w + i, @intCast(len_w), null, 0, null, null);
+                    if (req_raw > 0) {
+                        const req: usize = @intCast(req_raw);
+                        if (off + req + 1 <= cap) {
+                            const w_raw = wb(65001, 0, env_w + i, @intCast(len_w), buf + off, req_raw, null, null);
+                            if (w_raw > 0) {
+                                const w: usize = @intCast(w_raw);
+                                count += 1;
+                                needed += w + 1;
+                                buf[off + w] = 0;
+                                off += w + 1;
+                            }
+                        } else {
+                            count += 1;
+                            needed += req + 1;
+                        }
+                    }
+                }
             }
         }
         i += len_w + 1;
@@ -379,13 +400,14 @@ fn testWideToMultiByte(
     wide: [*]const u16,
     wide_len: i32,
     out: ?[*]u8,
-    _: i32,
+    out_cap: i32,
     _: ?[*]const u8,
     _: ?*i32,
 ) callconv(win.win_cc) i32 {
     if (wide_len < 0) return 0;
     const len: usize = @intCast(wide_len);
     if (out) |bytes| {
+        if (out_cap < wide_len) return 0;
         for (0..len) |i| {
             if (wide[i] > 0x7f) return 0;
             bytes[i] = @intCast(wide[i]);
@@ -414,6 +436,36 @@ test "Windows environment enumeration filters drive entries and reports short bu
     try std.testing.expectEqual(@as(u32, 2), @as(u32, @truncate(full >> 32)));
     try std.testing.expectEqual(@as(u32, 8), @as(u32, @truncate(full)));
     try std.testing.expectEqualSlices(u8, "A=1\x00B=2\x00", &out);
+    try std.testing.expectEqual(@as(usize, 2), test_env_free_calls);
+}
+
+test "Windows environment enumeration preserves variables longer than 4096 bytes" {
+    var long_env: [5007]u16 = undefined;
+    const prefix = "PATH=";
+    for (prefix, 0..) |c, idx| long_env[idx] = c;
+    for (prefix.len..5005) |idx| long_env[idx] = 'x';
+    long_env[5005] = 0;
+    long_env[5006] = 0;
+
+    var state: PalState = .{};
+    state.kernel32 = @ptrFromInt(1);
+    state.host.get_proc_address = testGetProcAddress;
+    state.p_wide_to_mb = testWideToMultiByte;
+    test_env_override = &long_env;
+    defer test_env_override = null;
+    test_env_free_calls = 0;
+
+    var dummy: [1]u8 = undefined;
+    const query = getEnv(&state, &dummy, 0);
+    try std.testing.expectEqual(@as(u32, 1), @as(u32, @truncate(query >> 32)));
+    try std.testing.expectEqual(@as(u32, 5006), @as(u32, @truncate(query)));
+
+    var out: [5006]u8 = undefined;
+    const full = getEnv(&state, &out, out.len);
+    try std.testing.expectEqual(@as(u32, 1), @as(u32, @truncate(full >> 32)));
+    try std.testing.expectEqual(@as(u32, 5006), @as(u32, @truncate(full)));
+    try std.testing.expectEqualStrings("PATH=", out[0..5]);
+    try std.testing.expectEqual(@as(u8, 0), out[5005]);
     try std.testing.expectEqual(@as(usize, 2), test_env_free_calls);
 }
 

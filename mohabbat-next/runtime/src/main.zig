@@ -61,6 +61,7 @@ const RuntimeGlobals = struct {
     mount_bootstrap: ?*mount_loader.MountBootstrap = null,
     root_started: bool = false,
     path_sep: u8 = 0,
+    path_list_sep: u8 = 0,
 
     inline fn alloc(self: *RuntimeGlobals) std.mem.Allocator {
         return pal_bridge.makePalAllocator(&self.arena);
@@ -670,7 +671,7 @@ fn startRootGuest(g: *RuntimeGlobals) void {
             base_env = alloc.alloc(u8, needed) catch panicMsg("zwasm: OOM base_env");
             _ = pal_bridge.abi().get_env(base_env.ptr, base_env.len);
         }
-        const merged = mount_fs.buildMergedEnv(alloc, base_env, g.mount_args_parsed.specs.items) catch panicMsg("zwasm: OOM merged_env");
+        const merged = mount_fs.buildMergedEnv(alloc, base_env, g.mount_args_parsed.specs.items, g.path_list_sep) catch panicMsg("zwasm: OOM merged_env");
         root_ctx.env_packed = merged.packed_buf;
         root_ctx.env_count = merged.count;
         root_ctx.has_env_override = true;
@@ -728,6 +729,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         var pinfo: pal_abi.AbiPlatformInfo = .{};
         _ = pal_bridge.abi().get_platform_info(@ptrCast(&pinfo), @sizeOf(pal_abi.AbiPlatformInfo));
         g.path_sep = if (pinfo.path_separator != 0) pinfo.path_separator else '/';
+        g.path_list_sep = if (pinfo.path_list_separator != 0) pinfo.path_list_separator else ':';
 
         // Parse --mount flags before compiling/starting root guest.
         var dummy_arg: [1]u8 = undefined;

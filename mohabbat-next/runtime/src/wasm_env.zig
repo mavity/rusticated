@@ -4,12 +4,21 @@ const pal_abi = @import("pal_abi");
 const pal_bridge = @import("pal_bridge.zig");
 const guest_memory = @import("guest_memory.zig");
 const virtual_io = @import("virtual_io.zig");
+const mount_args = @import("mount_args.zig");
 const mount_fs = @import("mount_fs.zig");
 
 var g_mounts: ?*const mount_fs.MountTable = null;
 
 pub fn setMounts(m: ?*const mount_fs.MountTable) void {
     g_mounts = m;
+}
+
+fn activeMountsForPath(raw: []const u8) ?*const mount_fs.MountTable {
+    const mt = g_mounts orelse return null;
+    if (mt.isEmpty()) return null;
+    // Windows drive-qualified paths always target the host filesystem, not POSIX mounts.
+    if (mount_args.isWindowsDrivePath(raw)) return null;
+    return mt;
 }
 
 pub const EntryKind = enum(u8) {
@@ -379,32 +388,30 @@ fn effectiveCwd(ctx: *const GuestContext, scratch: []u8) []const u8 {
 fn envSetCwd(caller: *zwasm.Caller, path_ptr: i32, path_len: i32) i32 {
     const ctx = caller.data(GuestContext);
     const s = guestSliceChecked(caller, path_ptr, path_len);
-    if (g_mounts) |mt| {
-        if (!mt.isEmpty()) {
-            var cwd_scratch: [1024]u8 = undefined;
-            const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
-            if (mt.resolve(ctx.alloc, s, cur_cwd, true)) |res| {
-                switch (res) {
-                    .found => |f| {
-                        if (f.node.kind == .dir) {
-                            const norm = mount_fs.MountTable.normalizeGuestPath(ctx.alloc, s, cur_cwd) catch return @bitCast(pal_abi.ERROR_NOMEM);
-                            if (ctx.cwd_buf.len > 0) ctx.alloc.free(ctx.cwd_buf);
-                            ctx.cwd_buf = norm;
-                            return 0;
-                        }
-                        return @bitCast(pal_abi.ERROR_NOTDIR);
-                    },
-                    .synthetic_dir => {
+    if (activeMountsForPath(s)) |mt| {
+        var cwd_scratch: [1024]u8 = undefined;
+        const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
+        if (mt.resolve(ctx.alloc, s, cur_cwd, true)) |res| {
+            switch (res) {
+                .found => |f| {
+                    if (f.node.kind == .dir) {
                         const norm = mount_fs.MountTable.normalizeGuestPath(ctx.alloc, s, cur_cwd) catch return @bitCast(pal_abi.ERROR_NOMEM);
                         if (ctx.cwd_buf.len > 0) ctx.alloc.free(ctx.cwd_buf);
                         ctx.cwd_buf = norm;
                         return 0;
-                    },
-                    .err => |e| return @bitCast(e),
-                    .not_found => {},
-                }
-            } else |_| {}
-        }
+                    }
+                    return @bitCast(pal_abi.ERROR_NOTDIR);
+                },
+                .synthetic_dir => {
+                    const norm = mount_fs.MountTable.normalizeGuestPath(ctx.alloc, s, cur_cwd) catch return @bitCast(pal_abi.ERROR_NOMEM);
+                    if (ctx.cwd_buf.len > 0) ctx.alloc.free(ctx.cwd_buf);
+                    ctx.cwd_buf = norm;
+                    return 0;
+                },
+                .err => |e| return @bitCast(e),
+                .not_found => {},
+            }
+        } else |_| {}
     }
     if (ctx.is_root) {
         if (ctx.cwd_buf.len > 0) {
@@ -581,8 +588,7 @@ fn envHandleClose(caller: *zwasm.Caller, handle: i64) void {
 }
 
 fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, flags: u32) bool {
-    const mt = g_mounts orelse return false;
-    if (mt.isEmpty()) return false;
+    const mt = activeMountsForPath(raw) orelse return false;
     var cwd_scratch: [1024]u8 = undefined;
     const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
 
@@ -665,8 +671,7 @@ fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, fl
 }
 
 fn tryMountStat(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, flags: u32, out: []u8) bool {
-    const mt = g_mounts orelse return false;
-    if (mt.isEmpty()) return false;
+    const mt = activeMountsForPath(raw) orelse return false;
     if (out.len < @sizeOf(pal_abi.AbiStat)) return false;
     var cwd_scratch: [1024]u8 = undefined;
     const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
@@ -696,8 +701,7 @@ fn tryMountStat(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, fl
 }
 
 fn tryMountReadlink(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, out: []u8) bool {
-    const mt = g_mounts orelse return false;
-    if (mt.isEmpty()) return false;
+    const mt = activeMountsForPath(raw) orelse return false;
     var cwd_scratch: [1024]u8 = undefined;
     const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
     const res = mt.resolve(ctx.alloc, raw, cur_cwd, false) catch return false;
@@ -725,8 +729,7 @@ fn tryMountReadlink(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8
 }
 
 fn isMountReadOnly(ctx: *const GuestContext, raw: []const u8) bool {
-    const mt = g_mounts orelse return false;
-    if (mt.isEmpty()) return false;
+    const mt = activeMountsForPath(raw) orelse return false;
     var cwd_scratch: [1024]u8 = undefined;
     const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
     return mt.isReadOnlyTarget(ctx.alloc, raw, cur_cwd);
