@@ -746,3 +746,33 @@ func TestHost_SlidingWindowThemeQueryAndMaxWait(t *testing.T) {
 		t.Fatal("unchanged ForegroundColorEvent triggered redraw")
 	}
 }
+
+func TestHost_DispatchExecutesOnCoordinatorAndTriggersRedraw(t *testing.T) {
+	var out bytes.Buffer
+	widget := &recordingWidget{}
+	h := NewHost(widget, false)
+	h.out = bufio.NewWriter(&out)
+	sizeFn := func(uintptr) (int, int, error) { return 10, 5, nil }
+
+	called := false
+	h.Dispatch(func() {
+		called = true
+	})
+
+	select {
+	case msg := <-h.msgCh:
+		if msg.kind != hostMsgDispatch {
+			t.Fatalf("msg.kind = %d, want hostMsgDispatch", msg.kind)
+		}
+		needsRender := false
+		h.handleHostMsg(msg, &needsRender, sizeFn)
+		if !called {
+			t.Fatal("Host.Dispatch callback was not executed by handleHostMsg")
+		}
+		if !needsRender {
+			t.Fatal("hostMsgDispatch did not mark needsRender=true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for dispatched message")
+	}
+}

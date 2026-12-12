@@ -37,6 +37,7 @@ type hostMsgKind int
 const (
 	hostMsgInput hostMsgKind = iota
 	hostMsgInvalidate
+	hostMsgDispatch
 	hostMsgScrollback
 	hostMsgResize
 	hostMsgThemeQuery
@@ -48,6 +49,7 @@ type hostMsg struct {
 	kind       hostMsgKind
 	inputEvent input.Event
 	scrollback string
+	fn         func()
 }
 
 // Host owns the terminal I/O loop, double-buffered frame engine, and widget tree.
@@ -121,6 +123,14 @@ func NewHost(root Widget, verbose bool) *Host {
 // already pending, the call returns immediately without spawning additional work.
 func (h *Host) Invalidate() {
 	h.invalidateCore(term.GetSize)
+}
+
+// Dispatch executes fn on the Host coordinator goroutine and schedules a redraw.
+func (h *Host) Dispatch(fn func()) {
+	if fn == nil {
+		return
+	}
+	h.sendMsg(hostMsg{kind: hostMsgDispatch, fn: fn})
 }
 
 func (h *Host) invalidateCore(
@@ -396,6 +406,11 @@ func (h *Host) handleHostMsg(
 		}
 	case hostMsgInvalidate:
 		*needsRender = true
+	case hostMsgDispatch:
+		if msg.fn != nil {
+			msg.fn()
+		}
+		*needsRender = true
 	case hostMsgResize:
 		*needsRender = true
 	case hostMsgScrollback:
@@ -521,6 +536,7 @@ func (h *Host) renderRootFrame(width, height int) (terminal.CellBuf, terminal.Cu
 		RenderContext{
 			Focused:    true,
 			Invalidate: h.Invalidate,
+			Dispatch:   h.Dispatch,
 			OnError: func(err error) {
 				fmt.Fprintf(os.Stderr, "[kabibi] compose child widget: %v\n", err)
 			},

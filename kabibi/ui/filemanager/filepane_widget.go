@@ -1,11 +1,13 @@
 package filemanager
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/charmbracelet/x/input"
@@ -57,37 +59,78 @@ type FSEntry struct {
 // FSService abstracts filesystem access for widgets that display directory contents.
 type FSService interface {
 	ReadDir(path string) ([]FSEntry, error)
-}
-
-// FSMetadataService provides a direct metadata lookup for the selected item.
-// Services without this capability can still refresh metadata by rereading the
-// directory through FSService.
-type FSMetadataService interface {
 	Lstat(path string) (os.FileInfo, error)
 }
 
 // OsFSService reads directory listings from the local filesystem.
 type OsFSService struct{}
 
+func parseWindowsPathExt() []string {
+	raw := os.Getenv("PATHEXT")
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ";")
+	exts := make([]string, 0, len(parts))
+	for _, p := range parts {
+		ext := strings.ToLower(strings.TrimSpace(p))
+		if ext != "" {
+			exts = append(exts, ext)
+		}
+	}
+	return exts
+}
+
+func isWindowsExecutableName(name string, pathext []string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == "" {
+		return false
+	}
+	if ext == ".sh" {
+		return true
+	}
+	for _, candidate := range pathext {
+		if candidate == ext {
+			return true
+		}
+	}
+	return false
+}
+
+func isExecutableFromInfo(path string, info os.FileInfo, pathext []string) bool {
+	if info == nil || info.IsDir() {
+		return false
+	}
+	if platform.HostOS() == "windows" {
+		return isWindowsExecutableName(path, pathext)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Stat(path)
+		if err != nil || target.IsDir() {
+			return false
+		}
+		return target.Mode()&0o111 != 0
+	}
+	return info.Mode()&0o111 != 0
+}
+
 func (s *OsFSService) ReadDir(path string) ([]FSEntry, error) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return nil, err
 	}
+	var pathext []string
+	isWindows := platform.HostOS() == "windows"
+	if isWindows {
+		pathext = parseWindowsPathExt()
+	}
 	out := make([]FSEntry, 0, len(entries))
 	for _, e := range entries {
-		full := filepath.Join(path, e.Name())
-		info, err := e.Info()
-		if err != nil {
-			return nil, fmt.Errorf("read metadata for %q: %w", full, err)
-		}
 		isDir := e.IsDir()
 		out = append(out, FSEntry{
 			Name:   e.Name(),
 			IsDir:  isDir,
-			IsExec: !isDir && IsExecutableFile(full),
-			Size:   info.Size(),
-			Mode:   info.Mode(),
+			IsExec: !isDir && isWindows && isWindowsExecutableName(e.Name(), pathext),
 		})
 	}
 	return out, nil
@@ -99,13 +142,13 @@ func (s *OsFSService) Lstat(path string) (os.FileInfo, error) {
 
 // FileItem represents a single entry inside a FilePaneWidget.
 type FileItem struct {
-	name      string
-	isDir     bool
-	isExec    bool
-	selected  bool
-	size      int64
-	mode      os.FileMode
-	modeKnown bool
+	name       string
+	isDir      bool
+	isExec     bool
+	selected   bool
+	size       int64
+	mode       os.FileMode
+	metaLoaded bool
 }
 
 func (f FileItem) Name() string      { return f.name }
@@ -197,7 +240,62 @@ const (
 	colorCyan       terminal.Color = 0x00D9FF
 	colorBrightCyan terminal.Color = 0x55FFFF
 	colorGreen      terminal.Color = 0x00FF87
+	colorFadedMeta  terminal.Color = 0x5664A8
 )
+
+const (
+	statBatchMaxItems    = 32
+	statBatchMaxInterval = 20 * time.Millisecond
+)
+
+type retainedMeta struct {
+	size   int64
+	mode   os.FileMode
+	isExec bool
+	valid  bool
+}
+
+type statSweepEntry struct {
+	name  string
+	isDir bool
+}
+
+type statSweep struct {
+	gen          uint64
+	dir          string
+	svc          FSService
+	dispatch     func(func())
+	entries      []statSweepEntry
+	selectedName string
+	pageStart    int
+	pageEnd      int
+	doneCh       chan struct{}
+}
+
+type statHint struct {
+	gen             uint64
+	selectedName    string
+	pageStart       int
+	pageEnd         int
+	refreshSelected bool
+	doneCh          chan struct{}
+}
+
+type statUpdate struct {
+	name   string
+	path   string
+	size   int64
+	mode   os.FileMode
+	isDir  bool
+	isExec bool
+	err    error
+}
+
+type statBatch struct {
+	gen      uint64
+	updates  []statUpdate
+	complete bool
+}
 
 func makeCell(r rune, fg, bg terminal.Color, bold bool) Cell {
 	var attrs terminal.CharAttributes
@@ -241,6 +339,7 @@ type FilePaneWidget struct {
 	OnOpenFile      func(path string) // called when the user presses Enter on a regular file
 	OnChangeDir     func(path string) // called when the pane changes its directory
 	OnMetadataError func(path string, err error)
+	OnDispatch      func(func())
 
 	dir             string
 	items           []fileItem
@@ -254,6 +353,21 @@ type FilePaneWidget struct {
 	searchMatch     bool
 	numberPrinter   *message.Printer
 
+	lastMeta     retainedMeta
+	lastTotal    uint64
+	hasLastTotal bool
+	statsDone    bool
+
+	statGen       uint64
+	statDone      chan struct{}
+	workerStarted bool
+	closed        bool
+	sweepCh       chan statSweep
+	hintCh        chan statHint
+	resultsCh     chan statBatch
+	stopCh        chan struct{}
+	workerDone    chan struct{}
+
 	Width  int
 	Height int
 	X      int
@@ -265,7 +379,18 @@ func NewFilePaneWidget(title string) *FilePaneWidget {
 		Title:         title,
 		service:       &OsFSService{},
 		numberPrinter: numberPrinterFromEnv(),
+		statsDone:     true,
 	}
+}
+
+// Close stops the background stat worker goroutine, if started.
+func (w *FilePaneWidget) Close() {
+	if w == nil || !w.workerStarted || w.closed {
+		return
+	}
+	w.closed = true
+	close(w.stopCh)
+	<-w.workerDone
 }
 
 func (w *FilePaneWidget) SetService(s FSService) {
@@ -309,6 +434,12 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 	if err != nil {
 		return err
 	}
+	w.captureRetainedMeta()
+	if w.statsDone && w.dir != "" {
+		_, total := w.fileTotals()
+		w.lastTotal = total
+		w.hasLastTotal = true
+	}
 	w.dir = path
 	w.Title = strings.TrimSpace(dirTitleName(path))
 	w.items = make([]fileItem, 0, len(entries)+1)
@@ -336,14 +467,11 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 			}
 		}
 	}
+	w.ensureSelectedColumnVisible()
 	if w.OnChangeDir != nil {
 		w.OnChangeDir(path)
 	}
-	if item, ok := w.SelectedItem(); ok && item.name == ".." {
-		if _, ok := svc.(FSMetadataService); ok {
-			w.refreshSelectedMetadata()
-		}
-	}
+	w.startStatSweep(svc)
 	return nil
 }
 
@@ -425,6 +553,7 @@ func (w *FilePaneWidget) selectIndex(idx int) {
 		w.selectedIdx = 0
 		return
 	}
+	w.captureRetainedMeta()
 	if idx < 0 {
 		idx = 0
 	}
@@ -433,7 +562,7 @@ func (w *FilePaneWidget) selectIndex(idx int) {
 	}
 	w.selectedIdx = idx
 	w.ensureSelectedColumnVisible()
-	w.refreshSelectedMetadata()
+	w.requestSelectedRefresh()
 }
 
 func (w *FilePaneWidget) gridMetrics() (numCols, itemsPerCol int) {
@@ -482,78 +611,487 @@ func (w *FilePaneWidget) ensureSelectedColumnVisible() {
 	w.clampFirstVisibleCol(numCols, itemsPerCol)
 }
 
-func (w *FilePaneWidget) refreshSelectedMetadata() {
-	item, ok := w.SelectedItem()
-	if !ok || w.dir == "" {
+func (w *FilePaneWidget) captureRetainedMeta() {
+	if item, ok := w.SelectedItem(); ok && item.metaLoaded {
+		w.lastMeta = retainedMeta{
+			size:   item.size,
+			mode:   item.mode,
+			isExec: item.isExec,
+			valid:  true,
+		}
+	}
+}
+
+func (w *FilePaneWidget) visibleIndexRange() (int, int) {
+	numCols, itemsPerCol := w.gridMetrics()
+	if itemsPerCol < 1 {
+		itemsPerCol = 1
+	}
+	start := w.firstVisibleCol * itemsPerCol
+	if start < 0 {
+		start = 0
+	}
+	end := start + numCols*itemsPerCol
+	if end > len(w.items) {
+		end = len(w.items)
+	}
+	return start, end
+}
+
+func (w *FilePaneWidget) ensureStatWorker() {
+	if w.workerStarted || w.closed {
 		return
 	}
-	previousIsDir := item.isDir
-	svc := w.service
-	if svc == nil {
-		svc = &OsFSService{}
-		w.service = svc
+	w.sweepCh = make(chan statSweep, 1)
+	w.hintCh = make(chan statHint, 1)
+	w.resultsCh = make(chan statBatch, 64)
+	w.stopCh = make(chan struct{})
+	w.workerDone = make(chan struct{})
+	w.workerStarted = true
+	go w.runStatWorker()
+}
+
+func (w *FilePaneWidget) startStatSweep(svc FSService) {
+	w.statGen++
+	if w.closed || len(w.items) == 0 || w.dir == "" {
+		w.statsDone = true
+		w.statDone = nil
+		return
 	}
-	path := filepath.Join(w.dir, item.name)
-	if item.name == ".." {
-		path = filepath.Dir(w.dir)
+	w.ensureStatWorker()
+	w.statsDone = false
+	doneCh := make(chan struct{})
+	w.statDone = doneCh
+
+	entries := make([]statSweepEntry, len(w.items))
+	for i, it := range w.items {
+		entries[i] = statSweepEntry{name: it.name, isDir: it.isDir}
 	}
-	var size int64
-	var mode os.FileMode
-	if statSvc, ok := svc.(FSMetadataService); ok {
-		info, err := statSvc.Lstat(path)
-		if err != nil {
-			if item.name == ".." {
-				if w.OnMetadataError != nil {
-					w.OnMetadataError(path, err)
+	selectedName := ""
+	if item, ok := w.SelectedItem(); ok {
+		selectedName = item.name
+	}
+	pageStart, pageEnd := w.visibleIndexRange()
+
+	// Drain any superseded queued sweep and close its doneCh so waiters unblock.
+	select {
+	case old := <-w.sweepCh:
+		if old.doneCh != nil {
+			close(old.doneCh)
+		}
+	default:
+	}
+	// Drain any stale hint from a previous generation.
+	select {
+	case oldHint := <-w.hintCh:
+		if oldHint.doneCh != nil {
+			close(oldHint.doneCh)
+		}
+	default:
+	}
+
+	w.sweepCh <- statSweep{
+		gen:          w.statGen,
+		dir:          w.dir,
+		svc:          svc,
+		dispatch:     w.OnDispatch,
+		entries:      entries,
+		selectedName: selectedName,
+		pageStart:    pageStart,
+		pageEnd:      pageEnd,
+		doneCh:       doneCh,
+	}
+}
+
+func (w *FilePaneWidget) sendStatHint(refreshSelected bool) {
+	if !w.workerStarted || w.closed || w.dir == "" || len(w.items) == 0 {
+		return
+	}
+	selectedName := ""
+	if item, ok := w.SelectedItem(); ok {
+		selectedName = item.name
+	}
+	pageStart, pageEnd := w.visibleIndexRange()
+	var doneCh chan struct{}
+	if refreshSelected && w.statsDone {
+		doneCh = make(chan struct{})
+		w.statDone = doneCh
+	}
+	select {
+	case old := <-w.hintCh:
+		if old.doneCh != nil {
+			close(old.doneCh)
+		}
+	default:
+	}
+	w.hintCh <- statHint{
+		gen:             w.statGen,
+		selectedName:    selectedName,
+		pageStart:       pageStart,
+		pageEnd:         pageEnd,
+		refreshSelected: refreshSelected,
+		doneCh:          doneCh,
+	}
+}
+
+func (w *FilePaneWidget) requestSelectedRefresh() {
+	w.sendStatHint(true)
+}
+
+// WaitStats blocks until the active stat sweep (or selected-entry refresh)
+// completes, or until ctx is canceled. When running without a Host dispatch
+// callback, it also drains and applies all queued batches on the caller goroutine.
+func (w *FilePaneWidget) WaitStats(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	done := w.statDone
+	if done == nil {
+		w.drainPendingResults()
+		return nil
+	}
+	select {
+	case <-done:
+		w.drainPendingResults()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *FilePaneWidget) drainPendingResults() {
+	if w == nil || w.resultsCh == nil {
+		return
+	}
+	for {
+		select {
+		case batch := <-w.resultsCh:
+			w.applyStatBatch(batch)
+		default:
+			return
+		}
+	}
+}
+
+func (w *FilePaneWidget) runStatWorker() {
+	defer close(w.workerDone)
+
+	var current *statSweep
+	var pathext []string
+	var pending []statSweepEntry
+	var done []bool
+	var remaining int
+	var priorityName string
+	var pageStart, pageEnd int
+
+	var batch []statUpdate
+	var batchStart time.Time
+
+	finishCurrent := func() {
+		if current != nil && current.doneCh != nil {
+			close(current.doneCh)
+			current.doneCh = nil
+		}
+		batch = nil
+		remaining = 0
+	}
+
+	flushBatch := func(complete bool) bool {
+		if current == nil {
+			return true
+		}
+		if len(batch) == 0 && !complete {
+			return true
+		}
+		out := statBatch{
+			gen:      current.gen,
+			updates:  batch,
+			complete: complete,
+		}
+		batch = nil
+		return w.deliverStatBatch(current.dispatch, out)
+	}
+
+	acceptSweep := func(s statSweep) {
+		finishCurrent()
+		sc := s
+		current = &sc
+		if platform.HostOS() == "windows" {
+			pathext = parseWindowsPathExt()
+		} else {
+			pathext = nil
+		}
+		pending = sc.entries
+		done = make([]bool, len(pending))
+		remaining = len(pending)
+		priorityName = sc.selectedName
+		pageStart = sc.pageStart
+		pageEnd = sc.pageEnd
+		batch = nil
+	}
+
+	applyHint := func(h statHint) bool {
+		if current == nil || h.gen != current.gen {
+			if h.doneCh != nil {
+				close(h.doneCh)
+			}
+			return true
+		}
+		pageStart = h.pageStart
+		pageEnd = h.pageEnd
+		if h.selectedName != "" {
+			priorityName = h.selectedName
+		}
+		if h.refreshSelected && remaining == 0 && h.selectedName != "" {
+			upd := statOneEntry(current.svc, current.dir, h.selectedName, pathext)
+			ok := w.deliverStatBatch(current.dispatch, statBatch{
+				gen:     current.gen,
+				updates: []statUpdate{upd},
+			})
+			if h.doneCh != nil {
+				close(h.doneCh)
+			}
+			return ok
+		}
+		if h.doneCh != nil {
+			close(h.doneCh)
+		}
+		return true
+	}
+
+	pickNext := func() (idx int, isPriority bool) {
+		// Tier 1: currently selected entry (highest priority).
+		if priorityName != "" {
+			for i, e := range pending {
+				if !done[i] && e.name == priorityName {
+					return i, true
 				}
-			} else {
-				w.handleMetadataError(path, err)
-			}
-			return
-		}
-		size, mode = info.Size(), info.Mode()
-	} else {
-		if item.name == ".." {
-			return
-		}
-		entries, err := w.service.ReadDir(w.dir)
-		if err != nil {
-			w.handleMetadataError(path, err)
-			return
-		}
-		found := false
-		for _, entry := range entries {
-			if entry.Name == item.name {
-				size, mode = entry.Size, entry.Mode
-				item.isDir, item.isExec = entry.IsDir, entry.IsExec
-				found = true
-				break
 			}
 		}
-		if !found {
-			if err := w.Refresh(); err != nil {
-				w.handleMetadataError(path, err)
+		// Tier 2: visible page entries.
+		ps := pageStart
+		if ps < 0 {
+			ps = 0
+		}
+		pe := pageEnd
+		if pe > len(pending) {
+			pe = len(pending)
+		}
+		for i := ps; i < pe; i++ {
+			if !done[i] {
+				return i, false
 			}
+		}
+		// Tier 3: remaining directory entries.
+		for i := range pending {
+			if !done[i] {
+				return i, false
+			}
+		}
+		return -1, false
+	}
+
+	for {
+		if remaining == 0 {
+			select {
+			case <-w.stopCh:
+				finishCurrent()
+				return
+			case s := <-w.sweepCh:
+				acceptSweep(s)
+			case h := <-w.hintCh:
+				if !applyHint(h) {
+					finishCurrent()
+					return
+				}
+			}
+			continue
+		}
+
+		// Check for stop, new sweep, or priority hint before each stat call.
+		select {
+		case <-w.stopCh:
+			finishCurrent()
 			return
+		case s := <-w.sweepCh:
+			acceptSweep(s)
+			continue
+		default:
+		}
+		select {
+		case h := <-w.hintCh:
+			if !applyHint(h) {
+				finishCurrent()
+				return
+			}
+		default:
+		}
+
+		idx, isPriority := pickNext()
+		if idx < 0 {
+			if !flushBatch(true) {
+				finishCurrent()
+				return
+			}
+			finishCurrent()
+			continue
+		}
+
+		upd := statOneEntry(current.svc, current.dir, pending[idx].name, pathext)
+		done[idx] = true
+		remaining--
+
+		if isPriority {
+			// Flush Tier 1 immediately so the active entry's details snap to full brightness.
+			if len(batch) > 0 {
+				if !flushBatch(false) {
+					finishCurrent()
+					return
+				}
+			}
+			batch = []statUpdate{upd}
+			if !flushBatch(remaining == 0) {
+				finishCurrent()
+				return
+			}
+			if remaining == 0 {
+				finishCurrent()
+			}
+			continue
+		}
+
+		if len(batch) == 0 {
+			batchStart = time.Now()
+		}
+		batch = append(batch, upd)
+		if remaining == 0 {
+			if !flushBatch(true) {
+				finishCurrent()
+				return
+			}
+			finishCurrent()
+		} else if len(batch) >= statBatchMaxItems || time.Since(batchStart) >= statBatchMaxInterval {
+			if !flushBatch(false) {
+				finishCurrent()
+				return
+			}
 		}
 	}
-	item.size = size
-	item.mode = mode
-	item.modeKnown = item.name == ".."
-	if _, ok := svc.(FSMetadataService); ok {
-		item.isDir = mode.IsDir()
-		item.isExec = !item.isDir && IsExecutableFile(path)
+}
+
+func statOneEntry(svc FSService, dir, name string, pathext []string) statUpdate {
+	path := filepath.Join(dir, name)
+	if name == ".." {
+		path = filepath.Dir(dir)
 	}
-	w.items[w.selectedIdx] = item
-	if item.isDir != previousIsDir {
+	info, err := svc.Lstat(path)
+	if err != nil {
+		return statUpdate{name: name, path: path, err: err}
+	}
+	mode := info.Mode()
+	isDir := mode.IsDir()
+	return statUpdate{
+		name:   name,
+		path:   path,
+		size:   info.Size(),
+		mode:   mode,
+		isDir:  isDir,
+		isExec: !isDir && isExecutableFromInfo(path, info, pathext),
+	}
+}
+
+func (w *FilePaneWidget) deliverStatBatch(dispatch func(func()), batch statBatch) bool {
+	if dispatch != nil {
+		dispatch(func() {
+			w.applyStatBatch(batch)
+		})
+		return true
+	}
+	select {
+	case w.resultsCh <- batch:
+		return true
+	case <-w.stopCh:
+		return false
+	}
+}
+
+func (w *FilePaneWidget) applyStatBatch(batch statBatch) {
+	if w == nil || batch.gen != w.statGen {
+		return
+	}
+	selectedName := ""
+	if sel, ok := w.SelectedItem(); ok {
+		selectedName = sel.name
+	}
+	indexByName := make(map[string]int, len(w.items))
+	for i, it := range w.items {
+		indexByName[it.name] = i
+	}
+
+	dirChanged := false
+	var selectedErr *statUpdate
+
+	for i := range batch.updates {
+		upd := batch.updates[i]
+		idx, ok := indexByName[upd.name]
+		if !ok {
+			continue
+		}
+		if upd.err != nil {
+			w.items[idx].metaLoaded = true
+			if upd.name == selectedName {
+				u := upd
+				selectedErr = &u
+			}
+			continue
+		}
+		prevIsDir := w.items[idx].isDir
+		w.items[idx].size = upd.size
+		w.items[idx].mode = upd.mode
+		w.items[idx].isDir = upd.isDir
+		w.items[idx].isExec = upd.isExec
+		w.items[idx].metaLoaded = true
+		if upd.isDir != prevIsDir {
+			dirChanged = true
+		}
+		if upd.name == selectedName {
+			w.lastMeta = retainedMeta{
+				size:   upd.size,
+				mode:   upd.mode,
+				isExec: upd.isExec,
+				valid:  true,
+			}
+		}
+	}
+
+	if dirChanged {
 		sort.Slice(w.items, func(i, j int) bool { return fileItemLess(w.items[i], w.items[j]) })
-		for i, current := range w.items {
-			if current.name == item.name {
-				w.selectedIdx = i
-				break
+		if selectedName != "" {
+			for i, current := range w.items {
+				if current.name == selectedName {
+					w.selectedIdx = i
+					break
+				}
 			}
 		}
 		w.ensureSelectedColumnVisible()
+	}
+
+	if batch.complete {
+		w.statsDone = true
+		_, total := w.fileTotals()
+		w.lastTotal = total
+		w.hasLastTotal = true
+	}
+
+	if selectedErr != nil {
+		if selectedErr.name == ".." {
+			if w.OnMetadataError != nil {
+				w.OnMetadataError(selectedErr.path, selectedErr.err)
+			}
+		} else {
+			w.handleMetadataError(selectedErr.path, selectedErr.err)
+		}
 	}
 }
 
@@ -757,6 +1295,10 @@ func (w *FilePaneWidget) SetItems(items []fileItem) {
 		return
 	}
 	w.items = items
+	for i := range w.items {
+		w.items[i].metaLoaded = true
+	}
+	w.statsDone = true
 	if w.selectedIdx >= len(items) {
 		w.selectedIdx = 0
 	}
@@ -811,6 +1353,10 @@ func (w *FilePaneWidget) SetItemsBridge(items []fileItem, selectedIdx int) {
 		return
 	}
 	w.items = items
+	for i := range w.items {
+		w.items[i].metaLoaded = true
+	}
+	w.statsDone = true
 	if selectedIdx >= 0 && selectedIdx < len(items) {
 		w.selectedIdx = selectedIdx
 	} else {
@@ -831,11 +1377,15 @@ func (w *FilePaneWidget) Measure(c Constraints) Size {
 }
 
 func (w *FilePaneWidget) Layout(r Rect) {
+	sizeChanged := w.Width != r.W || w.Height != r.H
 	w.X = r.X
 	w.Y = r.Y
 	w.Width = r.W
 	w.Height = r.H
 	w.ensureSelectedColumnVisible()
+	if sizeChanged && !w.statsDone {
+		w.sendStatHint(false)
+	}
 }
 
 func (w *FilePaneWidget) Render(r Rect, ctx RenderContext) string {
@@ -850,6 +1400,7 @@ func (w *FilePaneWidget) RenderBuf() CellBuf {
 }
 
 func (w *FilePaneWidget) renderBuf(focused bool) CellBuf {
+	w.drainPendingResults()
 	buf := NewCellBuf(w.Width, w.Height)
 	if w.Width <= 0 || w.Height <= 0 {
 		return buf
@@ -993,35 +1544,55 @@ func (w *FilePaneWidget) renderSelectedDetails(buf *CellBuf) {
 	if item.name == ".." && w.dir != "" {
 		displayName = strings.TrimSpace(dirTitleName(filepath.Dir(w.dir)))
 	}
+
+	faded := !item.metaLoaded
+	metaValid := item.metaLoaded
+	displayMode := item.mode
+	displaySize := item.size
+	displayExec := item.isExec
+	if item.metaLoaded {
+		w.lastMeta = retainedMeta{
+			size:   item.size,
+			mode:   item.mode,
+			isExec: item.isExec,
+			valid:  true,
+		}
+	} else if w.lastMeta.valid {
+		metaValid = true
+		displayMode = w.lastMeta.mode
+		displaySize = w.lastMeta.size
+		displayExec = w.lastMeta.isExec
+	}
+
 	flags := make([]string, 0, 4)
-	if (item.name != ".." || item.modeKnown) && item.mode.Perm()&0o222 == 0 {
+	if metaValid && displayMode.Perm()&0o222 == 0 {
 		flags = append(flags, "R")
 	}
 	if item.name != ".." && strings.HasPrefix(item.name, ".") {
 		flags = append(flags, "H")
 	}
-	if item.isExec {
+	if metaValid && displayExec && !item.isDir {
 		flags = append(flags, "X")
 	}
 	suffix := ""
 	if len(flags) > 0 {
 		suffix = fmt.Sprintf("[%s]", strings.Join(flags, ","))
 	}
-	if item.name != ".." || item.modeKnown {
+	if metaValid {
 		if suffix != "" {
 			suffix += " "
 		}
-		suffix += item.mode.Perm().String()
+		suffix += displayMode.Perm().String()
 	}
 	sizeStart := -1
-	if !item.isDir {
+	if !item.isDir && metaValid {
 		if suffix != "" {
 			sizeStart = runewidth.StringWidth(suffix) + 1
 			suffix += " "
 		} else {
 			sizeStart = 0
 		}
-		suffix += w.formatNumber(item.size) + "b"
+		suffix += w.formatNumber(displaySize) + "b"
 	}
 	availableWidth := w.Width - 2
 	if suffixWidth := runewidth.StringWidth(suffix); suffixWidth > availableWidth {
@@ -1049,7 +1620,9 @@ func (w *FilePaneWidget) renderSelectedDetails(buf *CellBuf) {
 			break
 		}
 		fg := colorGray
-		if suffixOffset >= sizeStart && unicode.IsDigit(rn) {
+		if faded {
+			fg = colorFadedMeta
+		} else if sizeStart >= 0 && suffixOffset >= sizeStart && unicode.IsDigit(rn) {
 			fg = colorBrightCyan
 		}
 		buf.Set(col, detailY, makeCell(rn, fg, colorBlue, false))
@@ -1061,15 +1634,37 @@ func (w *FilePaneWidget) renderSelectedDetails(buf *CellBuf) {
 
 func (w *FilePaneWidget) renderTotal(buf *CellBuf) {
 	count, total := w.fileTotals()
-	text := fmt.Sprintf("[%s]──%sb", w.formatNumber(int64(count)), w.formatNumber(total))
+	displayTotal := total
+	fadedTotal := !w.statsDone
+	if fadedTotal && w.hasLastTotal {
+		displayTotal = w.lastTotal
+	} else if !fadedTotal {
+		w.lastTotal = total
+		w.hasLastTotal = true
+	}
+	prefix := fmt.Sprintf("[%s]──", w.formatNumber(int64(count)))
+	totalPart := fmt.Sprintf("%sb", w.formatNumber(displayTotal))
 	y := w.Height - 1
 	col := 4
-	for _, rn := range text {
+	for _, rn := range prefix {
 		if col >= w.Width-1 {
 			break
 		}
 		fg := colorGray
 		if unicode.IsDigit(rn) {
+			fg = colorBrightCyan
+		}
+		buf.Set(col, y, makeCell(rn, fg, colorBlue, false))
+		col += runewidth.RuneWidth(rn)
+	}
+	for _, rn := range totalPart {
+		if col >= w.Width-1 {
+			break
+		}
+		fg := colorGray
+		if fadedTotal {
+			fg = colorFadedMeta
+		} else if unicode.IsDigit(rn) {
 			fg = colorBrightCyan
 		}
 		buf.Set(col, y, makeCell(rn, fg, colorBlue, false))
@@ -1227,7 +1822,7 @@ func (w *FilePaneWidget) HandleEvent(e input.Event) bool {
 		if w.selectedIdx+1 < len(w.items) {
 			w.selectIndex(w.selectedIdx + 1)
 		} else {
-			w.refreshSelectedMetadata()
+			w.requestSelectedRefresh()
 		}
 		return true
 	case "enter":
@@ -1465,6 +2060,50 @@ func (w *DualPaneWidget) SetFSService(s FSService) {
 	}
 	if w.Right != nil {
 		w.Right.SetService(s)
+	}
+}
+
+// SetOnDispatch wires a UI-goroutine dispatch callback into both child panes.
+func (w *DualPaneWidget) SetOnDispatch(fn func(func())) {
+	if w == nil {
+		return
+	}
+	if w.Left != nil {
+		w.Left.OnDispatch = fn
+	}
+	if w.Right != nil {
+		w.Right.OnDispatch = fn
+	}
+}
+
+// WaitStats waits for both child panes' active stat sweeps to complete.
+func (w *DualPaneWidget) WaitStats(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	if w.Left != nil {
+		if err := w.Left.WaitStats(ctx); err != nil {
+			return err
+		}
+	}
+	if w.Right != nil {
+		if err := w.Right.WaitStats(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Close stops background stat workers in both child panes.
+func (w *DualPaneWidget) Close() {
+	if w == nil {
+		return
+	}
+	if w.Left != nil {
+		w.Left.Close()
+	}
+	if w.Right != nil {
+		w.Right.Close()
 	}
 }
 

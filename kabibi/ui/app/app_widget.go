@@ -51,12 +51,13 @@ type AppWidget struct {
 
 	pathHistory []string
 
-	writeScrollback func(string)
-	onExit          func()
-	ctx             ui.RenderContext
-	compositor      *terminal.Terminal
-	budapest        *budapestScene
-	budapestTimer   *time.Timer
+	writeScrollback   func(string)
+	onExit            func()
+	ctx               ui.RenderContext
+	pendingDispatches []func()
+	compositor        *terminal.Terminal
+	budapest          *budapestScene
+	budapestTimer     *time.Timer
 }
 
 // AppWidgetOptions contains initial parameters and service bindings for AppWidget.
@@ -110,6 +111,7 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 	if opts.FSService != nil {
 		w.panels.SetFSService(opts.FSService)
 	}
+	w.panels.SetOnDispatch(w.dispatch)
 	reportMetadataError := func(path string, err error) {
 		if w.writeScrollback != nil {
 			w.writeScrollback(fmt.Sprintf("Unable to refresh metadata for %q: %v\n", path, err))
@@ -293,6 +295,9 @@ func (w *AppWidget) Close() error {
 		timer.Stop()
 	}
 	w.SetPanelsVisible(false)
+	if w.panels != nil {
+		w.panels.Close()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -318,6 +323,35 @@ func (w *AppWidget) invalidate() {
 	w.mu.Unlock()
 	if inv != nil {
 		inv()
+	}
+}
+
+func (w *AppWidget) dispatch(fn func()) {
+	if fn == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	d := w.ctx.Dispatch
+	if d == nil {
+		w.pendingDispatches = append(w.pendingDispatches, fn)
+		w.mu.Unlock()
+		return
+	}
+	w.mu.Unlock()
+	d(fn)
+}
+
+func (w *AppWidget) drainPendingDispatches() {
+	w.mu.Lock()
+	pending := w.pendingDispatches
+	w.pendingDispatches = nil
+	w.mu.Unlock()
+	for _, fn := range pending {
+		fn()
 	}
 }
 
@@ -499,10 +533,16 @@ func (w *AppWidget) Measure(c ui.Constraints) ui.Size {
 func (w *AppWidget) Render(r terminal.Rect, ctx ui.RenderContext) string {
 	w.mu.Lock()
 	w.ctx = ctx
+	pending := w.pendingDispatches
+	w.pendingDispatches = nil
 	panelsVis := w.panelsVisible
 	ed := w.editor
 	dlg := w.dialog
 	w.mu.Unlock()
+
+	for _, fn := range pending {
+		fn()
+	}
 
 	if ed != nil {
 		return ed.Render(r, ctx.ForChild(true))

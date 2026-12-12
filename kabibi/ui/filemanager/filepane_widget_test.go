@@ -1,11 +1,14 @@
 package filemanager
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/input"
@@ -14,14 +17,47 @@ import (
 	"golang.org/x/text/number"
 )
 
+type fakeFileInfo struct {
+	name  string
+	size  int64
+	mode  os.FileMode
+	isDir bool
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return f.size }
+func (f fakeFileInfo) Mode() os.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.isDir }
+func (f fakeFileInfo) Sys() any           { return nil }
+
 type mockFSService struct {
+	mu      sync.Mutex
 	entries []FSEntry
 }
 
 func (m *mockFSService) ReadDir(path string) ([]FSEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	out := make([]FSEntry, len(m.entries))
 	copy(out, m.entries)
 	return out, nil
+}
+
+func (m *mockFSService) Lstat(path string) (os.FileInfo, error) {
+	base := filepath.Base(path)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.entries {
+		if e.Name == base {
+			mode := e.Mode
+			if e.IsDir {
+				mode |= os.ModeDir
+			}
+			return fakeFileInfo{name: e.Name, size: e.Size, mode: mode, isDir: e.IsDir}, nil
+		}
+	}
+	return fakeFileInfo{name: base, mode: os.ModeDir | 0o755, isDir: true}, nil
 }
 
 func Serialize(buf CellBuf) string {
@@ -281,19 +317,23 @@ func TestOsFSServiceReadDirMetadataAndNonRecursiveTotals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	var one FSEntry
+	var foundOne bool
 	for _, entry := range entries {
 		if entry.Name == "one.bin" {
-			one = entry
+			foundOne = true
 		}
 	}
-	if one.Size != 5 || one.Mode.Perm() == 0 {
-		t.Fatalf("one.bin metadata = size %d, mode %v; want size 5 and permissions", one.Size, one.Mode)
+	if !foundOne {
+		t.Fatal("ReadDir did not return one.bin")
 	}
 
 	pane := NewFilePaneWidget("files")
+	defer pane.Close()
 	if err := pane.LoadDir(dir); err != nil {
 		t.Fatalf("LoadDir: %v", err)
+	}
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
 	}
 	count, size := pane.fileTotals()
 	if count != 1 || size != 5 {
@@ -307,19 +347,31 @@ func TestFilePaneWidgetRefreshesSelectedMetadataAndTotal(t *testing.T) {
 		{Name: "beta", Size: 20, Mode: 0o644},
 	}}
 	pane := NewFilePaneWidget("files")
+	defer pane.Close()
 	pane.SetService(svc)
 	if err := pane.LoadDir("/files"); err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
 	pane.SelectByName("alpha")
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
 	if _, total := pane.fileTotals(); total != 30 {
 		t.Fatalf("initial total = %d, want 30", total)
 	}
 
+	svc.mu.Lock()
 	svc.entries[0].Size = 100
 	svc.entries[0].Mode = 0o444
+	svc.mu.Unlock()
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyDown})
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyUp})
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats after navigation: %v", err)
+	}
 
 	item, ok := pane.SelectedItem()
 	if !ok || item.Name() != "alpha" {
@@ -345,10 +397,17 @@ func TestFilePaneWidgetLstatsSelectedFileAfterNavigation(t *testing.T) {
 	}
 
 	pane := NewFilePaneWidget("files")
+	defer pane.Close()
 	if err := pane.LoadDir(dir); err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
 	pane.SelectByName("alpha")
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
 	if _, total := pane.fileTotals(); total != 15 {
 		t.Fatalf("initial total = %d, want 15", total)
 	}
@@ -361,6 +420,9 @@ func TestFilePaneWidgetLstatsSelectedFileAfterNavigation(t *testing.T) {
 
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyDown})
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyUp})
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats after navigation: %v", err)
+	}
 	item, ok := pane.SelectedItem()
 	if !ok || item.Name() != "alpha" {
 		t.Fatalf("selected item after navigation = %q, want alpha", item.Name())
@@ -399,11 +461,18 @@ func TestFilePaneWidgetRendersTotalAndSelectedDetails(t *testing.T) {
 		Mode: 0o444,
 	}}}
 	pane := NewFilePaneWidget("files")
+	defer pane.Close()
 	pane.SetService(svc)
 	if err := pane.LoadDir("/files"); err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
 	pane.SelectByName(".sample.bin")
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
 	pane.Layout(Rect{X: 0, Y: 0, W: 60, H: 8})
 
 	buf := pane.RenderBuf()
@@ -476,9 +545,13 @@ func TestFilePaneWidgetParentDirectoryDetailsUseMetadataWithoutSize(t *testing.T
 	}
 
 	pane := NewFilePaneWidget("files")
+	defer pane.Close()
 	pane.SetService(&OsFSService{})
 	if err := pane.LoadDir(dir); err != nil {
 		t.Fatalf("LoadDir: %v", err)
+	}
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
 	}
 	pane.Layout(Rect{X: 0, Y: 0, W: 60, H: 8})
 	buf := pane.RenderBuf()
@@ -898,5 +971,243 @@ func TestDualPaneWidget_DividerJunctions(t *testing.T) {
 	// Middle divider: │
 	if got := buf.Get(dividerX, 5).Grapheme; got != "│" {
 		t.Errorf("middle divider grapheme at (%d, 5) = %q, want %q", dividerX, got, "│")
+	}
+}
+
+type gatedFSService struct {
+	mu      sync.Mutex
+	byDir   map[string][]FSEntry
+	gate    chan struct{}
+	onStat  func(name string)
+	order   []string
+}
+
+func (g *gatedFSService) ReadDir(path string) ([]FSEntry, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	src := g.byDir[filepath.Clean(path)]
+	out := make([]FSEntry, len(src))
+	copy(out, src)
+	return out, nil
+}
+
+func (g *gatedFSService) Lstat(path string) (os.FileInfo, error) {
+	base := filepath.Base(path)
+	dir := filepath.Clean(filepath.Dir(path))
+	g.mu.Lock()
+	onStat := g.onStat
+	gate := g.gate
+	g.mu.Unlock()
+	if onStat != nil {
+		onStat(base)
+	}
+	if gate != nil {
+		<-gate
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.order = append(g.order, base)
+	for _, e := range g.byDir[dir] {
+		if e.Name == base {
+			mode := e.Mode
+			if e.IsDir {
+				mode |= os.ModeDir
+			}
+			return fakeFileInfo{name: e.Name, size: e.Size, mode: mode, isDir: e.IsDir}, nil
+		}
+	}
+	return fakeFileInfo{name: base, mode: os.ModeDir | 0o755, isDir: true}, nil
+}
+
+func TestFilePaneWidget_ImmediateRenderShowsFadedRetainedMetaAndTotal(t *testing.T) {
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_NUMERIC", "")
+	t.Setenv("LANG", "")
+
+	dirA := filepath.Clean("/dirA")
+	dirB := filepath.Clean("/dirB")
+	svc := &gatedFSService{
+		byDir: map[string][]FSEntry{
+			dirA: {{Name: "a.txt", Size: 500, Mode: 0o644}},
+			dirB: {{Name: "b.txt", Size: 999, Mode: 0o444}},
+		},
+	}
+
+	pane := NewFilePaneWidget("files")
+	defer pane.Close()
+	pane.SetService(svc)
+	pane.Layout(Rect{X: 0, Y: 0, W: 60, H: 8})
+
+	if err := pane.LoadDir(dirA); err != nil {
+		t.Fatalf("LoadDir dirA: %v", err)
+	}
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats dirA: %v", err)
+	}
+	pane.SelectByName("a.txt")
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats a.txt: %v", err)
+	}
+	_ = pane.RenderBuf()
+
+	// Block Lstat before loading dirB so we observe the intermediate faded render.
+	gate := make(chan struct{})
+	svc.mu.Lock()
+	svc.gate = gate
+	svc.mu.Unlock()
+
+	if err := pane.LoadDirFocus(dirB, "b.txt"); err != nil {
+		t.Fatalf("LoadDirFocus dirB: %v", err)
+	}
+	buf := pane.RenderBuf()
+	var details strings.Builder
+	for x := 1; x < buf.Width-1; x++ {
+		details.WriteString(buf.Get(x, 6).Grapheme)
+	}
+	if !strings.Contains(details.String(), "b.txt") || !strings.Contains(details.String(), "500b") {
+		t.Fatalf("intermediate details = %q, want b.txt with retained 500b", details.String())
+	}
+	// Retained size digits must be faded.
+	suffixIdx := strings.Index(details.String(), "500b")
+	if got := buf.Get(1+suffixIdx, 6).Style.Foreground(); got != colorFadedMeta {
+		t.Fatalf("intermediate detail size color = 0x%06X, want colorFadedMeta 0x%06X", got, colorFadedMeta)
+	}
+	// Retained total bytes must be faded while count remains bright cyan.
+	if got := buf.Get(5, 7).Style.Foreground(); got != colorBrightCyan {
+		t.Fatalf("intermediate count digit color = 0x%06X, want colorBrightCyan", got)
+	}
+	if got := buf.Get(9, 7).Style.Foreground(); got != colorFadedMeta {
+		t.Fatalf("intermediate total digit color = 0x%06X, want colorFadedMeta 0x%06X", got, colorFadedMeta)
+	}
+
+	// Unblock Lstat and verify full-brightness final metadata and total.
+	close(gate)
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats dirB: %v", err)
+	}
+	buf = pane.RenderBuf()
+	details.Reset()
+	for x := 1; x < buf.Width-1; x++ {
+		details.WriteString(buf.Get(x, 6).Grapheme)
+	}
+	if !strings.Contains(details.String(), "999b") || !strings.Contains(details.String(), "r--r--r--") {
+		t.Fatalf("final details = %q, want 999b and r--r--r--", details.String())
+	}
+	finalSizeIdx := strings.Index(details.String(), "999b")
+	if got := buf.Get(1+finalSizeIdx, 6).Style.Foreground(); got != colorBrightCyan {
+		t.Fatalf("final detail size color = 0x%06X, want colorBrightCyan", got)
+	}
+	if got := buf.Get(9, 7).Style.Foreground(); got != colorBrightCyan {
+		t.Fatalf("final total digit color = 0x%06X, want colorBrightCyan", got)
+	}
+}
+
+func TestFilePaneWidget_SelectionCoalescingAndTieredPriority(t *testing.T) {
+	dir := filepath.Clean("/many")
+	entries := make([]FSEntry, 0, 12)
+	for i := 0; i < 12; i++ {
+		entries = append(entries, FSEntry{
+			Name: fmt.Sprintf("f%02d", i),
+			Size: int64((i + 1) * 10),
+			Mode: 0o644,
+		})
+	}
+
+	firstEntered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	svc := &gatedFSService{
+		byDir: map[string][]FSEntry{dir: entries},
+		gate:  gate,
+		onStat: func(string) {
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+		},
+	}
+
+	pane := NewFilePaneWidget("many")
+	defer pane.Close()
+	pane.SetService(svc)
+	// 1 column x 4 visible rows (Height=8 -> innerH=4, Width=22 -> numCols=1).
+	pane.Layout(Rect{X: 0, Y: 0, W: 22, H: 8})
+
+	if err := pane.LoadDir(dir); err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	<-firstEntered
+
+	// Rapidly move selection while worker is blocked; intermediate targets coalesce to f10.
+	pane.SelectByName("f02")
+	pane.SelectByName("f05")
+	pane.SelectByName("f10")
+
+	close(gate)
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats: %v", err)
+	}
+
+	svc.mu.Lock()
+	order := append([]string(nil), svc.order...)
+	svc.mu.Unlock()
+
+	// After the initial blocked item finishes, f10 (Tier 1 active selection) must be stat'd next.
+	if len(order) < 2 || order[1] != "f10" {
+		t.Fatalf("stat order = %v; want f10 prioritized immediately after first in-flight stat", order)
+	}
+	// Visible page around f10 (column starting at index 8: f07, f08, f09, f10) must complete before off-page f00.
+	pos := make(map[string]int, len(order))
+	for i, name := range order {
+		pos[name] = i
+	}
+	for _, visible := range []string{"f07", "f08", "f09"} {
+		if pos[visible] > pos["f00"] {
+			t.Fatalf("visible-page item %s (pos %d) was stat'd after off-page f00 (pos %d); order=%v", visible, pos[visible], pos["f00"], order)
+		}
+	}
+}
+
+func TestFilePaneWidget_GenerationCancellationDiscardsStaleResults(t *testing.T) {
+	dirA := filepath.Clean("/old")
+	dirB := filepath.Clean("/new")
+	enteredA := make(chan struct{}, 1)
+	gateA := make(chan struct{})
+	svc := &gatedFSService{
+		byDir: map[string][]FSEntry{
+			dirA: {{Name: "shared.txt", Size: 111, Mode: 0o644}},
+			dirB: {{Name: "shared.txt", Size: 222, Mode: 0o644}},
+		},
+		gate: gateA,
+		onStat: func(string) {
+			select {
+			case enteredA <- struct{}{}:
+			default:
+			}
+		},
+	}
+
+	pane := NewFilePaneWidget("cancel")
+	defer pane.Close()
+	pane.SetService(svc)
+	if err := pane.LoadDirFocus(dirA, "shared.txt"); err != nil {
+		t.Fatalf("LoadDirFocus dirA: %v", err)
+	}
+	<-enteredA
+
+	// Switch to dirB with gate lifted before dirA's in-flight Lstat finishes.
+	svc.mu.Lock()
+	svc.gate = nil
+	svc.mu.Unlock()
+	if err := pane.LoadDirFocus(dirB, "shared.txt"); err != nil {
+		t.Fatalf("LoadDirFocus dirB: %v", err)
+	}
+	close(gateA)
+
+	if err := pane.WaitStats(context.Background()); err != nil {
+		t.Fatalf("WaitStats dirB: %v", err)
+	}
+	item, ok := pane.SelectedItem()
+	if !ok || item.Name() != "shared.txt" || item.Size() != 222 {
+		t.Fatalf("dirB selected item = %#v, want shared.txt with size 222", item)
 	}
 }
