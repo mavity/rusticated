@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 type ZigFlatConfig struct {
@@ -29,6 +30,13 @@ type ZigDep struct {
 }
 
 type ZigBrotConfig struct {
+	Name        string
+	ZigTarget   string
+	DarwinStub  string
+	OutFileName string
+}
+
+type ZigNodePtyConfig struct {
 	Name        string
 	ZigTarget   string
 	DarwinStub  string
@@ -207,6 +215,73 @@ func buildZigBrotRunner(nextDir, outDir string, cfg ZigBrotConfig, verbose bool)
 		if err := validateBrotRunnerELF(outPath, cfg.Name); err != nil {
 			return "", err
 		}
+	}
+	return outPath, nil
+}
+
+func buildZigZstdWasm(nextDir, outDir string, verbose bool) (string, error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", fmt.Errorf("create node out dir %s: %w", outDir, err)
+	}
+	outPath := filepath.Join(outDir, "zstd.wasm")
+	rootZig := filepath.Join(nextDir, "brot", "node", "zstd_wasm.zig")
+	decompZig := filepath.Join(nextDir, "brot", "unix", "src", "decompress.zig")
+
+	args := []string{
+		"build-exe",
+		"-target", "wasm32-freestanding",
+		"-fno-entry",
+		"-OReleaseSmall",
+		"-fstrip",
+		"--export=zstd_alloc",
+		"--export=zstd_decompress",
+		"--dep", "decompress",
+		"-Mroot=" + rootZig,
+		"-Mdecompress=" + decompZig,
+		"-femit-bin=" + outPath,
+	}
+	cmd := exec.Command("zig", args...)
+	cmd.Dir = nextDir
+	if verbose {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("zig build-exe zstd.wasm: %w\n%s", err, string(out))
+	}
+	return outPath, nil
+}
+
+func buildZigNodePty(nextDir, outDir string, cfg ZigNodePtyConfig, verbose bool) (string, error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", fmt.Errorf("create nodepty out dir %s: %w", outDir, err)
+	}
+	outPath := filepath.Join(outDir, cfg.OutFileName)
+	libZig := filepath.Join(nextDir, "nodepty", "src", "lib.zig")
+
+	args := []string{
+		"build-lib",
+		"-dynamic",
+		"-target", cfg.ZigTarget,
+		"-OReleaseSmall",
+		"-fstrip",
+		"-femit-bin=" + outPath,
+		libZig,
+	}
+	if cfg.DarwinStub != "" {
+		args = append(args, cfg.DarwinStub, "-fallow-shlib-undefined")
+	} else if !strings.Contains(cfg.ZigTarget, "windows") {
+		args = append(args, "-fallow-shlib-undefined")
+	}
+
+	cmd := exec.Command("zig", args...)
+	cmd.Dir = nextDir
+	if verbose {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("zig build-lib %s (%s): %w\n%s", cfg.Name, cfg.ZigTarget, err, string(out))
 	}
 	return outPath, nil
 }

@@ -359,3 +359,116 @@ func TestAssembleRunner(t *testing.T) {
 		t.Fatalf("invalid appended pool magic: %q", rawPool[:8])
 	}
 }
+
+func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
+	nextDir, err := findMohabbatNextDir()
+	if err != nil {
+		t.Fatalf("locate mohabbat-next: %v", err)
+	}
+	workDir := t.TempDir()
+	hostExe := filepath.Join(workDir, "host.exe")
+	host := make([]byte, 256)
+	host[0], host[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(host[0x3c:0x40], 0x80)
+	copy(host[0x80:], []byte{'P', 'E', 0, 0})
+	if err := os.WriteFile(hostExe, host, 0o644); err != nil {
+		t.Fatalf("write synthetic host PE: %v", err)
+	}
+
+	writeAsset := func(name string) string {
+		t.Helper()
+		p := filepath.Join(workDir, name)
+		if err := os.WriteFile(p, []byte("fixture-"+name), 0o644); err != nil {
+			t.Fatalf("write fixture %s: %v", name, err)
+		}
+		return p
+	}
+
+	assets := AssemblyAssets{
+		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
+		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
+		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
+		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
+		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
+		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
+		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
+		PlatformLinuxX86_64:    writeAsset("platform-linux-x86_64"),
+		PlatformLinuxAarch64:   writeAsset("platform-linux-aarch64"),
+		PlatformDarwinX86_64:   writeAsset("platform-darwin-x86_64"),
+		PlatformDarwinAarch64:  writeAsset("platform-darwin-aarch64"),
+		RuntimeX86_64:          writeAsset("runtime-x86_64"),
+		RuntimeAarch64:         writeAsset("runtime-aarch64"),
+		BrainWasm:              writeAsset("brain.wasm"),
+		KwemuWasm:              writeAsset("kwemu.wasm"),
+		NodeStarterJs:          writeAsset("starter.js"),
+		NodeZstdWasm:           writeAsset("zstd.wasm"),
+		WashmhostNodeJs:        writeAsset("washmhost-node.js"),
+		NodePtyLinuxX64:        writeAsset("nodepty-linux-x64.node"),
+		NodePtyWin32X64:        writeAsset("nodepty-win32-x64.node"),
+		WindowsHostX64:         writeAsset("windows-host-x64.exe"),
+	}
+
+	outExe := filepath.Join(workDir, "veg.exe")
+	templatesDir := filepath.Join(nextDir, "build", "templates")
+	if err := assembleVegetable(hostExe, assets, templatesDir, outExe); err != nil {
+		t.Fatalf("assembleVegetable failed: %v", err)
+	}
+
+	assembled, err := os.ReadFile(outExe)
+	if err != nil {
+		t.Fatalf("read assembled vegetable: %v", err)
+	}
+	if len(assembled) < 64 {
+		t.Fatalf("assembled vegetable too small: %d", len(assembled))
+	}
+
+	trailers := assembled[len(assembled)-64:]
+	if string(trailers[32:40]) != "MHBTNODE" {
+		t.Fatalf("missing MHBTNODE trailer: %q", trailers[32:40])
+	}
+	if string(trailers[56:64]) != "MHBTTAIL" {
+		t.Fatalf("missing MHBTTAIL trailer: %q", trailers[56:64])
+	}
+
+	starterOff := int(binary.LittleEndian.Uint64(trailers[0:8]))
+	starterLen := int(binary.LittleEndian.Uint64(trailers[8:16]))
+	zstdOff := int(binary.LittleEndian.Uint64(trailers[16:24]))
+	zstdLen := int(binary.LittleEndian.Uint64(trailers[24:32]))
+	poolOff := int(binary.LittleEndian.Uint64(trailers[40:48]))
+	poolLen := int(binary.LittleEndian.Uint64(trailers[48:56]))
+
+	if got := string(assembled[starterOff : starterOff+starterLen]); got != "fixture-starter.js" {
+		t.Fatalf("starter.js slice = %q, want %q", got, "fixture-starter.js")
+	}
+	if got := string(assembled[zstdOff : zstdOff+zstdLen]); got != "fixture-zstd.wasm" {
+		t.Fatalf("zstd.wasm slice = %q, want %q", got, "fixture-zstd.wasm")
+	}
+
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatalf("create zstd reader: %v", err)
+	}
+	defer dec.Close()
+
+	rawPool, err := dec.DecodeAll(assembled[poolOff:poolOff+poolLen], nil)
+	if err != nil {
+		t.Fatalf("decompress pool: %v", err)
+	}
+	count := binary.LittleEndian.Uint32(rawPool[12:16])
+	entries := make(map[string]string, count)
+	for i := uint32(0); i < count; i++ {
+		tocOff := 16 + int(i)*40
+		name := strings.TrimRight(string(rawPool[tocOff:tocOff+32]), "\x00")
+		off := binary.LittleEndian.Uint32(rawPool[tocOff+32 : tocOff+36])
+		length := binary.LittleEndian.Uint32(rawPool[tocOff+36 : tocOff+40])
+		entries[name] = string(rawPool[off : off+length])
+	}
+	for _, name := range []string{"washmhost-node.js", "nodepty-linux-x64.node", "nodepty-win32-x64.node", "windows-host-x64.exe"} {
+		if entries[name] != "fixture-"+name {
+			t.Fatalf("pool entry %s = %q, want %q", name, entries[name], "fixture-"+name)
+		}
+	}
+	if !bytes.Contains(assembled, []byte("PLATFORM_OVERRIDE")) || !bytes.Contains(assembled, []byte("run_node")) {
+		t.Fatal("rendered bootstrap script missing --platform or run_node dispatch")
+	}
+}

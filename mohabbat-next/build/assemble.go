@@ -82,6 +82,16 @@ type AssemblyAssets struct {
 	RuntimeAarch64         string
 	BrainWasm              string
 	KwemuWasm              string
+	NodeStarterJs          string
+	NodeZstdWasm           string
+	WashmhostNodeJs        string
+	NodePtyLinuxX64        string
+	NodePtyLinuxArm64      string
+	NodePtyDarwinX64       string
+	NodePtyDarwinArm64     string
+	NodePtyWin32X64        string
+	NodePtyWin32Arm64      string
+	WindowsHostX64         string
 }
 
 type poolItem struct {
@@ -149,6 +159,22 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
 		{name: "brain.wasm", path: assets.BrainWasm},
 		{name: "kwemu.wasm", path: assets.KwemuWasm},
+	}
+
+	optionalItems := []poolItem{
+		{name: "washmhost-node.js", path: assets.WashmhostNodeJs},
+		{name: "nodepty-linux-x64.node", path: assets.NodePtyLinuxX64},
+		{name: "nodepty-linux-arm64.node", path: assets.NodePtyLinuxArm64},
+		{name: "nodepty-darwin-x64.node", path: assets.NodePtyDarwinX64},
+		{name: "nodepty-darwin-arm64.node", path: assets.NodePtyDarwinArm64},
+		{name: "nodepty-win32-x64.node", path: assets.NodePtyWin32X64},
+		{name: "nodepty-win32-arm64.node", path: assets.NodePtyWin32Arm64},
+		{name: "windows-host-x64.exe", path: assets.WindowsHostX64},
+	}
+	for _, opt := range optionalItems {
+		if opt.path != "" {
+			items = append(items, opt)
+		}
 	}
 
 	return encodeSharedPool(items)
@@ -298,6 +324,18 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 		return err
 	}
 
+	var nodeStarterRange, nodeZstdRange ComponentRange
+	if assets.NodeStarterJs != "" && assets.NodeZstdWasm != "" {
+		nodeStarterRange, err = addAsset(assets.NodeStarterJs, false)
+		if err != nil {
+			return err
+		}
+		nodeZstdRange, err = addAsset(assets.NodeZstdWasm, false)
+		if err != nil {
+			return err
+		}
+	}
+
 	// 2. Single shared compressed pool blob (all PALs, runtimes, and the required application brain.wasm)
 	poolCompressed, err := buildSharedPool(assets)
 	if err != nil {
@@ -323,6 +361,10 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 		BrotDarwinX86_64Length   int64
 		BrotDarwinAarch64Offset  int64
 		BrotDarwinAarch64Length  int64
+		NodeStarterOffset        int64
+		NodeStarterLength        int64
+		NodeZstdWasmOffset       int64
+		NodeZstdWasmLength       int64
 		PoolOffset               int64
 		PoolLength               int64
 	}
@@ -338,6 +380,10 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 		BrotDarwinX86_64Length:   brotDarwinX86_64.Length,
 		BrotDarwinAarch64Offset:  brotDarwinAarch64.Offset,
 		BrotDarwinAarch64Length:  brotDarwinAarch64.Length,
+		NodeStarterOffset:        nodeStarterRange.Offset,
+		NodeStarterLength:        nodeStarterRange.Length,
+		NodeZstdWasmOffset:       nodeZstdRange.Offset,
+		NodeZstdWasmLength:       nodeZstdRange.Length,
 		PoolOffset:               poolOffset,
 		PoolLength:               poolLength,
 	}
@@ -366,6 +412,19 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 	}
 	if _, err := bundle.Write(normBoot); err != nil {
 		return err
+	}
+
+	// Optional 40-byte Node trailer immediately before MHBTTAIL so Windows locates starter.js and zstd.wasm in O(1).
+	if nodeStarterRange.Length > 0 && nodeZstdRange.Length > 0 {
+		var nodeTrailer [40]byte
+		binary.LittleEndian.PutUint64(nodeTrailer[0:8], uint64(nodeStarterRange.Offset))
+		binary.LittleEndian.PutUint64(nodeTrailer[8:16], uint64(nodeStarterRange.Length))
+		binary.LittleEndian.PutUint64(nodeTrailer[16:24], uint64(nodeZstdRange.Offset))
+		binary.LittleEndian.PutUint64(nodeTrailer[24:32], uint64(nodeZstdRange.Length))
+		copy(nodeTrailer[32:40], "MHBTNODE")
+		if _, err := bundle.Write(nodeTrailer[:]); err != nil {
+			return err
+		}
 	}
 
 	// Append 24-byte EOF trailer so Windows locates the same shared pool blob directly.

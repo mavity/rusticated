@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -84,6 +86,40 @@ internal static class Program
     {
         AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
 
+        string platformOverride;
+        args = ExtractControlArgs(args, out platformOverride, out s_poolHostPath);
+
+        if (Environment.GetEnvironmentVariable("MOHABBAT_USE_NODE") == "1")
+        {
+            platformOverride = "node";
+        }
+
+        if (!string.IsNullOrEmpty(platformOverride))
+        {
+            string normalized = NormalizePlatformOverride(platformOverride);
+            if (normalized == null)
+            {
+                Console.Error.WriteLine(
+                    "[mohabbat] Invalid --platform: '{0}'. Available on Windows: node, windows-x86_64, windows-aarch64, amd64, x64, arm64",
+                    platformOverride);
+                return 1;
+            }
+            if (normalized == "node")
+            {
+                return RunNodeMode(args);
+            }
+            string currentArch = GetArchitecture();
+            if (normalized == "windows-x86_64" && currentArch == "aarch64")
+            {
+                return RunEmulatedX64Host(args);
+            }
+            if (normalized == "windows-aarch64" && currentArch != "aarch64")
+            {
+                Console.Error.WriteLine("[mohabbat] Cannot run windows-aarch64 on {0} host.", currentArch);
+                return 1;
+            }
+        }
+
         string profileDir;
         args = ProfilerSession.ExtractProfileDir(args, out profileDir);
         ProfilerSession profiler = profileDir != null ? new ProfilerSession(profileDir) : null;
@@ -120,7 +156,9 @@ internal static class Program
         {
             string[] rawCmd = Environment.GetCommandLineArgs();
             string[] guestArgs = new string[args.Length + 1];
-            guestArgs[0] = rawCmd.Length > 0 ? rawCmd[0] : AppDomain.CurrentDomain.FriendlyName;
+            guestArgs[0] = !string.IsNullOrEmpty(s_poolHostPath)
+                ? s_poolHostPath
+                : (rawCmd.Length > 0 ? rawCmd[0] : AppDomain.CurrentDomain.FriendlyName);
             Array.Copy(args, 0, guestArgs, 1, args.Length);
             argumentVector = AllocateArgumentVector(guestArgs, out argumentCount);
 
@@ -317,6 +355,266 @@ internal static class Program
     }
 
     private static byte[] s_sharedPool;
+    private static string s_poolHostPath;
+
+    private static string[] ExtractControlArgs(string[] args, out string platformOverride, out string poolHostPath)
+    {
+        platformOverride = null;
+        poolHostPath = null;
+        var kept = new List<string>(args.Length);
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a == "--platform" && i + 1 < args.Length)
+            {
+                platformOverride = args[++i];
+            }
+            else if (a.StartsWith("--platform=", StringComparison.Ordinal))
+            {
+                platformOverride = a.Substring("--platform=".Length);
+            }
+            else if (a == "--mohabbat-pool-host" && i + 1 < args.Length)
+            {
+                poolHostPath = args[++i];
+            }
+            else
+            {
+                kept.Add(a);
+            }
+        }
+        return kept.ToArray();
+    }
+
+    private static string NormalizePlatformOverride(string value)
+    {
+        switch (value)
+        {
+            case "node":
+                return "node";
+            case "windows-x86_64":
+            case "windows-amd64":
+            case "amd64":
+            case "x64":
+                return "windows-x86_64";
+            case "windows-aarch64":
+            case "windows-arm64":
+            case "arm64":
+                return "windows-aarch64";
+            default:
+                return null;
+        }
+    }
+
+    private static string GetExePath()
+    {
+        return !string.IsNullOrEmpty(s_poolHostPath) ? s_poolHostPath : typeof(Program).Assembly.Location;
+    }
+
+    private static string FindNodeExecutable()
+    {
+        var candidates = new List<string>();
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (string dir in pathEnv.Split(Path.PathSeparator))
+        {
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                candidates.Add(Path.Combine(dir.Trim(), "node.exe"));
+            }
+        }
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrEmpty(pf)) candidates.Add(Path.Combine(pf, "nodejs", "node.exe"));
+        string pfx86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        if (!string.IsNullOrEmpty(pfx86)) candidates.Add(Path.Combine(pfx86, "nodejs", "node.exe"));
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(userProfile))
+        {
+            candidates.Add(Path.Combine(userProfile, ".volta", "bin", "node.exe"));
+            string fnmDir = Path.Combine(userProfile, ".fnm", "node-versions");
+            if (Directory.Exists(fnmDir))
+            {
+                foreach (string d in Directory.GetDirectories(fnmDir))
+                {
+                    candidates.Add(Path.Combine(d, "installation", "node.exe"));
+                }
+            }
+        }
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrEmpty(appData))
+        {
+            string nvmDir = Path.Combine(appData, "nvm");
+            if (Directory.Exists(nvmDir))
+            {
+                foreach (string d in Directory.GetDirectories(nvmDir, "v*"))
+                {
+                    candidates.Add(Path.Combine(d, "node.exe"));
+                }
+            }
+        }
+
+        foreach (string cand in candidates)
+        {
+            if (File.Exists(cand))
+            {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    private static int RunNodeMode(string[] args)
+    {
+        string nodeBin = FindNodeExecutable();
+        if (string.IsNullOrEmpty(nodeBin))
+        {
+            Console.Error.WriteLine("[mohabbat] Node.js (node.exe) not found in PATH or standard install directories.");
+            return 1;
+        }
+
+        string exePath = GetExePath();
+        ulong poolOff, poolLen, starterOff, starterLen, zstdOff, zstdLen;
+        byte[] starterBytes;
+        using (var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (fs.Length < 64)
+            {
+                Console.Error.WriteLine("[mohabbat] Executable does not contain Node mode metadata (MHBTNODE).");
+                return 1;
+            }
+            fs.Seek(-64, SeekOrigin.End);
+            byte[] trailers = new byte[64];
+            int total = 0;
+            while (total < 64)
+            {
+                int n = fs.Read(trailers, total, 64 - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            if (total != 64 ||
+                Encoding.ASCII.GetString(trailers, 32, 8) != "MHBTNODE" ||
+                Encoding.ASCII.GetString(trailers, 56, 8) != "MHBTTAIL")
+            {
+                Console.Error.WriteLine("[mohabbat] Node mode is not included in this executable.");
+                return 1;
+            }
+            starterOff = BitConverter.ToUInt64(trailers, 0);
+            starterLen = BitConverter.ToUInt64(trailers, 8);
+            zstdOff = BitConverter.ToUInt64(trailers, 16);
+            zstdLen = BitConverter.ToUInt64(trailers, 24);
+            poolOff = BitConverter.ToUInt64(trailers, 40);
+            poolLen = BitConverter.ToUInt64(trailers, 48);
+
+            starterBytes = new byte[starterLen];
+            fs.Seek((long)starterOff, SeekOrigin.Begin);
+            int sRead = 0;
+            while (sRead < starterBytes.Length)
+            {
+                int n = fs.Read(starterBytes, sRead, starterBytes.Length - sRead);
+                if (n <= 0) break;
+                sRead += n;
+            }
+            if (sRead != starterBytes.Length)
+            {
+                Console.Error.WriteLine("[mohabbat] Failed to read Node starter script.");
+                return 1;
+            }
+        }
+
+        string tempStarter = Path.Combine(Path.GetTempPath(), "mohabbat-starter-" + Guid.NewGuid().ToString("N") + ".mjs");
+        try
+        {
+            File.WriteAllBytes(tempStarter, starterBytes);
+            var psi = new ProcessStartInfo
+            {
+                FileName = nodeBin,
+                Arguments = BuildCommandLine(new[]
+                {
+                    tempStarter,
+                    exePath,
+                    poolOff.ToString(),
+                    poolLen.ToString(),
+                    zstdOff.ToString(),
+                    zstdLen.ToString(),
+                }, args),
+                UseShellExecute = false,
+            };
+            using (var proc = Process.Start(psi))
+            {
+                proc.WaitForExit();
+                return proc.ExitCode;
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tempStarter)) File.Delete(tempStarter); } catch { }
+        }
+    }
+
+    private static int RunEmulatedX64Host(string[] args)
+    {
+        byte[] x64Host = ReadComponent("windows-host-x64.exe");
+        string exePath = GetExePath();
+        string tempHost = Path.Combine(Path.GetTempPath(), "mohabbat-x64-" + Guid.NewGuid().ToString("N") + ".exe");
+        try
+        {
+            File.WriteAllBytes(tempHost, x64Host);
+            var psi = new ProcessStartInfo
+            {
+                FileName = tempHost,
+                Arguments = BuildCommandLine(new[] { "--mohabbat-pool-host", exePath }, args),
+                UseShellExecute = false,
+            };
+            using (var proc = Process.Start(psi))
+            {
+                proc.WaitForExit();
+                return proc.ExitCode;
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tempHost)) File.Delete(tempHost); } catch { }
+        }
+    }
+
+    private static string BuildCommandLine(string[] prefix, string[] tail)
+    {
+        var sb = new StringBuilder();
+        Action<string> appendArg = (arg) =>
+        {
+            if (sb.Length > 0) sb.Append(' ');
+            if (arg.Length == 0 || arg.IndexOfAny(new[] { ' ', '\t', '"', '\n', '\v' }) >= 0)
+            {
+                sb.Append('"');
+                int backslashes = 0;
+                foreach (char c in arg)
+                {
+                    if (c == '\\')
+                    {
+                        backslashes++;
+                    }
+                    else if (c == '"')
+                    {
+                        sb.Append('\\', backslashes * 2 + 1);
+                        sb.Append('"');
+                        backslashes = 0;
+                    }
+                    else
+                    {
+                        if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; }
+                        sb.Append(c);
+                    }
+                }
+                if (backslashes > 0) sb.Append('\\', backslashes * 2);
+                sb.Append('"');
+            }
+            else
+            {
+                sb.Append(arg);
+            }
+        };
+        foreach (string a in prefix) appendArg(a);
+        foreach (string a in tail) appendArg(a);
+        return sb.ToString();
+    }
 
     private static byte[] LoadSharedPool()
     {
@@ -324,7 +622,7 @@ internal static class Program
         {
             return s_sharedPool;
         }
-        string exePath = typeof(Program).Assembly.Location;
+        string exePath = GetExePath();
         if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
         {
             throw new InvalidOperationException("Cannot locate executable to read shared compressed pool.");
