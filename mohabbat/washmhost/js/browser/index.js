@@ -4935,8 +4935,107 @@ async function runEventLoop(hostState, runFunc, onExit) {
 }
 
 // ── Vegetable Decompression Helper ───────────────────────────────────────────
+function parseMhbtPoolToc(pool) {
+  if (pool.length < 16) {
+    throw new Error('MHBTPOOL header truncated');
+  }
+  const dec = new TextDecoder();
+  const magic = dec.decode(pool.subarray(0, 8));
+  if (magic !== 'MHBTPOOL') {
+    throw new Error(`Invalid MHBTPOOL magic: ${magic}`);
+  }
+  const view = new DataView(pool.buffer, pool.byteOffset, pool.byteLength);
+  const version = view.getUint32(8, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported MHBTPOOL version: ${version}`);
+  }
+  const count = view.getUint32(12, true);
+  const tocEnd = 16 + count * 40;
+  if (pool.length < tocEnd) {
+    throw new Error('MHBTPOOL TOC truncated');
+  }
+  const entries = new Map();
+  for (let i = 0; i < count; i++) {
+    const base = 16 + i * 40;
+    const rawName = pool.subarray(base, base + 32);
+    const nul = rawName.indexOf(0);
+    const name = dec.decode(nul === -1 ? rawName : rawName.subarray(0, nul));
+    const offset = view.getUint32(base + 32, true);
+    const length = view.getUint32(base + 36, true);
+    if (offset + length > pool.length) {
+      throw new Error(`MHBTPOOL entry out of bounds: ${name}`);
+    }
+    entries.set(name, pool.subarray(offset, offset + length));
+  }
+  return entries;
+}
+
+async function unpackMohabbatNextBundle(bytes) {
+  const len = bytes.length;
+  if (len < 64) return null;
+  const dec = new TextDecoder();
+  if (dec.decode(bytes.subarray(len - 8, len)) !== 'MHBTTAIL') {
+    return null;
+  }
+  if (dec.decode(bytes.subarray(len - 32, len - 24)) !== 'MHBTNODE') {
+    throw new Error('Invalid mohabbat-next vegetable: missing MHBTNODE trailer');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const poolOff = Number(view.getBigUint64(len - 24, true));
+  const poolLen = Number(view.getBigUint64(len - 16, true));
+  const zstdOff = Number(view.getBigUint64(len - 48, true));
+  const zstdLen = Number(view.getBigUint64(len - 40, true));
+  if (poolOff < 0 || poolLen <= 0 || poolOff + poolLen > len - 64) {
+    throw new Error('Invalid mohabbat-next vegetable: pool bounds out of range');
+  }
+  if (zstdOff < 0 || zstdLen <= 0 || zstdOff + zstdLen > len - 64) {
+    throw new Error('Invalid mohabbat-next vegetable: zstd.wasm bounds out of range');
+  }
+
+  const zstdWasm = bytes.subarray(zstdOff, zstdOff + zstdLen);
+  const { instance } = await WebAssembly.instantiate(zstdWasm, {});
+  const { memory, zstd_alloc, zstd_decompress } = instance.exports;
+  if (!zstd_alloc || !zstd_decompress || !memory) {
+    throw new Error('Vegetable zstd.wasm missing required exports');
+  }
+
+  const compressedPool = bytes.subarray(poolOff, poolOff + poolLen);
+  const inPtr = zstd_alloc(compressedPool.length);
+  if (!inPtr) {
+    throw new Error('Vegetable zstd_alloc failed');
+  }
+  new Uint8Array(memory.buffer, inPtr >>> 0, compressedPool.length).set(compressedPool);
+
+  const packed = zstd_decompress(inPtr, compressedPool.length);
+  if (packed === 0n) {
+    throw new Error('Vegetable pool zstd decompression failed');
+  }
+  const outPtr = Number(packed & 0xFFFFFFFFn);
+  const outLen = Number(packed >> 32n);
+  const pool = new Uint8Array(memory.buffer, outPtr, outLen);
+  const entries = parseMhbtPoolToc(pool);
+
+  const brainSlice = entries.get('brain.wasm');
+  if (!brainSlice) {
+    throw new Error('MHBTPOOL missing brain.wasm');
+  }
+  const outBuf = new ArrayBuffer(brainSlice.length);
+  new Uint8Array(outBuf).set(brainSlice);
+
+  let kwemuBuf = null;
+  const kwemuSlice = entries.get('kwemu.wasm');
+  if (kwemuSlice && kwemuSlice.length > 0) {
+    kwemuBuf = new ArrayBuffer(kwemuSlice.length);
+    new Uint8Array(kwemuBuf).set(kwemuSlice);
+  }
+  return { brain: outBuf, kwemu: kwemuBuf };
+}
+
 async function unpackVegetableBundle(buffer) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const nextBundle = await unpackMohabbatNextBundle(bytes);
+  if (nextBundle) return nextBundle;
+
   const headerSlice = bytes.subarray(0, Math.min(bytes.length, 32768));
   const headerText = new TextDecoder('utf-8', { fatal: false }).decode(headerSlice);
 
@@ -5062,7 +5161,7 @@ function normalizeVegetableCandidates(target) {
   }
   if (typeof target === 'string') {
     const trimmed = target.trim();
-    if (!trimmed) return ['./kabibi.bat', './release/dist/kabibi.bat'];
+    if (!trimmed) return ['./kabibi.sh', './release/dist/kabibi.sh'];
     const normalized = trimmed.startsWith('./') || trimmed.startsWith('../') || trimmed.startsWith('/') || /^[a-z]+:\/\//i.test(trimmed)
       ? trimmed
       : `./${trimmed}`;
@@ -5075,7 +5174,7 @@ function normalizeVegetableCandidates(target) {
   if (target !== null && typeof target !== 'undefined') {
     return [target];
   }
-  return ['./kabibi.bat', './release/dist/kabibi.bat'];
+  return ['./kabibi.sh', './release/dist/kabibi.sh'];
 }
 
 async function resolveWasmBinary(wasmSource, fetchImpl = fetch, onSourceResolved) {
@@ -5115,7 +5214,7 @@ async function resolveWasmBinary(wasmSource, fetchImpl = fetch, onSourceResolved
   throw new Error('Unsupported WASM binary source');
 }
 
-async function loadVegetable(candidates = ['./kabibi.bat', './release/dist/kabibi.bat'], options = {}) {
+async function loadVegetable(candidates = ['./kabibi.sh', './release/dist/kabibi.sh'], options = {}) {
   const wasmCandidates = normalizeVegetableCandidates(candidates);
   return washmhost({
     ...options,

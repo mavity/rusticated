@@ -1535,6 +1535,17 @@
     return mounted;
   }
 
+  function isWindowsBrowser() {
+    const nav = global.navigator;
+    if (!nav) return false;
+    const uaDataPlatform = nav.userAgentData && typeof nav.userAgentData.platform === 'string'
+      ? nav.userAgentData.platform
+      : '';
+    if (uaDataPlatform) return /^windows$/i.test(uaDataPlatform);
+    if (typeof nav.platform === 'string' && /^win/i.test(nav.platform)) return true;
+    return typeof nav.userAgent === 'string' && /windows/i.test(nav.userAgent);
+  }
+
   function downloadLoadedArtifact() {
     const host = global.washmhostExports &&
       typeof global.washmhostExports.getActiveHost === 'function'
@@ -1552,7 +1563,7 @@
     }
     const anchor = global.document.createElement('a');
     anchor.href = url;
-    anchor.download = 'kabibi.bat';
+    anchor.download = isWindowsBrowser() ? 'kabibi.exe' : 'kabibi.sh';
     anchor.style.display = 'none';
     global.document.body.appendChild(anchor);
     try {

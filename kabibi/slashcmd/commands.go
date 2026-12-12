@@ -17,7 +17,7 @@ type Command struct {
 var commands = []Command{
 	{Name: "/copy", Description: "Copy selected files or paths"},
 	{Name: "/delete", Description: "Delete selected files or paths"},
-	{Name: "/download", Description: "Download kabibi.bat", BrowserOnly: true},
+	{Name: "/download", Description: "Download kabibi", BrowserOnly: true},
 	{Name: "/edit", Description: "Edit a selected file or path"},
 	{Name: "/mkdir", Description: "Create a directory"},
 	{Name: "/model", Description: "Choose an AI provider and model"},

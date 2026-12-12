@@ -46,7 +46,7 @@ test('development vegetable resolves from the source checkout layout', async (t)
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kabibi-extension-dev-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const extensionPath = path.join(root, 'kabibi', 'vscode');
-  const vegetablePath = path.join(root, 'release', 'dist', 'kabibi.bat');
+  const vegetablePath = path.join(root, 'release', 'dist', 'kabibi.sh');
   await fs.mkdir(extensionPath, { recursive: true });
   await fs.mkdir(path.dirname(vegetablePath), { recursive: true });
   await fs.writeFile(path.join(root, 'go.mod'), 'module test\n');
@@ -71,7 +71,7 @@ test('source checkout selects the development artifact even before it is built',
 
   assert.equal(
     extension.findDevelopmentVegetable(extensionPath),
-    path.join(root, 'release', 'dist', 'kabibi.bat')
+    path.join(root, 'release', 'dist', 'kabibi.sh')
   );
 });
 

@@ -153,10 +153,11 @@ func main() {
 
 	var brainWasmPath string
 	if !runnerMode {
-		brainWasmPath = filepath.Join(componentsDir, targetName+".wasm")
-		targetDir := filepath.Join(repoRoot, targetName)
-		fmt.Printf("🍆  Compiling Go WASM brain %s -> %s...\n", targetName, brainWasmPath)
-		if err := mohabbat.BuildGoBrainWasm(repoRoot, targetDir, brainWasmPath, verbose); err != nil {
+		targetDir := filepath.Join(repoRoot, filepath.FromSlash(targetName))
+		brainName := filepath.Base(targetDir)
+		brainWasmPath = filepath.Join(componentsDir, brainName+".wasm")
+		fmt.Printf("🍆  Compiling WASM brain %s -> %s...\n", targetName, brainWasmPath)
+		if err := mohabbat.BuildProjectToWasm(repoRoot, targetDir, brainWasmPath, verbose); err != nil {
 			fmt.Fprintf(os.Stderr, "Error building %s.wasm: %v\n", targetName, err)
 			os.Exit(1)
 		}

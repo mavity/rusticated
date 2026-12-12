@@ -703,16 +703,17 @@ func (r *testRun) runNode() {
 
 	for _, relPath := range selected {
 		if relPath == "kabibi/vscode/test/desktop-host.integration.test.js" {
-			kabibiBat := filepath.Join(r.root, "release", "dist", "kabibi.bat")
-			if !fileExists(kabibiBat) {
-				r.disable("node", target, relPath, "stat release/dist/kabibi.bat", "missing development vegetable")
+			kabibiSh := filepath.Join(r.root, "release", "dist", "kabibi.sh")
+			if !fileExists(kabibiSh) {
+				r.disable("node", target, relPath, "stat release/dist/kabibi.sh", "missing development vegetable")
 				continue
 			}
 			plat, arch := nodePlatformArch()
 			addonName := fmt.Sprintf("nodepty-%s-%s.node", plat, arch)
-			addonPath := filepath.Join(r.root, "kabibi", "vscode", addonName)
-			if !fileExists(addonPath) {
-				r.disable("node", target, relPath, "stat kabibi/vscode/"+addonName, "missing native Node PTY addon")
+			nextAddonPath := filepath.Join(r.root, "mohabbat-next", "brot", "node", "out", addonName)
+			stagedAddonPath := filepath.Join(r.root, "kabibi", "vscode", addonName)
+			if !fileExists(nextAddonPath) && !fileExists(stagedAddonPath) {
+				r.disable("node", target, relPath, "stat "+addonName, "missing native Node PTY addon")
 				continue
 			}
 		}

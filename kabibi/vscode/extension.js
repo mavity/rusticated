@@ -529,7 +529,7 @@
         !fs.existsSync(path.join(resolvedExtensionPath, 'package.json'))) {
       return null;
     }
-    return path.join(repositoryRoot, 'release', 'dist', 'kabibi.bat');
+    return path.join(repositoryRoot, 'release', 'dist', 'kabibi.sh');
   }
 
   async function ensureRuntimeModules(vscode, extensionUri) {
@@ -595,7 +595,7 @@
       rawBytes = await require('node:fs/promises').readFile(devPath);
     } else {
       let lastError = null;
-      for (const name of ['kabibi.bat', 'kabibi.wasm']) {
+      for (const name of ['kabibi.sh', 'kabibi.exe', 'kabibi.wasm']) {
         try {
           rawBytes = await vscode.workspace.fs.readFile(
             vscode.Uri.joinPath(extensionUri, name)
@@ -607,7 +607,7 @@
       }
       if (!rawBytes || rawBytes.byteLength === 0) {
         throw new Error(
-          `Unable to read packaged kabibi.bat or kabibi.wasm: ${lastError ? lastError.message : 'not found'}`
+          `Unable to read packaged kabibi.sh, kabibi.exe, or kabibi.wasm: ${lastError ? lastError.message : 'not found'}`
         );
       }
     }
@@ -846,10 +846,12 @@
       ensureNodeWashmhost(context.extensionUri.fsPath),
       loadCachedKabibiBundle(vscode, context.extensionUri, washmhostExports)
     ]);
-    const addonPath = path.join(
-      context.extensionUri.fsPath,
-      `nodepty-${process.platform}-${process.arch}.node`
-    );
+    const addonName = `nodepty-${process.platform}-${process.arch}.node`;
+    const devAddonPath = developmentVegetablePath
+      ? path.resolve(context.extensionUri.fsPath, '..', '..', 'mohabbat-next', 'brot', 'node', 'out', addonName)
+      : null;
+    const stagedAddonPath = path.join(context.extensionUri.fsPath, addonName);
+    const addonPath = (devAddonPath && fs.existsSync(devAddonPath)) ? devAddonPath : stagedAddonPath;
     if (!fs.existsSync(addonPath)) {
       throw new Error(`Node PTY addon is missing: ${addonPath}`);
     }

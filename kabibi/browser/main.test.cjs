@@ -419,9 +419,9 @@ test('default mode mounts inside the caller parent without taking over its layou
     assert.equal(listeners.size, 0);
   });
 
-  test('downloadLoadedArtifact downloads the exact loaded URL as kabibi.bat', () => {
+  test('downloadLoadedArtifact downloads the exact loaded URL as kabibi.exe on Windows and kabibi.sh otherwise', () => {
     const { document, context, api } = createHarness();
-    const url = './release/dist/kabibi.bat';
+    const url = './release/dist/kabibi.sh';
     let clicked;
     context.washmhostExports = {
       getActiveHost: () => ({ getLoadedWasmURL: () => url })
@@ -435,12 +435,19 @@ test('default mode mounts inside the caller parent without taking over its layou
       return element;
     };
 
+    context.navigator = { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' };
     assert.equal(api.downloadLoadedArtifact(), url);
     assert.ok(clicked);
     assert.equal(clicked.href, url);
-    assert.equal(clicked.download, 'kabibi.bat');
+    assert.equal(clicked.download, 'kabibi.exe');
     assert.equal(clicked.parentElement, null);
     assert.equal(document.body.children.length, 0);
+
+    clicked = undefined;
+    context.navigator = { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' };
+    assert.equal(api.downloadLoadedArtifact(), url);
+    assert.ok(clicked);
+    assert.equal(clicked.download, 'kabibi.sh');
   });
 
   assert.equal(mounted.parent, parent);

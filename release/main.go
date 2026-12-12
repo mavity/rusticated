@@ -35,17 +35,17 @@ type BuiltArtifact struct {
 }
 
 var allTargets = []Target{
-	{ProjectDir: ".", OutputName: "mohab.bat", Language: "Go", Desc: "Self-hosting Mohabbat compiler and vegetable orchestrator"},
-	{ProjectDir: "kabibi", OutputName: "kabibi.bat", Language: "Go", Desc: "Flagship interactive shell with built-in AI assistant"},
-	{ProjectDir: "demo", OutputName: "demo.bat", Language: "Rust", Desc: "Rust asynchronous I/O, terminal control, and cancellation demo"},
-	{ProjectDir: "demo/loch", OutputName: "loch.bat", Language: "Rust", Desc: "Dual-panel terminal file manager built on Ratatui"},
-	{ProjectDir: "kabibi-rust", OutputName: "kabibi-rust.bat", Language: "Rust", Desc: "Rust prototype of the interactive shell and side-panel interface"},
-	{ProjectDir: "demo-go", OutputName: "demo-go.bat", Language: "Go", Desc: "Go asynchronous file operations and cancelable network requests"},
-	{ProjectDir: "demo-go/trivial", OutputName: "trivial.bat", Language: "Go", Desc: "Minimal hello-world showing baseline vegetable startup footprint"},
-	{ProjectDir: "demo-go/curl", OutputName: "curl.bat", Language: "Go", Desc: "Universal HTTP/HTTPS client running inside rusticated WASM"},
-	{ProjectDir: "demo-go/server", OutputName: "server.bat", Language: "Go", Desc: "Lightweight HTTP server running inside rusticated WASM"},
-	{ProjectDir: "ocr4", OutputName: "ocr4.bat", Language: "Go", Desc: "OCR image processing engine with neural model runtime"},
-	{ProjectDir: "pope", OutputName: "pope.bat", Language: "Go", Desc: "Terminal agent runner and automated tool invocation engine"},
+	{ProjectDir: ".", OutputName: "mohab.sh", Language: "Go", Desc: "Self-hosting Mohabbat compiler and vegetable orchestrator"},
+	{ProjectDir: "kabibi", OutputName: "kabibi.sh", Language: "Go", Desc: "Flagship interactive shell with built-in AI assistant"},
+	{ProjectDir: "demo", OutputName: "demo.sh", Language: "Rust", Desc: "Rust asynchronous I/O, terminal control, and cancellation demo"},
+	{ProjectDir: "demo/loch", OutputName: "loch.sh", Language: "Rust", Desc: "Dual-panel terminal file manager built on Ratatui"},
+	{ProjectDir: "kabibi-rust", OutputName: "kabibi-rust.sh", Language: "Rust", Desc: "Rust prototype of the interactive shell and side-panel interface"},
+	{ProjectDir: "demo-go", OutputName: "demo-go.sh", Language: "Go", Desc: "Go asynchronous file operations and cancelable network requests"},
+	{ProjectDir: "demo-go/trivial", OutputName: "trivial.sh", Language: "Go", Desc: "Minimal hello-world showing baseline vegetable startup footprint"},
+	{ProjectDir: "demo-go/curl", OutputName: "curl.sh", Language: "Go", Desc: "Universal HTTP/HTTPS client running inside rusticated WASM"},
+	{ProjectDir: "demo-go/server", OutputName: "server.sh", Language: "Go", Desc: "Lightweight HTTP server running inside rusticated WASM"},
+	{ProjectDir: "ocr4", OutputName: "ocr4.sh", Language: "Go", Desc: "OCR image processing engine with neural model runtime"},
+	{ProjectDir: "pope", OutputName: "pope.sh", Language: "Go", Desc: "Terminal agent runner and automated tool invocation engine"},
 }
 
 func printHelp(version string) {
@@ -53,7 +53,7 @@ func printHelp(version string) {
 Orchestrates building all workspace projects into self-contained vegetables
 	and staging a complete website distribution in release/dist/.
 
-Mohabbat turns Go and Rust projects into single-file polyglot executables (*.bat)
+Mohabbat turns Go and Rust projects into single-file polyglot executables (*.sh)
 capable of running across Linux, Windows, macOS, and in browsers via washmhost.
 This tool executes the build pipeline sequentially to populate release/dist/.
 The first build error immediately halts the batch.
@@ -137,10 +137,11 @@ func main() {
 		fmt.Println("--------------------------------------------------------------------------------")
 
 		tStep := time.Now()
-		args := []string{"run", ".", t.ProjectDir, "-o", destPath}
+		args := []string{"run", "./mohabbat-next/build", "-o", destPath}
 		if verbose {
 			args = append(args, "-v")
 		}
+		args = append(args, t.ProjectDir)
 
 		subCmd := exec.Command("go", args...)
 		subCmd.Dir = ws
@@ -182,11 +183,12 @@ func main() {
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "index.js"), dst: filepath.Join(distDir, "washmhost.js")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost.js")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "node", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost-node.mjs")},
-		{src: filepath.Join(distDir, "kabibi.bat"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.bat")},
+		{src: filepath.Join(distDir, "kabibi.sh"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.sh")},
 	}
 	for _, name := range []string{
 		"linux-x64",
 		"linux-arm64",
+		"darwin-x64",
 		"darwin-arm64",
 		"win32-x64",
 		"win32-arm64",
@@ -195,7 +197,7 @@ func main() {
 			src string
 			dst string
 		}{
-			src: filepath.Join(ws, "target", "mohabbat-build", "nodepty-"+name+".node"),
+			src: filepath.Join(ws, "mohabbat-next", "brot", "node", "out", "nodepty-"+name+".node"),
 			dst: filepath.Join(ws, "kabibi", "vscode", "nodepty-"+name+".node"),
 		})
 	}

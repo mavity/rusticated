@@ -217,6 +217,12 @@ func findGoMod(dir string) string {
 	}
 }
 
+// BuildProjectToWasm auto-detects a Go or Rust project and compiles it to a
+// rusticated WASM brain.
+func BuildProjectToWasm(ws, projectDir, outputWasm string, verbose bool) error {
+	return buildProjectToWasm(ws, projectDir, outputWasm, verbose)
+}
+
 // buildProjectToWasm auto-detects Go vs Rust project and builds to WASM.
 func buildProjectToWasm(ws, projectDir, outputWasm string, verbose bool) error {
 	// Resolve projectDir.
