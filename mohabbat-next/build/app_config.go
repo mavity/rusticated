@@ -84,3 +84,35 @@ func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
 	}
 	return outPath, nil
 }
+
+func appendUleb128(dst []byte, v uint32) []byte {
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v != 0 {
+			b |= 0x80
+		}
+		dst = append(dst, b)
+		if v == 0 {
+			return dst
+		}
+	}
+}
+
+// appendWasmCustomSection appends a valid WASM custom section (id=0) to wasmBytes.
+func appendWasmCustomSection(wasmBytes []byte, name string, payload []byte) []byte {
+	if len(wasmBytes) < 8 || string(wasmBytes[:4]) != "\x00asm" {
+		return wasmBytes
+	}
+	var secBody []byte
+	secBody = appendUleb128(secBody, uint32(len(name)))
+	secBody = append(secBody, name...)
+	secBody = append(secBody, payload...)
+
+	out := make([]byte, 0, len(wasmBytes)+1+5+len(secBody))
+	out = append(out, wasmBytes...)
+	out = append(out, 0x00) // custom section id
+	out = appendUleb128(out, uint32(len(secBody)))
+	out = append(out, secBody...)
+	return out
+}

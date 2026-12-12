@@ -5,12 +5,14 @@ pub const SourceKind = enum {
     toolchain_rust,
     toolchain_c,
     toolchain_zig,
+    toolchain_python,
+    toolchain_node,
     url,
     local_file,
 
     pub fn isToolchain(self: SourceKind) bool {
         return switch (self) {
-            .toolchain_go, .toolchain_rust, .toolchain_c, .toolchain_zig => true,
+            .toolchain_go, .toolchain_rust, .toolchain_c, .toolchain_zig, .toolchain_python, .toolchain_node => true,
             .url, .local_file => false,
         };
     }
@@ -59,8 +61,10 @@ pub fn hasUrlScheme(s: []const u8) bool {
 pub fn classifySource(source: []const u8) SourceKind {
     if (std.mem.eql(u8, source, "go") or std.mem.eql(u8, source, "golang")) return .toolchain_go;
     if (std.mem.eql(u8, source, "rust")) return .toolchain_rust;
-    if (std.mem.eql(u8, source, "c")) return .toolchain_c;
+    if (std.mem.eql(u8, source, "c") or std.mem.eql(u8, source, "crt-musl")) return .toolchain_c;
     if (std.mem.eql(u8, source, "zig")) return .toolchain_zig;
+    if (std.mem.eql(u8, source, "python")) return .toolchain_python;
+    if (std.mem.eql(u8, source, "node")) return .toolchain_node;
     if (hasUrlScheme(source)) return .url;
     return .local_file;
 }
@@ -132,7 +136,7 @@ pub fn defaultMountPath(alloc: std.mem.Allocator, source: []const u8, kind: Sour
         .toolchain_go => return alloc.dupe(u8, "/opt/go"),
         .toolchain_rust => return alloc.dupe(u8, "/opt/rust"),
         .toolchain_zig => return alloc.dupe(u8, "/opt/zig"),
-        .toolchain_c => return alloc.dupe(u8, "/"),
+        .toolchain_c, .toolchain_python, .toolchain_node => return alloc.dupe(u8, "/"),
         .url, .local_file => {
             var s = source;
             if (kind == .url) {

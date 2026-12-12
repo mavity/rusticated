@@ -3040,8 +3040,10 @@ function hasUrlScheme(s) {
 function classifyMountSource(source) {
   if (source === 'go' || source === 'golang') return 'toolchain_go';
   if (source === 'rust') return 'toolchain_rust';
-  if (source === 'c') return 'toolchain_c';
+  if (source === 'c' || source === 'crt-musl') return 'toolchain_c';
   if (source === 'zig') return 'toolchain_zig';
+  if (source === 'python') return 'toolchain_python';
+  if (source === 'node') return 'toolchain_node';
   if (hasUrlScheme(source)) return 'url';
   return 'local_file';
 }
@@ -3098,7 +3100,7 @@ function defaultMountPath(source, kind) {
   if (kind === 'toolchain_go') return '/opt/go';
   if (kind === 'toolchain_rust') return '/opt/rust';
   if (kind === 'toolchain_zig') return '/opt/zig';
-  if (kind === 'toolchain_c') return '/';
+  if (kind === 'toolchain_c' || kind === 'toolchain_python' || kind === 'toolchain_node') return '/';
   let s = source;
   if (kind === 'url') {
     const q = s.indexOf('?');
@@ -3439,8 +3441,13 @@ export function mergeMountEnvObject(baseEnv, specs) {
       extraBins.push(`${mp}/bin`, '/usr/bin');
       setIfMissing('CARGO_HOME', '/home/user/.cargo');
       setIfMissing('LD_LIBRARY_PATH', `/lib:/usr/lib:${mp}/lib`);
-    } else if (sp.kind === 'toolchain_c') {
+    } else if (sp.kind === 'toolchain_c' || sp.kind === 'toolchain_python' || sp.kind === 'toolchain_node') {
       extraBins.push(mp ? `${mp}/usr/bin` : '/usr/bin');
+      if (sp.kind === 'toolchain_python') setIfMissing('PYTHONDONTWRITEBYTECODE', '1');
+      if (sp.kind === 'toolchain_python' || sp.kind === 'toolchain_node') {
+        setIfMissing('SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt');
+        setIfMissing('LD_LIBRARY_PATH', '/lib:/usr/lib');
+      }
     }
   }
   if (extraBins.length > 0) {
@@ -3915,15 +3922,8 @@ export async function tryMountGitHTTP(rawUrl, m, fetchImpl = fetch) {
 }
 
 function getMountCacheBaseDir() {
-  if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return path.join(base, 'kabibi', 'mounts');
-  }
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Caches', 'kabibi', 'mounts');
-  }
   const base = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
-  return path.join(base, 'kabibi', 'mounts');
+  return path.join(base, 'mohabbat', 'mounts');
 }
 
 async function fetchCachedArchiveNode(tcName, dl, fetchImpl = fetch) {
@@ -4023,7 +4023,7 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
       return { url: u, expectedSha256: hashes.get(s) || '', strip: 2 };
     });
   }
-  if (kind === 'toolchain_c') {
+  if (kind === 'toolchain_c' || kind === 'toolchain_python' || kind === 'toolchain_node') {
     const repos = [
       'https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/',
       'https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/aarch64/',
@@ -4066,7 +4066,11 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
       }
       flush();
     }
-    const stack = ['musl', 'musl-dev', 'libgcc', 'binutils', 'gcc', 'ca-certificates-bundle'];
+    const stack = kind === 'toolchain_python'
+      ? ['python3', 'ca-certificates-bundle']
+      : kind === 'toolchain_node'
+        ? ['nodejs', 'npm', 'ca-certificates-bundle']
+        : ['musl', 'musl-dev', 'libgcc', 'binutils', 'gcc', 'ca-certificates-bundle'];
     const resolved = new Set();
     const out = [];
     while (stack.length > 0) {
@@ -4091,9 +4095,9 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
 export async function loadMounts(rawSpecs, opts = {}) {
   if (!rawSpecs || rawSpecs.length === 0) return null;
   const specs = rawSpecs.map(parseMountParam);
-  const hasRust = specs.some(s => s.kind === 'toolchain_rust');
+  const needsC = specs.some(s => s.kind === 'toolchain_rust' || s.kind === 'toolchain_python' || s.kind === 'toolchain_node');
   const hasCRoot = specs.some(s => s.kind === 'toolchain_c' && s.mountPath === '/');
-  if (hasRust && !hasCRoot) {
+  if (needsC && !hasCRoot) {
     specs.unshift({ mountPath: '/', source: 'c', kind: 'toolchain_c' });
   }
   const table = new MountTable();

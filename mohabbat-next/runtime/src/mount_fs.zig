@@ -626,7 +626,7 @@ pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, spe
                 try setIfMissing(alloc, &keys, &vals, "LD_LIBRARY_PATH", ld);
                 try extra_bins.append(alloc, @constCast("/usr/bin"));
             },
-            .toolchain_c => {
+            .toolchain_c, .toolchain_python, .toolchain_node => {
                 const base = std.mem.trimEnd(u8, sp.mount_path, "/");
                 const b = if (base.len == 0)
                     try alloc.dupe(u8, "/usr/bin")
@@ -634,6 +634,13 @@ pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, spe
                     try std.fmt.allocPrint(alloc, "{s}/usr/bin", .{base});
                 try owned_strings.append(alloc, b);
                 try extra_bins.append(alloc, b);
+                if (sp.kind == .toolchain_python) {
+                    try setIfMissing(alloc, &keys, &vals, "PYTHONDONTWRITEBYTECODE", "1");
+                }
+                if (sp.kind == .toolchain_python or sp.kind == .toolchain_node) {
+                    try setIfMissing(alloc, &keys, &vals, "SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
+                    try setIfMissing(alloc, &keys, &vals, "LD_LIBRARY_PATH", "/lib:/usr/lib");
+                }
             },
             else => {},
         }
