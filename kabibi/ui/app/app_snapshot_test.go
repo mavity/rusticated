@@ -1,11 +1,13 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/ui"
@@ -144,6 +146,20 @@ func assertAppSnapshot(t *testing.T, snapFile string, widget *AppWidget, scrollb
 	}
 }
 
+type snapshotFileInfo struct {
+	name  string
+	size  int64
+	mode  os.FileMode
+	isDir bool
+}
+
+func (f snapshotFileInfo) Name() string       { return f.name }
+func (f snapshotFileInfo) Size() int64        { return f.size }
+func (f snapshotFileInfo) Mode() os.FileMode  { return f.mode }
+func (f snapshotFileInfo) ModTime() time.Time { return time.Time{} }
+func (f snapshotFileInfo) IsDir() bool        { return f.isDir }
+func (f snapshotFileInfo) Sys() any           { return nil }
+
 type deterministicSnapshotFS struct{}
 
 func (deterministicSnapshotFS) ReadDir(path string) ([]filemanager.FSEntry, error) {
@@ -154,6 +170,21 @@ func (deterministicSnapshotFS) ReadDir(path string) ([]filemanager.FSEntry, erro
 		{Name: "main.go", Size: 4096, Mode: 0o644},
 		{Name: "README.md", Size: 2048, Mode: 0o644},
 	}, nil
+}
+
+func (d deterministicSnapshotFS) Lstat(path string) (os.FileInfo, error) {
+	base := filepath.Base(path)
+	entries, _ := d.ReadDir(filepath.Dir(path))
+	for _, e := range entries {
+		if e.Name == base {
+			mode := e.Mode
+			if e.IsDir {
+				mode |= os.ModeDir
+			}
+			return snapshotFileInfo{name: e.Name, size: e.Size, mode: mode, isDir: e.IsDir}, nil
+		}
+	}
+	return snapshotFileInfo{name: base, mode: os.ModeDir | 0o755, isDir: true}, nil
 }
 
 func newBluePanelsSnapshotWidget(scrollback *string) *AppWidget {
@@ -169,6 +200,8 @@ func newBluePanelsSnapshotWidget(scrollback *string) *AppWidget {
 	w.SetPanelsVisible(true)
 	_ = w.Panels().Left.LoadDir("/workspace/left")
 	_ = w.Panels().Right.LoadDir("/workspace/right")
+	_ = w.Panels().WaitStats(context.Background())
+	w.drainPendingDispatches()
 	w.Panels().Left.Title = "left"
 	w.Panels().Right.Title = "right"
 	return w
