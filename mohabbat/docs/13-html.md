@@ -31,7 +31,7 @@ The Windows PE header leaves two small regions before `PE\0\0` (at offset `0x80`
 |---|---|---|---|
 | `0x00..0x3B` | Up to 59 bytes | `MZ=1;eval "$(tail -c +OFF "$0")";exit\n` | **PE:** MZ magic. **sh:** evaluates `bootstrap.sh` and exits. **HTML:** brief text node, removed during takeover. |
 | `0x3C..0x3F` | 4 bytes | `e_lfanew` (`0x80 0x00 0x00 0x00`) | **PE:** offset to `PE\0\0`. **sh:** never reached. **HTML:** four bytes before `<meta>`. |
-| `0x40..0x5C` | 29 bytes | `<meta charset=utf-8><noembed>` | **PE:** unused DOS stub bytes. **sh:** never reached. **HTML:** locks UTF-8 encoding and enters hidden RAWTEXT mode (not CSS). |
+| `0x40..0x7C` | 61 bytes | `<meta charset=utf-8><body bgcolor=#000 text=#000><noembed>` | **PE:** unused DOS stub bytes. **sh:** never reached. **HTML:** locks UTF-8 encoding, paints the initial `MZ=` dump black-on-black, and enters hidden RAWTEXT mode (not CSS). |
 | `0x80..` | PE + native payloads | Windows host PE, five raw Brot launchers (Linux/Android/Darwin), and Node `starter.js` | **PE:** mapped by Windows loader. **sh:** payloads extracted by offset/length. **HTML:** swallowed inside `<noembed>`. |
 | `<zstd_tag>` | Base64 | `</noembed><noembed id=z>Base64(zstd.wasm)</noembed>` | **PE:** overlay, ignored. **sh:** before `bootstrapOffset`, unseen. **HTML/Node:** zstd WASM payload. |
 | `<pool_tag>` | Base122h | `<noembed id=p>Base122h(zstd(MHBTPOOL))</noembed>` | **PE/sh/Node/HTML:** single shared pool. |
@@ -52,7 +52,7 @@ The Windows PE header leaves two small regions before `PE\0\0` (at offset `0x80`
 4. **Payload offsets point to encoded inner text.**
    `MHBTTAIL`, `MHBTNODE`, and `bootstrap.sh` (`PoolOffset`, `PoolLength`, `NodeZstdWasmOffset`, `NodeZstdWasmLength`) point directly to the encoded inner text between `<noembed id=…>` and `</noembed>`, not to the HTML tags themselves.
 5. **HTML5 RAWTEXT collision and prescan checks.**
-   * `assembleVegetable()` MUST verify `peOffset >= 0x5D` (`0x40 + len("<meta charset=utf-8><noembed>")`).
+   * `assembleVegetable()` MUST verify `peOffset >= 0x7D` (`0x40 + len("<meta charset=utf-8><body bgcolor=#000 text=#000><noembed>")`).
    * `assembleVegetable()` MUST reject any `<` byte (`0x3C`) in `0x00..0x3F` so the HTML5 encoding prescan cleanly reaches `<meta charset=utf-8>` at `0x40`.
    * `assembleVegetable()` MUST assert that the raw binary span `0x5D..<zstd_tag>` contains no case-insensitive `</noembed` followed by `\t`, `\n`, `\f`, ` `, `/`, or `>` (the exact HTML5 RAWTEXT end-tag condition).
    * Neither Base64 (`<noembed id=z>`) nor Base122h (`<noembed id=p>`) can ever emit `<`, so their `<noembed>` containers cannot close prematurely.

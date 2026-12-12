@@ -1,12 +1,5 @@
-(async function () {
-  const exports = window.__mhbt;
-  delete window.__mhbt;
-  if (!exports) throw new Error('Missing __mhbt exports');
-
-  const poolPtr = exports.pool_ptr() >>> 0;
-  const poolLen = exports.pool_len() >>> 0;
-  const poolCopy = new Uint8Array(poolLen);
-  poolCopy.set(new Uint8Array(exports.memory.buffer, poolPtr, poolLen));
+(function (global) {
+  'use strict';
 
   function parsePoolToc(pool) {
     if (pool.length < 16) throw new Error('MHBTPOOL header truncated');
@@ -32,76 +25,160 @@
     return entries;
   }
 
-  const entries = parsePoolToc(poolCopy);
-  const browserHostJs = entries.get('washmhost-browser.js');
-  const brainWasm = entries.get('brain.wasm');
-  if (!browserHostJs || !brainWasm) {
-    throw new Error('MHBTPOOL missing washmhost-browser.js or brain.wasm');
-  }
-  const kwemuWasm = entries.get('kwemu.wasm') || null;
-  const xtermCss = entries.get('xterm.css') || null;
-  const xtermJs = entries.get('xterm.js') || null;
-
-  document.open();
-  document.write(
-    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Mohabbat</title>' +
-    '<style>html,body{margin:0;padding:0;height:100%;background:#111;color:#eee;font-family:monospace}' +
-    '#term{height:100%;width:100%;padding:8px;box-sizing:border-box;overflow:auto;white-space:pre-wrap}</style>' +
-    '</head><body><div id="term"></div></body></html>'
-  );
-  document.close();
-
-  const dec = new TextDecoder();
-  (0, eval)(dec.decode(browserHostJs));
-
-  const termEl = document.getElementById('term');
-  let writeOut;
-  let controller = null;
-
-  if (xtermJs && xtermCss) {
-    const styleEl = document.createElement('style');
-    styleEl.textContent = dec.decode(xtermCss);
-    document.head.appendChild(styleEl);
-    (0, eval)(dec.decode(xtermJs));
-    const TermCtor = globalThis.Terminal || (globalThis.window && globalThis.window.Terminal);
-    if (TermCtor) {
-      const term = new TermCtor({ convertEol: true });
-      term.open(termEl);
-      term.onData((data) => {
-        if (controller) controller.pushStdin(data);
-      });
-      writeOut = (chunk) => {
-        term.write(typeof chunk === 'string' ? chunk : dec.decode(chunk, { stream: true }));
-      };
+  function evalPoolScript(entries, dec, name, required) {
+    const bytes = entries.get(name);
+    if (!bytes) {
+      if (required) throw new Error('MHBTPOOL missing ' + name);
+      return false;
     }
+    (0, eval)(dec.decode(bytes));
+    return true;
   }
 
-  if (!writeOut) {
-    writeOut = (chunk) => {
-      const text = typeof chunk === 'string' ? chunk : dec.decode(chunk, { stream: true });
-      termEl.textContent += text;
-      termEl.scrollTop = termEl.scrollHeight;
+  global.__mhbtBoot = async function __mhbtBoot(exports) {
+    if (!exports) throw new Error('Missing zstd.wasm exports');
+
+    const poolPtr = exports.pool_ptr() >>> 0;
+    const poolLen = exports.pool_len() >>> 0;
+    const poolCopy = new Uint8Array(poolLen);
+    poolCopy.set(new Uint8Array(exports.memory.buffer, poolPtr, poolLen));
+
+    const entries = parsePoolToc(poolCopy);
+    const brainWasm = entries.get('brain.wasm');
+    if (!brainWasm) {
+      throw new Error('MHBTPOOL missing brain.wasm');
+    }
+    const kwemuWasm = entries.get('kwemu.wasm') || null;
+    const dec = new TextDecoder();
+
+    const search = global.location && typeof global.location.search === 'string'
+      ? global.location.search
+      : '';
+    const pathname = global.location && typeof global.location.pathname === 'string'
+      ? global.location.pathname
+      : '';
+    const pageTitle = pathname
+      ? (pathname.replace(/\/+$/, '').split('/').pop() || 'Mohabbat').replace(/\.html?$/i, '')
+      : 'Mohabbat';
+
+    const defaultIcon = 'data:image/svg+xml,' + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
+      '<rect width="64" height="64" rx="14" fill="#0d1117"/>' +
+      '<path d="M16 22l12 10-12 10" stroke="#5eead4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
+      '<path d="M32 42h16" stroke="#5eead4" stroke-width="5" stroke-linecap="round"/>' +
+      '</svg>'
+    );
+
+    document.open();
+    document.write(
+      '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
+      '<link rel="icon" type="image/svg+xml" href="' + defaultIcon + '">' +
+      '<title>' + pageTitle.replace(/[<>&"]/g, '') + '</title>' +
+      '</head><body></body></html>'
+    );
+    document.close();
+
+    evalPoolScript(entries, dec, 'washmhost-browser.js', true);
+    evalPoolScript(entries, dec, 'xterm.js', true);
+    evalPoolScript(entries, dec, 'addon-fit.js', true);
+    evalPoolScript(entries, dec, 'addon-unicode-graphemes.js', false);
+    evalPoolScript(entries, dec, 'addon-webgl.js', false);
+    evalPoolScript(entries, dec, 'browser-crt.js', true);
+    evalPoolScript(entries, dec, 'browser-terminal.js', true);
+    evalPoolScript(entries, dec, 'browser-mount.js', true);
+
+    const xtermCssBytes = entries.get('xterm.css');
+    const xtermCss = xtermCssBytes ? dec.decode(xtermCssBytes) : '';
+
+    const parsedUrl = global.MohabbatMount.parseUrlParams(search, { pathname });
+
+    const zstdDecompress = (compBytes) => {
+      const inPtr = exports.zstd_alloc(compBytes.length) >>> 0;
+      if (!inPtr) throw new Error('zstd_alloc failed during mount');
+      new Uint8Array(exports.memory.buffer, inPtr, compBytes.length).set(compBytes);
+      const packed = exports.zstd_decompress(inPtr, compBytes.length);
+      if (!packed) throw new Error('zstd_decompress failed during mount');
+      const outPtr = Number(packed & 0xffffffffn) >>> 0;
+      const outLen = Number(packed >> 32n) >>> 0;
+      return new Uint8Array(exports.memory.buffer, outPtr, outLen).slice();
     };
-    window.addEventListener('keydown', (ev) => {
-      if (!controller) return;
-      if (ev.key === 'Enter') controller.pushStdin('\n');
-      else if (ev.key === 'Backspace') controller.pushStdin('\x7f');
-      else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey) controller.pushStdin(ev.key);
+
+    const brainCopy = new Uint8Array(brainWasm.length);
+    brainCopy.set(brainWasm);
+    let kwemuCopy = null;
+    if (kwemuWasm) {
+      kwemuCopy = new Uint8Array(kwemuWasm.length);
+      kwemuCopy.set(kwemuWasm);
+    }
+
+    const hostOptions = {
+      kwemu: kwemuCopy ? kwemuCopy.buffer : undefined,
+      args: parsedUrl.args,
+      mounts: []
+    };
+
+    if (parsedUrl.mounts.length > 0) {
+      const toolchains = [];
+      const customMounts = [];
+      for (const spec of parsedUrl.mounts) {
+        if (spec.kind.startsWith('toolchain_')) {
+          toolchains.push(spec.kind.replace('toolchain_', ''));
+        } else {
+          customMounts.push(spec);
+        }
+      }
+      if (toolchains.length > 0) {
+        hostOptions.toolchains = toolchains;
+      }
+      if (customMounts.length > 0) {
+        const added = [];
+        const collectingFS = {
+          addMount(m) { added.push(m); }
+        };
+        await global.MohabbatMount.bootstrapMounts(collectingFS, customMounts, {
+          zstdDecompress,
+          ZipMount: global.washmhostExports.ZipMount
+        });
+        hostOptions.mounts = added;
+      }
+    }
+
+    await global.MohabbatBrowser.ensureBrowserStyles(document, { xtermCss });
+
+    let useSuperDemo = !parsedUrl.flat &&
+      global.MohabbatBrowser.isSuperDemoEnabled(global, { window: global, flat: parsedUrl.flat }) &&
+      Boolean(global.MohabbatCRT || global.KabibiBrowserSuperDemo) &&
+      global.MohabbatBrowser.isWebGL2Supported(document);
+
+    let deps;
+    if (useSuperDemo) {
+      deps = await global.MohabbatBrowser.loadBrowserDependencies({ superDemo: true });
+      if (!deps.WebglAddon) useSuperDemo = false;
+    } else {
+      deps = await global.MohabbatBrowser.loadBrowserDependencies({ superDemo: false });
+    }
+
+    const mounted = await global.MohabbatBrowser.mount({
+      document,
+      window: global,
+      wasm: brainCopy.buffer,
+      hostOptions,
+      Terminal: deps.Terminal,
+      FitAddon: deps.FitAddon,
+      UnicodeGraphemesAddon: deps.UnicodeGraphemesAddon,
+      mode: useSuperDemo ? 'super-demo' : 'default',
+      flat: parsedUrl.flat,
+      superDemoDependencies: useSuperDemo
+        ? {
+            WebglAddon: deps.WebglAddon,
+            flat: parsedUrl.flat,
+            document
+          }
+        : undefined
     });
-  }
 
-  const brainCopy = new Uint8Array(brainWasm.length);
-  brainCopy.set(brainWasm);
-  let kwemuCopy = null;
-  if (kwemuWasm) {
-    kwemuCopy = new Uint8Array(kwemuWasm.length);
-    kwemuCopy.set(kwemuWasm);
-  }
-
-  controller = await globalThis.washmhostExports.washmhost({
-    wasm: brainCopy.buffer,
-    kwemu: kwemuCopy ? kwemuCopy.buffer : undefined,
-    stdout: writeOut,
-    stderr: writeOut,
-  });
-})();
+    global.__kabibiMountedBrowser = mounted;
+    return mounted;
+  };
+})(globalThis);

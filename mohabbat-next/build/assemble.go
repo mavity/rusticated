@@ -88,8 +88,14 @@ type AssemblyAssets struct {
 	WashmhostNodeJs        string
 	WashmhostBrowserJs     string
 	BrowserBootJs          string
+	BrowserTerminalJs      string
+	BrowserCrtJs           string
+	BrowserMountJs         string
 	XtermJs                string
 	XtermCss               string
+	AddonFitJs             string
+	AddonUnicodeGraphemesJs string
+	AddonWebglJs           string
 	NodePtyLinuxX64        string
 	NodePtyLinuxArm64      string
 	NodePtyDarwinX64       string
@@ -170,8 +176,14 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "washmhost-node.js", path: assets.WashmhostNodeJs},
 		{name: "washmhost-browser.js", path: assets.WashmhostBrowserJs},
 		{name: "browser-boot.js", path: assets.BrowserBootJs},
+		{name: "browser-terminal.js", path: assets.BrowserTerminalJs},
+		{name: "browser-crt.js", path: assets.BrowserCrtJs},
+		{name: "browser-mount.js", path: assets.BrowserMountJs},
 		{name: "xterm.js", path: assets.XtermJs},
 		{name: "xterm.css", path: assets.XtermCss},
+		{name: "addon-fit.js", path: assets.AddonFitJs},
+		{name: "addon-unicode-graphemes.js", path: assets.AddonUnicodeGraphemesJs},
+		{name: "addon-webgl.js", path: assets.AddonWebglJs},
 		{name: "nodepty-linux-x64.node", path: assets.NodePtyLinuxX64},
 		{name: "nodepty-linux-arm64.node", path: assets.NodePtyLinuxArm64},
 		{name: "nodepty-darwin-x64.node", path: assets.NodePtyDarwinX64},
@@ -250,7 +262,7 @@ func assembleRunner(windowsRunnerExe string, assets AssemblyAssets, outputExe st
 	return nil
 }
 
-const htmlMetaNoembed = "<meta charset=utf-8><noembed>"
+const htmlMetaNoembed = "<meta charset=utf-8><body bgcolor=#000 text=#000><noembed>"
 
 var base122hForbidden = [3]byte{0x00, 0x0D, 0x3C}
 
