@@ -1582,6 +1582,7 @@ fn pollNetAndReadAheads() void {
                 ra.len = n;
                 if (n == 0) ra.eof = true;
             }
+            wakePipeWaiters(0);
         }
     }
     for (&open_files) |*f| {
@@ -1594,6 +1595,7 @@ fn pollNetAndReadAheads() void {
                 f.net_state = 2;
                 f.net_err = 0;
             }
+            wakePipeWaiters(0);
         }
     }
 }
@@ -3272,6 +3274,20 @@ fn handleSyscall(t: *Thread) bool {
                         e_out[wi] |= bit;
                         total_ready += 1;
                     }
+                }
+            }
+            if (total_ready == 0 and nfds > 0) {
+                var should_block = true;
+                if (a4 != 0) {
+                    const sec = as.readUserU64(&phys, a4) orelse 0;
+                    const usec = as.readUserU64(&phys, a4 + 8) orelse 0;
+                    if (sec == 0 and usec == 0) should_block = false;
+                }
+                if (should_block) {
+                    t.regs.pc -= 4;
+                    t.state = .wait_pipe;
+                    t.pipe_idx = std.math.maxInt(usize);
+                    return true;
                 }
             }
             for (0..word_cnt) |wi| {
