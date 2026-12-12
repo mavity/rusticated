@@ -309,6 +309,15 @@ func main() {
 		},
 	}
 
+	nodePtyConfigs := []ZigNodePtyConfig{
+		{Name: "nodepty-linux-x64", ZigTarget: "x86_64-linux", OutFileName: "nodepty-linux-x64.node"},
+		{Name: "nodepty-linux-arm64", ZigTarget: "aarch64-linux", OutFileName: "nodepty-linux-arm64.node"},
+		{Name: "nodepty-darwin-x64", ZigTarget: "x86_64-macos", DarwinStub: darwinStubTbd, OutFileName: "nodepty-darwin-x64.node"},
+		{Name: "nodepty-darwin-arm64", ZigTarget: "aarch64-macos", DarwinStub: darwinStubTbd, OutFileName: "nodepty-darwin-arm64.node"},
+		{Name: "nodepty-win32-x64", ZigTarget: "x86_64-windows", OutFileName: "nodepty-win32-x64.node"},
+		{Name: "nodepty-win32-arm64", ZigTarget: "aarch64-windows", OutFileName: "nodepty-win32-arm64.node"},
+	}
+
 	var (
 		compileWg sync.WaitGroup
 		compileMu sync.Mutex
@@ -337,7 +346,9 @@ func main() {
 		}(def)
 	}
 
-	// Spawn Brot runner compilation goroutines
+	// Spawn Brot runner, zstd.wasm, and nodepty compilation goroutines
+	nodeOutDir := filepath.Join(nextDir, "brot", "node", "out")
+	var nodeZstdWasmPath string
 	if !runnerMode {
 		for _, bcfg := range brotConfigs {
 			compileWg.Add(1)
@@ -349,6 +360,34 @@ func main() {
 					compileMu.Unlock()
 				}
 			}(bcfg)
+		}
+
+		compileWg.Add(1)
+		go func() {
+			defer compileWg.Done()
+			p, err := buildZigZstdWasm(nextDir, nodeOutDir, verbose)
+			compileMu.Lock()
+			defer compileMu.Unlock()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("zstd.wasm: %w", err))
+				return
+			}
+			nodeZstdWasmPath = p
+		}()
+
+		for _, ncfg := range nodePtyConfigs {
+			compileWg.Add(1)
+			go func(ncfg ZigNodePtyConfig) {
+				defer compileWg.Done()
+				p, err := buildZigNodePty(nextDir, nodeOutDir, ncfg, verbose)
+				compileMu.Lock()
+				defer compileMu.Unlock()
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", ncfg.Name, err))
+					return
+				}
+				builtBins[ncfg.OutFileName] = p
+			}(ncfg)
 		}
 	}
 
@@ -397,11 +436,16 @@ func main() {
 			os.Exit(1)
 		}
 	} else {
-		// Step 4: Build Windows AnyCPU CLR Host
-		fmt.Println("🍆  [4/5] Compiling AnyCPU Windows CLR Host (MohabbatWindowsHost.exe)...")
+		// Step 4: Build Windows AnyCPU CLR Host and x64 emulation helper
+		fmt.Println("🍆  [4/5] Compiling Windows CLR Hosts (AnyCPU + x64)...")
 		windowsHostExe := filepath.Join(workDir, "MohabbatWindowsHost.exe")
 		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose); err != nil {
 			fmt.Fprintf(os.Stderr, "Error building Windows host: %v\n", err)
+			os.Exit(1)
+		}
+		windowsHostX64Exe := filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
+		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose); err != nil {
+			fmt.Fprintf(os.Stderr, "Error building Windows x64 host: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -442,6 +486,16 @@ func main() {
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			BrainWasm:              brainWasmPath,
 			KwemuWasm:              kwemuWasmPath,
+			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
+			NodeZstdWasm:           nodeZstdWasmPath,
+			WashmhostNodeJs:        filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "node", "index.js"),
+			NodePtyLinuxX64:        builtBins["nodepty-linux-x64.node"],
+			NodePtyLinuxArm64:      builtBins["nodepty-linux-arm64.node"],
+			NodePtyDarwinX64:       builtBins["nodepty-darwin-x64.node"],
+			NodePtyDarwinArm64:     builtBins["nodepty-darwin-arm64.node"],
+			NodePtyWin32X64:        builtBins["nodepty-win32-x64.node"],
+			NodePtyWin32Arm64:      builtBins["nodepty-win32-arm64.node"],
+			WindowsHostX64:         windowsHostX64Exe,
 		}
 
 		if err := assembleVegetable(windowsHostExe, assemblyAssets, templatesDir, outputPath); err != nil {

@@ -23,8 +23,81 @@ case "$SYSTEM" in
         fi
         ;;
     Darwin) SYSTEM=darwin ;;
-    *) echo "Unsupported platform: $SYSTEM $ARCH" >&2; exit 1 ;;
 esac
+
+PLATFORM_OVERRIDE=""
+ARG_COUNT=$#
+while [ "$ARG_COUNT" -gt 0 ]; do
+    if [ "$1" = "--platform" ] && [ "$ARG_COUNT" -ge 2 ]; then
+        PLATFORM_OVERRIDE="$2"
+        shift 2
+        ARG_COUNT=$((ARG_COUNT - 2))
+    elif [ "${1#--platform=}" != "$1" ]; then
+        PLATFORM_OVERRIDE="${1#--platform=}"
+        shift 1
+        ARG_COUNT=$((ARG_COUNT - 1))
+    else
+        ARG="$1"
+        shift 1
+        set -- "$@" "$ARG"
+        ARG_COUNT=$((ARG_COUNT - 1))
+    fi
+done
+
+TARGET=""
+if [ -n "$PLATFORM_OVERRIDE" ]; then
+    case "$PLATFORM_OVERRIDE" in
+        node)                           TARGET="node" ;;
+        linux-x86_64|linux-amd64)       TARGET="linux/x86_64" ;;
+        linux-aarch64|linux-arm64)      TARGET="linux/aarch64" ;;
+        android-aarch64|android-arm64)  TARGET="android/aarch64" ;;
+        darwin-x86_64|darwin-amd64)     TARGET="darwin/x86_64" ;;
+        darwin-aarch64|darwin-arm64)    TARGET="darwin/aarch64" ;;
+        amd64|x64)                      TARGET="$SYSTEM/x86_64" ;;
+        arm64)                          TARGET="$SYSTEM/aarch64" ;;
+        *)
+            echo "Invalid --platform: '$PLATFORM_OVERRIDE'" >&2
+            echo "Available: node, linux-x86_64, linux-aarch64, android-aarch64, darwin-x86_64, darwin-aarch64, amd64, arm64" >&2
+            exit 1
+            ;;
+    esac
+else
+    TARGET="$SYSTEM/$ARCH"
+fi
+
+if [ "${MOHABBAT_USE_NODE:-}" = "1" ]; then
+    TARGET="node"
+fi
+
+run_node() {
+    pool_off="$1"; pool_len="$2"; starter_off="$3"; starter_len="$4"; zstd_off="$5"; zstd_len="$6"
+    shift 6
+
+    if [ "$starter_len" = "0" ] || [ "$zstd_len" = "0" ]; then
+        echo "Node mode is not included in this vegetable" >&2
+        exit 1
+    fi
+
+    NODE_BIN=""
+    if command -v node >/dev/null 2>&1 && node -e "process.exit(parseInt(process.version.slice(1))<18)" 2>/dev/null; then
+        NODE_BIN="$(command -v node)"
+    else
+        for cand in /usr/local/bin/node /opt/homebrew/bin/node /usr/bin/node "$HOME"/.nvm/versions/node/v*/bin/node "$HOME"/.fnm/node-versions/*/installation/bin/node /usr/local/n/versions/node/*/bin/node "$HOME"/.volta/bin/node; do
+            if [ -x "$cand" ] && "$cand" -e "process.exit(parseInt(process.version.slice(1))<18)" 2>/dev/null; then
+                NODE_BIN="$cand"
+                break
+            fi
+        done
+    fi
+    if [ -z "$NODE_BIN" ]; then
+        echo "Unsupported platform ($TARGET) and Node.js >= 18 not found" >&2
+        exit 1
+    fi
+
+    NODE_JS_B64="$(tail -c "+$((starter_off + 1))" "$ME" 2>/dev/null | head -c "$starter_len" | base64 | tr -d '\r\n')"
+    [ -n "$NODE_JS_B64" ] || { echo "Failed to extract Node starter from $ME" >&2; exit 3; }
+    exec "$NODE_BIN" --input-type=module -e 'await import(process.argv[1])' -- "data:text/javascript;base64,$NODE_JS_B64" "$ME" "$pool_off" "$pool_len" "$zstd_off" "$zstd_len" "$@"
+}
 
 run() {
     b_off="$1"; b_len="$2"; pool_off="$3"; pool_len="$4"
@@ -44,12 +117,19 @@ run() {
     exec "$tmp_exe" "$ME" "$pool_off" "$pool_len" "$@"
 }
 
-case "$SYSTEM/$ARCH" in
+case "$TARGET" in
     linux/x86_64)    run {{.BrotLinuxX86_64Offset}} {{.BrotLinuxX86_64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
     linux/aarch64)   run {{.BrotLinuxAarch64Offset}} {{.BrotLinuxAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
     android/aarch64) run {{.BrotAndroidAarch64Offset}} {{.BrotAndroidAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
     darwin/x86_64)   run {{.BrotDarwinX86_64Offset}} {{.BrotDarwinX86_64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
     darwin/aarch64)  run {{.BrotDarwinAarch64Offset}} {{.BrotDarwinAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
-    *) echo "Unsupported target: $SYSTEM/$ARCH" >&2; exit 1 ;;
+    node)            run_node {{.PoolOffset}} {{.PoolLength}} {{.NodeStarterOffset}} {{.NodeStarterLength}} {{.NodeZstdWasmOffset}} {{.NodeZstdWasmLength}} "$@" ;;
+    *)
+        if [ -z "$PLATFORM_OVERRIDE" ]; then
+            run_node {{.PoolOffset}} {{.PoolLength}} {{.NodeStarterOffset}} {{.NodeStarterLength}} {{.NodeZstdWasmOffset}} {{.NodeZstdWasmLength}} "$@"
+        fi
+        echo "Unsupported target: $TARGET" >&2
+        exit 1
+        ;;
 esac
 exit 1
