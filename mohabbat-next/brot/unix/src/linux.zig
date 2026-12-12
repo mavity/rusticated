@@ -3,6 +3,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const pool = @import("pool.zig");
 const alloc_mod = @import("allocator.zig");
+const base122 = @import("base122.zig");
 const decompress = @import("decompress.zig");
 
 const PREFIX_ABI_OFFSET: usize = 0x20000;
@@ -154,7 +155,8 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
     }
     _ = linux.close(fd);
 
-    const raw_pool = decompress.decompressZstd(alloc_mod.OsAlloc{}, comp_buf) catch die("brot: zstd decompress failed\n", 20);
+    const decoded_len = base122.decodeInPlace(comp_buf) catch die("brot: base122 decode failed\n", 20);
+    const raw_pool = decompress.decompressZstd(alloc_mod.OsAlloc{}, comp_buf[0..decoded_len]) catch die("brot: zstd decompress failed\n", 20);
     alloc_mod.freeBytes(comp_buf);
 
     const pal_name = if (builtin.cpu.arch == .x86_64) "platform-linux-x86_64" else "platform-linux-aarch64";

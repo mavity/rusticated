@@ -664,7 +664,8 @@ internal static class Program
                 }
                 total += n;
             }
-            byte[] pool = DecompressZstandard(compressed);
+            int decodedLen = DecodeBase122hInPlace(compressed);
+            byte[] pool = DecompressZstandard(compressed, decodedLen);
             if (pool.Length < 16 || Encoding.ASCII.GetString(pool, 0, 8) != "MHBTPOOL")
             {
                 throw new InvalidOperationException("Decompressed shared pool has invalid magic.");
@@ -724,8 +725,94 @@ internal static class Program
         return component;
     }
 
-    private static byte[] DecompressZstandard(byte[] compressed)
+    private static int DecodeBase122hInPlace(byte[] buf)
     {
+        int[] forbidden = { 0x00, 0x0D, 0x3C };
+        int inIdx = 0;
+        int outIdx = 0;
+        int acc = 0;
+        int bits = 0;
+
+        while (inIdx < buf.Length)
+        {
+            int b0 = buf[inIdx];
+            if (b0 < 0x80)
+            {
+                inIdx++;
+                acc = (acc << 7) | b0;
+                bits += 7;
+                if (bits >= 8)
+                {
+                    bits -= 8;
+                    buf[outIdx++] = (byte)(acc >> bits);
+                    acc &= (1 << bits) - 1;
+                }
+            }
+            else
+            {
+                if (inIdx + 1 >= buf.Length)
+                {
+                    throw new InvalidOperationException("Truncated UTF-8 in Base122h pool.");
+                }
+                int b1 = buf[inIdx + 1];
+                if ((b0 & 0xE0) != 0xC0 || (b1 & 0xC0) != 0x80)
+                {
+                    throw new InvalidOperationException("Invalid UTF-8 in Base122h pool.");
+                }
+                int cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+                if (cp < 0x100 || cp >= 0x300)
+                {
+                    throw new InvalidOperationException("Invalid Base122h code point in pool.");
+                }
+                inIdx += 2;
+                int val = cp - 0x100;
+                int k = val >> 7;
+                int lo = val & 0x7F;
+                if (k < 3)
+                {
+                    acc = (acc << 7) | forbidden[k];
+                    bits += 7;
+                    if (bits >= 8)
+                    {
+                        bits -= 8;
+                        buf[outIdx++] = (byte)(acc >> bits);
+                        acc &= (1 << bits) - 1;
+                    }
+                    acc = (acc << 7) | lo;
+                    bits += 7;
+                    if (bits >= 8)
+                    {
+                        bits -= 8;
+                        buf[outIdx++] = (byte)(acc >> bits);
+                        acc &= (1 << bits) - 1;
+                    }
+                }
+                else
+                {
+                    if (inIdx != buf.Length)
+                    {
+                        throw new InvalidOperationException("Trailing data after Base122h EOF sentinel.");
+                    }
+                    acc = (acc << 7) | lo;
+                    bits += 7;
+                    if (bits >= 8)
+                    {
+                        bits -= 8;
+                        buf[outIdx++] = (byte)(acc >> bits);
+                        acc &= (1 << bits) - 1;
+                    }
+                }
+            }
+        }
+        return outIdx;
+    }
+
+    private static byte[] DecompressZstandard(byte[] compressed, int length)
+    {
+        if (length != compressed.Length)
+        {
+            Array.Resize(ref compressed, length);
+        }
         using (var decompressor = new Decompressor())
         {
             return decompressor.Unwrap(compressed).ToArray();

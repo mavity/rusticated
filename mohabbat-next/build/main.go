@@ -490,6 +490,8 @@ func main() {
 			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
 			NodeZstdWasm:           nodeZstdWasmPath,
 			WashmhostNodeJs:        filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "node", "index.js"),
+			WashmhostBrowserJs:     filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "browser", "index.js"),
+			BrowserBootJs:          filepath.Join(templatesDir, "browser-boot.js"),
 			NodePtyLinuxX64:        builtBins["nodepty-linux-x64.node"],
 			NodePtyLinuxArm64:      builtBins["nodepty-linux-arm64.node"],
 			NodePtyDarwinX64:       builtBins["nodepty-darwin-x64.node"],

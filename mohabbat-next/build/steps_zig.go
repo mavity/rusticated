@@ -225,7 +225,9 @@ func buildZigZstdWasm(nextDir, outDir string, verbose bool) (string, error) {
 	}
 	outPath := filepath.Join(outDir, "zstd.wasm")
 	rootZig := filepath.Join(nextDir, "brot", "node", "zstd_wasm.zig")
+	base122Zig := filepath.Join(nextDir, "brot", "unix", "src", "base122.zig")
 	decompZig := filepath.Join(nextDir, "brot", "unix", "src", "decompress.zig")
+	poolZig := filepath.Join(nextDir, "brot", "unix", "src", "pool.zig")
 
 	args := []string{
 		"build-exe",
@@ -234,10 +236,18 @@ func buildZigZstdWasm(nextDir, outDir string, verbose bool) (string, error) {
 		"-OReleaseSmall",
 		"-fstrip",
 		"--export=zstd_alloc",
+		"--export=b122_decode_inplace",
 		"--export=zstd_decompress",
+		"--export=pool_ptr",
+		"--export=pool_len",
+		"--export=browser_boot",
+		"--dep", "base122",
 		"--dep", "decompress",
+		"--dep", "pool",
 		"-Mroot=" + rootZig,
+		"-Mbase122=" + base122Zig,
 		"-Mdecompress=" + decompZig,
+		"-Mpool=" + poolZig,
 		"-femit-bin=" + outPath,
 	}
 	cmd := exec.Command("zig", args...)

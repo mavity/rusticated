@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -85,6 +86,10 @@ type AssemblyAssets struct {
 	NodeStarterJs          string
 	NodeZstdWasm           string
 	WashmhostNodeJs        string
+	WashmhostBrowserJs     string
+	BrowserBootJs          string
+	XtermJs                string
+	XtermCss               string
 	NodePtyLinuxX64        string
 	NodePtyLinuxArm64      string
 	NodePtyDarwinX64       string
@@ -163,6 +168,10 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 
 	optionalItems := []poolItem{
 		{name: "washmhost-node.js", path: assets.WashmhostNodeJs},
+		{name: "washmhost-browser.js", path: assets.WashmhostBrowserJs},
+		{name: "browser-boot.js", path: assets.BrowserBootJs},
+		{name: "xterm.js", path: assets.XtermJs},
+		{name: "xterm.css", path: assets.XtermCss},
 		{name: "nodepty-linux-x64.node", path: assets.NodePtyLinuxX64},
 		{name: "nodepty-linux-arm64.node", path: assets.NodePtyLinuxArm64},
 		{name: "nodepty-darwin-x64.node", path: assets.NodePtyDarwinX64},
@@ -241,13 +250,183 @@ func assembleRunner(windowsRunnerExe string, assets AssemblyAssets, outputExe st
 	return nil
 }
 
+const htmlMetaNoembed = "<meta charset=utf-8><noembed>"
+
+var base122hForbidden = [3]byte{0x00, 0x0D, 0x3C}
+
+func base122hForbiddenIndex(v byte) int {
+	for i, f := range base122hForbidden {
+		if v == f {
+			return i
+		}
+	}
+	return -1
+}
+
+func encodeBase122h(data []byte) []byte {
+	if len(data) == 0 {
+		return nil
+	}
+	out := make([]byte, 0, len(data)+len(data)/6+8)
+	bitPos := 0
+	totalBits := len(data) * 8
+
+	next7 := func() (byte, bool) {
+		if bitPos >= totalBits {
+			return 0, false
+		}
+		byteIdx := bitPos / 8
+		bitOff := bitPos % 8
+		rem := totalBits - bitPos
+		var b uint16 = uint16(data[byteIdx]) << 8
+		if byteIdx+1 < len(data) {
+			b |= uint16(data[byteIdx+1])
+		}
+		shift := 16 - bitOff - 7
+		chunk := byte((b >> shift) & 0x7F)
+		if rem < 7 {
+			// Mask off bits beyond totalBits (already 0 when byteIdx+1 >= len(data),
+			// but explicit mask guarantees trailing padding bits are 0).
+			mask := byte(0x7F) &^ ((1 << (7 - rem)) - 1)
+			chunk &= mask
+			bitPos = totalBits
+		} else {
+			bitPos += 7
+		}
+		return chunk, true
+	}
+
+	for {
+		v, ok := next7()
+		if !ok {
+			break
+		}
+		k := base122hForbiddenIndex(v)
+		if k < 0 {
+			out = append(out, v)
+			continue
+		}
+		vNext, hasNext := next7()
+		var cp int
+		if hasNext {
+			cp = 0x100 + (k << 7) + int(vNext)
+		} else {
+			cp = 0x100 + (3 << 7) + int(v)
+		}
+		out = append(out, byte(0xC0|(cp>>6)), byte(0x80|(cp&0x3F)))
+	}
+	return out
+}
+
+func decodeBase122h(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	out := make([]byte, 0, len(data))
+	var acc uint32
+	bits := 0
+
+	push7 := func(v byte) {
+		acc = (acc << 7) | uint32(v)
+		bits += 7
+		if bits >= 8 {
+			bits -= 8
+			out = append(out, byte(acc>>bits))
+			acc &= (uint32(1) << bits) - 1
+		}
+	}
+
+	i := 0
+	for i < len(data) {
+		b0 := data[i]
+		if b0 < 0x80 {
+			i++
+			push7(b0)
+			continue
+		}
+		if i+1 >= len(data) {
+			return nil, fmt.Errorf("truncated UTF-8 in Base122h at %d", i)
+		}
+		b1 := data[i+1]
+		if (b0&0xE0) != 0xC0 || (b1&0xC0) != 0x80 {
+			return nil, fmt.Errorf("invalid UTF-8 in Base122h at %d: %02x %02x", i, b0, b1)
+		}
+		cp := (int(b0&0x1F) << 6) | int(b1&0x3F)
+		if cp < 0x100 || cp >= 0x300 {
+			return nil, fmt.Errorf("invalid Base122h code point U+%04X at %d", cp, i)
+		}
+		i += 2
+		val := cp - 0x100
+		k := val >> 7
+		lo := byte(val & 0x7F)
+		if k < 3 {
+			push7(base122hForbidden[k])
+			push7(lo)
+		} else {
+			if i != len(data) {
+				return nil, fmt.Errorf("trailing data after Base122h EOF sentinel at %d", i)
+			}
+			push7(lo)
+		}
+	}
+	return out, nil
+}
+
+func hasRawtextEndTag(span []byte, tag string) bool {
+	prefix := []byte("</" + tag)
+	lowerSpan := bytes.ToLower(span)
+	idx := 0
+	for {
+		pos := bytes.Index(lowerSpan[idx:], prefix)
+		if pos == -1 {
+			return false
+		}
+		after := idx + pos + len(prefix)
+		if after < len(lowerSpan) {
+			switch lowerSpan[after] {
+			case '\t', '\n', '\f', ' ', '/', '>':
+				return true
+			}
+		}
+		idx += pos + 1
+	}
+}
+
+func validatePolyglot(data []byte, rawNoembedEnd int) error {
+	peOffset, err := validatePE(data)
+	if err != nil {
+		return err
+	}
+	const dosStubTagOffset = 0x40
+	if peOffset < dosStubTagOffset+len(htmlMetaNoembed) {
+		return fmt.Errorf("PE header offset 0x%x overlaps HTML meta/noembed stub (need >= 0x%x)", peOffset, dosStubTagOffset+len(htmlMetaNoembed))
+	}
+	if bytes.IndexByte(data[:dosStubTagOffset], '<') != -1 {
+		return fmt.Errorf("DOS header/e_lfanew region (0x00..0x3F) contains forbidden '<' before HTML meta tag")
+	}
+	if !bytes.Equal(data[dosStubTagOffset:dosStubTagOffset+len(htmlMetaNoembed)], []byte(htmlMetaNoembed)) {
+		return fmt.Errorf("missing HTML meta/noembed header at offset 0x%x", dosStubTagOffset)
+	}
+	if rawNoembedEnd < dosStubTagOffset+len(htmlMetaNoembed) || rawNoembedEnd > len(data) {
+		return fmt.Errorf("invalid raw noembed end offset %d", rawNoembedEnd)
+	}
+	if hasRawtextEndTag(data[dosStubTagOffset+len(htmlMetaNoembed):rawNoembedEnd], "noembed") {
+		return fmt.Errorf("raw binary region contains forbidden </noembed> closing sequence")
+	}
+	return nil
+}
+
 func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDir string, outputExe string) error {
 	winExeBytes, err := os.ReadFile(windowsHostExe)
 	if err != nil {
 		return fmt.Errorf("read Windows host executable %s: %w", windowsHostExe, err)
 	}
-	if _, err := validatePE(winExeBytes); err != nil {
+	peOffset, err := validatePE(winExeBytes)
+	if err != nil {
 		return fmt.Errorf("validate base Windows PE: %w", err)
+	}
+	if peOffset < 0x40+len(htmlMetaNoembed) {
+		return fmt.Errorf("base Windows PE header offset 0x%x is smaller than required 0x%x", peOffset, 0x40+len(htmlMetaNoembed))
 	}
 
 	bundle := new(bytes.Buffer)
@@ -330,20 +509,69 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 		if err != nil {
 			return err
 		}
-		nodeZstdRange, err = addAsset(assets.NodeZstdWasm, false)
-		if err != nil {
-			return err
-		}
 	}
 
-	// 2. Single shared compressed pool blob (all PALs, runtimes, and the required application brain.wasm)
+	rawNoembedEnd := bundle.Len()
+	if _, err := bundle.WriteString("</noembed>"); err != nil {
+		return err
+	}
+
+	if assets.NodeStarterJs != "" && assets.NodeZstdWasm != "" {
+		rawZstd, err := os.ReadFile(assets.NodeZstdWasm)
+		if err != nil {
+			return fmt.Errorf("read asset %s: %w", assets.NodeZstdWasm, err)
+		}
+		if len(rawZstd) == 0 {
+			return fmt.Errorf("asset is empty: %s", assets.NodeZstdWasm)
+		}
+		b64Zstd := make([]byte, base64.StdEncoding.EncodedLen(len(rawZstd)))
+		base64.StdEncoding.Encode(b64Zstd, rawZstd)
+		if _, err := bundle.WriteString("<noembed id=z>"); err != nil {
+			return err
+		}
+		zstdOffset := int64(bundle.Len())
+		if _, err := bundle.Write(b64Zstd); err != nil {
+			return err
+		}
+		if _, err := bundle.WriteString("</noembed>"); err != nil {
+			return err
+		}
+		nodeZstdRange = ComponentRange{Offset: zstdOffset, Length: int64(len(b64Zstd))}
+	}
+
+	// 2. Single shared compressed pool blob encoded as Base122h
 	poolCompressed, err := buildSharedPool(assets)
 	if err != nil {
 		return err
 	}
+	poolEncoded := encodeBase122h(poolCompressed)
+	if _, err := bundle.WriteString("<noembed id=p>"); err != nil {
+		return err
+	}
 	poolOffset := int64(bundle.Len())
-	poolLength := int64(len(poolCompressed))
-	if _, err := bundle.Write(poolCompressed); err != nil {
+	poolLength := int64(len(poolEncoded))
+	if _, err := bundle.Write(poolEncoded); err != nil {
+		return err
+	}
+	if _, err := bundle.WriteString("</noembed>"); err != nil {
+		return err
+	}
+
+	// 3. Emit HTML bootstrap tail + <plaintext hidden> before bootstrapOffset so sh never parses HTML
+	htmlTailPath := filepath.Join(templatesDir, "html_tail.html.in")
+	htmlTailBytes, err := os.ReadFile(htmlTailPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			htmlTailBytes = []byte("<plaintext hidden>\n")
+		} else {
+			return fmt.Errorf("read html tail template %s: %w", htmlTailPath, err)
+		}
+	}
+	normHtmlTail := bytes.ReplaceAll(htmlTailBytes, []byte("\r\n"), []byte("\n"))
+	if bytes.IndexByte(normHtmlTail, '\r') != -1 {
+		return fmt.Errorf("HTML tail contains forbidden CR (0x0D) characters")
+	}
+	if _, err := bundle.Write(normHtmlTail); err != nil {
 		return err
 	}
 
@@ -465,13 +693,14 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 		return fmt.Errorf("DOS stub command exceeds 59 bytes (got %d): %q", len(dosBytes), string(dosBytes))
 	}
 
-	// Patch bundle at offset 0
+	// Patch DOS stub at offset 0 (shell trampoline) and offset 0x40 (HTML meta + noembed)
 	completeBytes := bundle.Bytes()
 	copy(completeBytes[0:], dosBytes)
+	copy(completeBytes[0x40:], htmlMetaNoembed)
 
-	// Validate PE header integrity after patching
-	if _, err := validatePE(completeBytes); err != nil {
-		return fmt.Errorf("validate PE after patching DOS stub: %w", err)
+	// Validate PE + HTML polyglot invariants after patching
+	if err := validatePolyglot(completeBytes, rawNoembedEnd); err != nil {
+		return fmt.Errorf("validate polyglot after patching DOS stub: %w", err)
 	}
 
 	if err := writeFileIfChanged(outputExe, completeBytes, 0o755); err != nil {
