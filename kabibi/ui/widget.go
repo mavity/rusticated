@@ -29,6 +29,10 @@ type Size struct{ W, H int }
 // InvalidateFunc is called by a widget to request a host redraw.
 type InvalidateFunc func()
 
+// DispatchFunc schedules a callback to execute on the Host coordinator goroutine
+// and requests a redraw in a single cross-goroutine message.
+type DispatchFunc func(func())
+
 // Theme carries terminal-level color defaults threaded through RenderContext.
 type Theme struct {
 	DefaultForeground terminal.Color
@@ -59,6 +63,7 @@ func (t Theme) EffectiveBackground() terminal.Color {
 type RenderContext struct {
 	Focused    bool
 	Invalidate InvalidateFunc
+	Dispatch   DispatchFunc
 	OnError    func(error)
 	Theme      Theme
 }

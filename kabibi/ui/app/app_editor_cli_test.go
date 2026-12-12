@@ -18,6 +18,20 @@ func (s *instantSearchFS) ReadDir(string) ([]filemanager.FSEntry, error) {
 	return s.entries, nil
 }
 
+func (s *instantSearchFS) Lstat(path string) (os.FileInfo, error) {
+	base := filepath.Base(path)
+	for _, e := range s.entries {
+		if e.Name == base {
+			mode := e.Mode
+			if e.IsDir {
+				mode |= os.ModeDir
+			}
+			return snapshotFileInfo{name: e.Name, size: e.Size, mode: mode, isDir: e.IsDir}, nil
+		}
+	}
+	return snapshotFileInfo{name: base, mode: os.ModeDir | 0o755, isDir: true}, nil
+}
+
 func TestOpenEditorSaveAndExit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "new-file.txt")
 	exited := false
