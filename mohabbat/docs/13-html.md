@@ -155,7 +155,7 @@ The loader exposes a small, stable JS API on `globalThis.MohabbatBrowser` for gu
   * `mountSelectedDirectory(guestPath: string) -> Promise<string>`
   * `cancelMountSelection() -> void`
 * **Artifact download:**
-  * `downloadLoadedArtifact() -> string` (works both when opened from a URL and when opened as a self-contained `.html` file)
+  * `downloadLoadedArtifact() -> string`: works both when opened from a URL and when opened as a self-contained `.html` file. Derives the base filename from the loaded artifact or document URL (stripping `.html`/`.htm`/`.exe`/`.sh`/`.bat`) and triggers a browser download as `<name>.exe` on Windows (detected via `navigator.userAgentData.platform`, `navigator.platform`, or `navigator.userAgent`) or `<name>.sh` on Linux, macOS, and other POSIX platforms.
 * **Optional UI customization (`configureUI(opts)`):**
   * Defaults are neutral and vegetable-agnostic (plain keycaps, generic title derived from filename).
   * Guest apps like Kabibi may optionally call `MohabbatBrowser.configureUI(...)` to supply app-specific polish such as keycap mini-captions (`Esc Panel`, `F2 Rename`, `F4 Edit`, `F5 Copy`, `F6 Move`, `F7 Mkdir`, `F8 Delete`), `Ctrl` key logo, `🐚︎` vector glyph substitution, and startup-banner title updates — without owning or re-mounting the terminal.
@@ -192,9 +192,35 @@ The loader implements repeatable `?mount=<spec>` query parameters matching the n
   * Remote `fetch()` requests are subject to standard browser CORS rules.
   * Arbitrary local OS filesystem paths cannot be silently read from a URL query parameter in a browser; interactive File System Access API mounting (`/mount` / `Ctrl+M`) is the browser-native counterpart for local directories.
 
+### 6.3 App-Specific Default Mounts in Project Metadata
+
+Applications can declare built-in default mounts (such as `python`, `node`, `crt-musl`, `go`, `rust`, `zig`, or `c`) directly in their existing language-specific project descriptor without creating extra manifest files:
+
+* **Go projects (`<projectDir>/go.mod`):**
+  ```go
+  // mohabbat:default_mounts=python,node
+  ```
+* **Rust projects (`<projectDir>/Cargo.toml`):**
+  ```toml
+  [package.metadata.mohabbat]
+  default_mounts = ["python", "node"]
+  ```
+
+When `mohabbat-next/build` compiles a target, it inspects `<projectDir>/go.mod` or `<projectDir>/Cargo.toml` (only in the target directory itself, so subpackages do not inherit unrelated workspace defaults). If `default_mounts` is non-empty, the assembler bundles `app-config.json` (`{"defaultMounts":[...]}`) into `MHBTPOOL`.
+
+At boot, `browser-boot.js` reads `app-config.json` (if present) and passes its `defaultMounts` to `washmhost` with `backgroundToolchains: true`:
+* Default mounts load asynchronously in the background via `washmhost`'s offline-capable `washmhost-toolchains-v1` Cache Storage pipeline (triggering the CRT `Ctrl` keycap loading pulse while fetching), so startup stays instant and offline `file://` launches are never blocked.
+* Explicit `?mount=...` URL parameters are merged and still resolve before `brain.wasm` starts.
+
 ---
 
-## 7. URL Query Parameters → Rusticated ABI `argv`
+## 7. Release Distribution (`./release`)
+
+`release/main.go` builds all workspace vegetables as `*.html` (`mohab.html`, `kabibi.html`, `demo.html`, `loch.html`, `kabibi-rust.html`, `demo-go.html`, `trivial.html`, `curl.html`, `server.html`, `ocr4.html`, `pope.html`) rather than `*.sh`, `*.bat`, or `*.exe`. Because every vegetable is a triple polyglot, the same `*.html` file opens directly in a browser, executes as a shell script on Linux/macOS, and runs as a Windows PE when renamed to `.exe` (or downloaded via `/download` as `<name>.exe` on Windows and `<name>.sh` on Linux/macOS).
+
+---
+
+## 8. URL Query Parameters → Rusticated ABI `argv`
 
 To make every CLI parameter work naturally on the HTML platform, `browser-mount.js` translates `window.location.search` (`URLSearchParams`) into `argv` passed to `washmhost({ args })` and exposed to the guest via Rusticated ABI `get_args`:
 
@@ -218,7 +244,7 @@ To make every CLI parameter work naturally on the HTML platform, `browser-mount.
 
 ---
 
-## 8. Affected Files
+## 9. Affected Files
 
 | File | Responsibility |
 |---|---|
@@ -240,7 +266,7 @@ To make every CLI parameter work naturally on the HTML platform, `browser-mount.
 
 ---
 
-## 9. Verification & Test Plan
+## 10. Verification & Test Plan
 
 1. **Go assembly & decoder tests (`mohabbat-next/build/build_test.go`)**:
    * `validatePolyglot()` passes after patching `<meta charset=utf-8><noembed>` at `0x40`, and rejects `peOffset < 0x5D`, `<` in `0x00..0x3F`, or `</noembed[\t\n\f />]` in the raw binary span.

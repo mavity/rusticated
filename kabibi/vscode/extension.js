@@ -529,7 +529,7 @@
         !fs.existsSync(path.join(resolvedExtensionPath, 'package.json'))) {
       return null;
     }
-    return path.join(repositoryRoot, 'release', 'dist', 'kabibi.sh');
+    return path.join(repositoryRoot, 'release', 'dist', 'kabibi.html');
   }
 
   async function ensureRuntimeModules(vscode, extensionUri) {
@@ -595,7 +595,7 @@
       rawBytes = await require('node:fs/promises').readFile(devPath);
     } else {
       let lastError = null;
-      for (const name of ['kabibi.sh', 'kabibi.exe', 'kabibi.wasm']) {
+      for (const name of ['kabibi.html', 'kabibi.sh', 'kabibi.exe', 'kabibi.wasm']) {
         try {
           rawBytes = await vscode.workspace.fs.readFile(
             vscode.Uri.joinPath(extensionUri, name)

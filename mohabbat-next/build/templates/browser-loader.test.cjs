@@ -59,6 +59,16 @@ test('parseMountSpec matches native mount_args rules', () => {
     source: 'https://example.com/sdk.tar.gz',
     kind: 'url'
   });
+  assert.deepEqual(MohabbatMount.parseMountSpec('python'), {
+    mountPath: '/',
+    source: 'python',
+    kind: 'toolchain_python'
+  });
+  assert.deepEqual(MohabbatMount.parseMountSpec('node'), {
+    mountPath: '/',
+    source: 'node',
+    kind: 'toolchain_node'
+  });
 });
 
 function makeTar(files) {
@@ -270,5 +280,47 @@ test('CRT turn-off animation is skipped when host.hasConsumedStdin() is false', 
     globalThis.MohabbatCRT = origGlobalCRT;
     globalThis.KabibiBrowserSuperDemo = origGlobalCRT;
     void origStart;
+  }
+});
+
+test('downloadLoadedArtifact uses .exe on Windows and .sh on Linux/macOS', () => {
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const origExports = globalThis.washmhostExports;
+
+  const anchor = { href: '', download: '', style: {}, clickCalled: false, click() { this.clickCalled = true; }, remove() {} };
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: { body: { appendChild() {} }, createElement: () => anchor }
+  });
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true,
+    value: { href: 'https://example.com/dist/demo-go.html?flat' }
+  });
+  globalThis.washmhostExports = { getActiveHost: () => null };
+
+  try {
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'Win32', userAgent: 'Windows' } });
+    MohabbatBrowser.downloadLoadedArtifact();
+    assert.equal(anchor.download, 'demo-go.exe');
+    assert.equal(anchor.clickCalled, true);
+
+    anchor.clickCalled = false;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' } });
+    MohabbatBrowser.downloadLoadedArtifact();
+    assert.equal(anchor.download, 'demo-go.sh');
+    assert.equal(anchor.clickCalled, true);
+
+    anchor.clickCalled = false;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh)' } });
+    MohabbatBrowser.downloadLoadedArtifact();
+    assert.equal(anchor.download, 'demo-go.sh');
+    assert.equal(anchor.clickCalled, true);
+  } finally {
+    if (origNav) Object.defineProperty(globalThis, 'navigator', origNav); else delete globalThis.navigator;
+    if (origLoc) Object.defineProperty(globalThis, 'location', origLoc); else delete globalThis.location;
+    if (origDoc) Object.defineProperty(globalThis, 'document', origDoc); else delete globalThis.document;
+    globalThis.washmhostExports = origExports;
   }
 });
