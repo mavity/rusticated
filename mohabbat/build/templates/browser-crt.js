@@ -1251,6 +1251,7 @@
     const screenBackgroundRgb = parseHexColorLinear('#101923');
 
     let dragging = false;
+    const forwardedEvents = typeof WeakSet === 'function' ? new WeakSet() : null;
     const terminalScreen = typeof terminal.element.querySelector === 'function'
       ? terminal.element.querySelector('.xterm-screen') || terminal.element
       : terminal.element;
@@ -1340,8 +1341,8 @@
       canvas.removeEventListener('wheel', forwardMouseEvent);
       canvas.removeEventListener('contextmenu', forwardMouseEvent);
       canvas.removeEventListener('webglcontextlost', onWebGLContextLost);
-      global.removeEventListener('mousemove', onWindowMove);
-      global.removeEventListener('mouseup', onWindowUp);
+      global.removeEventListener('mousemove', onWindowMove, true);
+      global.removeEventListener('mouseup', onWindowUp, true);
       dragging = false;
     }
 
@@ -2878,6 +2879,7 @@
     }
 
     function forwardMouseEvent(event) {
+      if (forwardedEvents && forwardedEvents.has(event)) return;
       const coordinates = screenCoordinates(event);
       if (!coordinates) return;
       const EventConstructor = event.type === 'wheel' ? global.WheelEvent : global.MouseEvent;
@@ -2900,6 +2902,7 @@
         deltaY: event.deltaY,
         deltaMode: event.deltaMode
       });
+      if (forwardedEvents) forwardedEvents.add(forwarded);
       terminalScreen.dispatchEvent(forwarded);
       if (event.cancelable) event.preventDefault();
       if (event.type === 'mousedown') terminal.focus();
@@ -2915,13 +2918,16 @@
     }
 
     function onWindowMove(event) {
-      if (dragging) forwardMouseEvent(event);
+      if (!dragging || (forwardedEvents && forwardedEvents.has(event))) return;
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      forwardMouseEvent(event);
     }
 
     function onWindowUp(event) {
-      if (!dragging) return;
-      forwardMouseEvent(event);
+      if (!dragging || (forwardedEvents && forwardedEvents.has(event))) return;
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
       dragging = false;
+      forwardMouseEvent(event);
     }
 
     try {
@@ -2982,8 +2988,8 @@
       canvas.addEventListener('wheel', forwardMouseEvent, { passive: false });
       canvas.addEventListener('contextmenu', forwardMouseEvent);
       canvas.addEventListener('webglcontextlost', onWebGLContextLost);
-      global.addEventListener('mousemove', onWindowMove);
-      global.addEventListener('mouseup', onWindowUp);
+      global.addEventListener('mousemove', onWindowMove, true);
+      global.addEventListener('mouseup', onWindowUp, true);
       resizeObserver = new global.ResizeObserver(resize);
       resizeObserver.observe(root);
       updateScreenDimensions(stage.clientWidth / stage.clientHeight);
