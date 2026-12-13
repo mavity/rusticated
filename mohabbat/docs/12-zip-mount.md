@@ -65,20 +65,22 @@ Resolve upstream AArch64 Linux archives using the same mirror logic as `mohabbat
 
 | Preset | Upstream Resolver | Strip Components | Default Mount | Auto-Injected Env / `PATH` |
 |---|---|---|---|---|
-| `c` | Alpine `latest-stable` `main` + `community` aarch64 `APKINDEX.tar.gz` (`musl`, `musl-dev`, `libgcc`, `binutils`, `gcc`, `ca-certificates-bundle` + transitive deps) | `0` | `/` | `PATH+=/usr/bin` |
+| `c` / `crt-musl` | Alpine `latest-stable` `main` + `community` aarch64 `APKINDEX.tar.gz` (`musl`, `musl-dev`, `libgcc`, `binutils`, `gcc`, `ca-certificates-bundle` + transitive deps) | `0` | `/` | `PATH+=/usr/bin` |
 | `zig` | `https://ziglang.org/download/index.json` → latest stable `aarch64-linux` tarball (+ `shasum`) | `1` | `/opt/zig` | `PATH+=/opt/zig`, `ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache` |
 | `go` / `golang` | `https://go.dev/dl/?mode=json` → first stable `linux` + `arm64` `.tar.gz` (+ `sha256`) | `1` | `/opt/go` | `PATH+=/opt/go/bin`, `GOROOT=/opt/go`, `CGO_ENABLED=0`, `GOCACHE=/tmp/go-cache`, `GOPATH=/home/user/go` |
 | `rust` | `https://static.rust-lang.org/dist/channel-rust-stable.toml` → `rustc`, `rust-std`, `cargo` for `aarch64-unknown-linux-musl` (+ `xz_hash`), plus implicit `c` (`crt-musl`) dependency | `2` | `/opt/rust` (and `/` for `c`) | `PATH+=/opt/rust/bin`, `CARGO_HOME=/home/user/.cargo`, `LD_LIBRARY_PATH=/lib:/usr/lib:/opt/rust/lib` |
+| `python` | Alpine `latest-stable` `main` + `community` aarch64 `APKINDEX.tar.gz` (`python3`, `ca-certificates-bundle` + transitive deps), plus implicit `c` (`crt-musl`) dependency | `0` | `/` | `PATH+=/usr/bin`, `PYTHONDONTWRITEBYTECODE=1`, `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, `LD_LIBRARY_PATH=/lib:/usr/lib` |
+| `node` | Alpine `latest-stable` `main` + `community` aarch64 `APKINDEX.tar.gz` (`nodejs`, `npm`, `ca-certificates-bundle` + transitive deps), plus implicit `c` (`crt-musl`) dependency | `0` | `/` | `PATH+=/usr/bin`, `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, `LD_LIBRARY_PATH=/lib:/usr/lib` |
 
 **Caching & verification:**
-* Cache each downloaded compressed archive in its **original compressed format** (no repacking to local ZIPs in v1) under `<user-cache-dir>/kabibi/mounts/<toolchain>/`.
-  * Windows: `%LOCALAPPDATA%\kabibi\mounts\` (or `user_home_dir` + `\AppData\Local\kabibi\mounts\`).
-  * macOS: `$HOME/Library/Caches/kabibi/mounts/`.
-  * Linux: `$XDG_CACHE_HOME/kabibi/mounts/` or `$HOME/.cache/kabibi/mounts/`.
+* Cache each downloaded compressed archive in its **original compressed format** (no repacking to local ZIPs in v1) under `<user-home>/.cache/mohabbat/mounts/<toolchain>/` (falling back to `$TMPDIR/mohabbat-mounts/` if home is unavailable).
+  * Windows: `%USERPROFILE%\.cache\mohabbat\mounts\`
+  * macOS / Linux / Android: `$HOME/.cache/mohabbat/mounts/` (or `$XDG_CACHE_HOME/mohabbat/mounts/` in Node).
 * Write downloads atomically to `<file>.tmp` and rename on completion.
 * Store a sidecar `<file>.sha256` (or verify against upstream SHA-256 when provided by `go.dev`, `ziglang.org`, `channel-rust-stable.toml`).
 * On subsequent runs, if the cached file exists and its SHA-256 matches, skip downloading.
 * Unpack directly from the cached compressed archive into raw in-memory VFS nodes.
+* `MountTable.fillStat` assigns a unique `(dev, ino)` pair (`dev = 0x4d484254`, `ino = @intFromPtr(node)`) so musl's `dlopen` does not deduplicate distinct `.so` files to the same handle.
 
 ### 3.2 Local Compressed Files & Remote Archive URLs
 
@@ -169,11 +171,15 @@ Add focused freestanding Zig modules to `mohabbat-next/runtime/src/`:
      * Probes `/info/refs?service=git-upload-pack` (with `.git` fallback).
      * Sends `POST /git-upload-pack` with `deepen 1`.
      * Demuxes side-band-64k, inflates `PACK` v2 objects, resolves `OFS_DELTA` and `REF_DELTA`, walks the `HEAD` commit's root tree, and populates `MountEntry`.
-6. **`mount_loader.zig`**
-   * Asynchronous startup state machine driving all `MountSpec` items to completion before the root WASM module starts:
-     * Resolves toolchain presets (`c`, `zig`, `go`/`golang`, `rust`) using `pal_http.zig` against the upstream JSON/TOML/APKINDEX endpoints.
-     * Reads/writes the on-disk compressed cache asynchronously via PAL `path_open` / `read` / `write` / `path_mkdir` / `path_rename` and verifies SHA-256 (`std.crypto.hash.sha2.Sha256`).
-     * Unpacks each source into `g.mounts` (`MountTable`).
+6. **`mount_loader.zig` & Shallow `PATH`-Aware Lazy Registry**
+   * **Explicit `--mount=<spec>` CLI flags:** Driven to completion at startup before `root_ctx` starts (preserving fail-fast CLI diagnostics for invalid/missing explicit mounts).
+   * **App `default_mounts` (build-time shallow registry + on-demand per-toolchain loading):**
+     * At build time (`mohabbat-next/build`), for each declared `default_mounts` toolchain, capture a **shallow `PATH`-aware index** embedded in the `mohabbat.config` WASM custom section (and `app-config.json`):
+       * The toolchain's mount root (e.g. `/opt/go`, `/opt/zig`, `/opt/rust`, `/`), top-level directory entries, ancestor directories down to each exported `PATH` directory, and all entries (files, dirs, symlinks, POSIX mode, size, mtime, symlink target) directly inside those `PATH` directories (e.g. `/opt/go/bin/*`, `/opt/zig/*`, `/opt/rust/bin/*`, `/usr/bin/*`).
+       * Deep subdirectories not on `PATH` (`lib/`, `src/`, `doc/`, etc.) are **not** included in the shallow index.
+     * At runtime startup, `MountTable` is populated from this shallow registry with **zero network fetches and zero archive decompression** (`<100ms` startup), and `buildMergedEnv` injects `PATH` and toolchain env vars as usual.
+     * `path_stat`, `path_readlink`, `dir_read`, and directory `path_open` (including Kabibi's `CanResolveCommand` and `LookPathDir` `PATH` probes, which only `stat`) are served immediately from the shallow registry without triggering any download.
+     * Each `default_mounts` toolchain starts in `.unloaded` state. When `path_open` (targeting a regular file, not a directory) or `kwemu_spawn` (`SpawnProbe`) hits a shallow placeholder belonging to an `.unloaded` toolchain (e.g. `/opt/go/bin/go` or `/usr/bin/python3`), `runtime` triggers an asynchronous `MountBootstrap` **only for that toolchain** (plus `c`/`crt-musl` if `rust`, `python`, or `node`), parks all concurrent Overlapped callers waiting on that toolchain, materializes the full `MountEntry` into `g.mounts`, and replays the parked operations. Other toolchains remain unloaded until touched.
 
 ### 5.2 Runtime & ABI Integration Points
 

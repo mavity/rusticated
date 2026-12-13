@@ -209,11 +209,15 @@ Applications can declare built-in default mounts (such as `python`, `node`, `crt
   default_mounts = ["python", "node"]
   ```
 
-When `mohabbat-next/build` compiles a target, it inspects `<projectDir>/go.mod` or `<projectDir>/Cargo.toml` (only in the target directory itself, so subpackages do not inherit unrelated workspace defaults). If `default_mounts` is non-empty, the assembler bundles `app-config.json` (`{"defaultMounts":[...]}`) into `MHBTPOOL`.
+When `mohabbat-next/build` compiles a target, it inspects `<projectDir>/go.mod` or `<projectDir>/Cargo.toml` (only in the target directory itself, so subpackages do not inherit unrelated workspace defaults). If `default_mounts` is non-empty, the assembler captures a **shallow `PATH`-aware registry** (top-level root entries, ancestor dirs to `PATH`, and `PATH` directory entries with mode/size/mtime/symlink targets) and embeds it in both:
+* `app-config.json` inside `MHBTPOOL` (for browser/Node)
+* The `mohabbat.config` WASM custom section inside `brain.wasm` (for native `mohabbat-next/runtime`)
 
-At boot, `browser-boot.js` reads `app-config.json` (if present) and passes its `defaultMounts` to `washmhost` with `backgroundToolchains: true`:
-* Default mounts load asynchronously in the background via `washmhost`'s offline-capable `washmhost-toolchains-v1` Cache Storage pipeline (triggering the CRT `Ctrl` keycap loading pulse while fetching), so startup stays instant and offline `file://` launches are never blocked.
-* Explicit `?mount=...` URL parameters are merged and still resolve before `brain.wasm` starts.
+At runtime:
+* **Startup is instant (`<100ms`) with zero upfront toolchain downloads or decompression:**
+  * On native (`mohabbat-next/runtime`), `MountTable` is populated from the shallow registry so `stat`, `readdir`, `readlink`, and `PATH` probes (`which`, `CanResolveCommand`) work immediately; each toolchain is only fetched/unpacked asynchronously on demand when a file under it is opened or executed (see [12-zip-mount.md](./12-zip-mount.md) §5.1).
+  * In the browser (`browser-boot.js`), `defaultMounts` are passed to `washmhost` with `backgroundToolchains: true` so they load asynchronously in the background via `washmhost`'s offline-capable `washmhost-toolchains-v1` Cache Storage pipeline (triggering the CRT `Ctrl` keycap loading pulse while fetching), never blocking startup or offline `file://` launches.
+* Explicit `?mount=...` URL parameters (browser) and `--mount=...` CLI flags (native) are merged and resolve before `brain.wasm` starts.
 
 ---
 
