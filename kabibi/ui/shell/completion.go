@@ -127,6 +127,7 @@ var customCompletionCommands = []completionCommandInfo{
 	{"ai", "Run AI tools and session commands."},
 	{"bash", "Start a nested shell or run a command in it."},
 	{"cdp", "Send Chrome DevTools Protocol commands."},
+	{"curl", "Transfer data from or to a server over HTTP/HTTPS."},
 	{"git", "Run the integrated Git command."},
 	{"help", "Show Kabibi shell help."},
 	{"kabibi", "Start a nested Kabibi shell."},

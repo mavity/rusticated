@@ -677,6 +677,7 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 		gitBuiltinMiddleware,
 		aiBuiltinMiddleware,
 		webBuiltinMiddleware,
+		curlBuiltinMiddleware,
 		urootBuiltinMiddleware,
 		hostExecMiddleware,
 	))
