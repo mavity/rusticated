@@ -804,6 +804,92 @@
     return null;
   }
 
+  function parseGitHubRepoUrl(rawUrl) {
+    let u;
+    try {
+      u = new URL(rawUrl);
+    } catch (_) {
+      return null;
+    }
+    if (u.hostname.toLowerCase() !== 'github.com') return null;
+    const parts = u.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+    if (parts.length < 2) return null;
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/i, '');
+    if (!owner || !repo) return null;
+    if (parts.length === 2) {
+      return { owner, repo, ref: null };
+    }
+    if (parts[2] === 'tree' && parts.length >= 4) {
+      return { owner, repo, ref: parts.slice(3).join('/') };
+    }
+    return null;
+  }
+
+  async function tryGitHubApiMount(fetchFn, fs, mountPoint, baseUrl) {
+    const gh = parseGitHubRepoUrl(baseUrl);
+    if (!gh) return null;
+
+    const apiHeaders = { Accept: 'application/vnd.github+json' };
+    let ref = gh.ref;
+    if (!ref) {
+      const repoResp = await fetchFn(
+        `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}`,
+        { headers: apiHeaders }
+      );
+      if (!repoResp || !repoResp.ok) {
+        throw new Error(`GitHub repo lookup failed for ${gh.owner}/${gh.repo}: HTTP ${repoResp ? repoResp.status : 'error'}`);
+      }
+      const repoJson = await repoResp.json();
+      ref = (repoJson && repoJson.default_branch) || 'main';
+    }
+
+    const treeResp = await fetchFn(
+      `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      { headers: apiHeaders }
+    );
+    if (!treeResp || !treeResp.ok) {
+      throw new Error(`GitHub tree fetch failed for ${gh.owner}/${gh.repo}@${ref}: HTTP ${treeResp ? treeResp.status : 'error'}`);
+    }
+    const treeJson = await treeResp.json();
+    const entries = Array.isArray(treeJson && treeJson.tree) ? treeJson.tree : [];
+
+    const mount = new MemoryTreeMount(mountPoint, `github:${gh.owner}/${gh.repo}@${ref}`);
+    const blobs = [];
+    for (const item of entries) {
+      if (!item || !item.path) continue;
+      if (item.type === 'tree') {
+        mount.addDir(item.path, 0o755);
+      } else if (item.type === 'blob') {
+        const mode = item.mode === '100755' ? 0o755 : 0o644;
+        blobs.push({ path: item.path, mode });
+      }
+    }
+
+    const encodedRef = ref.split('/').map((s) => encodeURIComponent(s)).join('/');
+    const concurrency = 12;
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < blobs.length) {
+        const item = blobs[nextIdx++];
+        const encodedPath = item.path.split('/').map((s) => encodeURIComponent(s)).join('/');
+        const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/${encodedRef}/${encodedPath}`;
+        const blobResp = await fetchFn(rawUrl);
+        if (!blobResp || !blobResp.ok) {
+          throw new Error(`GitHub raw fetch failed for ${item.path}: HTTP ${blobResp ? blobResp.status : 'error'}`);
+        }
+        mount.addFile(item.path, new Uint8Array(await blobResp.arrayBuffer()), item.mode);
+      }
+    };
+    const workers = [];
+    const count = Math.min(concurrency, blobs.length);
+    for (let i = 0; i < count; i++) workers.push(worker());
+    await Promise.all(workers);
+
+    fs.addMount(mount);
+    return mount;
+  }
+
   async function bootstrapMounts(fs, specs, opts = {}) {
     if (!Array.isArray(specs) || specs.length === 0) return [];
     const fetchFn = opts.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
@@ -836,6 +922,12 @@
 
       const gitMount = await tryGitClone(fetchFn, fs, spec.mountPath, spec.source);
       if (gitMount) {
+        results.push(spec);
+        continue;
+      }
+
+      const ghMount = await tryGitHubApiMount(fetchFn, fs, spec.mountPath, spec.source);
+      if (ghMount) {
         results.push(spec);
         continue;
       }

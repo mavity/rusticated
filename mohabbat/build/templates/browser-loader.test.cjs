@@ -324,3 +324,61 @@ test('downloadLoadedArtifact uses .exe on Windows and .sh on Linux/macOS', () =>
     globalThis.washmhostExports = origExports;
   }
 });
+
+test('bootstrapMounts falls back to GitHub API + raw when git smart-HTTP is blocked by CORS', async () => {
+  const added = [];
+  const fakeFS = {
+    addMount(m) { added.push(m); }
+  };
+
+  const mockFetch = async (url) => {
+    if (url.includes('/info/refs?service=git-upload-pack')) {
+      throw new TypeError('Failed to fetch');
+    }
+    if (url === 'https://api.github.com/repos/mavity/rusticated') {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { default_branch: 'main' }; }
+      };
+    }
+    if (url === 'https://api.github.com/repos/mavity/rusticated/git/trees/main?recursive=1') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            tree: [
+              { path: 'kabibi', type: 'tree', mode: '040000' },
+              { path: 'README.md', type: 'blob', mode: '100644' },
+              { path: 'kabibi/run.sh', type: 'blob', mode: '100755' }
+            ]
+          };
+        }
+      };
+    }
+    if (url === 'https://raw.githubusercontent.com/mavity/rusticated/main/README.md') {
+      const data = Buffer.from('# Rusticated\n');
+      return { ok: true, status: 200, async arrayBuffer() { return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); } };
+    }
+    if (url === 'https://raw.githubusercontent.com/mavity/rusticated/main/kabibi/run.sh') {
+      const data = Buffer.from('#!/bin/sh\necho ok\n');
+      return { ok: true, status: 200, async arrayBuffer() { return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); } };
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  const specs = [MohabbatMount.parseMountSpec('https://github.com/mavity/rusticated')];
+  const res = await MohabbatMount.bootstrapMounts(fakeFS, specs, { fetch: mockFetch });
+  assert.equal(res.length, 1);
+  assert.equal(added.length, 1);
+
+  const m = added[0];
+  assert.equal(m.mountPoint, '/opt/rusticated');
+  const readme = await m.getEntry('/opt/rusticated/README.md');
+  assert.ok(readme);
+  assert.equal(Buffer.from(readme.content).toString('utf8'), '# Rusticated\n');
+  const script = await m.getEntry('/opt/rusticated/kabibi/run.sh');
+  assert.ok(script);
+  assert.equal(script.mode, 0o755);
+});
