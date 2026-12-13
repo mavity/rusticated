@@ -297,7 +297,7 @@ The host provides the complete `env` import dictionary required by Go (`wasip1` 
 | `host_panic` | Guest fatal panic reporting | Logs panic message from guest memory and aborts host |
 | `rusticated_debug` | Host debug trace | Emits debug value to host logger |
 | `process_exit` | Program exit | Sets `hostState.forcedExitCode` and triggers `params.onExit` |
-| `net_open` / `net_lookup` | Socket & DNS | Delegated to `NetExtensionHandler` or stubbed with `wasiENOTSUP` |
+| `net_open` / `net_lookup` | Socket & DNS | Built-in virtual TCP (loopback/own-IP + cross-tab `BroadcastChannel` per [14 Browser Network](./14-browser-network.md)) & HTTP/TLS-MITM proxy, or delegated to `NetExtensionHandler` |
 | `net_cert_verify` | Verify a TLS certificate chain | Delegated to `NetExtensionHandler.verifyCertificate`; returns `wasiENOSYS` if unavailable |
 | `process_pipe` | In-memory process pipe | Creates asynchronous read/write handles backed by a shared byte queue |
 | `process_spawn` / `process_wait` | Process control stubs | Stubbed with `wasiENOSYS`; browser host does not launch child processes |

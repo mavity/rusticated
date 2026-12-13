@@ -1,6 +1,6 @@
 # 13 HTML Polyglot Vegetables in `mohabbat-next` Specification
 
-**Related:** [2 Browser Host](./2-browser.md) · [2.1 Browser Eval](./2.1-eval.md) · [10 Mohabbat Redesign](./10-mohabbat-redesign.md) · [10.1 Build Orchestrator](./10.1-mohabbat-redesign-build.md)
+**Related:** [2 Browser Host](./2-browser.md) · [2.1 Browser Eval](./2.1-eval.md) · [10 Mohabbat Redesign](./10-mohabbat-redesign.md) · [10.1 Build Orchestrator](./10.1-mohabbat-redesign-build.md) · [14 Browser Network](./14-browser-network.md)
 
 ---
 
