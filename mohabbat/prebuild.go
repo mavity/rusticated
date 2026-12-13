@@ -958,6 +958,9 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 	// Algorithmic patch for src/crypto/x509/verify.go.
 	// Add "wasip1" to the GOOS platform check so that c.systemVerify() is called
 	// for wasip1 guests (the method is defined in root_rusticated.go).
+	// Also, when SSL_CERT_FILE / SSL_CERT_DIR loads on-disk certs on wasip1,
+	// try c.systemVerify(&opts) first (for host/MITM certs) and fall back to
+	// the on-disk CertPool if systemVerify fails.
 	verifySrc := filepath.Join(goroot, "src/crypto/x509/verify.go")
 	verifyContent, err := os.ReadFile(verifySrc)
 	if err != nil {
@@ -968,6 +971,12 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 		`runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "ios"`,
 		`runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "ios" || runtime.GOOS == "wasip1"`,
 	)
+	const wasip1VerifyHook = "\t\tif opts.Roots == nil && (systemPool == nil || systemPool.systemPool) {\n\t\t\treturn c.systemVerify(&opts)\n\t\t}"
+	const wasip1VerifyRepl = "\t\tif opts.Roots == nil && (systemPool == nil || systemPool.systemPool) {\n\t\t\treturn c.systemVerify(&opts)\n\t\t}\n\t\tif runtime.GOOS == \"wasip1\" && opts.Roots == nil && systemPool != nil && !systemPool.systemPool {\n\t\t\tplatformChains, err := c.systemVerify(&opts)\n\t\t\tif err == nil || systemPool.len() == 0 {\n\t\t\t\treturn platformChains, err\n\t\t\t}\n\t\t}"
+	if !strings.Contains(verifyStr, wasip1VerifyHook) {
+		return fmt.Errorf("could not find systemVerify hook in verify.go")
+	}
+	verifyStr = strings.Replace(verifyStr, wasip1VerifyHook, wasip1VerifyRepl, 1)
 	genVerifyGo := filepath.Join(genDir, "crypto/x509/verify.go")
 	if err := writeFileIfChanged(genVerifyGo, []byte(verifyStr)); err != nil {
 		return fmt.Errorf("failed to write patched verify.go: %w", err)

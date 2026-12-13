@@ -19,6 +19,11 @@ func (c *Certificate) systemVerify(opts *VerifyOptions) (chains [][]*Certificate
 	if opts != nil {
 		name = opts.DNSName
 	}
+	if name != "" {
+		if err := c.VerifyHostname(name); err != nil {
+			return nil, err
+		}
+	}
 
 	var chain [][]byte
 	chain = append(chain, c.Raw)
