@@ -31,7 +31,6 @@ var firstPartyGoModules = []string{
 	"demo-go/curl",
 	"demo-go/server",
 	"demo-go/trivial",
-	"mohabbat/washmhost",
 	"ocr4",
 	"platform",
 	"pope",
@@ -79,14 +78,14 @@ type goTestEvent struct {
 }
 
 func runTestAll(ws string) error {
-	fmt.Println("🍆  Running unified workspace test suite (mohabbat-next/test)...")
-	cmd := exec.Command("go", "run", "./mohabbat-next/test")
+	fmt.Println("🍆  Running unified workspace test suite (mohabbat/test)...")
+	cmd := exec.Command("go", "run", "./mohabbat/test")
 	cmd.Dir = ws
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("mohabbat-next/test: %w", err)
+		return fmt.Errorf("mohabbat/test: %w", err)
 	}
 	return nil
 }

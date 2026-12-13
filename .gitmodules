@@ -1,5 +1,5 @@
 [submodule "mohabbat/regast"]
-	path = mohabbat-old/regast
+	path = mohabbat/regast
 	url = https://github.com/mavity/regast
 [submodule "u-root"]
 	path = u-root

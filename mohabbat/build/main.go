@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func findMohabbatNextDir() (string, error) {
+func findMohabbatDir() (string, error) {
 	// Try current working directory
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -22,7 +22,7 @@ func findMohabbatNextDir() (string, error) {
 	}
 
 	candidates := []string{
-		filepath.Join(cwd, "mohabbat-next"),
+		filepath.Join(cwd, "mohabbat"),
 		cwd,
 		filepath.Dir(cwd),
 	}
@@ -37,7 +37,7 @@ func findMohabbatNextDir() (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("could not locate mohabbat-next directory from %s", cwd)
+	return "", fmt.Errorf("could not locate mohabbat directory from %s", cwd)
 }
 
 func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
@@ -150,10 +150,10 @@ func main() {
 
 	totalStart := time.Now()
 	fmt.Println("================================================================================")
-	fmt.Println("🍆  Mohabbat-next Vegetable Builder (Go)")
+	fmt.Println("🍆  Mohabbat Vegetable Builder (Go)")
 	fmt.Println("================================================================================")
 
-	nextDir, err := findMohabbatNextDir()
+	nextDir, err := findMohabbatDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
@@ -560,8 +560,8 @@ func main() {
 			KwemuWasm:              kwemuWasmPath,
 			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
 			NodeZstdWasm:           nodeZstdWasmPath,
-			WashmhostNodeJs:         filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "node", "index.js"),
-			WashmhostBrowserJs:      filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "browser", "index.js"),
+			WashmhostNodeJs:         filepath.Join(nextDir, "js", "node", "index.js"),
+			WashmhostBrowserJs:      filepath.Join(nextDir, "js", "browser", "index.js"),
 			BrowserBootJs:           filepath.Join(templatesDir, "browser-boot.js"),
 			BrowserTerminalJs:       filepath.Join(templatesDir, "browser-terminal.js"),
 			BrowserCrtJs:            filepath.Join(templatesDir, "browser-crt.js"),

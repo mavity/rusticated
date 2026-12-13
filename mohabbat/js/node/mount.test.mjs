@@ -18,7 +18,7 @@ import {
 } from './index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
+const repoRoot = path.resolve(__dirname, '..', '..', '..');
 
 function buildTestZip(entries) {
   const localParts = [];

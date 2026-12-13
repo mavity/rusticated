@@ -1400,8 +1400,8 @@ test('process_spawn auto-dispatches ARM64 ELF to kwemu.wasm with pipe and pty st
   const pathMod = await import('node:path');
   const urlMod = await import('node:url');
   const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
-  const kwemuBytes = await fsMod.readFile(pathMod.resolve(here, '../../../kwemu/zig-out/bin/kwemu.wasm'));
-  const elfBytes = await fsMod.readFile(pathMod.resolve(here, '../../../kwemu/zig-out/bin/hello-a64.elf'));
+  const kwemuBytes = await fsMod.readFile(pathMod.resolve(here, '../../kwemu/zig-out/bin/kwemu.wasm'));
+  const elfBytes = await fsMod.readFile(pathMod.resolve(here, '../../kwemu/zig-out/bin/hello-a64.elf'));
 
   const memory = new WebAssembly.Memory({ initial: 1 });
   const host = await washmhost({ test: true, memory, cwd: '/home/user', kwemu: new Uint8Array(kwemuBytes) });

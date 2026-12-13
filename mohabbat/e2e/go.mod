@@ -1,4 +1,4 @@
-module mohabbat-next/e2e
+module mohabbat/e2e
 
 go 1.27.1
 
@@ -7,4 +7,4 @@ require (
 	pty v0.0.0
 )
 
-replace pty => ../../mohabbat/pty
+replace pty => ../pty

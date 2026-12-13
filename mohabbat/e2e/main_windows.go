@@ -366,7 +366,7 @@ var (
 func main() {
 	cfg := parseFlags()
 	if err := run(cfg); err != nil {
-		fmt.Fprintln(os.Stderr, "mohabbat-next e2e:", err)
+		fmt.Fprintln(os.Stderr, "mohabbat e2e:", err)
 		os.Exit(1)
 	}
 }
@@ -376,7 +376,7 @@ func parseFlags() config {
 	flag.StringVar(&cfg.executable, "exe", filepath.Join("..", "..", "release", "dist", "kabibi.exe"), "Executable to launch in ConPTY")
 	flag.Var(&cfg.appArgs, "arg", "Argument for the target executable; may be repeated")
 	flag.StringVar(&cfg.workingDir, "dir", filepath.Join("..", ".."), "Target working directory")
-	flag.StringVar(&cfg.outputDir, "out-dir", filepath.Join("..", "..", "target", "mohabbat-next-e2e"), "Directory for run artifacts")
+	flag.StringVar(&cfg.outputDir, "out-dir", filepath.Join("..", "..", "target", "mohabbat-e2e"), "Directory for run artifacts")
 	flag.IntVar(&cfg.cols, "cols", 120, "ConPTY columns")
 	flag.IntVar(&cfg.rows, "rows", 40, "ConPTY rows")
 	flag.DurationVar(&cfg.startupTimeout, "startup-timeout", 90*time.Second, "Maximum time to wait for the Kabibi prompt marker")

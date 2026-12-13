@@ -121,7 +121,7 @@ func TestZigTestOutputEvents(t *testing.T) {
 }
 
 func TestParseNodeTAP(t *testing.T) {
-	parse := parseNodeTAP("node", "native-windows-arm64", "mohabbat/washmhost/js/node/index.test.js")
+	parse := parseNodeTAP("node", "native-windows-arm64", "mohabbat/js/node/index.test.js")
 	for _, tc := range []struct {
 		line string
 		kind string
@@ -154,10 +154,10 @@ func TestParseNodeTAP(t *testing.T) {
 }
 
 func TestProjectFilterMatchesModulesAndPackages(t *testing.T) {
-	run := &testRun{filter: []string{"kabibi", "mohabbat-next/build", "wasm-abi-test"}}
+	run := &testRun{filter: []string{"kabibi", "mohabbat/build", "wasm-abi-test"}}
 	for _, name := range []string{
 		"kabibi", "kabibi/ui", "github.com/mavity/rusticated/kabibi/ui/app",
-		"mohabbat-next/build", "mohabbat/wasm-abi-test",
+		"mohabbat/build", "mohabbat/wasm-abi-test",
 	} {
 		if !run.matches(name) {
 			t.Errorf("%q should match", name)

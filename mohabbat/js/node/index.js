@@ -4613,7 +4613,7 @@ if (isMain) {
       const addonName = `nodepty-${process.platform}-${process.arch}.node`;
       addonPath = path.join(hostDir, addonName);
       if (!fs.existsSync(addonPath)) {
-        const buildAddon = path.join(hostDir, '..', '..', '..', '..', 'target', 'mohabbat-build', addonName);
+        const buildAddon = path.join(hostDir, '..', '..', '..', 'target', 'mohabbat-build', addonName);
         if (fs.existsSync(buildAddon)) addonPath = buildAddon;
       }
     }

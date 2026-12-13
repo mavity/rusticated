@@ -130,7 +130,7 @@ func (r *testRun) runKabibiLinuxPtySmoke() {
 		return
 	}
 
-	probeSrc := filepath.Join(r.root, "mohabbat-next", "test", "fixtures", "linux_probe.zig")
+	probeSrc := filepath.Join(r.root, "mohabbat", "test", "fixtures", "linux_probe.zig")
 	probeBin := filepath.Join(r.logDir, "linux_probe")
 	if err := r.runCommand(commandSpec{
 		Runner: "build",
@@ -151,9 +151,9 @@ func (r *testRun) runKabibiLinuxPtySmoke() {
 	if err := r.runCommand(commandSpec{
 		Runner: "build",
 		Target: target,
-		Suite:  "build mohabbat-next kabibi.exe",
+		Suite:  "build mohabbat kabibi.exe",
 		Dir:    r.root,
-		Args:   []string{"go", "run", "./mohabbat-next/build", "-o", kabibiExe, "kabibi"},
+		Args:   []string{"go", "run", "./mohabbat/build", "-o", kabibiExe, "kabibi"},
 		Parse:  outputEvents("build", target),
 	}); err != nil {
 		return

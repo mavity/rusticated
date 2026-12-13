@@ -72,9 +72,9 @@ func TestValidatePE(t *testing.T) {
 }
 
 func TestDosStubAndBootstrapTemplates(t *testing.T) {
-	nextDir, err := findMohabbatNextDir()
+	nextDir, err := findMohabbatDir()
 	if err != nil {
-		t.Fatalf("findMohabbatNextDir: %v", err)
+		t.Fatalf("findMohabbatDir: %v", err)
 	}
 	templatesDir := filepath.Join(nextDir, "build", "templates")
 
@@ -101,9 +101,9 @@ func TestDosStubAndBootstrapTemplates(t *testing.T) {
 }
 
 func TestAssembleVegetableBashHandoff(t *testing.T) {
-	nextDir, err := findMohabbatNextDir()
+	nextDir, err := findMohabbatDir()
 	if err != nil {
-		t.Fatalf("findMohabbatNextDir: %v", err)
+		t.Fatalf("findMohabbatDir: %v", err)
 	}
 
 	workDir := t.TempDir()
@@ -369,9 +369,9 @@ func TestAssembleRunner(t *testing.T) {
 }
 
 func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
-	nextDir, err := findMohabbatNextDir()
+	nextDir, err := findMohabbatDir()
 	if err != nil {
-		t.Fatalf("locate mohabbat-next: %v", err)
+		t.Fatalf("locate mohabbat: %v", err)
 	}
 	workDir := t.TempDir()
 	hostExe := filepath.Join(workDir, "host.exe")
@@ -567,9 +567,9 @@ func TestValidatePolyglotRejections(t *testing.T) {
 }
 
 func TestPolyglotHtmlTokenizer(t *testing.T) {
-	nextDir, err := findMohabbatNextDir()
+	nextDir, err := findMohabbatDir()
 	if err != nil {
-		t.Fatalf("locate mohabbat-next: %v", err)
+		t.Fatalf("locate mohabbat: %v", err)
 	}
 	workDir := t.TempDir()
 	hostExe := filepath.Join(workDir, "host.exe")
@@ -683,17 +683,16 @@ func TestZstdWasmNodeAndBrowserHtmlE2E(t *testing.T) {
 	if _, err := exec.LookPath("zig"); err != nil {
 		t.Skipf("zig not found: %v", err)
 	}
-	nextDir, err := findMohabbatNextDir()
+	nextDir, err := findMohabbatDir()
 	if err != nil {
-		t.Fatalf("locate mohabbat-next: %v", err)
+		t.Fatalf("locate mohabbat: %v", err)
 	}
-	repoRoot := filepath.Dir(nextDir)
 	demoWasm := filepath.Join(nextDir, ".build", "components", "demo-go.wasm")
 	if _, err := os.Stat(demoWasm); err != nil {
 		t.Skipf("demo-go.wasm not built (%s): %v", demoWasm, err)
 	}
-	browserHostJs := filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "browser", "index.js")
-	nodeHostJs := filepath.Join(repoRoot, "mohabbat", "washmhost", "js", "node", "index.js")
+	browserHostJs := filepath.Join(nextDir, "js", "browser", "index.js")
+	nodeHostJs := filepath.Join(nextDir, "js", "node", "index.js")
 	templatesDir := filepath.Join(nextDir, "build", "templates")
 	browserBootJs := filepath.Join(templatesDir, "browser-boot.js")
 

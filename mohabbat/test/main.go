@@ -38,7 +38,7 @@ func main() {
 	flag.StringVar(&projectFilter, "p", "", "Comma-separated project/package filter")
 	flag.DurationVar(&idleTimeout, "stdio-idle-timeout", 3*time.Minute, "Fail a runner after this long without output")
 	flag.DurationVar(&suiteTimeout, "suite-timeout", 30*time.Minute, "Maximum duration of one test suite")
-	flag.BoolVar(&skipBuild, "skip-build", false, "Reuse an existing Mohabbat-Next test host")
+	flag.BoolVar(&skipBuild, "skip-build", false, "Reuse an existing Mohabbat test host")
 	flag.BoolVar(&skipNative, "skip-native", false, "Skip native Go tests")
 	flag.BoolVar(&skipX64Emulated, "skip-x64-emulated", false, "Skip x64-emulated Windows amd64 Go tests")
 	flag.BoolVar(&skipWasm, "skip-wasm", false, "Skip Rusticated WASM tests")
@@ -58,7 +58,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Printf("🧪 Mohabbat-Next test run: %s\n", run.logDir)
+	fmt.Printf("🧪 Mohabbat test run: %s\n", run.logDir)
 
 	if !skipBuild && runtime.GOOS == "windows" && (!skipWasm || !skipRust) {
 		run.buildHost()
@@ -96,7 +96,7 @@ func findWorkspaceRoot() (string, error) {
 	}
 	for dir := cwd; ; dir = filepath.Dir(dir) {
 		if fileExists(filepath.Join(dir, "go.mod")) &&
-			fileExists(filepath.Join(dir, "mohabbat-next", "pal", "abi", "guest.zig")) {
+			fileExists(filepath.Join(dir, "mohabbat", "pal", "abi", "guest.zig")) {
 			return dir, nil
 		}
 		parent := filepath.Dir(dir)

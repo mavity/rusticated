@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
+const repoRoot = path.resolve(__dirname, '..', '..', '..');
 
 // Load washmhost/browser IIFE into globalThis.washmhostExports
 await import('./index.js');
@@ -385,7 +385,7 @@ test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', asy
 
   // Compile linux_probe.zig into a temporary ELF, pack into a ZIP, and immediately remove temp ELF
   const tmpElf = path.join(repoRoot, 'target', 'zip_mount_probe_elf');
-  const fixtureSrc = path.join(repoRoot, 'mohabbat-next', 'test', 'fixtures', 'linux_probe.zig');
+  const fixtureSrc = path.join(repoRoot, 'mohabbat', 'test', 'fixtures', 'linux_probe.zig');
   execFileSync('zig', [
     'build-exe', fixtureSrc,
     '-target', 'aarch64-linux-musl',

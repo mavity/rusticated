@@ -6,7 +6,7 @@ import { MessageChannel } from 'node:worker_threads';
 
 const washmhostSource = fs.readFileSync(new URL('./index.js', import.meta.url), 'utf8');
 const netBridgeSource = fs.readFileSync(new URL('./net-bridge.js', import.meta.url), 'utf8');
-const swSource = fs.readFileSync(new URL('../../../../release/site/port-proxy/sw.js', import.meta.url), 'utf8');
+const swSource = fs.readFileSync(new URL('../../../release/site/port-proxy/sw.js', import.meta.url), 'utf8');
 
 function createHostContext() {
   const ctx = vm.createContext({

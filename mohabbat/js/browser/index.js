@@ -5569,7 +5569,7 @@ async function unpackMohabbatNextBundle(bytes) {
     return null;
   }
   if (dec.decode(bytes.subarray(len - 32, len - 24)) !== 'MHBTNODE') {
-    throw new Error('Invalid mohabbat-next vegetable: missing MHBTNODE trailer');
+    throw new Error('Invalid mohabbat vegetable: missing MHBTNODE trailer');
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const poolOff = Number(view.getBigUint64(len - 24, true));
@@ -5577,10 +5577,10 @@ async function unpackMohabbatNextBundle(bytes) {
   const zstdOff = Number(view.getBigUint64(len - 48, true));
   const zstdLen = Number(view.getBigUint64(len - 40, true));
   if (poolOff < 0 || poolLen <= 0 || poolOff + poolLen > len - 64) {
-    throw new Error('Invalid mohabbat-next vegetable: pool bounds out of range');
+    throw new Error('Invalid mohabbat vegetable: pool bounds out of range');
   }
   if (zstdOff < 0 || zstdLen <= 0 || zstdOff + zstdLen > len - 64) {
-    throw new Error('Invalid mohabbat-next vegetable: zstd.wasm bounds out of range');
+    throw new Error('Invalid mohabbat vegetable: zstd.wasm bounds out of range');
   }
 
   const zstdWasm = bytes.subarray(zstdOff, zstdOff + zstdLen);

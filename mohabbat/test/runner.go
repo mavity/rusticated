@@ -149,20 +149,20 @@ func (r *testRun) finish() error {
 
 func (r *testRun) buildHost() {
 	if runtime.GOOS != "windows" {
-		r.fail("mohabbat-next-test-host", "native test host currently supports Windows only")
+		r.fail("mohabbat-test-host", "native test host currently supports Windows only")
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(r.hostPath), 0o755); err != nil {
-		r.fail("mohabbat-next-test-host", "create test host directory: "+err.Error())
+		r.fail("mohabbat-test-host", "create test host directory: "+err.Error())
 		return
 	}
 	spec := commandSpec{
 		Runner: "build",
 		Target: "native-" + runtime.GOOS + "-" + runtime.GOARCH,
-		Suite:  "Mohabbat-Next WASM test host",
+		Suite:  "Mohabbat WASM test host",
 		Dir:    r.root,
 		Args: []string{
-			"go", "run", "./mohabbat-next/build", "-runner", "-o", r.hostPath,
+			"go", "run", "./mohabbat/build", "-runner", "-o", r.hostPath,
 		},
 		Parse: outputEvents("build", "native"),
 	}
@@ -353,7 +353,7 @@ func (r *testRun) runWasmGo() {
 		if !nodeInfo.Available {
 			r.disable("go", "wasm-node", pkg.ImportPath, "node --version", nodeInfo.Error)
 		} else if !fileExists(nodeHost) {
-			r.disable("go", "wasm-node", pkg.ImportPath, "stat mohabbat/washmhost/js/node/index.js", "missing Node WASM host")
+			r.disable("go", "wasm-node", pkg.ImportPath, "stat mohabbat/js/node/index.js", "missing Node WASM host")
 		} else {
 			r.runCommand(commandSpec{
 				Runner: "go",
@@ -496,7 +496,7 @@ func (r *testRun) runRustWasm() {
 		r.fail("Rusticated Rust WASM", "test host is missing; run without -skip-build")
 		return
 	}
-	testTargetDir, err := os.MkdirTemp("", "mohabbat-next-rust-wasm-test-*")
+	testTargetDir, err := os.MkdirTemp("", "mohabbat-rust-wasm-test-*")
 	if err != nil {
 		r.fail("Rusticated Rust WASM", "create Cargo target directory: "+err.Error())
 		return
@@ -611,7 +611,7 @@ func (r *testRun) runZig() {
 			continue
 		}
 		if source.UsesZwasm {
-			zwasmEntry := filepath.Join(r.root, "mohabbat-next", ".build", "zig", "zwasm-overlay", "src", "zwasm.zig")
+			zwasmEntry := filepath.Join(r.root, "mohabbat", ".build", "zig", "zwasm-overlay", "src", "zwasm.zig")
 			if !fileExists(zwasmEntry) {
 				r.disable("zig", target, source.Path, "stat "+zwasmEntry, "zwasm overlay not prepared; run without -skip-build")
 				continue
@@ -629,7 +629,7 @@ func (r *testRun) runZig() {
 }
 
 func zigTestArgs(root string, source zigTestSource) []string {
-	runnerPath := filepath.Join(root, "mohabbat-next", "test", "zig_test_runner.zig")
+	runnerPath := filepath.Join(root, "mohabbat", "test", "zig_test_runner.zig")
 	args := []string{"zig", "test", "--test-runner", runnerPath}
 	rootArg := "-Mroot=" + filepath.Join(root, filepath.FromSlash(source.Path))
 	if !source.UsesPalABI && !source.UsesZwasm {
@@ -644,35 +644,35 @@ func zigTestArgs(root string, source zigTestSource) []string {
 	}
 	args = append(args, rootArg)
 	if source.UsesPalABI {
-		args = append(args, "-Mpal_abi="+filepath.Join(root, "mohabbat-next", "pal", "abi", "guest.zig"))
+		args = append(args, "-Mpal_abi="+filepath.Join(root, "mohabbat", "pal", "abi", "guest.zig"))
 	}
 	if source.UsesZwasm {
 		args = append(args,
 			"--dep", "build_options",
-			"-Mzwasm="+filepath.Join(root, "mohabbat-next", ".build", "zig", "zwasm-overlay", "src", "zwasm.zig"),
-			"-Mbuild_options="+filepath.Join(root, "mohabbat-next", "runtime", "src", "build_options.zig"),
+			"-Mzwasm="+filepath.Join(root, "mohabbat", ".build", "zig", "zwasm-overlay", "src", "zwasm.zig"),
+			"-Mbuild_options="+filepath.Join(root, "mohabbat", "runtime", "src", "build_options.zig"),
 		)
 	}
 	return args
 }
 
 var zigTestSources = []zigTestSource{
-	{Path: "mohabbat-next/pal/abi/guest.zig"},
-	{Path: "mohabbat-next/pal/windows/platform.zig", NativeGOOS: "windows", UsesPalABI: true},
-	{Path: "mohabbat-next/pal/unix/platform_linux.zig", NativeGOOS: "linux", UsesPalABI: true},
-	{Path: "mohabbat-next/runtime/src/pal_bridge.zig"},
-	{Path: "mohabbat-next/runtime/src/guest_memory.zig"},
-	{Path: "mohabbat-next/runtime/src/virtual_io.zig", UsesPalABI: true},
-	{Path: "mohabbat-next/runtime/src/kwemu_spawn.zig", UsesPalABI: true},
-	{Path: "mohabbat-next/runtime/src/wasm_env.zig", UsesPalABI: true, UsesZwasm: true},
-	{Path: "mohabbat-next/runtime/src/main.zig", UsesPalABI: true, UsesZwasm: true},
-	{Path: "mohabbat-next/brot/unix/src/decompress.zig"},
-	{Path: "mohabbat-next/brot/unix/src/pool.zig"},
-	{Path: "mohabbat-next/brot/unix/src/main.zig"},
+	{Path: "mohabbat/pal/abi/guest.zig"},
+	{Path: "mohabbat/pal/windows/platform.zig", NativeGOOS: "windows", UsesPalABI: true},
+	{Path: "mohabbat/pal/unix/platform_linux.zig", NativeGOOS: "linux", UsesPalABI: true},
+	{Path: "mohabbat/runtime/src/pal_bridge.zig"},
+	{Path: "mohabbat/runtime/src/guest_memory.zig"},
+	{Path: "mohabbat/runtime/src/virtual_io.zig", UsesPalABI: true},
+	{Path: "mohabbat/runtime/src/kwemu_spawn.zig", UsesPalABI: true},
+	{Path: "mohabbat/runtime/src/wasm_env.zig", UsesPalABI: true, UsesZwasm: true},
+	{Path: "mohabbat/runtime/src/main.zig", UsesPalABI: true, UsesZwasm: true},
+	{Path: "mohabbat/brot/unix/src/decompress.zig"},
+	{Path: "mohabbat/brot/unix/src/pool.zig"},
+	{Path: "mohabbat/brot/unix/src/main.zig"},
 }
 
 var nodeTestRoots = []string{
-	"mohabbat/washmhost/js/node",
+	"mohabbat/js/node",
 	"kabibi/vscode",
 }
 
@@ -710,7 +710,7 @@ func (r *testRun) runNode() {
 			}
 			plat, arch := nodePlatformArch()
 			addonName := fmt.Sprintf("nodepty-%s-%s.node", plat, arch)
-			nextAddonPath := filepath.Join(r.root, "mohabbat-next", "brot", "node", "out", addonName)
+			nextAddonPath := filepath.Join(r.root, "mohabbat", "brot", "node", "out", addonName)
 			stagedAddonPath := filepath.Join(r.root, "kabibi", "vscode", addonName)
 			if !fileExists(nextAddonPath) && !fileExists(stagedAddonPath) {
 				r.disable("node", target, relPath, "stat "+addonName, "missing native Node PTY addon")
@@ -850,7 +850,7 @@ func (r *testRun) matches(name string) bool {
 
 var workspaceGoModules = []goModule{
 	{Path: ".", WasmTest: true},
-	{Path: "mohabbat-next/wasm-abi-test", WasmTest: true},
+	{Path: "mohabbat/wasm-abi-test", WasmTest: true},
 	{Path: "ai", WasmTest: true},
 	{Path: "ai/perftest"},
 	{Path: "dload", WasmTest: true},
@@ -859,7 +859,6 @@ var workspaceGoModules = []goModule{
 	{Path: "demo-go/curl", WasmTest: true},
 	{Path: "demo-go/server", WasmTest: true},
 	{Path: "demo-go/trivial", WasmTest: true},
-	{Path: "mohabbat/washmhost", NativeGOOS: []string{"linux", "darwin"}},
 	{Path: "mohabbat/pty"},
 	{Path: "ocr4", WasmTest: true},
 	{Path: "platform", WasmTest: true},

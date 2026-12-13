@@ -16,15 +16,15 @@ appear before `-startup-timeout`, the harness fails without sending input.
 From the repository root, build the Mohabbat-Next Kabibi vegetable and run it:
 
 ```powershell
-go run ./mohabbat-next/build kabibi
-go -C ./mohabbat-next/e2e run .
+go run ./mohabbat/build kabibi
+go -C ./mohabbat/e2e run .
 ```
 
 The harness is its own Go module so it can consume the existing `pty` module
 without changing the production builder's dependency graph.
 
 By default, the harness writes one run directory under
-`target/mohabbat-next-e2e/`. It uses ordinary process-query APIs only: it does
+`target/mohabbat-e2e/`. It uses ordinary process-query APIs only: it does
 not start ETW/WPR or require elevated access. After the capture it terminates
 the target process rather than sending interactive shutdown keys.
 
@@ -35,7 +35,7 @@ Important options:
 | `-exe` | `..\..\release\dist\kabibi.exe` | Target executable, launched directly (not through a `.bat`) |
 | `-arg` | none | Target argument; repeat the flag to supply multiple arguments |
 | `-dir` | `..\..` | Target working directory |
-| `-out-dir` | `..\..\target\mohabbat-next-e2e` | Run artifact root |
+| `-out-dir` | `..\..\target\mohabbat-e2e` | Run artifact root |
 | `-cols`, `-rows` | `120`, `40` | ConPTY dimensions |
 | `-startup-timeout` | `90s` | Maximum wait for the prompt marker before failing |
 | `-idle` | `2s` | Idle period included in capture |
