@@ -436,8 +436,10 @@ pub const MountTable = struct {
             },
             .mtime_ns = node.mtime_ns,
             .nlink = 1,
+            .ino = @intFromPtr(node),
+            .dev = 0x4d484254,
             .blksize = 4096,
-            .valid_mask = (1 << 3) | (1 << 6) | (1 << 10),
+            .valid_mask = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 10),
         };
     }
 
