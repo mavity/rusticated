@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { X509Certificate } from 'node:crypto';
 import vm from 'node:vm';
 import fs from 'node:fs';
 import { MessageChannel } from 'node:worker_threads';
@@ -415,4 +416,19 @@ test('Subdomain Service Worker handles cold shell, recursion guard, warm proxy, 
     mc2.port1.close();
     mc2.port2.close();
   }
+});
+
+test('MITM identity includes subjectAltName for DNS and IPv4 hosts', async () => {
+  const exports = createHostContext();
+
+  const dnsId = await exports.createMitmIdentity('api.github.com');
+  const dnsCert = new X509Certificate(Buffer.from(dnsId.certDer));
+  assert.equal(dnsCert.subjectAltName, 'DNS:api.github.com');
+  assert.equal(dnsCert.checkHost('api.github.com'), 'api.github.com');
+  assert.equal(dnsCert.checkHost('other.example.com'), undefined);
+
+  const ipId = await exports.createMitmIdentity('127.0.0.1');
+  const ipCert = new X509Certificate(Buffer.from(ipId.certDer));
+  assert.equal(ipCert.subjectAltName, 'IP Address:127.0.0.1');
+  assert.equal(ipCert.checkIP('127.0.0.1'), '127.0.0.1');
 });

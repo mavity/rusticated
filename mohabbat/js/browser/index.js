@@ -1848,7 +1848,26 @@ function p1363ToDerEcdsa(sigBytes) {
   return derTag(0x30, concatBytes(r, s));
 }
 
-async function createMitmIdentity() {
+function encodeSanExtension(sanHost) {
+  const enc = new TextEncoder();
+  const host = String(sanHost || 'washmhost-proxy').trim().replace(/^\[|\]$/g, '').toLowerCase() || 'washmhost-proxy';
+  let generalName;
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match && ipv4Match.slice(1).every((oct) => Number(oct) <= 255)) {
+    generalName = concatBytes(
+      new Uint8Array([0x87, 0x04]),
+      new Uint8Array(ipv4Match.slice(1).map((oct) => Number(oct)))
+    );
+  } else {
+    generalName = derTag(0x82, enc.encode(host));
+  }
+  const oidSAN = new Uint8Array([0x06, 0x03, 0x55, 0x1d, 0x11]); // 2.5.29.17
+  const generalNames = derTag(0x30, generalName);
+  const sanExt = derTag(0x30, concatBytes(oidSAN, derTag(0x04, generalNames)));
+  return derTag(0xa3, derTag(0x30, sanExt));
+}
+
+async function createMitmKeyPair() {
   if (typeof crypto === 'undefined' || !crypto.subtle) {
     throw netError('ENOTSUP', 'WebCrypto crypto.subtle is unavailable for TLS MITM');
   }
@@ -1858,6 +1877,11 @@ async function createMitmIdentity() {
     ['sign', 'verify']
   );
   const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
+  return { privateKey: kp.privateKey, spki };
+}
+
+async function createMitmIdentity(sanHost = 'washmhost-proxy', keyPair = null) {
+  const { privateKey, spki } = keyPair || await createMitmKeyPair();
   const enc = new TextEncoder();
 
   // OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
@@ -1879,6 +1903,7 @@ async function createMitmIdentity() {
   const validity = derTag(0x30, concatBytes(notBefore, notAfter));
 
   const version = derTag(0xa0, derInteger(new Uint8Array([2]))); // v3
+  const extensions = encodeSanExtension(sanHost);
   const tbsCert = derTag(0x30, concatBytes(
     version,
     derInteger(serialBytes),
@@ -1886,17 +1911,18 @@ async function createMitmIdentity() {
     name,
     validity,
     name,
-    spki
+    spki,
+    extensions
   ));
 
   const rawSig = new Uint8Array(
-    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, tbsCert)
+    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, tbsCert)
   );
   const derSig = p1363ToDerEcdsa(rawSig);
   const bitStringSig = derTag(0x03, concatBytes(new Uint8Array([0x00]), derSig));
   const certDer = derTag(0x30, concatBytes(tbsCert, sigAlg, bitStringSig));
 
-  return { privateKey: kp.privateKey, certDer };
+  return { privateKey, certDer };
 }
 
 // ── Minimal RFC 8446 TLS 1.3 Server (TLS_AES_128_GCM_SHA256) ─────────────────
@@ -2014,6 +2040,7 @@ function parseTlsClientHello(msgBytes) {
   off += compLen;
 
   let supportsTls13 = false;
+  let sni = '';
   const keyShares = new Map();
   const supportedGroups = [];
   const alpn = [];
@@ -2030,7 +2057,21 @@ function parseTlsClientHello(msgBytes) {
       const extView = new DataView(extData.buffer, extData.byteOffset, extData.byteLength);
       off += extLen;
 
-      if (extType === 0x002b && extData.length >= 1) {
+      if (extType === 0x0000 && extData.length >= 2) {
+        const listLen = extView.getUint16(0, false);
+        let s = 2;
+        const sEnd = Math.min(extData.length, 2 + listLen);
+        const dec = new TextDecoder();
+        while (s + 3 <= sEnd) {
+          const nameType = extData[s++];
+          const nameLen = extView.getUint16(s, false);
+          s += 2;
+          if (s + nameLen <= sEnd && nameType === 0 && !sni) {
+            sni = dec.decode(extData.subarray(s, s + nameLen));
+          }
+          s += nameLen;
+        }
+      } else if (extType === 0x002b && extData.length >= 1) {
         const listLen = extData[0];
         for (let i = 1; i + 1 < 1 + listLen && i + 1 < extData.length; i += 2) {
           if (extView.getUint16(i, false) === 0x0304) supportsTls13 = true;
@@ -2069,7 +2110,7 @@ function parseTlsClientHello(msgBytes) {
     }
   }
 
-  return { sessionId, hasAes128Gcm, supportsTls13, keyShares, supportedGroups, alpn };
+  return { sessionId, sni, hasAes128Gcm, supportsTls13, keyShares, supportedGroups, alpn };
 }
 
 function createBufferedReader(readFn) {
@@ -2148,7 +2189,7 @@ function indexOfBytes(haystack, needle, start = 0) {
   return -1;
 }
 
-async function performTls13MitmHandshake(rawReader, writeRaw, mitmIdentity) {
+async function performTls13MitmHandshake(rawReader, writeRaw, mitmIdentityOrGetter) {
   let hsBuf = new Uint8Array(0);
 
   const readRecord = async () => {
@@ -2213,6 +2254,9 @@ async function performTls13MitmHandshake(rawReader, writeRaw, mitmIdentity) {
   if (!ch.supportsTls13 || !ch.hasAes128Gcm) {
     throw new Error('TLS client does not support TLS 1.3 + TLS_AES_128_GCM_SHA256');
   }
+  const mitmIdentity = typeof mitmIdentityOrGetter === 'function'
+    ? await mitmIdentityOrGetter(ch.sni)
+    : mitmIdentityOrGetter;
 
   let transcript = [chBytes];
   let kex = await tryKeyExchange(ch);
@@ -2551,11 +2595,10 @@ function createHttpProxyConnection(fetchImpl, getMitmIdentity) {
           tunnelOrigin = `https://${authority}`;
           await writeOut(enc.encode('HTTP/1.1 200 Connection Established\r\n\r\n'));
 
-          const mitmIdentity = await getMitmIdentity();
           tlsConn = await performTls13MitmHandshake(
             reader,
             (rawBytes) => { if (!closed) proxyToGuest.push(rawBytes); },
-            mitmIdentity
+            (sni) => getMitmIdentity(sni || authority)
           );
           reader = createBufferedReader(() => tlsConn.readAppChunk());
           writeOut = (plainBytes) => tlsConn.writeAppData(plainBytes);
@@ -2725,8 +2768,9 @@ function createHttpProxyConnection(fetchImpl, getMitmIdentity) {
 function createBrowserVirtualNet(fetchImpl, netOpts = {}) {
   const listenersByPort = new Map(); // port -> Set<listener>
   let nextEphemeralPort = 49152;
-  let mitmIdentityPromise = null;
-  let mitmCertDer = null;
+  let mitmKeyPairPromise = null;
+  const mitmIdentitiesByHost = new Map();
+  const issuedMitmCerts = [];
   const nodeId = netOpts.nodeId || (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : `node-${Math.random().toString(36).slice(2)}-${Date.now()}`);
@@ -2858,14 +2902,21 @@ function createBrowserVirtualNet(fetchImpl, netOpts = {}) {
     return stream;
   };
 
-  const getMitmIdentity = () => {
-    if (!mitmIdentityPromise) {
-      mitmIdentityPromise = createMitmIdentity().then((id) => {
-        mitmCertDer = id.certDer;
-        return id;
-      });
+  const getMitmIdentity = (sanHost = 'washmhost-proxy') => {
+    const key = String(sanHost || 'washmhost-proxy').trim().replace(/^\[|\]$/g, '').toLowerCase() || 'washmhost-proxy';
+    if (!mitmIdentitiesByHost.has(key)) {
+      if (!mitmKeyPairPromise) {
+        mitmKeyPairPromise = createMitmKeyPair();
+      }
+      const p = mitmKeyPairPromise
+        .then((kp) => createMitmIdentity(key, kp))
+        .then((id) => {
+          issuedMitmCerts.push(id.certDer);
+          return id;
+        });
+      mitmIdentitiesByHost.set(key, p);
     }
-    return mitmIdentityPromise;
+    return mitmIdentitiesByHost.get(key);
   };
 
   const hasBindConflict = (port, scope) => {
@@ -3248,9 +3299,9 @@ function createBrowserVirtualNet(fetchImpl, netOpts = {}) {
     },
 
     verifyCertificate(_name, chainBytes) {
-      if (!mitmCertDer) return false;
+      if (issuedMitmCerts.length === 0) return false;
       const leaf = parseCertChainLeaf(chainBytes);
-      return leaf !== null && bytesEqual(leaf, mitmCertDer);
+      return leaf !== null && issuedMitmCerts.some((cert) => bytesEqual(leaf, cert));
     },
 
     close: closeAllNet
@@ -6177,6 +6228,7 @@ globalThis.washmhostExports = {
     unpackVegetable,
     unpackVegetableBundle,
     makeBrowserImports,
+    createMitmIdentity,
     runEventLoop,
     takeEvalOverflow: () => {
       const result = evalOverflow;
