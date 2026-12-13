@@ -433,6 +433,103 @@ test('Overlapped stdin buffer fulfills pending read on pushStdin', async () => {
   assert.equal(str, 'hello\n');
 });
 
+test('Cooked stdin translates Enter, edits lines, and echoes input', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const stdoutChunks = [];
+  const host = await washmhost({
+    test: true,
+    memory: mem,
+    stdout: (bytes) => stdoutChunks.push(bytes)
+  });
+  const { env, hostState } = host;
+  assert.equal(hostState.rawTtyMode, 0);
+
+  const ovRead = 800;
+  env.read(ovRead, 0n, 200, 16);
+  hostState.pushStdin('helx');
+  assert.equal(hostState.pendingStdinReads.length, 1);
+  assert.equal(hostState.stdinBuffer.length, 0);
+  hostState.pushStdin('\u007f');
+  hostState.pushStdin('lo\r');
+  hostState.drainQueue();
+
+  const view = new DataView(mem.buffer);
+  assert.equal(view.getUint32(ovRead, true), FLAG_COMPLETED);
+  const bytesRead = Number(view.getBigUint64(ovRead + 16, true));
+  assert.equal(new TextDecoder().decode(new Uint8Array(mem.buffer, 200, bytesRead)), 'hello\n');
+  assert.equal(
+    new TextDecoder().decode(Buffer.concat(stdoutChunks.map((chunk) => Buffer.from(chunk)))),
+    'helx\b \blo\r\n'
+  );
+});
+
+test('Cooked stdin treats Ctrl-D as line commit or EOF and Ctrl-C as SIGINT', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const host = await washmhost({ test: true, memory: mem });
+  const { env, hostState } = host;
+  const view = new DataView(mem.buffer);
+
+  const eofRead = 800;
+  env.read(eofRead, 0n, 200, 16);
+  hostState.pushStdin('\u0004');
+  hostState.drainQueue();
+  assert.equal(view.getUint32(eofRead, true), FLAG_COMPLETED);
+  assert.equal(view.getBigUint64(eofRead + 16, true), 0n);
+
+  const lineRead = 832;
+  env.read(lineRead, 0n, 240, 16);
+  hostState.pushStdin('draft\u0004');
+  hostState.drainQueue();
+  const lineLength = Number(view.getBigUint64(lineRead + 16, true));
+  assert.equal(new TextDecoder().decode(new Uint8Array(mem.buffer, 240, lineLength)), 'draft');
+
+  const signalWait = 864;
+  env.signal_wait(signalWait, 2);
+  hostState.pushStdin('discard\u0003');
+  hostState.drainQueue();
+  assert.equal(view.getUint32(signalWait, true), FLAG_COMPLETED);
+  assert.equal(view.getBigUint64(signalWait + 16, true), 2n);
+  assert.equal(hostState.canonicalInputBuffer.length, 0);
+});
+
+test('Cooked stdout applies ONLCR across chunks and raw mode passes bytes through', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const stdoutChunks = [];
+  const host = await washmhost({
+    test: true,
+    memory: mem,
+    stdout: (bytes) => stdoutChunks.push(bytes)
+  });
+  const { env, hostState } = host;
+  const encoder = new TextEncoder();
+  const view = new DataView(mem.buffer);
+
+  const write = (ovPtr, text) => {
+    const bytes = encoder.encode(text);
+    new Uint8Array(mem.buffer, 200, bytes.length).set(bytes);
+    env.write(ovPtr, 1n, 200, bytes.length);
+    hostState.drainQueue();
+    assert.equal(view.getUint32(ovPtr, true), FLAG_COMPLETED);
+  };
+
+  write(800, 'one\r');
+  write(832, '\ntwo\n');
+  env.tty_set_mode(1n, 1);
+  write(864, 'raw\n');
+  const rawRead = 896;
+  env.read(rawRead, 0n, 300, 8);
+  hostState.pushStdin('raw\r');
+  hostState.drainQueue();
+  const rawLength = Number(view.getBigUint64(rawRead + 16, true));
+  assert.equal(new TextDecoder().decode(new Uint8Array(mem.buffer, 300, rawLength)), 'raw\r');
+  env.tty_set_mode(1n, 0);
+
+  const output = new TextDecoder().decode(
+    Buffer.concat(stdoutChunks.map((chunk) => Buffer.from(chunk)))
+  );
+  assert.equal(output, 'one\r\ntwo\r\nraw\n');
+});
+
 test('Overlapped timer_set and cancel mechanics', async () => {
   const mem = new WebAssembly.Memory({ initial: 1 });
   const host = await washmhost({ test: true, memory: mem });
