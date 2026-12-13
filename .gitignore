@@ -9,5 +9,5 @@
 /*.bat
 /*.wasm
 /mohabbat/rusticated-jit/
-/release/**/*.bat
-/release/**/*.bat.txt
+/release/dist/
+/release/dist/**/*

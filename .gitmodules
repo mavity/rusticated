@@ -4,7 +4,3 @@
 [submodule "u-root"]
 	path = u-root
 	url = https://github.com/mavity/u-root
-[submodule "release/dist"]
-	path = release/dist
-	url = https://github.com/mavity/dist
-	branch = main
