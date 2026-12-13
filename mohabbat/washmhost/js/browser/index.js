@@ -2598,11 +2598,141 @@ function createHttpProxyConnection(fetchImpl, getMitmIdentity) {
   };
 }
 
-function createBrowserVirtualNet(fetchImpl) {
+function createBrowserVirtualNet(fetchImpl, netOpts = {}) {
   const listenersByPort = new Map(); // port -> Set<listener>
   let nextEphemeralPort = 49152;
   let mitmIdentityPromise = null;
   let mitmCertDer = null;
+  const nodeId = netOpts.nodeId || (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `node-${Math.random().toString(36).slice(2)}-${Date.now()}`);
+  const connectTimeoutMs = Number.isFinite(netOpts.connectTimeoutMs) ? netOpts.connectTimeoutMs : 250;
+  const bindProbeTimeoutMs = Number.isFinite(netOpts.bindProbeTimeoutMs) ? netOpts.bindProbeTimeoutMs : 30;
+  const locks = netOpts.locks !== undefined
+    ? netOpts.locks
+    : (typeof globalThis.navigator === 'object' && globalThis.navigator ? globalThis.navigator.locks : null);
+  const hasNonOpaqueOrigin = typeof globalThis.location === 'object' &&
+    globalThis.location !== null &&
+    globalThis.location.origin !== 'null';
+  const channel = netOpts.broadcastChannel !== undefined
+    ? netOpts.broadcastChannel
+    : (typeof BroadcastChannel === 'function' && hasNonOpaqueOrigin
+      ? new BroadcastChannel('mohabbat-net-v1')
+      : null);
+  const ownsChannel = netOpts.broadcastChannel === undefined && channel !== null;
+
+  const pendingConnects = new Map(); // connId -> { resolve, reject, timer, stream }
+  const pendingBindProbes = new Map(); // probeId -> { resolve, timer }
+  const remoteStreams = new Map(); // connId -> remote stream controller
+  let closedAll = false;
+
+  const makeId = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${nodeId}-${Math.random().toString(36).slice(2)}-${Date.now()}`);
+
+  const postNetMessage = (msg) => {
+    if (!channel || closedAll) return;
+    try {
+      channel.postMessage(msg);
+    } catch (_) {}
+  };
+
+  const createRemoteStream = (connId, initialPeerId = null) => {
+    const rx = createByteChannel();
+    let peerId = initialPeerId;
+    let outSeq = 0;
+    let inSeq = 0;
+    const outOfOrder = new Map();
+    let localWriteClosed = false;
+    let peerWriteClosed = false;
+    let fullyClosed = false;
+
+    const deliverOrdered = () => {
+      while (outOfOrder.has(inSeq)) {
+        const payload = outOfOrder.get(inSeq);
+        outOfOrder.delete(inSeq);
+        inSeq++;
+        rx.push(payload);
+      }
+      if (peerWriteClosed && outOfOrder.size === 0) {
+        rx.close();
+      }
+    };
+
+    const stream = {
+      setPeer(id) {
+        peerId = id;
+      },
+      onData(seq, payload) {
+        if (fullyClosed) return;
+        const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+        if (seq === inSeq) {
+          inSeq++;
+          rx.push(bytes);
+          deliverOrdered();
+        } else if (seq > inSeq) {
+          outOfOrder.set(seq, bytes);
+        }
+      },
+      onEof() {
+        peerWriteClosed = true;
+        if (outOfOrder.size === 0) rx.close();
+      },
+      onRemoteClose() {
+        peerWriteClosed = true;
+        localWriteClosed = true;
+        fullyClosed = true;
+        outOfOrder.clear();
+        rx.close();
+        remoteStreams.delete(connId);
+      },
+      read(maxLen) {
+        return rx.read(maxLen);
+      },
+      write(chunk) {
+        if (fullyClosed || localWriteClosed) {
+          throw netError('EPIPE', 'peer closed');
+        }
+        const bytes = ArrayBuffer.isView(chunk)
+          ? new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength))
+          : new Uint8Array(chunk);
+        postNetMessage({
+          type: 'data',
+          connId,
+          from: nodeId,
+          to: peerId,
+          seq: outSeq++,
+          payload: bytes
+        });
+      },
+      halfClose() {
+        if (fullyClosed || localWriteClosed) return;
+        localWriteClosed = true;
+        postNetMessage({
+          type: 'eof',
+          connId,
+          from: nodeId,
+          to: peerId
+        });
+      },
+      close() {
+        if (fullyClosed) return;
+        fullyClosed = true;
+        localWriteClosed = true;
+        peerWriteClosed = true;
+        outOfOrder.clear();
+        rx.close();
+        remoteStreams.delete(connId);
+        postNetMessage({
+          type: 'close',
+          connId,
+          from: nodeId,
+          to: peerId
+        });
+      }
+    };
+    return stream;
+  };
 
   const getMitmIdentity = () => {
     if (!mitmIdentityPromise) {
@@ -2651,6 +2781,269 @@ function createBrowserVirtualNet(fetchImpl) {
     return wildcard;
   };
 
+  const acquireCrossTabBind = async (boundPort, scope) => {
+    if (!channel || closedAll) return () => {};
+
+    let releaseLock = null;
+    if (locks && typeof locks.request === 'function') {
+      const lockName = `mohabbat-net-port-${boundPort}-${scope}`;
+      let lockGranted = false;
+      await new Promise((resolve, reject) => {
+        locks.request(lockName, { ifAvailable: true }, (lock) => {
+          if (!lock) {
+            reject(netError('EADDRINUSE', `address already in use on port ${boundPort}`));
+            return;
+          }
+          lockGranted = true;
+          resolve();
+          return new Promise((rel) => {
+            releaseLock = rel;
+          });
+        }).catch((err) => {
+          if (!lockGranted) reject(err);
+        });
+      });
+    }
+
+    if (bindProbeTimeoutMs > 0) {
+      try {
+        await new Promise((resolve, reject) => {
+          const probeId = makeId();
+          const timer = setTimeout(() => {
+            pendingBindProbes.delete(probeId);
+            resolve();
+          }, bindProbeTimeoutMs);
+          pendingBindProbes.set(probeId, {
+            resolve: (conflict) => {
+              clearTimeout(timer);
+              pendingBindProbes.delete(probeId);
+              if (conflict) {
+                reject(netError('EADDRINUSE', `address already in use on port ${boundPort}`));
+              } else {
+                resolve();
+              }
+            },
+            timer
+          });
+          postNetMessage({
+            type: 'bind-probe',
+            probeId,
+            from: nodeId,
+            port: boundPort,
+            scope
+          });
+        });
+      } catch (err) {
+        if (releaseLock) releaseLock();
+        throw err;
+      }
+    }
+
+    return () => {
+      if (releaseLock) {
+        const fn = releaseLock;
+        releaseLock = null;
+        fn();
+      }
+    };
+  };
+
+  const onChannelMessage = (event) => {
+    const msg = event && event.data;
+    if (!msg || typeof msg !== 'object' || msg.from === nodeId || closedAll) return;
+
+    if (msg.type === 'bind-probe') {
+      if (hasBindConflict(msg.port, msg.scope)) {
+        postNetMessage({
+          type: 'bind-conflict',
+          probeId: msg.probeId,
+          from: nodeId,
+          to: msg.from,
+          port: msg.port
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'bind-conflict') {
+      if (msg.to !== nodeId) return;
+      const probe = pendingBindProbes.get(msg.probeId);
+      if (probe) probe.resolve(true);
+      return;
+    }
+
+    if (msg.type === 'connect-req') {
+      const listener = findListener(msg.port, msg.scope);
+      if (!listener) return;
+      const serverStream = createRemoteStream(msg.connId, msg.from);
+      remoteStreams.set(msg.connId, serverStream);
+      if (!listener.enqueueClient(serverStream)) {
+        remoteStreams.delete(msg.connId);
+        postNetMessage({
+          type: 'connect-err',
+          connId: msg.connId,
+          from: nodeId,
+          to: msg.from,
+          code: 'ECONNREFUSED'
+        });
+        return;
+      }
+      postNetMessage({
+        type: 'connect-ack',
+        connId: msg.connId,
+        from: nodeId,
+        to: msg.from
+      });
+      return;
+    }
+
+    if (msg.type === 'connect-ack') {
+      if (msg.to !== nodeId) return;
+      const pending = pendingConnects.get(msg.connId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      pendingConnects.delete(msg.connId);
+      pending.stream.setPeer(msg.from);
+      pending.resolve(pending.stream);
+      return;
+    }
+
+    if (msg.type === 'connect-err') {
+      if (msg.to !== nodeId) return;
+      const pending = pendingConnects.get(msg.connId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      pendingConnects.delete(msg.connId);
+      remoteStreams.delete(msg.connId);
+      pending.reject(netError(msg.code || 'ECONNREFUSED', `connection refused`));
+      return;
+    }
+
+    if (msg.to && msg.to !== nodeId) return;
+    const stream = remoteStreams.get(msg.connId);
+    if (!stream) return;
+
+    if (msg.type === 'data') {
+      stream.onData(msg.seq, msg.payload);
+    } else if (msg.type === 'eof') {
+      stream.onEof();
+    } else if (msg.type === 'close') {
+      stream.onRemoteClose();
+    }
+  };
+
+  if (channel) {
+    if (typeof channel.addEventListener === 'function') {
+      channel.addEventListener('message', onChannelMessage);
+    } else {
+      channel.onmessage = onChannelMessage;
+    }
+  }
+
+  const createLocalListener = (boundPort, scope, releaseCrossTabLock = null) => {
+    const queue = [];
+    const waiters = [];
+    let closed = false;
+
+    const listener = {
+      scope,
+      boundPort,
+      enqueueClient(serverEnd) {
+        if (closed) {
+          serverEnd.close();
+          return false;
+        }
+        if (waiters.length > 0) {
+          const w = waiters.shift();
+          w.resolve(serverEnd);
+        } else {
+          queue.push(serverEnd);
+        }
+        return true;
+      },
+      accept() {
+        if (queue.length > 0) {
+          return Promise.resolve(queue.shift());
+        }
+        if (closed) {
+          return Promise.reject(netError('ECONNABORTED', 'listener closed'));
+        }
+        let waiter = null;
+        const promise = new Promise((resolve, reject) => {
+          waiter = { resolve, reject };
+          waiters.push(waiter);
+        });
+        promise.cancel = () => {
+          const idx = waiters.indexOf(waiter);
+          if (idx !== -1) waiters.splice(idx, 1);
+        };
+        return promise;
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        const set = listenersByPort.get(boundPort);
+        if (set) {
+          set.delete(listener);
+          if (set.size === 0) listenersByPort.delete(boundPort);
+        }
+        if (releaseCrossTabLock) releaseCrossTabLock();
+        while (waiters.length > 0) {
+          waiters.shift().reject(netError('ECONNABORTED', 'listener closed'));
+        }
+        while (queue.length > 0) {
+          queue.shift().close();
+        }
+      }
+    };
+
+    let set = listenersByPort.get(boundPort);
+    if (!set) {
+      set = new Set();
+      listenersByPort.set(boundPort, set);
+    }
+    set.add(listener);
+    return listener;
+  };
+
+  const closeAllNet = () => {
+    if (closedAll) return;
+    closedAll = true;
+    for (const [, pending] of pendingConnects) {
+      clearTimeout(pending.timer);
+      pending.reject(netError('ECONNABORTED', 'network closed'));
+    }
+    pendingConnects.clear();
+    for (const [, probe] of pendingBindProbes) {
+      clearTimeout(probe.timer);
+      probe.resolve(false);
+    }
+    pendingBindProbes.clear();
+    for (const [, set] of [...listenersByPort.entries()]) {
+      for (const ln of [...set]) ln.close();
+    }
+    for (const [, stream] of [...remoteStreams.entries()]) {
+      stream.close();
+    }
+    if (channel) {
+      if (typeof channel.removeEventListener === 'function') {
+        channel.removeEventListener('message', onChannelMessage);
+      } else if (channel.onmessage === onChannelMessage) {
+        channel.onmessage = null;
+      }
+      if (ownsChannel && typeof channel.close === 'function') {
+        try { channel.close(); } catch (_) {}
+      }
+    }
+    if (typeof globalThis.removeEventListener === 'function') {
+      globalThis.removeEventListener('pagehide', closeAllNet);
+    }
+  };
+
+  if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('pagehide', closeAllNet);
+  }
+
   return {
     open(addr, port, flags) {
       const isConnect = (flags & 1) !== 0;
@@ -2665,68 +3058,16 @@ function createBrowserVirtualNet(fetchImpl) {
           throw netError('EADDRNOTAVAIL', `cannot bind non-local address ${addr}`);
         }
         const boundPort = allocatePort(port, scope);
-        const queue = [];
-        const waiters = [];
-        let closed = false;
-
-        const listener = {
-          scope,
-          boundPort,
-          enqueueClient(serverEnd) {
-            if (closed) {
-              serverEnd.close();
-              return false;
+        if (channel && port > 0) {
+          return acquireCrossTabBind(boundPort, scope).then((releaseLock) => {
+            if (hasBindConflict(boundPort, scope)) {
+              releaseLock();
+              throw netError('EADDRINUSE', `address already in use on port ${boundPort}`);
             }
-            if (waiters.length > 0) {
-              const w = waiters.shift();
-              w.resolve(serverEnd);
-            } else {
-              queue.push(serverEnd);
-            }
-            return true;
-          },
-          accept() {
-            if (queue.length > 0) {
-              return Promise.resolve(queue.shift());
-            }
-            if (closed) {
-              return Promise.reject(netError('ECONNABORTED', 'listener closed'));
-            }
-            let waiter = null;
-            const promise = new Promise((resolve, reject) => {
-              waiter = { resolve, reject };
-              waiters.push(waiter);
-            });
-            promise.cancel = () => {
-              const idx = waiters.indexOf(waiter);
-              if (idx !== -1) waiters.splice(idx, 1);
-            };
-            return promise;
-          },
-          close() {
-            if (closed) return;
-            closed = true;
-            const set = listenersByPort.get(boundPort);
-            if (set) {
-              set.delete(listener);
-              if (set.size === 0) listenersByPort.delete(boundPort);
-            }
-            while (waiters.length > 0) {
-              waiters.shift().reject(netError('ECONNABORTED', 'listener closed'));
-            }
-            while (queue.length > 0) {
-              queue.shift().close();
-            }
-          }
-        };
-
-        let set = listenersByPort.get(boundPort);
-        if (!set) {
-          set = new Set();
-          listenersByPort.set(boundPort, set);
+            return createLocalListener(boundPort, scope, releaseLock);
+          });
         }
-        set.add(listener);
-        return listener;
+        return createLocalListener(boundPort, scope);
       }
 
       // Connect
@@ -2739,15 +3080,35 @@ function createBrowserVirtualNet(fetchImpl) {
 
       if (scope === 'loopback' || scope === 'own') {
         const listener = findListener(port, scope);
-        if (!listener) {
+        if (listener) {
+          const [clientEnd, serverEnd] = createVirtualStreamPair();
+          if (!listener.enqueueClient(serverEnd)) {
+            clientEnd.close();
+            throw netError('ECONNREFUSED', `listener closed on ${addr}:${port}`);
+          }
+          return clientEnd;
+        }
+        if (!channel) {
           throw netError('ECONNREFUSED', `connection refused to ${addr}:${port}`);
         }
-        const [clientEnd, serverEnd] = createVirtualStreamPair();
-        if (!listener.enqueueClient(serverEnd)) {
-          clientEnd.close();
-          throw netError('ECONNREFUSED', `listener closed on ${addr}:${port}`);
-        }
-        return clientEnd;
+        return new Promise((resolve, reject) => {
+          const connId = makeId();
+          const stream = createRemoteStream(connId);
+          remoteStreams.set(connId, stream);
+          const timer = setTimeout(() => {
+            pendingConnects.delete(connId);
+            remoteStreams.delete(connId);
+            reject(netError('ECONNREFUSED', `connection refused to ${addr}:${port}`));
+          }, connectTimeoutMs);
+          pendingConnects.set(connId, { resolve, reject, timer, stream });
+          postNetMessage({
+            type: 'connect-req',
+            connId,
+            from: nodeId,
+            port,
+            scope
+          });
+        });
       }
 
       throw netError('EHOSTUNREACH', `host unreachable: ${addr}:${port}`);
@@ -2766,7 +3127,9 @@ function createBrowserVirtualNet(fetchImpl) {
       if (!mitmCertDer) return false;
       const leaf = parseCertChainLeaf(chainBytes);
       return leaf !== null && bytesEqual(leaf, mitmCertDer);
-    }
+    },
+
+    close: closeAllNet
   };
 }
 
@@ -3108,7 +3471,8 @@ function makeBrowserImports(hostState, fs, params = {}) {
   const envObj = withDefaultProxyEnv(params.env, fs, params.toolchains);
   const extensions = params.extensions || {};
   const virtualNet = createBrowserVirtualNet(
-    params.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : () => Promise.reject(new Error('fetch unavailable')))
+    params.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : () => Promise.reject(new Error('fetch unavailable'))),
+    params.netOptions || {}
   );
 
   function pathStr(ptr, len) {
@@ -4556,7 +4920,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
   env.fs_remove = env.path_remove;
   env.fs_mkdir = env.path_mkdir;
 
-  return { env };
+  return { env, virtualNet };
 }
 
 // ── Kwemu Browser Process Runner ─────────────────────────────────────────────
@@ -5337,11 +5701,12 @@ async function washmhost(params = {}) {
   if (params.test === true) {
     if (params.memory) hostState.memory = params.memory;
     await fs.init();
-    const { env } = makeBrowserImports(hostState, fs, params);
+    const { env, virtualNet } = makeBrowserImports(hostState, fs, params);
     return {
       hostState,
       fs,
       env,
+      virtualNet,
       resolvePath: (target) => resolvePath(hostState.cwd, target),
       marshalStat,
       writeOverlapped: (ovPtr, code, cont, ext) => hostState.writeOverlapped(ovPtr, code, cont, ext)
@@ -5445,7 +5810,7 @@ async function washmhost(params = {}) {
   const effectiveParams = (!params.kwemu && embeddedKwemu)
     ? { ...params, kwemu: embeddedKwemu }
     : params;
-  const { env } = makeBrowserImports(hostState, fs, effectiveParams);
+  const { env, virtualNet } = makeBrowserImports(hostState, fs, effectiveParams);
   const instantiated = await WebAssembly.instantiate(wasmTarget, { env });
   const instance = wasmTarget instanceof WebAssembly.Module ? instantiated : instantiated.instance;
 
@@ -5530,6 +5895,7 @@ async function washmhost(params = {}) {
     getLoadedWasmURL: () => loadedWasmURL,
     terminate: (exitCode = 0) => {
       hostState.forcedExitCode = exitCode;
+      virtualNet.close();
       hostState.wakeScheduler();
     }
   };
@@ -5541,6 +5907,7 @@ async function washmhost(params = {}) {
 
   // Launch cooperative scheduler in background
   runEventLoop(hostState, runFunc, (code) => {
+    virtualNet.close();
     if (typeof hostState.onExitCb === 'function') {
       hostState.onExitCb(code);
     }

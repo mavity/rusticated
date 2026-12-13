@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mohabbat Network Bridge</title>
+</head>
+<body>
+<script src="./net-bridge.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var bridge = globalThis.MohabbatNetBridge;
+  if (!bridge) return;
+
+  var nodeId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : ('bridge-' + Math.random().toString(36).slice(2) + '-' + Date.now());
+
+  var channel = (typeof BroadcastChannel === 'function' && globalThis.location && globalThis.location.origin !== 'null')
+    ? new BroadcastChannel('mohabbat-net-v1')
+    : null;
+
+  var pendingConnects = new Map();
+  var activeConns = new Map();
+
+  function makeId() {
+    return (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID()
+      : (nodeId + '-' + Math.random().toString(36).slice(2) + '-' + Date.now());
+  }
+
+  function postNet(msg) {
+    if (!channel) return;
+    try { channel.postMessage(msg); } catch (_) {}
+  }
+
+  if (channel) {
+    channel.addEventListener('message', function (event) {
+      var msg = event && event.data;
+      if (!msg || typeof msg !== 'object' || msg.from === nodeId) return;
+      if (msg.to && msg.to !== nodeId) return;
+
+      if (msg.type === 'connect-ack') {
+        var pending = pendingConnects.get(msg.connId);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        pendingConnects.delete(msg.connId);
+        pending.onConnected(msg.from);
+        return;
+      }
+
+      if (msg.type === 'connect-err') {
+        var pendingErr = pendingConnects.get(msg.connId);
+        if (!pendingErr) return;
+        clearTimeout(pendingErr.timer);
+        pendingConnects.delete(msg.connId);
+        activeConns.delete(msg.connId);
+        pendingErr.onError(msg.code || 'ECONNREFUSED');
+        return;
+      }
+
+      var conn = activeConns.get(msg.connId);
+      if (!conn) return;
+
+      if (msg.type === 'data') {
+        conn.onData(msg.seq, msg.payload);
+      } else if (msg.type === 'eof') {
+        conn.onEof();
+      } else if (msg.type === 'close') {
+        conn.onClose();
+      }
+    });
+  }
+
+  function handleHttpRequest(portNum, req, reply) {
+    if (!channel) {
+      reply({
+        type: 'http-headers',
+        id: req.id,
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: [['Content-Type', 'text/plain; charset=utf-8']]
+      });
+      reply({ type: 'http-chunk', id: req.id, chunk: new TextEncoder().encode('BroadcastChannel unavailable') });
+      reply({ type: 'http-end', id: req.id });
+      return;
+    }
+
+    var connId = makeId();
+    var peerId = null;
+    var outSeq = 0;
+    var inSeq = 0;
+    var outOfOrder = new Map();
+    var headersSent = false;
+    var closed = false;
+
+    var parser = bridge.createHttpResponseParser({
+      method: req.method,
+      onHeaders: function (res) {
+        headersSent = true;
+        reply({
+          type: 'http-headers',
+          id: req.id,
+          status: res.status,
+          statusText: res.statusText,
+          headers: res.headers
+        });
+      },
+      onBodyChunk: function (chunk) {
+        var copy = chunk.slice();
+        reply({ type: 'http-chunk', id: req.id, chunk: copy }, [copy.buffer]);
+      },
+      onEnd: function () {
+        if (closed) return;
+        closed = true;
+        activeConns.delete(connId);
+        postNet({ type: 'close', connId: connId, from: nodeId, to: peerId });
+        reply({ type: 'http-end', id: req.id });
+      },
+      onError: function (err) {
+        if (closed) return;
+        closed = true;
+        activeConns.delete(connId);
+        postNet({ type: 'close', connId: connId, from: nodeId, to: peerId });
+        if (!headersSent) {
+          reply({
+            type: 'http-headers',
+            id: req.id,
+            status: 502,
+            statusText: 'Bad Gateway',
+            headers: [['Content-Type', 'text/plain; charset=utf-8']]
+          });
+          reply({ type: 'http-chunk', id: req.id, chunk: new TextEncoder().encode('Bad Gateway: ' + err.message) });
+          reply({ type: 'http-end', id: req.id });
+        } else {
+          reply({ type: 'http-error', id: req.id, message: err.message });
+        }
+      }
+    });
+
+    var connState = {
+      onData: function (seq, payload) {
+        if (closed) return;
+        var bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+        if (seq === inSeq) {
+          inSeq++;
+          parser.push(bytes);
+          while (outOfOrder.has(inSeq)) {
+            var next = outOfOrder.get(inSeq);
+            outOfOrder.delete(inSeq);
+            inSeq++;
+            parser.push(next);
+          }
+        } else if (seq > inSeq) {
+          outOfOrder.set(seq, bytes);
+        }
+      },
+      onEof: function () {
+        if (closed) return;
+        parser.eof();
+      },
+      onClose: function () {
+        if (closed) return;
+        parser.eof();
+        closed = true;
+        activeConns.delete(connId);
+      }
+    };
+    activeConns.set(connId, connState);
+
+    var timer = setTimeout(function () {
+      pendingConnects.delete(connId);
+      activeConns.delete(connId);
+      if (closed) return;
+      closed = true;
+      reply({
+        type: 'http-headers',
+        id: req.id,
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: [['Content-Type', 'text/plain; charset=utf-8']]
+      });
+      reply({
+        type: 'http-chunk',
+        id: req.id,
+        chunk: new TextEncoder().encode('No vegetable is currently listening on port ' + portNum + '.')
+      });
+      reply({ type: 'http-end', id: req.id });
+    }, 300);
+
+    pendingConnects.set(connId, {
+      timer: timer,
+      onConnected: function (remotePeerId) {
+        peerId = remotePeerId;
+        var rawReq = bridge.serializeHttpRequest({
+          method: req.method,
+          path: req.path,
+          host: req.host || (portNum + '.kabi.bi'),
+          headers: req.headers
+        }, req.body);
+        postNet({
+          type: 'data',
+          connId: connId,
+          from: nodeId,
+          to: peerId,
+          seq: outSeq++,
+          payload: rawReq
+        });
+        postNet({
+          type: 'eof',
+          connId: connId,
+          from: nodeId,
+          to: peerId
+        });
+      },
+      onError: function (code) {
+        if (closed) return;
+        closed = true;
+        reply({
+          type: 'http-headers',
+          id: req.id,
+          status: 502,
+          statusText: 'Bad Gateway',
+          headers: [['Content-Type', 'text/plain; charset=utf-8']]
+        });
+        reply({
+          type: 'http-chunk',
+          id: req.id,
+          chunk: new TextEncoder().encode('Connection refused on port ' + portNum + ' (' + code + ').')
+        });
+        reply({ type: 'http-end', id: req.id });
+      }
+    });
+
+    postNet({
+      type: 'connect-req',
+      connId: connId,
+      from: nodeId,
+      port: portNum,
+      scope: 'loopback'
+    });
+  }
+
+  globalThis.addEventListener('message', function (event) {
+    var portNum = bridge.parsePortOrigin(event.origin);
+    if (!portNum) return;
+    var data = event.data;
+    if (!data || typeof data !== 'object') return;
+
+    if (data.type === 'bridge-init' && event.ports && event.ports[0]) {
+      var swPort = event.ports[0];
+      swPort.addEventListener('message', function (swEvent) {
+        var req = swEvent && swEvent.data;
+        if (!req || req.type !== 'http-request') return;
+        handleHttpRequest(portNum, req, function (msg, transfer) {
+          try {
+            swPort.postMessage(msg, transfer || []);
+          } catch (_) {}
+        });
+      });
+      if (typeof swPort.start === 'function') swPort.start();
+      return;
+    }
+
+    if (data.type === 'http-request' && event.source) {
+      handleHttpRequest(portNum, data, function (msg, transfer) {
+        try {
+          event.source.postMessage(msg, event.origin, transfer || []);
+        } catch (_) {}
+      });
+    }
+  });
+
+  if (globalThis.parent && globalThis.parent !== globalThis) {
+    try {
+      globalThis.parent.postMessage({ type: 'bridge-ready' }, '*');
+    } catch (_) {}
+  }
+})();
+</script>
+</body>
+</html>

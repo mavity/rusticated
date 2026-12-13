@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Connecting...</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; color: #ccc; font-family: system-ui, sans-serif; }
+  #app { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: #fff; }
+  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="status">Connecting to vegetable...</div>
+<iframe id="app" title="Application"></iframe>
+<script>
+(function () {
+  'use strict';
+
+  var statusEl = document.getElementById('status');
+  var appFrame = document.getElementById('app');
+
+  // Recursion guard: never mount a nested outer shell inside an iframe.
+  if (globalThis.top !== globalThis) {
+    statusEl.textContent = 'Bridge unavailable (nested frame blocked).';
+    return;
+  }
+
+  var bridgeOrigin = 'https://kabi.bi';
+  if (globalThis.location.hostname.endsWith('.localhost')) {
+    bridgeOrigin = globalThis.location.protocol + '//localhost' +
+      (globalThis.location.port ? ':' + globalThis.location.port : '');
+  }
+
+  var headObserver = null;
+  var faviconEl = null;
+
+  function syncTitleAndFavicon(innerDoc) {
+    if (!innerDoc) return;
+    if (innerDoc.title) {
+      document.title = innerDoc.title;
+    }
+    var iconLink = innerDoc.head && innerDoc.head.querySelector('link[rel~="icon"]');
+    if (iconLink && iconLink.getAttribute('href')) {
+      var resolved = new URL(iconLink.getAttribute('href'), innerDoc.baseURI).href;
+      if (!faviconEl) {
+        faviconEl = document.createElement('link');
+        faviconEl.rel = 'icon';
+        document.head.appendChild(faviconEl);
+      }
+      if (faviconEl.href !== resolved) {
+        faviconEl.href = resolved;
+      }
+    } else if (faviconEl && faviconEl.parentNode) {
+      faviconEl.parentNode.removeChild(faviconEl);
+      faviconEl = null;
+    }
+  }
+
+  function syncAddressBar(innerWin) {
+    if (!innerWin) return;
+    try {
+      var targetHref = innerWin.location.href;
+      if (targetHref && targetHref !== globalThis.location.href) {
+        globalThis.history.replaceState(null, '', targetHref);
+      }
+    } catch (_) {}
+  }
+
+  function installInnerHooks() {
+    var innerDoc = appFrame.contentDocument;
+    var innerWin = appFrame.contentWindow;
+    if (!innerDoc || !innerWin) return;
+
+    syncTitleAndFavicon(innerDoc);
+    syncAddressBar(innerWin);
+
+    if (headObserver) {
+      headObserver.disconnect();
+      headObserver = null;
+    }
+    if (innerDoc.head && typeof MutationObserver === 'function') {
+      headObserver = new MutationObserver(function () {
+        syncTitleAndFavicon(innerDoc);
+      });
+      headObserver.observe(innerDoc.head, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true
+      });
+    }
+
+    if (innerWin.history && !innerWin.history.__mohabbatPatched) {
+      innerWin.history.__mohabbatPatched = true;
+      ['pushState', 'replaceState'].forEach(function (fnName) {
+        var orig = innerWin.history[fnName];
+        if (typeof orig !== 'function') return;
+        innerWin.history[fnName] = function () {
+          var ret = orig.apply(this, arguments);
+          syncAddressBar(innerWin);
+          return ret;
+        };
+      });
+    }
+  }
+
+  async function ensureController() {
+    if (!('serviceWorker' in navigator)) {
+      throw new Error('Service Worker is not supported in this browser.');
+    }
+    var reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      if (!sessionStorage.getItem('__mhbt_sw_reloaded')) {
+        sessionStorage.setItem('__mhbt_sw_reloaded', '1');
+        globalThis.location.reload();
+        return null;
+      }
+      throw new Error('Service Worker failed to claim this page.');
+    }
+    sessionStorage.removeItem('__mhbt_sw_reloaded');
+    return navigator.serviceWorker.controller || reg.active;
+  }
+
+  function mountBridgeFrame() {
+    return new Promise(function (resolve) {
+      var bridgeFrame = document.createElement('iframe');
+      bridgeFrame.hidden = true;
+      bridgeFrame.style.display = 'none';
+      bridgeFrame.src = bridgeOrigin + '/bridge.html';
+
+      function onMsg(event) {
+        if (event.origin !== bridgeOrigin) return;
+        if (event.data && event.data.type === 'bridge-ready') {
+          globalThis.removeEventListener('message', onMsg);
+          resolve(bridgeFrame);
+        }
+      }
+      globalThis.addEventListener('message', onMsg);
+      document.body.appendChild(bridgeFrame);
+    });
+  }
+
+  async function boot() {
+    try {
+      var controller = await ensureController();
+      if (!controller) return;
+      var bridgeFrame = await mountBridgeFrame();
+
+      var mc = new MessageChannel();
+      bridgeFrame.contentWindow.postMessage({ type: 'bridge-init' }, bridgeOrigin, [mc.port1]);
+      controller.postMessage({ type: 'register-bridge' }, [mc.port2]);
+
+      appFrame.addEventListener('load', function () {
+        statusEl.style.display = 'none';
+        appFrame.style.display = 'block';
+        installInnerHooks();
+      });
+
+      appFrame.src = globalThis.location.pathname + globalThis.location.search + globalThis.location.hash;
+    } catch (err) {
+      statusEl.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
+    }
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

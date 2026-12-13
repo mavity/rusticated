@@ -181,6 +181,11 @@ func main() {
 	}{
 		{src: filepath.Join(ws, "README.md"), dst: filepath.Join(distDir, "README.md")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "index.js"), dst: filepath.Join(distDir, "washmhost.js")},
+		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "net-bridge.js"), dst: filepath.Join(distDir, "net-bridge.js")},
+		{src: filepath.Join(ws, "release", "site", "bridge.html"), dst: filepath.Join(distDir, "bridge.html")},
+		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "net-bridge.js"), dst: filepath.Join(distDir, "port-proxy", "net-bridge.js")},
+		{src: filepath.Join(ws, "release", "site", "port-proxy", "sw.js"), dst: filepath.Join(distDir, "port-proxy", "sw.js")},
+		{src: filepath.Join(ws, "release", "site", "port-proxy", "shell.html"), dst: filepath.Join(distDir, "port-proxy", "shell.html")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "browser", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost.js")},
 		{src: filepath.Join(ws, "mohabbat", "washmhost", "js", "node", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost-node.mjs")},
 		{src: filepath.Join(distDir, "kabibi.html"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.html")},
