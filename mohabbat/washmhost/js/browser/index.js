@@ -1123,12 +1123,15 @@ class HostState {
 
     // Stdin FIFO and pending read requests
     this.stdinBuffer = [];
+    this.canonicalInputBuffer = [];
+    this.stdinEOFOffsets = [];
     this.pendingStdinReads = []; // { ovPtr, opId, ptr, len }
     this.stdinConsumed = false;
 
     this.cwd = '/home/user';
     this.forcedExitCode = -1;
     this.rawTtyMode = 0;
+    this.outputLastWasCR = { stdout: false, stderr: false };
 
     this.terminalAttached = false;
     this.stdoutCb = null;
@@ -1248,35 +1251,147 @@ class HostState {
   }
 
   // ── Stdin interaction ──────────────────────────────────────────────────────
+  terminalModeHost() {
+    return this.parentTerminalHost || this;
+  }
+
+  appendStdin(bytes) {
+    for (let i = 0; i < bytes.length; i++) this.stdinBuffer.push(bytes[i]);
+  }
+
   pushStdin(data) {
     const encoder = new TextEncoder();
     const bytes = typeof data === 'string' ? encoder.encode(data) : data;
-    for (let i = 0; i < bytes.length; i++) {
-      this.stdinBuffer.push(bytes[i]);
+    if (this.rawTtyMode === 1) {
+      this.appendStdin(bytes);
+    } else {
+      const echoed = [];
+      const flushEcho = () => {
+        if (echoed.length === 0) return;
+        this.writeTTYOutput('stdout', Uint8Array.from(echoed));
+        echoed.length = 0;
+      };
+
+      for (let i = 0; i < bytes.length; i++) {
+        let byte = bytes[i];
+        if (byte === 0x0d) byte = 0x0a;
+
+        if (byte === 0x03) {
+          flushEcho();
+          this.canonicalInputBuffer.length = 0;
+          this.writeTTYOutput('stdout', encoder.encode('^C\r\n'));
+          this.triggerSignal(2);
+        } else if (byte === 0x04) {
+          flushEcho();
+          if (this.canonicalInputBuffer.length > 0) {
+            this.appendStdin(this.canonicalInputBuffer);
+            this.canonicalInputBuffer.length = 0;
+          } else {
+            this.stdinEOFOffsets.push(this.stdinBuffer.length);
+          }
+        } else if (byte === 0x7f || byte === 0x08) {
+          flushEcho();
+          if (this.canonicalInputBuffer.length > 0) {
+            let start = this.canonicalInputBuffer.length - 1;
+            while (start > 0 && (this.canonicalInputBuffer[start] & 0xc0) === 0x80) {
+              start--;
+            }
+            this.canonicalInputBuffer.length = start;
+            this.writeTTYOutput('stdout', encoder.encode('\b \b'));
+          }
+        } else if (byte === 0x0a) {
+          this.canonicalInputBuffer.push(byte);
+          flushEcho();
+          this.writeTTYOutput('stdout', encoder.encode('\r\n'));
+          this.appendStdin(this.canonicalInputBuffer);
+          this.canonicalInputBuffer.length = 0;
+        } else {
+          this.canonicalInputBuffer.push(byte);
+          if (byte === 0x09 || byte >= 0x20) echoed.push(byte);
+        }
+      }
+      flushEcho();
     }
     this.pumpStdinReads();
     this.wakeScheduler();
   }
 
-  pumpStdinReads() {
-    if (this.pendingStdinReads.length === 0 || this.stdinBuffer.length === 0) return;
-    const { ovPtr, opId, ptr, len, targetHost } = this.pendingStdinReads.shift();
-    const host = targetHost || this;
-    if (!host.isOpActive(ovPtr, opId)) {
-      this.pumpStdinReads();
-      return;
+  readStdinInto(targetHost, ptr, len) {
+    if (len === 0) return 0;
+    if (this.stdinEOFOffsets.length > 0 && this.stdinEOFOffsets[0] === 0) {
+      this.stdinEOFOffsets.shift();
+      return 0;
     }
-    const toRead = Math.min(len, this.stdinBuffer.length);
-    const chunk = this.stdinBuffer.splice(0, toRead);
-    if (toRead > 0) this.stdinConsumed = true;
-    const guestBuf = host.getGuestSlice(ptr, toRead);
-    guestBuf.set(chunk);
+    if (this.stdinBuffer.length === 0) return null;
 
-    host.enqueue(() => {
-      host.completeOp(ovPtr, opId, 0, 0, toRead);
-    });
-    if (targetHost) {
-      host.wakeScheduler();
+    const eofOffset = this.stdinEOFOffsets.length > 0
+      ? this.stdinEOFOffsets[0]
+      : this.stdinBuffer.length;
+    const toRead = Math.min(len, this.stdinBuffer.length, eofOffset);
+    if (toRead === 0) return null;
+
+    const chunk = this.stdinBuffer.splice(0, toRead);
+    for (let i = 0; i < this.stdinEOFOffsets.length; i++) {
+      this.stdinEOFOffsets[i] -= toRead;
+    }
+    targetHost.getGuestSlice(ptr, toRead).set(chunk);
+    this.stdinConsumed = true;
+    return toRead;
+  }
+
+  pumpStdinReads() {
+    while (this.pendingStdinReads.length > 0) {
+      const { ovPtr, opId, ptr, len, targetHost } = this.pendingStdinReads[0];
+      const host = targetHost || this;
+      if (!host.isOpActive(ovPtr, opId)) {
+        this.pendingStdinReads.shift();
+        continue;
+      }
+      const bytesRead = this.readStdinInto(host, ptr, len);
+      if (bytesRead === null) return;
+      this.pendingStdinReads.shift();
+      host.enqueue(() => host.completeOp(ovPtr, opId, 0, 0, bytesRead));
+      if (targetHost) host.wakeScheduler();
+    }
+  }
+
+  setTtyMode(mode) {
+    const modeHost = this.terminalModeHost();
+    const nextMode = Number(mode);
+    if (modeHost.rawTtyMode !== 1 && nextMode === 1 && modeHost.canonicalInputBuffer.length > 0) {
+      modeHost.appendStdin(modeHost.canonicalInputBuffer);
+      modeHost.canonicalInputBuffer.length = 0;
+    }
+    modeHost.rawTtyMode = nextMode;
+    modeHost.outputLastWasCR.stdout = false;
+    modeHost.outputLastWasCR.stderr = false;
+    modeHost.pumpStdinReads();
+  }
+
+  writeTTYOutput(stream, bytes) {
+    const modeHost = this.terminalModeHost();
+    let output = bytes;
+    if (modeHost.rawTtyMode !== 1) {
+      output = new Uint8Array(bytes.length * 2);
+      let outputLength = 0;
+      let lastWasCR = modeHost.outputLastWasCR[stream];
+      for (let i = 0; i < bytes.length; i++) {
+        const byte = bytes[i];
+        if (byte === 0x0a && !lastWasCR) output[outputLength++] = 0x0d;
+        output[outputLength++] = byte;
+        lastWasCR = byte === 0x0d;
+      }
+      modeHost.outputLastWasCR[stream] = lastWasCR;
+      output = output.subarray(0, outputLength);
+    } else {
+      modeHost.outputLastWasCR[stream] = false;
+    }
+
+    const callback = stream === 'stderr' ? this.stderrCb : this.stdoutCb;
+    if (typeof callback === 'function') {
+      callback(output);
+    } else if (Array.isArray(this.earlyOutput)) {
+      this.earlyOutput.push({ stream, bytes: output });
     }
   }
 
@@ -3107,9 +3222,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
     host_panic: (ptr, len) => {
       const msg = decoder.decode(hostState.getGuestSlice(Number(ptr), Number(len)));
       console.error('[HOST PANIC]', msg);
-      if (typeof hostState.stderrCb === 'function') {
-        hostState.stderrCb(encoder.encode(`\r\n[HOST PANIC]: ${msg}\r\n`));
-      }
+      hostState.writeTTYOutput('stderr', encoder.encode(`\r\n[HOST PANIC]: ${msg}\r\n`));
       throw new Error(`Guest panicked: ${msg}`);
     },
 
@@ -3165,12 +3278,9 @@ function makeBrowserImports(hostState, fs, params = {}) {
           h.onRead(ovPtrNum, opId, uPtr, uLen);
           return;
         }
-        if (hostState.stdinBuffer.length > 0) {
-          const toRead = Math.min(uLen, hostState.stdinBuffer.length);
-          const chunk = hostState.stdinBuffer.splice(0, toRead);
-          if (toRead > 0) hostState.stdinConsumed = true;
-          hostState.getGuestSlice(uPtr, toRead).set(chunk);
-          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, toRead));
+        const bytesRead = hostState.readStdinInto(hostState, uPtr, uLen);
+        if (bytesRead !== null) {
+          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, bytesRead));
         } else {
           // Park read until stdin data is pushed
           const waiter = { ovPtr: Number(ovPtr), opId, ptr: uPtr, len: uLen };
@@ -3283,21 +3393,13 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const chunk = hostState.getGuestSlice(uPtr, uLen).slice();
 
       if (h.type === 'stdout') {
-        if (typeof hostState.stdoutCb === 'function') {
-          hostState.stdoutCb(chunk);
-        } else if (Array.isArray(hostState.earlyOutput)) {
-          hostState.earlyOutput.push({ stream: 'stdout', bytes: chunk });
-        }
+        hostState.writeTTYOutput('stdout', chunk);
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, uLen));
         return;
       }
 
       if (h.type === 'stderr') {
-        if (typeof hostState.stderrCb === 'function') {
-          hostState.stderrCb(chunk);
-        } else if (Array.isArray(hostState.earlyOutput)) {
-          hostState.earlyOutput.push({ stream: 'stderr', bytes: chunk });
-        }
+        hostState.writeTTYOutput('stderr', chunk);
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, uLen));
         return;
       }
@@ -3892,7 +3994,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
     },
 
     tty_set_mode: (handle, mode) => {
-      hostState.rawTtyMode = Number(mode);
+      hostState.setTtyMode(mode);
       return 0;
     },
 
@@ -4622,6 +4724,7 @@ async function loadKwemuModule(params = {}) {
 
 async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, env, cwd, stdio, finishPipeReads }) {
   const childHost = new HostState();
+  childHost.parentTerminalHost = parentHost.terminalModeHost();
   childHost.cwd = cwd;
 
   const closers = [];
@@ -4715,11 +4818,9 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
       type: 'stdin',
       isatty: true,
       onRead: (ovPtr, opId, ptr, len) => {
-        if (parentHost.stdinBuffer.length > 0) {
-          const toRead = Math.min(len, parentHost.stdinBuffer.length);
-          const chunk = parentHost.stdinBuffer.splice(0, toRead);
-          childHost.getGuestSlice(ptr, toRead).set(chunk);
-          childHost.enqueue(() => childHost.completeOp(ovPtr, opId, 0, 0, toRead));
+        const bytesRead = parentHost.readStdinInto(childHost, ptr, len);
+        if (bytesRead !== null) {
+          childHost.enqueue(() => childHost.completeOp(ovPtr, opId, 0, 0, bytesRead));
         } else {
           const waiter = { ovPtr, opId, ptr, len, targetHost: childHost };
           parentHost.pendingStdinReads.push(waiter);
@@ -4817,12 +4918,10 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
     env,
     kwemuHost,
     stdout: (bytes) => {
-      if (typeof parentHost.stdoutCb === 'function') parentHost.stdoutCb(bytes);
-      else if (Array.isArray(parentHost.earlyOutput)) parentHost.earlyOutput.push({ stream: 'stdout', bytes });
+      parentHost.writeTTYOutput('stdout', bytes);
     },
     stderr: (bytes) => {
-      if (typeof parentHost.stderrCb === 'function') parentHost.stderrCb(bytes);
-      else if (Array.isArray(parentHost.earlyOutput)) parentHost.earlyOutput.push({ stream: 'stderr', bytes });
+      parentHost.writeTTYOutput('stderr', bytes);
     },
     getTtySize: () => ({ cols: ttyCols, rows: ttyRows })
   });
