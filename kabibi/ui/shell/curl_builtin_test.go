@@ -221,3 +221,39 @@ func TestCurlBuiltinTimeoutAndHelp(t *testing.T) {
 		t.Fatalf("--help got code=%d out=%q", code, out)
 	}
 }
+
+func TestCurlBuiltinExecutionSession(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "session-ok")
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	es, err := NewExecutionSession(dir)
+	if err != nil {
+		t.Fatalf("NewExecutionSession: %v", err)
+	}
+	defer es.Close()
+
+	for _, input := range []string{"curl", "curl " + srv.URL} {
+		route, _ := es.ClassifyInput(input)
+		if route != RouteShell {
+			t.Fatalf("ClassifyInput(%q) = %v, want RouteShell", input, route)
+		}
+	}
+
+	rec, err := es.RunCommand(context.Background(), "which curl", nil, SourceUserShell, nil)
+	if err != nil || rec.ExitCode != 0 || strings.TrimSpace(rec.Output) != "curl" {
+		t.Fatalf("which curl got rec=%+v err=%v", rec, err)
+	}
+
+	rec, err = es.RunCommand(context.Background(), "curl", nil, SourceUserShell, nil)
+	if !errors.Is(err, interp.ExitStatus(2)) || rec.ExitCode != 2 || !strings.Contains(rec.Output, "curl: no URL specified") {
+		t.Fatalf("bare curl got rec=%+v err=%v", rec, err)
+	}
+
+	rec, err = es.RunCommand(context.Background(), "curl -s "+srv.URL, nil, SourceUserShell, nil)
+	if err != nil || rec.ExitCode != 0 || rec.Output != "session-ok" {
+		t.Fatalf("curl -s got rec=%+v err=%v", rec, err)
+	}
+}

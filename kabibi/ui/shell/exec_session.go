@@ -749,7 +749,7 @@ func isAlwaysResolvedCommand(name string) bool {
 		return true
 	}
 	switch name {
-	case "help", "git", "ai", "web", "cdp":
+	case "help", "git", "ai", "web", "cdp", "curl":
 		return true
 	}
 	_, ok := LookupURootCommand(name)

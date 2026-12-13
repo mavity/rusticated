@@ -505,7 +505,7 @@ func urootBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc 
 				return 1, err
 			},
 			IsBuiltin: func(cmdName string) bool {
-				if cmdName == "echo" {
+				if cmdName == "echo" || cmdName == "curl" {
 					return true
 				}
 				_, ok := LookupURootCommand(cmdName)
