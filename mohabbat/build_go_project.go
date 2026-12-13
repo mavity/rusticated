@@ -65,9 +65,11 @@ func buildGoProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) erro
 	vlogf(verbose, "🍆  Building Go project %s -> %s\n", absProjectDir, outputWasm)
 	goBin := goBinFromRoot(goroot)
 
+	meta := GetBuildMetadata(ws)
+	ldflags := fmt.Sprintf("-s -w -X github.com/mavity/rusticated/kabibi/ui/shell.buildVersion=%s", meta.Version)
 	args := []string{"build", "-buildmode=c-shared",
 		"-overlay", effectiveOverlay,
-		"-trimpath", "-ldflags=-s -w"}
+		"-trimpath", "-ldflags=" + ldflags}
 	if verbose {
 		args = append(args, "-tags=verbose")
 	}

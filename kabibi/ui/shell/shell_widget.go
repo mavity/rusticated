@@ -83,15 +83,18 @@ type commandSubmitAnimation struct {
 	startedAt time.Time
 }
 
+// buildVersion is overridden at link time via -ldflags -X from Cargo.toml.
+var buildVersion = "0.0.0-dev"
+
 // Version returns the Kabibi shell version string used in the startup banner.
 func Version() string {
 	return getVer()
 }
 
 func getVer() string {
-	ver := "0.8.58"
+	ver := buildVersion
 	if info, ok := debug.ReadBuildInfo(); ok {
-		if info.Main.Version != "devel" && info.Main.Version != "(devel)" {
+		if info.Main.Version != "devel" && info.Main.Version != "(devel)" && info.Main.Version != "" {
 			ver = info.Main.Version
 		}
 	}

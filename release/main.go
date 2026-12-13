@@ -59,12 +59,14 @@ This tool executes the build pipeline sequentially to populate release/dist/.
 The first build error immediately halts the batch.
 
 USAGE:
-    go run ./release [-v|--verbose] [--test-all]
+    go run ./release [-v|--verbose] [--test-all] [--version-increment [<version>]]
 
 FLAGS:
-    -v, --verbose    Forward verbose build output from compilers and linkers.
-    --test-all       Run first-party Go tests in every supported runtime mode.
-    -h, --help       Show this help text.
+    -v, --verbose                  Forward verbose build output from compilers and linkers.
+    --test-all                     Run first-party Go tests in every supported runtime mode.
+    --version-increment [<ver>]    Increment patch version in Cargo.toml (or set <ver>) and
+                                   propagate to rusticated-test/Cargo.toml & kabibi/vscode/package.json.
+    -h, --help                     Show this help text.
 
 TARGET VEGETABLES:
 `, version)
@@ -85,19 +87,46 @@ func main() {
 
 	verbose := false
 	testAll := false
-	for _, arg := range os.Args[1:] {
-		switch arg {
-		case "-h", "--help":
+	versionInc := false
+	explicitVersion := ""
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help":
 			printHelp(meta.Version)
 			os.Exit(0)
-		case "-v", "--verbose":
+		case arg == "-v" || arg == "--verbose":
 			verbose = true
-		case "--test-all":
+		case arg == "--test-all":
 			testAll = true
+		case arg == "--version-increment":
+			versionInc = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				explicitVersion = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(arg, "--version-increment="):
+			versionInc = true
+			explicitVersion = strings.TrimPrefix(arg, "--version-increment=")
+			if explicitVersion == "" {
+				fmt.Fprintln(os.Stderr, "🍆  error: --version-increment= requires a non-empty version")
+				os.Exit(1)
+			}
 		default:
 			fmt.Fprintf(os.Stderr, "🍆  error: unrecognized argument %q (use --help for usage)\n", arg)
 			os.Exit(1)
 		}
+	}
+
+	if versionInc {
+		oldVer, newVer, err := applyWorkspaceVersion(ws, explicitVersion)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "🍆  error: version increment failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("🍆  Version updated: %s -> %s (Cargo.toml -> rusticated-test/Cargo.toml, kabibi/vscode/package.json)\n", oldVer, newVer)
+		meta = mohabbat.GetBuildMetadata(ws)
 	}
 
 	if testAll {
