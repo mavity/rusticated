@@ -288,7 +288,7 @@ The host provides the complete `env` import dictionary required by Go (`wasip1` 
 | `signal_wait` | Signal registration | Queues overlapped wait; completed immediately on buffered or incoming signals |
 | `tty_get_size` | Terminal dimensions | Calls `params.getTtySize()` -> encodes `(cols << 16) | rows` |
 | `tty_set_size` | Set terminal dimensions | Calls `params.setTtySize(cols, rows)` for standard TTY handles; returns `wasiENOTTY` when no setter is provided |
-| `tty_set_mode` | Raw / cooked TTY mode | Stores mode flag; echoes / line buffering configured accordingly |
+| `tty_set_mode` | Raw / cooked TTY mode | Switches stdin/stdout/stderr between cooked default (`0`, Linux-like boot discipline) and raw passthrough (`1`) |
 | `fd_isatty` | Is handle a TTY | Returns 1 for handles 0, 1, 2, or `/dev/tty` |
 | `get_platform_info` | Modern Four platform descriptor | Emits the 676-byte descriptor with browser OS metadata and POSIX path separators |
 | `dylib_alloc` / `dylib_free` | Dynamic-library memory allocation | Delegates to `DylibExtensionHandler`; returns `wasiENOSYS` if unavailable |
@@ -301,6 +301,22 @@ The host provides the complete `env` import dictionary required by Go (`wasip1` 
 | `net_cert_verify` | Verify a TLS certificate chain | Delegated to `NetExtensionHandler.verifyCertificate`; returns `wasiENOSYS` if unavailable |
 | `process_pipe` | In-memory process pipe | Creates asynchronous read/write handles backed by a shared byte queue |
 | `process_spawn` / `process_wait` | Process control stubs | Stubbed with `wasiENOSYS`; browser host does not launch child processes |
+
+### 6.1 Cooked Default vs. Raw TTY Discipline (`tty_set_mode`)
+
+`hostState.rawTtyMode` initializes to `0` (cooked mode, matching a standard Linux terminal after boot) so CLI programs and REPLs work without implementing their own line editor:
+
+- **Cooked mode (`rawTtyMode === 0`, default):**
+  - **Input (`pushStdin` / `read` on fd `0`):**
+    - `ICRNL`: translates incoming `\r` (`0x0D`) to `\n` (`0x0A`) so Enter produces a Unix newline.
+    - `ICANON`: buffers typed bytes in a line buffer until `\n` (or `Ctrl-D` `0x04` for EOF) before delivering bytes to pending/future `read` calls on stdin; handles `ERASE` (`0x7F` / `0x08`) within the current line.
+    - `ECHO`: echoes printable input, `\r\n` on Enter, and `\b \b` on Backspace to the terminal output callback.
+    - `ISIG`: intercepts `Ctrl-C` (`0x03`), clears the pending canonical line buffer, echoes `^C\r\n`, and dispatches `SIGINT` via `triggerSignal(2)`.
+  - **Output (`write` on stdout `1` / stderr `2`):**
+    - `OPOST | ONLCR`: rewrites bare `\n` (`0x0A`) not preceded by `\r` to `\r\n` (`0x0D 0x0A`) before forwarding to the terminal, preserving existing `\r\n` sequences (including across chunk boundaries).
+- **Raw mode (`tty_set_mode(handle, 1)`):**
+  - Bypasses canonical line buffering, local echo, `ICRNL`, `ISIG` interception, and `OPOST`/`ONLCR` output newline translation; bytes pass through verbatim in both directions for full-screen TUIs (such as Kabibi).
+  - Calling `tty_set_mode(handle, 0)` restores cooked mode.
 
 ---
 
@@ -324,3 +340,4 @@ The host provides the complete `env` import dictionary required by Go (`wasip1` 
      - **Scheduler idle & wake behavior**: verify the host sleeps when waiting on timers or stdin and does not spin loop or hammer the guest.
      - **Errno mapping**: verify standard POSIX errors map precisely to `wasi` errno values.
      - **TTY sizing and signal dispatch**: verify `SIGWINCH` and `tty_get_size` integrations.
+     - **Cooked vs. raw TTY discipline**: verify default cooked-mode behavior (canonical line buffering, `ERASE` backspace editing, `ICRNL`, local `ECHO`, `Ctrl-D` EOF, `Ctrl-C` -> `SIGINT`, and `ONLCR` `\n` -> `\r\n` output translation including split `\r`+`\n` chunks) and verbatim passthrough when `tty_set_mode(..., 1)` is active.

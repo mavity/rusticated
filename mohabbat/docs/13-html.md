@@ -132,6 +132,9 @@ The browser terminal stack previously living in `kabibi/browser/main.js` and `ka
 
 * **Browser host:** Reuse `mohabbat/washmhost/js/browser/index.js` (`globalThis.washmhostExports`), preserving the project's **async I/O** contract with no `SharedArrayBuffer` requirement (works on `file://` and plain static HTTP hosts without `COOP`/`COEP` headers).
 * **Single attach:** The loader mounts the terminal once and attaches it to `washmhost` before `brain.wasm` begins executing. Guest applications never load their own `xterm.js` or perform a terminal handoff.
+* **Cooked-by-default terminal discipline (Linux boot parity):**
+  * `washmhost` starts every vegetable in **cooked mode** (`rawTtyMode === 0`, matching a normal Linux terminal after boot): `ICANON` line buffering with `ERASE` (`0x7F`/`0x08`) editing and `Ctrl-D` (`0x04`) EOF, `ECHO` of typed input, `ICRNL` (`\r` -> `\n` on Enter), `ISIG` (`Ctrl-C` `0x03` -> `SIGINT`), and `OPOST`/`ONLCR` (`\n` -> `\r\n` on stdout/stderr so line-oriented CLI vegetables render cleanly without staircase output).
+  * Interactive TUI vegetables (such as Kabibi) explicitly opt into **raw mode** via `tty_set_mode(0, 1)` (e.g., `term.MakeRaw` / `TCSETS` / `std::tty::enable_raw_mode()`), bypassing cooked input/output translation so bytes pass through verbatim in both directions.
 * **Core terminal capabilities (both modes):**
   * `Terminal` + `FitAddon` + `UnicodeGraphemesAddon` (`allowProposedApi: true`, `customGlyphs: true`, `rescaleOverlappingGlyphs: true`, native emoji font fallbacks, `term.unicode.activeVersion = '15-graphemes'`).
   * Right-click context menu (`Copy`, `Paste`, `Select all`, `Mount directory...`) and `Ctrl+V`/`Cmd+V` browser clipboard paste.
@@ -260,7 +263,7 @@ To make every CLI parameter work naturally on the HTML platform, `browser-mount.
 | `mohabbat-next/build/templates/browser-terminal.js` | Loader-owned `xterm.js` terminal, clipboard, context menu, File System Access API directory mount adapter, and `globalThis.MohabbatBrowser` API (migrated from `kabibi/browser/main.js`). |
 | `mohabbat-next/build/templates/browser-crt.js` | Loader-owned 3D WebGL2 CRT pipeline + sculpted on-screen keyboard with optional branding hooks (migrated from `kabibi/browser/super-demo.js`). |
 | `mohabbat-next/build/templates/browser-mount.js` | URL-to-`argv` translator + `?mount=` parser, archive unpackers (zip/tar/gz/zst/xz), toolchain resolver, and Git smart-HTTP shallow pack unpacker. |
-| `mohabbat/washmhost/js/browser/index.js` | Expose stdin-consumed tracking / clean VFS mount hooks needed by the loader. |
+| `mohabbat/washmhost/js/browser/index.js` | Expose stdin-consumed tracking, clean VFS mount hooks, and cooked-by-default TTY discipline (`ICANON`/`ECHO`/`ICRNL`/`ISIG`/`ONLCR`) with raw-mode bypass via `tty_set_mode`. |
 | `kabibi/browser/install_wasip1.go` & `kabibi/browser/` | Strip embedded duplicate terminal runtime; delegate `/mount`, artifact download, and optional `configureUI` branding to `globalThis.MohabbatBrowser`. |
 | `mohabbat-next/build/build_test.go` & JS test files | Base122h vectors, HTML tokenizer tests, JS unit tests (`node --test`), and real CDP browser E2E tests. |
 
@@ -277,18 +280,21 @@ To make every CLI parameter work naturally on the HTML platform, `browser-mount.
    * URL-to-`argv` translation (valueless flags, single-char flags, key-value flags, repeatable keys, positional args, loader-param stripping).
    * `?mount=` spec parsing (matching `mount_args.zig` test cases), archive unpacking (zip, tar, tar.gz, tar.zst), and Git smart-HTTP advertisement/sideband/pack unpacking.
    * Terminal, on-screen keyboard, `?flat` mode, stdin-consumption turn-off suppression, and interactive directory mount adapter tests (migrated & expanded from `kabibi/browser/main.test.cjs`).
+   * Browser `washmhost` cooked-default TTY tests (`mohabbat/washmhost/js/browser/index.test.js`): canonical line buffering, backspace editing, `ICRNL`, `ECHO`, `Ctrl-D` EOF, `Ctrl-C` `SIGINT`, `ONLCR` (`\n` -> `\r\n`), and raw-mode passthrough via `tty_set_mode(0, 1)`.
 3. **Real CDP headless browser E2E tests (`go test`)**:
    * **Minimal vegetable (`demo-go.html`) over `file://` (100% offline):**
      * `document.compatMode === "CSS1Compat"`, zero `Runtime.exceptionThrown` / `console.error`.
      * No `MZ=` text node or `<noembed>` blobs remain in the DOM.
-     * `.xterm` mounts and renders expected stdout (`hello`).
+     * `.xterm` mounts and renders expected stdout (`hello`) with clean `\r\n` line breaks under default cooked `ONLCR`.
      * Because `demo-go` exits without consuming stdin, CRT turn-off animation is **not** played and output remains visible.
+   * **Cooked-mode interactive vegetable:**
+     * Verify line-buffered input, local echo, backspace editing, and Enter (`\r` -> `\n`) without enabling raw mode.
    * **URL parameters & `?flat`:**
      * Open with `?flat&verbose&name=world&_=pos1`: verify flat 2D xterm mode (no WebGL2 CRT stage), loader params stripped, and guest receives `["--verbose", "--name=world", "pos1"]` via Rusticated ABI `get_args`.
    * **URL `?mount=` against local HTTP test server:**
      * Serve a test `.tar.gz`/`.tar.zst`/`.zip` archive and a minimal Git smart-HTTP fixture; open `vegetable.html?mount=/work:<url>` and assert the guest reads the mounted files from `/work`.
    * **Real Kabibi vegetable (`release/dist/kabibi.html`):**
-     * Boots cleanly in 3D CRT mode and `?flat` mode with zero uncaught exceptions, `.xterm` mounted, no raw ANSI escape leakage, `?verbose` forwarded to Kabibi, and `globalThis.MohabbatBrowser` bound for `/mount`.
+     * Boots cleanly in 3D CRT mode and `?flat` mode with zero uncaught exceptions, `.xterm` mounted, raw-mode TUI intact via `tty_set_mode(0, 1)`, no raw ANSI escape leakage, `?verbose` forwarded to Kabibi, and `globalThis.MohabbatBrowser` bound for `/mount`.
 4. **Native & Node regressions**:
    * Windows `.exe` native launch, Linux/macOS shell launch (and cross-compilation), and `--platform=node` launch succeed.
 
