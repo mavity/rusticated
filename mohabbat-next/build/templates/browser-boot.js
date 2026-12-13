@@ -120,11 +120,15 @@
 
     const appConfigBytes = entries.get('app-config.json');
     let defaultMounts = [];
+    let shallowMounts = [];
     if (appConfigBytes) {
       try {
         const cfg = JSON.parse(dec.decode(appConfigBytes));
         if (cfg && Array.isArray(cfg.defaultMounts)) {
           defaultMounts = cfg.defaultMounts.filter((s) => typeof s === 'string' && s.trim() !== '');
+        }
+        if (cfg && Array.isArray(cfg.shallowMounts)) {
+          shallowMounts = cfg.shallowMounts;
         }
       } catch (err) {
         console.warn('Invalid app-config.json in MHBTPOOL:', err);
@@ -133,12 +137,14 @@
 
     const toolchains = [];
     const customMounts = [];
-    for (const dm of defaultMounts) {
-      const spec = global.MohabbatMount.parseMountSpec(dm);
-      if (spec.kind.startsWith('toolchain_')) {
-        toolchains.push(spec.kind.replace('toolchain_', ''));
-      } else {
-        customMounts.push(spec);
+    if (shallowMounts.length === 0) {
+      for (const dm of defaultMounts) {
+        const spec = global.MohabbatMount.parseMountSpec(dm);
+        if (spec.kind.startsWith('toolchain_')) {
+          toolchains.push(spec.kind.replace('toolchain_', ''));
+        } else {
+          customMounts.push(spec);
+        }
       }
     }
     let hasExplicitToolchains = false;
@@ -150,6 +156,9 @@
       } else {
         customMounts.push(spec);
       }
+    }
+    if (shallowMounts.length > 0) {
+      hostOptions.shallowMounts = shallowMounts;
     }
     if (toolchains.length > 0) {
       hostOptions.toolchains = toolchains;

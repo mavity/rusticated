@@ -1989,3 +1989,175 @@ test('virtual HTTP proxy supports CONNECT + TLS 1.3 MITM (X25519 and P-256 HRR) 
     { url: 'https://api.example.com/v1/hrr', method: 'GET', auth: 'Bearer tok123' }
   ]);
 });
+
+test('shallowMounts serves stat/readdir without fetching and lazy-loads on file access', async () => {
+  const { zipBytes } = (() => {
+    const name = Buffer.from('bin/go', 'utf8');
+    const data = Buffer.from('ELF_GO_BIN', 'utf8');
+    const lfh = Buffer.alloc(30 + name.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt32LE(data.length, 18);
+    lfh.writeUInt32LE(data.length, 22);
+    lfh.writeUInt16LE(name.length, 26);
+    name.copy(lfh, 30);
+
+    const cdfh = Buffer.alloc(46 + name.length);
+    cdfh.writeUInt32LE(0x02014b50, 0);
+    cdfh.writeUInt16LE((3 << 8) | 20, 4);
+    cdfh.writeUInt16LE(20, 6);
+    cdfh.writeUInt32LE(data.length, 20);
+    cdfh.writeUInt32LE(data.length, 24);
+    cdfh.writeUInt16LE(name.length, 28);
+    cdfh.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+    cdfh.writeUInt32LE(0, 42);
+    name.copy(cdfh, 46);
+
+    const cdOffset = lfh.length + data.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdfh.length, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    return { zipBytes: Buffer.concat([lfh, data, cdfh, eocd]) };
+  })();
+
+  // Minimal WASM module with exported memory and _start() {}
+  const minimalWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x13, 0x02,
+    0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00,
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b
+  ]);
+
+  const fetchedUrls = [];
+  const tcEvents = [];
+  const host = await washmhost({
+    wasm: await WebAssembly.compile(minimalWasm),
+    caches: null,
+    toolchainBaseUrl: 'https://tc.test/',
+    shallowMounts: [
+      {
+        toolchain: 'go',
+        mountPath: '/opt/go',
+        entries: [
+          { p: '/opt/go/bin', k: 2, m: 0o755 },
+          { p: '/opt/go/bin/go', k: 1, m: 0o755, s: 10, t: 1234 }
+        ]
+      }
+    ],
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      return new Response(zipBytes, { status: 200 });
+    }
+  });
+  host.onToolchainChange((tc) => tcEvents.push(tc));
+
+  assert.equal(fetchedUrls.length, 0);
+  assert.equal(host.isToolchainsReady(), true);
+
+  const fs = host.getFS();
+  const stat = await fs.statEntry('/opt/go/bin/go');
+  assert.equal(stat.type, 'file');
+  assert.equal(stat.size, 10);
+  assert.equal(stat.mtime, 1234000);
+  assert.equal(fetchedUrls.length, 0);
+
+  const entries = await fs.readdir('/opt/go/bin');
+  assert.deepEqual(Array.from(entries, (entry) => entry.path), ['/opt/go/bin/go']);
+  assert.equal(fetchedUrls.length, 0);
+
+  // Reading the shallow file must trigger a fetch and return the archive's bytes.
+  const file = await fs.getEntry('/opt/go/bin/go');
+  assert.equal(new TextDecoder().decode(file.content), 'ELF_GO_BIN');
+  assert.deepEqual(fetchedUrls, ['https://tc.test/go.zip']);
+  assert.deepEqual(tcEvents, ['go', null]);
+});
+
+test('shallowMounts on / lazy-loads owned prefixes and keeps loading indicator active across concurrent fetches', async () => {
+  const makeZip = (filePath, fileText) => {
+    const name = Buffer.from(filePath, 'utf8');
+    const data = Buffer.from(fileText, 'utf8');
+    const lfh = Buffer.alloc(30 + name.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt32LE(data.length, 18);
+    lfh.writeUInt32LE(data.length, 22);
+    lfh.writeUInt16LE(name.length, 26);
+    name.copy(lfh, 30);
+
+    const cdfh = Buffer.alloc(46 + name.length);
+    cdfh.writeUInt32LE(0x02014b50, 0);
+    cdfh.writeUInt16LE((3 << 8) | 20, 4);
+    cdfh.writeUInt16LE(20, 6);
+    cdfh.writeUInt32LE(data.length, 20);
+    cdfh.writeUInt32LE(data.length, 24);
+    cdfh.writeUInt16LE(name.length, 28);
+    cdfh.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+    cdfh.writeUInt32LE(0, 42);
+    name.copy(cdfh, 46);
+
+    const cdOffset = lfh.length + data.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdfh.length, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    return Buffer.concat([lfh, data, cdfh, eocd]);
+  };
+
+  const minimalWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x13, 0x02,
+    0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00,
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b
+  ]);
+
+  let releaseZig;
+  const zigGate = new Promise((r) => { releaseZig = r; });
+  const tcEvents = [];
+  const host = await washmhost({
+    wasm: await WebAssembly.compile(minimalWasm),
+    caches: null,
+    toolchainBaseUrl: 'https://tc.test/',
+    shallowMounts: [
+      { toolchain: 'c', mountPath: '/', entries: [{ p: '/usr/bin', k: 2, m: 0o755 }] },
+      { toolchain: 'node', mountPath: '/', entries: [{ p: '/usr/bin', k: 2, m: 0o755 }] },
+      { toolchain: 'zig', mountPath: '/opt/zig', entries: [{ p: '/opt/zig/zig', k: 1, m: 0o755, s: 3 }] }
+    ],
+    fetch: async (url) => {
+      if (url.endsWith('/crt-musl.zip')) return new Response(makeZip('usr/include/stdio.h', 'STDIO'), { status: 200 });
+      if (url.endsWith('/node.zip')) return new Response(makeZip('usr/lib/node_modules/npm/bin/npm-cli.js', 'NPM_CLI'), { status: 200 });
+      if (url.endsWith('/zig.zip')) {
+        await zigGate;
+        return new Response(makeZip('zig', 'ZIG_BIN'), { status: 200 });
+      }
+      throw new Error('unexpected url: ' + url);
+    }
+  });
+  host.onToolchainChange((tc) => tcEvents.push(tc));
+
+  const fs = host.getFS();
+  const pZig = fs.getEntry('/opt/zig/zig');
+  const pNpm = fs.getEntry('/usr/lib/node_modules/npm/bin/npm-cli.js');
+  const npmFile = await pNpm;
+  assert.equal(new TextDecoder().decode(npmFile.content), 'NPM_CLI');
+  // zig is still in flight, so the loading indicator must NOT have transitioned to null yet.
+  assert.notEqual(tcEvents[tcEvents.length - 1], null);
+
+  releaseZig();
+  const zigFile = await pZig;
+  assert.equal(new TextDecoder().decode(zigFile.content), 'ZIG_BIN');
+  assert.equal(tcEvents[tcEvents.length - 1], null);
+});
+

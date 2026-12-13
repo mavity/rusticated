@@ -14,6 +14,7 @@ import {
   tryMountGitHTTP,
   resolveExecutableForKwemu,
   mergeMountEnvObject,
+  loadMounts,
 } from './index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -275,4 +276,82 @@ test('mergeMountEnvObject joins PATH using path.delimiter without corrupting Win
   assert.equal(parts[2], process.platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/local/bin');
   assert.equal(merged.GOROOT, '/opt/go');
   assert.equal(merged.ZIG_GLOBAL_CACHE_DIR, '/tmp/zig-cache');
+});
+
+test('loadMounts populates shallowMounts without fetching and skips .so probes', async () => {
+  let fetches = 0;
+  const mt = await loadMounts([], {
+    fetch: async () => {
+      fetches++;
+      throw new Error('should not fetch during shallow init');
+    },
+    appConfig: {
+      defaultMounts: ['go', 'rust'],
+      shallowMounts: [
+        {
+          toolchain: 'go',
+          mountPath: '/opt/go',
+          entries: [
+            { p: '/opt/go/bin', k: 2, m: 0o755 },
+            { p: '/opt/go/bin/go', k: 1, m: 0o755, s: 12345 },
+          ],
+        },
+        {
+          toolchain: 'rust',
+          mountPath: '/opt/rust',
+          entries: [
+            { p: '/opt/rust/bin', k: 2, m: 0o755 },
+            { p: '/opt/rust/bin/rustc', k: 1, m: 0o755, s: 54321 },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(fetches, 0);
+  const goRes = mt.resolve('/opt/go/bin/go', '/', true);
+  assert.equal(goRes.found, true);
+  assert.equal(goRes.node.kind, 'file');
+  assert.equal(goRes.node.sizeOverride, 12345);
+  assert.equal(goRes.mount.lazyLoaded, false);
+  assert.equal(goRes.mount.lazyTcName, 'go');
+  assert.equal(mt.unloadedToolchainForPath('/opt/rust/lib/libfoo.so', '/'), null);
+  assert.equal(mt.unloadedToolchainForPath('/opt/rust/bin/rustc', '/'), 'rust');
+  const merged = mergeMountEnvObject({}, mt.specs);
+  assert.equal(merged.GOROOT, '/opt/go');
+  assert.ok(merged.PATH.includes('/opt/go/bin'));
+  assert.ok(merged.PATH.includes('/opt/rust/bin'));
+});
+
+test('loadMounts supports / rootPrefixes and marks failed lazy load without serving 0-byte files', async () => {
+  const mt = await loadMounts([], {
+    fetch: async () => {
+      throw new Error('offline');
+    },
+    appConfig: {
+      defaultMounts: ['c', 'node'],
+      shallowMounts: [
+        {
+          toolchain: 'c',
+          mountPath: '/',
+          entries: [{ p: '/usr/bin', k: 2, m: 0o755 }],
+        },
+        {
+          toolchain: 'node',
+          mountPath: '/',
+          entries: [
+            { p: '/usr/bin', k: 2, m: 0o755 },
+            { p: '/usr/bin/node', k: 1, m: 0o755, s: 99 },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(mt.unloadedToolchainForPath('/usr/lib/node_modules/npm/bin/npm-cli.js', '/'), 'node');
+  assert.equal(mt.unloadedToolchainForPath('/usr/include/stdio.h', '/'), 'c');
+  assert.equal(mt.unloadedToolchainForPath('/home/user/app.js', '/'), null);
+
+  await assert.rejects(() => mt.ensureToolchainLoaded('node'), /offline/);
+  const nodeRes = mt.resolve('/usr/bin/node', '/', true);
+  assert.equal(nodeRes.found, true);
+  assert.equal(nodeRes.mount.lazyFailed, true);
 });

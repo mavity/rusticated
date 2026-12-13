@@ -1297,40 +1297,82 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
     if (hs.mounts && !hs.mounts.isEmpty()) {
       const isWrite = access !== 0 || isCreate || isTrunc || isAppend;
-      const res = hs.mounts.resolve(rawPath, hs.cwd, true);
-      if (res.errno) {
-        writeOverlapped(hs.view, Number(ovPtr), res.errno, 0, 0);
-        return;
-      }
-      if (res.found) {
-        if (isCreate && isExcl) {
-          writeOverlapped(hs.view, Number(ovPtr), wasiEEXIST, 0, 0);
-          return;
+      const tryCompleteMountOpen = (res) => {
+        if (res.errno) {
+          writeOverlapped(hs.view, Number(ovPtr), res.errno, 0, 0);
+          return true;
         }
-        if (isWrite) {
-          writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
-          return;
-        }
-        if (res.syntheticDir || (res.node && res.node.kind === 'dir')) {
-          const entries = hs.mounts.dirEntries(rawPath, hs.cwd) || [];
-          const h = hs.allocHandle({ type: 'mem_dir', entries, cursor: 0 });
+        if (res.found) {
+          if (isCreate && isExcl) {
+            writeOverlapped(hs.view, Number(ovPtr), wasiEEXIST, 0, 0);
+            return true;
+          }
+          if (isWrite) {
+            writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+            return true;
+          }
+          if (res.syntheticDir || (res.node && res.node.kind === 'dir')) {
+            const entries = hs.mounts.dirEntries(rawPath, hs.cwd) || [];
+            const h = hs.allocHandle({ type: 'mem_dir', entries, cursor: 0 });
+            writeOverlapped(hs.view, Number(ovPtr), 0, 0, h);
+            return true;
+          }
+          if ((iFlags & 0x2000) !== 0) {
+            writeOverlapped(hs.view, Number(ovPtr), wasiENOTDIR, 0, 0);
+            return true;
+          }
+          if (res.mount && res.mount.lazyFailed) {
+            writeOverlapped(hs.view, Number(ovPtr), wasiEIO, 0, 0);
+            return true;
+          }
+          const h = hs.allocHandle({ type: 'mem_file', data: res.node.data, position: 0 });
           writeOverlapped(hs.view, Number(ovPtr), 0, 0, h);
-          return;
+          return true;
         }
-        if ((iFlags & 0x2000) !== 0) {
-          writeOverlapped(hs.view, Number(ovPtr), wasiENOTDIR, 0, 0);
-          return;
+        if (hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
+          writeOverlapped(hs.view, Number(ovPtr), isWrite ? wasiEROFS : wasiENOENT, 0, 0);
+          return true;
         }
-        const h = hs.allocHandle({ type: 'mem_file', data: res.node.data, position: 0 });
-        writeOverlapped(hs.view, Number(ovPtr), 0, 0, h);
+        return false;
+      };
+
+      const res = hs.mounts.resolve(rawPath, hs.cwd, true);
+      const lazyTc = (res.found && !res.syntheticDir && res.node && res.node.kind !== 'dir' &&
+        !isWrite && (iFlags & 0x2000) === 0 && res.mount && !res.mount.lazyLoaded && res.mount.lazyTcName)
+        ? res.mount.lazyTcName
+        : (!res.found && !isWrite && typeof hs.mounts.unloadedToolchainForPath === 'function')
+          ? hs.mounts.unloadedToolchainForPath(rawPath, hs.cwd)
+          : null;
+
+      if (lazyTc && typeof hs.mounts.ensureToolchainLoaded === 'function') {
+        const opId = hs.registerOp(ovPtr);
+        hs.mounts.ensureToolchainLoaded(lazyTc).then(
+          () => {
+            hs.enqueue(() => {
+              if (!hs.isOpActive(ovPtr, opId)) return;
+              hs.activeOps.delete(ovPtr);
+              hs.pendingCount--;
+              const res2 = hs.mounts.resolve(rawPath, hs.cwd, true);
+              if (!tryCompleteMountOpen(res2)) {
+                openHostPath();
+              }
+            });
+          },
+          () => {
+            hs.enqueue(() => {
+              if (!hs.isOpActive(ovPtr, opId)) return;
+              hs.completeOp(ovPtr, opId, wasiEIO, 0, 0);
+            });
+          }
+        );
         return;
       }
-      if (hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
-        writeOverlapped(hs.view, Number(ovPtr), isWrite ? wasiEROFS : wasiENOENT, 0, 0);
-        return;
-      }
+
+      if (tryCompleteMountOpen(res)) return;
     }
 
+    openHostPath();
+    function openHostPath() {
     const pathStr  = translatePath(rawPath, hs.cwd);
 
     let nodeFlags;
@@ -1359,6 +1401,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         hs.completeOp(ovPtr, opId, 0, 0, h);
       });
     });
+    }
   }
 
   // ── seek ────────────────────────────────────────────────────────────────────
@@ -2276,8 +2319,12 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     envObj = guestRuntimeEnvForWasm(envObj);
 
     if (hs.kwemuWasm) {
-      const resolvedKw = resolveExecutableForKwemu(program, spawnArgs, cwd, envObj, hs.mounts);
-      if (resolvedKw.isArm64) {
+      const launchKwemuOrHost = (resolvedKw) => {
+        if (!hs.isOpActive(ovPtr, opId)) return;
+        if (!resolvedKw.isArm64) {
+          fallbackToHostSpawn();
+          return;
+        }
         const kwArgs = [resolvedKw.program, ...resolvedKw.args];
         let stdinStream = hs.stdin;
         let stdoutStream = hs.stdout;
@@ -2421,10 +2468,19 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           v.setBigUint64(Number(ovPtr) + 48, outHandle, true);
           v.setBigUint64(Number(ovPtr) + 56, errHandle, true);
         });
-        return;
-      }
+      };
+
+      resolveExecutableForKwemuAsync(program, spawnArgs, cwd, envObj, hs.mounts).then(
+        (resolvedKw) => launchKwemuOrHost(resolvedKw),
+        () => {
+          if (hs.isOpActive(ovPtr, opId)) fallbackToHostSpawn();
+        }
+      );
+      return;
     }
 
+    fallbackToHostSpawn();
+    function fallbackToHostSpawn() {
     const ptySpec = stdioSpecs.find(spec => spec === 'pty' || spec.startsWith('pty:'));
     if (ptySpec) {
       let cols = 80;
@@ -2685,6 +2741,8 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       cp.removeListener('error', onSpawnError);
       releaseRetainedHandles();
     });
+  // Close fallbackToHostSpawn() helper
+    }
   }
 
   // ── process_pipe ─────────────────────────────────────────────────────────────
@@ -3173,10 +3231,14 @@ export class MountTable {
     return this.mounts.length === 0;
   }
 
-  addMount(mountPath) {
+  static createMountEntry(mountPath) {
     const norm = normalizePosixMountPath(mountPath);
     const entry = {
       mountPath: norm,
+      lazyLoaded: true,
+      lazyFailed: false,
+      lazyTcName: null,
+      lazyRootPrefixes: [],
       root: { kind: 'dir', mode: 0o755, mtimeNs: 0n, children: new Map() },
       covers(p) {
         return norm === '/' || p === norm || (p.length > norm.length && p.startsWith(norm) && p[norm.length] === '/');
@@ -3198,8 +3260,18 @@ export class MountTable {
         return cur;
       }
     };
+    return entry;
+  }
+
+  addMount(mountPath) {
+    const entry = MountTable.createMountEntry(mountPath);
     this.mounts.push(entry);
     return entry;
+  }
+
+  removeMount(target) {
+    const idx = this.mounts.indexOf(target);
+    if (idx !== -1) this.mounts.splice(idx, 1);
   }
 
   static _ensureParentDir(root, rel, mtimeNs) {
@@ -3252,13 +3324,74 @@ export class MountTable {
     parent.children.set(leaf, { kind: 'symlink', mode: mode || 0o777, mtimeNs, target: String(target) });
   }
 
-  _lookupDirectAny(normPath) {
+  static insertShallowNode(m, relPath, kind, mode = 0o755, size = 0, mtimeNs = 0n, linkTarget = '') {
+    const trimmed = String(relPath || '').replace(/^\/+|\/+$/g, '');
+    if (!trimmed) {
+      if (mode) m.root.mode = mode;
+      m.root.mtimeNs = mtimeNs;
+      return;
+    }
+    if (kind === 2 || kind === 'dir') {
+      MountTable.insertDir(m, trimmed, mode || 0o755, mtimeNs);
+      return;
+    }
+    if (kind === 3 || kind === 'symlink') {
+      MountTable.insertSymlink(m, trimmed, linkTarget || '', mode || 0o777, mtimeNs);
+      return;
+    }
+    const { parent, leaf } = MountTable._ensureParentDir(m.root, trimmed, mtimeNs);
+    if (!parent || !leaf) return;
+    const existing = parent.children.get(leaf);
+    if (existing) {
+      if (existing.kind === 'file' && existing.data.length === 0) {
+        existing.mode = mode || 0o644;
+        existing.mtimeNs = mtimeNs;
+        existing.sizeOverride = Number(size || 0);
+      }
+      return;
+    }
+    parent.children.set(leaf, {
+      kind: 'file',
+      mode: mode || 0o644,
+      mtimeNs,
+      data: Buffer.alloc(0),
+      sizeOverride: Number(size || 0),
+    });
+  }
+
+  _lookupDirectWithMount(normPath) {
     for (let i = this.mounts.length - 1; i >= 0; i--) {
       const m = this.mounts[i];
       const rel = m.relPath(normPath);
       if (rel !== null) {
         const n = m.lookupDirect(rel);
-        if (n) return n;
+        if (n) return { node: n, mount: m };
+      }
+    }
+    return null;
+  }
+
+  _lookupDirectAny(normPath) {
+    const hit = this._lookupDirectWithMount(normPath);
+    return hit ? hit.node : null;
+  }
+
+  unloadedToolchainForPath(rawPath, cwd = '/') {
+    if (this.mounts.length === 0) return null;
+    const norm = normalizeGuestPosixPath(rawPath, cwd);
+    if (!norm) return null;
+    if (norm.endsWith('.so') || norm.includes('.so.')) return null;
+    for (let i = this.mounts.length - 1; i >= 0; i--) {
+      const m = this.mounts[i];
+      if (!m.lazyLoaded && m.lazyTcName) {
+        if (m.mountPath !== '/' && m.covers(norm)) {
+          return m.lazyTcName;
+        }
+        if (m.mountPath === '/' && Array.isArray(m.lazyRootPrefixes)) {
+          for (const pfx of m.lazyRootPrefixes) {
+            if (norm.startsWith(pfx)) return m.lazyTcName;
+          }
+        }
       }
     }
     return null;
@@ -3282,24 +3415,25 @@ export class MountTable {
 
     for (let hops = 0; hops <= 40;) {
       if (curPath === '/') {
-        const n = this._lookupDirectAny('/');
-        if (n) return { found: true, node: n, syntheticDir: false };
-        if (this._isAncestorOfAnyMount('/')) return { found: true, node: null, syntheticDir: true };
+        const hit = this._lookupDirectWithMount('/');
+        if (hit) return { found: true, node: hit.node, mount: hit.mount, syntheticDir: false };
+        if (this._isAncestorOfAnyMount('/')) return { found: true, node: null, mount: null, syntheticDir: true };
         return { found: false };
       }
 
       const segs = curPath.slice(1).split('/');
       let prefix = '';
       let restarted = false;
-      let finalNode = null;
+      let finalHit = null;
 
       for (let i = 0; i < segs.length; i++) {
         const seg = segs[i];
         if (!seg) continue;
         prefix += '/' + seg;
         const hasMore = i < segs.length - 1;
-        const node = this._lookupDirectAny(prefix);
-        if (node) {
+        const hit = this._lookupDirectWithMount(prefix);
+        if (hit) {
+          const node = hit.node;
           if (node.kind === 'symlink' && (hasMore || followFinal)) {
             if (++hops > 40) return { found: false, errno: wasiELOOP };
             const parent = prefix.slice(0, prefix.lastIndexOf('/')) || '/';
@@ -3316,14 +3450,14 @@ export class MountTable {
             break;
           }
           if (hasMore && node.kind !== 'dir') return { found: false, errno: wasiENOTDIR };
-          if (!hasMore) finalNode = node;
+          if (!hasMore) finalHit = hit;
         } else {
-          finalNode = null;
+          finalHit = null;
         }
       }
       if (restarted) continue;
-      if (finalNode) return { found: true, node: finalNode, syntheticDir: false };
-      if (this._isAncestorOfAnyMount(curPath)) return { found: true, node: null, syntheticDir: true };
+      if (finalHit) return { found: true, node: finalHit.node, mount: finalHit.mount, syntheticDir: false };
+      if (this._isAncestorOfAnyMount(curPath)) return { found: true, node: null, mount: null, syntheticDir: true };
       return { found: false };
     }
     return { found: false, errno: wasiELOOP };
@@ -3404,7 +3538,13 @@ function marshalMountStat(node, syntheticDir) {
   }
   const kind = node.kind === 'dir' ? STAT_KIND_DIR : node.kind === 'symlink' ? STAT_KIND_SYMLINK : STAT_KIND_FILE;
   const typeBits = node.kind === 'dir' ? 0o040000 : node.kind === 'symlink' ? 0o120000 : 0o100000;
-  const size = BigInt(node.kind === 'file' ? node.data.length : node.kind === 'symlink' ? Buffer.byteLength(node.target) : 0);
+  const size = BigInt(
+    node.kind === 'file'
+      ? (node.sizeOverride != null ? node.sizeOverride : node.data.length)
+      : node.kind === 'symlink'
+        ? Buffer.byteLength(node.target)
+        : 0
+  );
   buf.writeUInt32LE(kind, 0);
   buf.writeUInt32LE((node.mode & 0o777) | typeBits, 4);
   buf.writeBigUInt64LE(size, 16);
@@ -3486,7 +3626,7 @@ function detectArchiveFormat(buf) {
 
 async function decompressViaBrotWasm(brotWasm, exportName, data) {
   if (!brotWasm) throw new Error(`brotli.wasm unavailable for ${exportName}`);
-  const { instance } = await WebAssembly.instantiate(brotWasm, {});
+  const { instance } = await WebAssembly.instantiate(brotWasm, { env: { js_eval() {} } });
   const { memory, brot_alloc, brot_free } = instance.exports;
   const fn = instance.exports[exportName];
   if (!fn || !brot_alloc || !memory) throw new Error(`brotli.wasm missing ${exportName}`);
@@ -4093,18 +4233,33 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
 }
 
 export async function loadMounts(rawSpecs, opts = {}) {
-  if (!rawSpecs || rawSpecs.length === 0) return null;
-  const specs = rawSpecs.map(parseMountParam);
-  const needsC = specs.some(s => s.kind === 'toolchain_rust' || s.kind === 'toolchain_python' || s.kind === 'toolchain_node');
-  const hasCRoot = specs.some(s => s.kind === 'toolchain_c' && s.mountPath === '/');
+  const appConfig = opts.appConfig || null;
+  const shallowMounts = appConfig && Array.isArray(appConfig.shallowMounts) ? appConfig.shallowMounts : [];
+  const defaultMounts = appConfig && Array.isArray(appConfig.defaultMounts) ? appConfig.defaultMounts : [];
+  const hasExplicit = Array.isArray(rawSpecs) && rawSpecs.length > 0;
+  if (!hasExplicit && shallowMounts.length === 0 && defaultMounts.length === 0) return null;
+
+  const explicitSpecs = hasExplicit ? rawSpecs.map(parseMountParam) : [];
+  const needsC = explicitSpecs.some(s => s.kind === 'toolchain_rust' || s.kind === 'toolchain_python' || s.kind === 'toolchain_node');
+  const hasCRoot = explicitSpecs.some(s => s.kind === 'toolchain_c' && s.mountPath === '/');
   if (needsC && !hasCRoot) {
-    specs.unshift({ mountPath: '/', source: 'c', kind: 'toolchain_c' });
+    explicitSpecs.unshift({ mountPath: '/', source: 'c', kind: 'toolchain_c' });
   }
+
   const table = new MountTable();
-  table.specs = specs;
+  const envSpecs = [...explicitSpecs];
+  for (const dm of defaultMounts) {
+    if (typeof dm !== 'string' || !dm.trim()) continue;
+    let sp;
+    try { sp = parseMountParam(dm.trim()); } catch { continue; }
+    if (!envSpecs.some(e => e.kind === sp.kind && e.mountPath === sp.mountPath)) {
+      envSpecs.push(sp);
+    }
+  }
+  table.specs = envSpecs;
   const fetchImpl = opts.fetch || fetch;
 
-  for (const sp of specs) {
+  for (const sp of explicitSpecs) {
     const m = table.addMount(sp.mountPath);
     if (sp.kind === 'local_file') {
       const data = fs.readFileSync(sp.source);
@@ -4126,6 +4281,74 @@ export async function loadMounts(rawSpecs, opts = {}) {
       }
     }
   }
+
+  const shallowRootPrefixes = {
+    c: ['/usr/include', '/usr/lib/gcc', '/usr/libexec/gcc', '/lib/ld-musl-'],
+    python: ['/usr/lib/python', '/usr/include/python'],
+    node: ['/usr/lib/node_modules', '/usr/include/node'],
+  };
+  const shallowByTc = new Map();
+  for (const sm of shallowMounts) {
+    if (!sm || typeof sm.toolchain !== 'string' || typeof sm.mountPath !== 'string') continue;
+    let sp;
+    try { sp = parseMountParam(sm.toolchain); } catch { continue; }
+    if (explicitSpecs.some(e => e.kind === sp.kind && e.mountPath === sp.mountPath)) continue;
+    const canonical = sp.kind.replace('toolchain_', '');
+    const m = table.addMount(sm.mountPath);
+    m.lazyLoaded = false;
+    m.lazyTcName = canonical;
+    m.lazyRootPrefixes = shallowRootPrefixes[canonical] || [];
+    if (Array.isArray(sm.entries)) {
+      for (const eo of sm.entries) {
+        if (!eo || typeof eo.p !== 'string') continue;
+        const rel = m.relPath(eo.p);
+        if (rel === null) continue;
+        MountTable.insertShallowNode(
+          m,
+          rel,
+          eo.k || 1,
+          eo.m || 0o755,
+          eo.s || 0,
+          BigInt(eo.t || 0),
+          eo.l || ''
+        );
+      }
+    }
+    shallowByTc.set(canonical, { spec: sp, mount: m });
+  }
+
+  const loadingByTc = new Map();
+  table.ensureToolchainLoaded = async (tcName) => {
+    const info = shallowByTc.get(tcName);
+    if (!info || info.mount.lazyLoaded) return;
+    if (loadingByTc.has(tcName)) return loadingByTc.get(tcName);
+
+    const p = (async () => {
+      try {
+        if ((tcName === 'rust' || tcName === 'python' || tcName === 'node') && shallowByTc.has('c')) {
+          await table.ensureToolchainLoaded('c');
+        }
+        const stagedMount = MountTable.createMountEntry(info.mount.mountPath);
+        const dls = await resolveToolchainDownloadsNode(info.spec.kind, fetchImpl);
+        for (const dl of dls) {
+          const data = await fetchCachedArchiveNode(tcName, dl, fetchImpl);
+          await unpackArchiveIntoMount(stagedMount, data, dl.strip, opts);
+        }
+        table.mounts.push(stagedMount);
+        table.removeMount(info.mount);
+        info.mount.lazyLoaded = true;
+      } catch (err) {
+        info.mount.lazyFailed = true;
+        info.mount.lazyLoaded = true;
+        throw err;
+      } finally {
+        loadingByTc.delete(tcName);
+      }
+    })();
+    loadingByTc.set(tcName, p);
+    return p;
+  };
+
   return table;
 }
 
@@ -4226,6 +4449,47 @@ export function resolveExecutableForKwemu(program, args, cwd, envObj, mounts) {
   return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(readExecHeader(curPath, mounts, cwd)) };
 }
 
+async function ensureMountFileLoaded(cand, mounts, cwd) {
+  if (!mounts || mounts.isEmpty() || typeof mounts.ensureToolchainLoaded !== 'function') return;
+  const res = mounts.resolve(cand, cwd, true);
+  if (res.found && !res.syntheticDir && res.node && res.node.kind === 'file' &&
+      res.mount && !res.mount.lazyLoaded && res.mount.lazyTcName) {
+    await mounts.ensureToolchainLoaded(res.mount.lazyTcName);
+  } else if (!res.found && typeof mounts.unloadedToolchainForPath === 'function') {
+    const tc = mounts.unloadedToolchainForPath(cand, cwd);
+    if (tc) await mounts.ensureToolchainLoaded(tc);
+  }
+}
+
+export async function resolveExecutableForKwemuAsync(program, args, cwd, envObj, mounts) {
+  const resolved = lookupExecutableNode(program, cwd, envObj, mounts);
+  if (!resolved) return { program, args, isArm64: false };
+  let curPath = resolved;
+  let curArgs = [...args];
+  for (let hop = 0; hop < 4; hop++) {
+    await ensureMountFileLoaded(curPath, mounts, cwd);
+    const hdr = readExecHeader(curPath, mounts, cwd);
+    if (!hdr) return { program: curPath, args: curArgs, isArm64: false };
+    if (isArm64ElfBytes(hdr)) return { program: curPath, args: curArgs, isArm64: true };
+    const sb = parseShebangBuf(hdr);
+    if (!sb) return { program: curPath, args: curArgs, isArm64: false };
+    if ((sb.interp === '/usr/bin/env' || sb.interp.endsWith('/env')) && sb.arg) {
+      const fields = sb.arg.split(/\s+/);
+      const next = lookupExecutableNode(fields[0], cwd, envObj, mounts);
+      if (!next) return { program: curPath, args: curArgs, isArm64: false };
+      curArgs = [...fields.slice(1), curPath, ...curArgs];
+      curPath = next;
+      continue;
+    }
+    const next = lookupExecutableNode(sb.interp, cwd, envObj, mounts);
+    if (!next) return { program: curPath, args: curArgs, isArm64: false };
+    curArgs = sb.arg ? [sb.arg, curPath, ...curArgs] : [curPath, ...curArgs];
+    curPath = next;
+  }
+  await ensureMountFileLoaded(curPath, mounts, cwd);
+  return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(readExecHeader(curPath, mounts, cwd)) };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // runHost — instantiates and drives the WASM brain
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4305,7 +4569,10 @@ export function createNodeWashmhost(options = {}) {
 
 export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
   const { mountSpecs, filteredArgs } = splitMountArgs(argv || []);
-  const mounts = await loadMounts(mountSpecs, { brotWasm: extra.brotWasm || null });
+  const mounts = await loadMounts(mountSpecs, {
+    brotWasm: extra.brotWasm || null,
+    appConfig: extra.appConfig || null,
+  });
   const env = mounts ? mergeMountEnvObject(process.env, mounts.specs) : undefined;
   return createNodeWashmhost({
     args: filteredArgs,

@@ -202,6 +202,8 @@ pub const SpawnHooks = struct {
     ptr: *anyopaque,
     mounts: ?*const mount_fs.MountTable = null,
     has_kwemu_module_fn: *const fn (*anyopaque) bool,
+    request_lazy_load_fn: ?*const fn (*anyopaque, u16) bool = null,
+    is_lazy_tc_ready_fn: ?*const fn (*anyopaque, u16) bool = null,
     spawn_kwemu_fn: *const fn (
         *anyopaque,
         *anyopaque, // parent_ctx_ptr
@@ -226,6 +228,7 @@ pub const SpawnHooks = struct {
 const ProbePhase = enum {
     cand_open,
     cand_read,
+    wait_lazy_mount,
     done,
 };
 
@@ -254,6 +257,7 @@ pub const SpawnProbe = struct {
 
     ov: pal_abi.Overlapped = .{},
     phase: ProbePhase = .cand_open,
+    waiting_tc_idx: u16 = 0,
     abandoned: bool = false,
 
     pub fn create(
@@ -421,6 +425,22 @@ pub const SpawnProbe = struct {
                         switch (res) {
                             .found => |f| {
                                 if (f.node.kind == .file) {
+                                    if (f.mount.lazy_failed) {
+                                        continue;
+                                    }
+                                    if (!f.mount.lazy_loaded) {
+                                        if (f.mount.lazy_tc_idx) |tc_idx| {
+                                            if (self.hooks.request_lazy_load_fn) |req_fn| {
+                                                if (!req_fn(self.hooks.ptr, tc_idx)) {
+                                                    self.waiting_tc_idx = tc_idx;
+                                                    self.phase = .wait_lazy_mount;
+                                                    return;
+                                                }
+                                                self.cand_idx -= 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     const hdr_len = @min(f.node.data.len, 256);
                                     const hdr = f.node.data[0..hdr_len];
                                     if (isArm64ElfHeader(hdr)) {
@@ -442,6 +462,19 @@ pub const SpawnProbe = struct {
                                     }
                                     self.fallbackToHost();
                                     return;
+                                }
+                            },
+                            .not_found => {
+                                if (mt.unloadedToolchainForPath(self.alloc, self.cur_cand, self.effective_cwd)) |tc_idx| {
+                                    if (self.hooks.request_lazy_load_fn) |req_fn| {
+                                        if (!req_fn(self.hooks.ptr, tc_idx)) {
+                                            self.waiting_tc_idx = tc_idx;
+                                            self.phase = .wait_lazy_mount;
+                                            return;
+                                        }
+                                        self.cand_idx -= 1;
+                                        continue;
+                                    }
                                 }
                             },
                             else => {},
@@ -499,12 +532,22 @@ pub const SpawnProbe = struct {
     /// Returns true when the probe reached `.done` and can be destroyed.
     pub fn poll(self: *SpawnProbe) bool {
         while (self.phase != .done) {
-            if ((@atomicLoad(u32, &self.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) {
-                return false;
-            }
             if (self.abandoned) {
                 self.phase = .done;
                 return true;
+            }
+            if (self.phase == .wait_lazy_mount) {
+                if (self.hooks.is_lazy_tc_ready_fn) |ready_fn| {
+                    if (!ready_fn(self.hooks.ptr, self.waiting_tc_idx)) {
+                        return false;
+                    }
+                }
+                if (self.cand_idx > 0) self.cand_idx -= 1;
+                self.startNextCandidate();
+                continue;
+            }
+            if ((@atomicLoad(u32, &self.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) {
+                return false;
             }
             switch (self.phase) {
                 .cand_open => {
@@ -549,7 +592,7 @@ pub const SpawnProbe = struct {
                     self.fallbackToHost();
                     return true;
                 },
-                .done => return true,
+                .wait_lazy_mount, .done => return true,
             }
         }
         return true;

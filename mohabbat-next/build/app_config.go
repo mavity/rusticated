@@ -8,7 +8,8 @@ import (
 )
 
 type AppConfig struct {
-	DefaultMounts []string `json:"defaultMounts,omitempty"`
+	DefaultMounts []string           `json:"defaultMounts,omitempty"`
+	ShallowMounts []ShallowMountSpec `json:"shallowMounts,omitempty"`
 }
 
 // readAppDefaultMounts reads optional default_mounts from the target project's
@@ -75,7 +76,40 @@ func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
 	if err != nil || len(mounts) == 0 {
 		return "", err
 	}
-	payload, err := json.Marshal(AppConfig{DefaultMounts: mounts})
+	seen := map[string]bool{}
+	var shallowSpecs []ShallowMountSpec
+	needsC := false
+	hasC := false
+	for _, m := range mounts {
+		def, ok := getShallowToolchainDef(m)
+		if !ok || seen[def.canonical] {
+			continue
+		}
+		seen[def.canonical] = true
+		if def.canonical == "c" {
+			hasC = true
+		}
+		if def.canonical == "rust" || def.canonical == "python" || def.canonical == "node" {
+			needsC = true
+		}
+		spec, err := buildShallowMountSpec(def.canonical)
+		if err != nil {
+			return "", err
+		}
+		shallowSpecs = append(shallowSpecs, spec)
+	}
+	if needsC && !hasC && !seen["c"] {
+		spec, err := buildShallowMountSpec("c")
+		if err != nil {
+			return "", err
+		}
+		shallowSpecs = append([]ShallowMountSpec{spec}, shallowSpecs...)
+		mounts = append([]string{"c"}, mounts...)
+	}
+	payload, err := json.Marshal(AppConfig{
+		DefaultMounts: mounts,
+		ShallowMounts: shallowSpecs,
+	})
 	if err != nil {
 		return "", err
 	}

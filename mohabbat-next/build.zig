@@ -240,8 +240,11 @@ pub fn build(b: *std.Build) void {
         zstd_mod.addImport("pool", pool_mod);
         zstd_mod.export_symbol_names = &.{
             "zstd_alloc",
+            "brot_alloc",
             "b122_decode_inplace",
             "zstd_decompress",
+            "brot_decompress_zstd",
+            "brot_decompress_xz",
             "pool_ptr",
             "pool_len",
             "browser_boot",

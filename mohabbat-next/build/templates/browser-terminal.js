@@ -1462,6 +1462,13 @@
     }
 
     if (!hostExited && superDemo && typeof superDemo.powerOn === 'function') {
+      if (host && typeof host.onToolchainChange === 'function' && typeof superDemo.setLoading === 'function') {
+        host.onToolchainChange((tcName) => {
+          if (!disposed && !disposing) {
+            superDemo.setLoading(Boolean(tcName), tcName);
+          }
+        });
+      }
       const pendingToolchains = Boolean(
         host &&
         typeof host.isToolchainsReady === 'function' &&
@@ -1476,17 +1483,7 @@
         if (typeof superDemo.setLoading === 'function') {
           superDemo.setLoading(true, initialToolchain);
         }
-        const unsubscribeToolchain = typeof host.onToolchainChange === 'function'
-          ? host.onToolchainChange((tcName) => {
-            if (!disposed && !disposing && typeof superDemo.setLoading === 'function' && tcName) {
-              superDemo.setLoading(true, tcName);
-            }
-          })
-          : null;
         const finishLoading = () => {
-          if (typeof unsubscribeToolchain === 'function') {
-            unsubscribeToolchain();
-          }
           if (typeof superDemo.setLoading === 'function') {
             superDemo.setLoading(false);
           }

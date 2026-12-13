@@ -12,6 +12,7 @@ pub const VfsNode = struct {
     kind: NodeKind,
     mode: u32,
     mtime_ns: i64 = 0,
+    size_override: ?u64 = null,
     data: []u8 = &.{},
     target: []u8 = &.{},
     children: std.StringHashMapUnmanaged(*VfsNode) = .empty,
@@ -36,6 +37,10 @@ pub const VfsNode = struct {
 pub const MountEntry = struct {
     mount_path: []u8,
     root: *VfsNode,
+    lazy_tc_idx: ?u16 = null,
+    lazy_loaded: bool = true,
+    lazy_failed: bool = false,
+    lazy_root_prefixes: []const []const u8 = &.{},
 
     pub fn deinit(self: *MountEntry, alloc: std.mem.Allocator) void {
         self.root.deinit(alloc);
@@ -125,6 +130,7 @@ pub const OpenMemDir = struct {
 pub const ResolveResult = union(enum) {
     found: struct {
         node: *VfsNode,
+        mount: *MountEntry,
         synthetic_dir: bool = false,
     },
     synthetic_dir,
@@ -167,6 +173,17 @@ pub const MountTable = struct {
         };
         try self.mounts.append(alloc, m);
         return m;
+    }
+
+    pub fn removeMount(self: *MountTable, alloc: std.mem.Allocator, target: *MountEntry) void {
+        for (self.mounts.items, 0..) |m, idx| {
+            if (m == target) {
+                _ = self.mounts.orderedRemove(idx);
+                m.deinit(alloc);
+                alloc.destroy(m);
+                return;
+            }
+        }
     }
 
     fn ensureParentDir(alloc: std.mem.Allocator, root: *VfsNode, rel: []const u8, mtime_ns: i64) !struct { parent: *VfsNode, leaf: []const u8 } {
@@ -338,13 +355,94 @@ pub const MountTable = struct {
         return out;
     }
 
-    fn lookupDirectAny(self: *const MountTable, norm_path: []const u8) ?*VfsNode {
+    const LookupHit = struct {
+        node: *VfsNode,
+        mount: *MountEntry,
+    };
+
+    fn lookupDirectWithMount(self: *const MountTable, norm_path: []const u8) ?LookupHit {
         var i: usize = self.mounts.items.len;
         while (i > 0) {
             i -= 1;
             const m = self.mounts.items[i];
             if (m.relPath(norm_path)) |rel| {
-                if (m.lookupDirect(rel)) |node| return node;
+                if (m.lookupDirect(rel)) |node| return .{ .node = node, .mount = m };
+            }
+        }
+        return null;
+    }
+
+    pub fn insertShallowNode(
+        alloc: std.mem.Allocator,
+        mount: *MountEntry,
+        rel_path: []const u8,
+        kind: NodeKind,
+        mode: u32,
+        size: u64,
+        mtime_ns: i64,
+        link_target: []const u8,
+    ) !void {
+        if (rel_path.len == 0) {
+            mount.root.mode = mode;
+            mount.root.mtime_ns = mtime_ns;
+            return;
+        }
+        switch (kind) {
+            .dir => try insertDir(alloc, mount, rel_path, mode, mtime_ns),
+            .symlink => {
+                const target_dup = try alloc.dupe(u8, link_target);
+                errdefer alloc.free(target_dup);
+                try insertSymlink(alloc, mount, rel_path, target_dup, mode, mtime_ns);
+            },
+            .file => {
+                const res = try ensureParentDir(alloc, mount.root, rel_path, mtime_ns);
+                if (res.leaf.len == 0) return;
+                if (res.parent.children.get(res.leaf)) |existing| {
+                    if (existing.kind == .file and existing.data.len == 0) {
+                        existing.mode = mode;
+                        existing.mtime_ns = mtime_ns;
+                        existing.size_override = size;
+                    }
+                    return;
+                }
+                const key = try alloc.dupe(u8, res.leaf);
+                errdefer alloc.free(key);
+                const node = try alloc.create(VfsNode);
+                errdefer alloc.destroy(node);
+                node.* = .{
+                    .kind = .file,
+                    .mode = mode,
+                    .mtime_ns = mtime_ns,
+                    .size_override = size,
+                };
+                try res.parent.children.put(alloc, key, node);
+            },
+        }
+    }
+
+    pub fn unloadedToolchainForPath(self: *const MountTable, alloc: std.mem.Allocator, raw_path: []const u8, cwd: []const u8) ?u16 {
+        if (self.mounts.items.len == 0) return null;
+        const norm = normalizeGuestPath(alloc, raw_path, cwd) catch return null;
+        defer alloc.free(norm);
+        // Never trigger an unloaded toolchain (e.g. rust's /opt/rust/lib) from ld-musl LD_LIBRARY_PATH .so probes.
+        if (std.mem.endsWith(u8, norm, ".so") or std.mem.indexOf(u8, norm, ".so.") != null) {
+            return null;
+        }
+        var i: usize = self.mounts.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = self.mounts.items[i];
+            if (!m.lazy_loaded) {
+                if (m.lazy_tc_idx) |tc_idx| {
+                    if (!std.mem.eql(u8, m.mount_path, "/") and m.covers(norm)) {
+                        return tc_idx;
+                    }
+                    if (std.mem.eql(u8, m.mount_path, "/")) {
+                        for (m.lazy_root_prefixes) |pfx| {
+                            if (std.mem.startsWith(u8, norm, pfx)) return tc_idx;
+                        }
+                    }
+                }
             }
         }
         return null;
@@ -363,17 +461,18 @@ pub const MountTable = struct {
 
             var it = std.mem.splitScalar(u8, cur_path[1..], '/');
             var restarted = false;
-            var final_node: ?*VfsNode = null;
+            var final_hit: ?LookupHit = null;
 
             if (cur_path.len == 1) {
-                final_node = self.lookupDirectAny("/");
+                final_hit = self.lookupDirectWithMount("/");
             } else {
                 while (it.next()) |seg| {
                     if (seg.len == 0) continue;
                     try prefix_buf.append(alloc, '/');
                     try prefix_buf.appendSlice(alloc, seg);
                     const has_more = it.rest().len > 0;
-                    if (self.lookupDirectAny(prefix_buf.items)) |node| {
+                    if (self.lookupDirectWithMount(prefix_buf.items)) |hit| {
+                        const node = hit.node;
                         if (node.kind == .symlink and (has_more or follow_final)) {
                             hops += 1;
                             if (hops > 40) return .{ .err = pal_abi.ERROR_IO };
@@ -403,16 +502,16 @@ pub const MountTable = struct {
                         if (has_more and node.kind != .dir) {
                             return .{ .err = pal_abi.ERROR_NOTDIR };
                         }
-                        if (!has_more) final_node = node;
+                        if (!has_more) final_hit = hit;
                     } else {
-                        final_node = null;
+                        final_hit = null;
                     }
                 }
             }
 
             if (restarted) continue;
-            if (final_node) |n| {
-                return .{ .found = .{ .node = n } };
+            if (final_hit) |h| {
+                return .{ .found = .{ .node = h.node, .mount = h.mount } };
             }
             if (self.isAncestorOfAnyMount(cur_path)) {
                 return .synthetic_dir;
@@ -430,7 +529,7 @@ pub const MountTable = struct {
             },
             .mode = node.mode,
             .size = switch (node.kind) {
-                .file => node.data.len,
+                .file => node.size_override orelse node.data.len,
                 .symlink => node.target.len,
                 .dir => 0,
             },

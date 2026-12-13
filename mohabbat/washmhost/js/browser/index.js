@@ -734,6 +734,130 @@ class ZipMount {
   }
 }
 
+class ShallowToolchainMount {
+  constructor(tcName, mountPoint, entriesList, opts = {}) {
+    this.tcName = tcName;
+    this.mountPoint = normalizeMountPoint(mountPoint || '/');
+    this.name = `shallow:${tcName}`;
+    this.binDirs = Array.isArray(opts.binDirs) ? opts.binDirs.slice() : [];
+    this.env = opts.env && typeof opts.env === 'object' ? { ...opts.env } : {};
+    this.rootPrefixes = Array.isArray(opts.rootPrefixes) ? opts.rootPrefixes.slice() : [];
+    this.ensureLoadedFn = opts.ensureLoaded || null;
+    this.entries = new Map();
+    this.dirs = new Map();
+    this._ensureDir(this.mountPoint, Date.now());
+
+    if (Array.isArray(entriesList)) {
+      for (const eo of entriesList) {
+        if (!eo || typeof eo.p !== 'string') continue;
+        const p = normalizeMountPoint(eo.p);
+        if (!this.covers(p)) continue;
+        const mtime = eo.t ? Number(BigInt(eo.t) * 1000n) : Date.now();
+        if (eo.k === 2) {
+          this._ensureDir(p, mtime, eo.m || 0o755);
+        } else if (eo.k === 3) {
+          const parent = p === '/' ? '/' : (p.slice(0, p.lastIndexOf('/')) || '/');
+          if (this.covers(parent)) this._ensureDir(parent, mtime);
+          this.entries.set(p, {
+            path: p,
+            type: 'symlink',
+            target: eo.l || '',
+            mode: eo.m || 0o777,
+            size: (eo.l || '').length,
+            mtime
+          });
+          if (p !== this.mountPoint && this.dirs.has(parent)) {
+            this.dirs.get(parent).add(p);
+          }
+        } else {
+          const parent = p === '/' ? '/' : (p.slice(0, p.lastIndexOf('/')) || '/');
+          if (this.covers(parent)) this._ensureDir(parent, mtime);
+          this.entries.set(p, {
+            path: p,
+            type: 'file',
+            mode: eo.m || 0o755,
+            size: Number(eo.s || 0),
+            mtime
+          });
+          if (p !== this.mountPoint && this.dirs.has(parent)) {
+            this.dirs.get(parent).add(p);
+          }
+        }
+      }
+    }
+  }
+
+  _ensureDir(dirPath, mtime, mode = 0o755) {
+    const norm = normalizeMountPoint(dirPath);
+    if (!this.dirs.has(norm)) this.dirs.set(norm, new Set());
+    if (!this.entries.has(norm)) {
+      this.entries.set(norm, {
+        path: norm,
+        type: 'dir',
+        mode,
+        size: 0,
+        mtime: mtime || Date.now()
+      });
+    } else if (mode) {
+      const existing = this.entries.get(norm);
+      if (existing && existing.type === 'dir') existing.mode = mode;
+    }
+    if (norm !== '/' && norm !== this.mountPoint) {
+      const parent = norm.slice(0, norm.lastIndexOf('/')) || '/';
+      if (this.covers(parent)) {
+        this._ensureDir(parent, mtime);
+        this.dirs.get(parent).add(norm);
+      }
+    }
+  }
+
+  covers(path) {
+    return this.mountPoint === '/' || path === this.mountPoint || path.startsWith(this.mountPoint + '/');
+  }
+
+  hasExactEntry(path) {
+    return this.entries.has(path);
+  }
+
+  async statEntry(path) {
+    const meta = this.entries.get(path);
+    if (!meta) return null;
+    return { ...meta };
+  }
+
+  async readdir(path) {
+    const set = this.dirs.get(path);
+    if (!set) return null;
+    const out = [];
+    for (const childPath of set) {
+      const st = await this.statEntry(childPath);
+      if (st) out.push(st);
+    }
+    return out;
+  }
+
+  async getEntry(path) {
+    const meta = this.entries.get(path);
+    if (meta && (meta.type === 'dir' || meta.type === 'symlink')) {
+      return { ...meta };
+    }
+    if (!meta) {
+      if (!this.covers(path)) return null;
+      if (path.endsWith('.so') || path.includes('.so.')) return null;
+      if (this.mountPoint === '/' && !this.rootPrefixes.some((pfx) => path.startsWith(pfx))) {
+        return null;
+      }
+    }
+    if (typeof this.ensureLoadedFn === 'function') {
+      const loadedMount = await this.ensureLoadedFn();
+      if (loadedMount && typeof loadedMount.getEntry === 'function') {
+        return loadedMount.getEntry(path);
+      }
+    }
+    return null;
+  }
+}
+
 async function fetchZipBytes(source, opts = {}) {
   if (source instanceof Uint8Array) return { bytes: source, fromCache: false };
   if (source instanceof ArrayBuffer) return { bytes: new Uint8Array(source), fromCache: false };
@@ -5746,6 +5870,98 @@ async function washmhost(params = {}) {
       } catch (_) {}
     }
   };
+  if (Array.isArray(params.shallowMounts) && params.shallowMounts.length > 0) {
+    const eagerSet = new Set();
+    if (Array.isArray(params.toolchains)) {
+      const stack = params.toolchains.slice();
+      while (stack.length > 0) {
+        const raw = stack.pop();
+        const norm = raw === 'c' ? 'crt-musl' : raw === 'golang' ? 'go' : raw;
+        if (eagerSet.has(norm)) continue;
+        eagerSet.add(norm);
+        const def = BUILTIN_TOOLCHAINS[norm];
+        if (def && Array.isArray(def.depends)) {
+          for (const d of def.depends) stack.push(d);
+        }
+      }
+    }
+    const baseUrl = params.toolchainBaseUrl || DEFAULT_TOOLCHAIN_BASE_URL;
+    const shallowByTc = new Map();
+    const loadedByTc = new Map();
+    const loadingByTc = new Map();
+    const activeLoading = new Set();
+    const rootPrefixesByTc = {
+      'crt-musl': ['/usr/include', '/usr/lib/gcc', '/usr/libexec/gcc', '/lib/ld-musl-'],
+      python: ['/usr/lib/python', '/usr/include/python'],
+      node: ['/usr/lib/node_modules', '/usr/include/node'],
+    };
+
+    const normalizeTc = (name) => {
+      if (name === 'c') return 'crt-musl';
+      if (name === 'golang') return 'go';
+      return name;
+    };
+
+    const ensureShallowToolchainLoaded = (tcName) => {
+      if (loadedByTc.has(tcName)) return Promise.resolve(loadedByTc.get(tcName));
+      if (loadingByTc.has(tcName)) return loadingByTc.get(tcName);
+
+      const p = (async () => {
+        const tc = BUILTIN_TOOLCHAINS[tcName];
+        if (!tc) return null;
+        if (Array.isArray(tc.depends)) {
+          for (const dep of tc.depends) {
+            if (shallowByTc.has(dep) && !loadedByTc.has(dep)) {
+              await ensureShallowToolchainLoaded(dep);
+            }
+          }
+        }
+        activeLoading.add(tcName);
+        notifyToolchainChange(tcName);
+        try {
+          const { bytes, fromCache } = await fetchZipBytes(normalizeBaseUrl(baseUrl) + tc.file, {
+            fetch: params.fetch,
+            caches: params.caches,
+            corsProxy: params.corsProxy,
+            cacheName: params.cacheName,
+            onProgress: params.onMountProgress
+          });
+          const res = mountZipBytesIntoFS(fs, tc.mountPoint, bytes, {
+            name: `${tcName}:${tc.file}`,
+            binDirs: tc.binDirs || [],
+            env: tc.env || {}
+          }, fromCache);
+          loadedByTc.set(tcName, res.mount);
+          const sm = shallowByTc.get(tcName);
+          if (sm && sm.id) fs.removeMount(sm.id);
+          return res.mount;
+        } finally {
+          activeLoading.delete(tcName);
+          const next = activeLoading.values().next().value || null;
+          notifyToolchainChange(next);
+          loadingByTc.delete(tcName);
+        }
+      })();
+      loadingByTc.set(tcName, p);
+      return p;
+    };
+
+    for (const sm of params.shallowMounts) {
+      if (!sm || typeof sm.toolchain !== 'string') continue;
+      const tcName = normalizeTc(sm.toolchain);
+      if (eagerSet.has(tcName) || eagerSet.has(sm.toolchain)) continue;
+      const tcDef = BUILTIN_TOOLCHAINS[tcName];
+      if (!tcDef) continue;
+      const shallowMount = new ShallowToolchainMount(tcName, sm.mountPath || tcDef.mountPoint, sm.entries, {
+        binDirs: tcDef.binDirs || [],
+        env: tcDef.env || {},
+        rootPrefixes: rootPrefixesByTc[tcName] || [],
+        ensureLoaded: () => ensureShallowToolchainLoaded(tcName)
+      });
+      fs.addMount(shallowMount);
+      shallowByTc.set(tcName, shallowMount);
+    }
+  }
   let toolchainsReady = Promise.resolve({ mounted: [], errors: [] });
   if (Array.isArray(params.toolchains) && params.toolchains.length > 0) {
     const baseUrl = params.toolchainBaseUrl || DEFAULT_TOOLCHAIN_BASE_URL;

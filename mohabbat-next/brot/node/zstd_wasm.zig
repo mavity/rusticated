@@ -27,12 +27,28 @@ export fn zstd_alloc(len: usize) callconv(.c) ?[*]u8 {
     return buf.ptr;
 }
 
+export fn brot_alloc(len: usize) callconv(.c) ?[*]u8 {
+    return zstd_alloc(len);
+}
+
 export fn b122_decode_inplace(ptr: [*]u8, len: usize) callconv(.c) usize {
     return base122.decodeInPlace(ptr[0..len]) catch 0;
 }
 
 export fn zstd_decompress(in_ptr: [*]const u8, in_len: usize) callconv(.c) u64 {
     const out = decompress.decompressZstd(WasmAlloc{}, in_ptr[0..in_len]) catch return 0;
+    return (@as(u64, out.len) << 32) | @as(u64, @intFromPtr(out.ptr));
+}
+
+export fn brot_decompress_zstd(in_ptr: [*]const u8, in_len: usize) callconv(.c) u64 {
+    return zstd_decompress(in_ptr, in_len);
+}
+
+export fn brot_decompress_xz(in_ptr: [*]const u8, in_len: usize) callconv(.c) u64 {
+    var in_reader = std.Io.Reader.fixed(in_ptr[0..in_len]);
+    var dec = std.compress.xz.Decompress.init(&in_reader, std.heap.wasm_allocator, &.{}) catch return 0;
+    defer dec.deinit();
+    const out = dec.reader.allocRemaining(std.heap.wasm_allocator, .unlimited) catch return 0;
     return (@as(u64, out.len) << 32) | @as(u64, @intFromPtr(out.ptr));
 }
 

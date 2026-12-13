@@ -42,6 +42,34 @@ const PendingWrapped = struct {
     ctx: *wasm_env.GuestContext,
 };
 
+const LazyState = enum {
+    unloaded,
+    loading,
+    loaded,
+    failed,
+};
+
+const LazyToolchain = struct {
+    kind: mount_args.SourceKind,
+    spec: mount_args.MountSpec,
+    shallow_mount: ?*mount_fs.MountEntry = null,
+    state: LazyState = .unloaded,
+};
+
+const LazyLoadJob = struct {
+    alloc: std.mem.Allocator,
+    specs: []mount_args.MountSpec,
+    tc_indices: []u16,
+    bootstrap: *mount_loader.MountBootstrap,
+
+    fn deinit(self: *LazyLoadJob) void {
+        self.bootstrap.deinit();
+        self.alloc.free(self.specs);
+        self.alloc.free(self.tc_indices);
+        self.alloc.destroy(self);
+    }
+};
+
 const RuntimeGlobals = struct {
     initialized: bool = false,
     arena: pal_bridge.PalArenaState = .{},
@@ -56,8 +84,12 @@ const RuntimeGlobals = struct {
     wrapped_ops: std.ArrayListUnmanaged(PendingWrapped) = undefined,
     remap_ops: std.ArrayListUnmanaged(*wasm_env.PathRemapOp) = undefined,
     spawn_probes: std.ArrayListUnmanaged(*kwemu_spawn.SpawnProbe) = undefined,
+    lazy_opens: std.ArrayListUnmanaged(*wasm_env.PendingLazyOpen) = undefined,
+    lazy_toolchains: std.ArrayListUnmanaged(LazyToolchain) = undefined,
+    lazy_jobs: std.ArrayListUnmanaged(*LazyLoadJob) = undefined,
     mounts: mount_fs.MountTable = undefined,
     mount_args_parsed: mount_args.ParsedMountArgs = undefined,
+    env_specs: std.ArrayListUnmanaged(mount_args.MountSpec) = undefined,
     has_explicit_mounts: bool = false,
     mount_bootstrap: ?*mount_loader.MountBootstrap = null,
     root_started: bool = false,
@@ -193,6 +225,132 @@ fn submitRemapFn(ptr: *anyopaque, remap: *wasm_env.PathRemapOp) void {
     };
 }
 
+fn submitLazyOpenFn(ptr: *anyopaque, lop: *wasm_env.PendingLazyOpen) void {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    g.lazy_opens.append(g.alloc(), lop) catch {
+        lop.abandoned = true;
+    };
+}
+
+fn findLazyToolchainByKind(g: *const RuntimeGlobals, kind: mount_args.SourceKind) ?u16 {
+    for (g.lazy_toolchains.items, 0..) |tc, idx| {
+        if (tc.kind == kind) return @intCast(idx);
+    }
+    return null;
+}
+
+fn isLazyTcReadyFn(ptr: *anyopaque, tc_idx: u16) bool {
+    const g: *const RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    if (tc_idx >= g.lazy_toolchains.items.len) return true;
+    const tc = g.lazy_toolchains.items[tc_idx];
+    if (tc.state != .loaded and tc.state != .failed) return false;
+    if (tc.kind == .toolchain_rust or tc.kind == .toolchain_python or tc.kind == .toolchain_node) {
+        if (findLazyToolchainByKind(g, .toolchain_c)) |c_idx| {
+            const c_tc = g.lazy_toolchains.items[c_idx];
+            if (c_tc.state != .loaded and c_tc.state != .failed) return false;
+        }
+    }
+    return true;
+}
+
+fn completeLazyToolchains(g: *RuntimeGlobals, tc_indices: []const u16, ok: bool) void {
+    const alloc = g.alloc();
+    for (tc_indices) |tc_i| {
+        if (tc_i >= g.lazy_toolchains.items.len) continue;
+        const tc = &g.lazy_toolchains.items[tc_i];
+        if (ok) {
+            tc.state = .loaded;
+            if (tc.shallow_mount) |sm| {
+                g.mounts.removeMount(alloc, sm);
+                tc.shallow_mount = null;
+            }
+        } else {
+            tc.state = .failed;
+            if (tc.shallow_mount) |sm| {
+                sm.lazy_failed = true;
+                sm.lazy_loaded = true;
+            }
+        }
+    }
+}
+
+fn requestLazyLoadFn(ptr: *anyopaque, tc_idx: u16) bool {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    if (isLazyTcReadyFn(ptr, tc_idx)) return true;
+    if (tc_idx >= g.lazy_toolchains.items.len) return true;
+    const alloc = g.alloc();
+
+    var specs_list: std.ArrayListUnmanaged(mount_args.MountSpec) = .empty;
+    var idx_list: std.ArrayListUnmanaged(u16) = .empty;
+    errdefer {
+        specs_list.deinit(alloc);
+        idx_list.deinit(alloc);
+    }
+
+    const target_tc = &g.lazy_toolchains.items[tc_idx];
+    if (target_tc.kind == .toolchain_rust or target_tc.kind == .toolchain_python or target_tc.kind == .toolchain_node) {
+        if (findLazyToolchainByKind(g, .toolchain_c)) |c_idx| {
+            const c_tc = &g.lazy_toolchains.items[c_idx];
+            if (c_tc.state == .unloaded) {
+                c_tc.state = .loading;
+                specs_list.append(alloc, c_tc.spec) catch return false;
+                idx_list.append(alloc, c_idx) catch return false;
+            }
+        }
+    }
+    if (target_tc.state == .unloaded) {
+        target_tc.state = .loading;
+        specs_list.append(alloc, target_tc.spec) catch return false;
+        idx_list.append(alloc, tc_idx) catch return false;
+    }
+
+    if (specs_list.items.len == 0) {
+        specs_list.deinit(alloc);
+        idx_list.deinit(alloc);
+        return false; // Already loading in an existing job.
+    }
+
+    const specs_slice = specs_list.toOwnedSlice(alloc) catch return false;
+    const idx_slice = idx_list.toOwnedSlice(alloc) catch {
+        alloc.free(specs_slice);
+        return false;
+    };
+    var pinfo: pal_abi.AbiPlatformInfo = .{};
+    _ = pal_bridge.abi().get_platform_info(@ptrCast(&pinfo), @sizeOf(pal_abi.AbiPlatformInfo));
+    const mb = mount_loader.MountBootstrap.create(alloc, &g.mounts, specs_slice, &pinfo) catch {
+        completeLazyToolchains(g, idx_slice, false);
+        alloc.free(specs_slice);
+        alloc.free(idx_slice);
+        return true;
+    };
+    if (mb.poll()) {
+        const ok = mb.err_msg.len == 0;
+        completeLazyToolchains(g, idx_slice, ok);
+        mb.deinit();
+        alloc.free(specs_slice);
+        alloc.free(idx_slice);
+        return isLazyTcReadyFn(ptr, tc_idx);
+    }
+
+    const job = alloc.create(LazyLoadJob) catch {
+        mb.deinit();
+        alloc.free(specs_slice);
+        alloc.free(idx_slice);
+        return true;
+    };
+    job.* = .{
+        .alloc = alloc,
+        .specs = specs_slice,
+        .tc_indices = idx_slice,
+        .bootstrap = mb,
+    };
+    g.lazy_jobs.append(alloc, job) catch {
+        job.deinit();
+        return true;
+    };
+    return false;
+}
+
 fn cancelRuntimeOpFn(ptr: *anyopaque, owner_ptr: *anyopaque, ov_off: i32) bool {
     const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
     for (g.wrapped_ops.items) |item| {
@@ -213,6 +371,16 @@ fn cancelRuntimeOpFn(ptr: *anyopaque, owner_ptr: *anyopaque, ov_off: i32) bool {
             if (remap.owner.overlappedAt(ov_off, pal_abi.Overlapped)) |ov| {
                 virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
                 remap.owner.wake();
+            }
+            return true;
+        }
+    }
+    for (g.lazy_opens.items) |lop| {
+        if (lop.owner.ptr == owner_ptr and lop.guest_ov_off == ov_off and !lop.abandoned) {
+            lop.abandoned = true;
+            if (lop.owner.overlappedAt(ov_off, pal_abi.Overlapped)) |ov| {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                lop.owner.wake();
             }
             return true;
         }
@@ -525,6 +693,8 @@ fn startSpawnFn(ptr: *anyopaque, parent_ctx: *wasm_env.GuestContext, guest_ov_of
         .ptr = g,
         .mounts = &g.mounts,
         .has_kwemu_module_fn = hasKwemuModuleFn,
+        .request_lazy_load_fn = requestLazyLoadFn,
+        .is_lazy_tc_ready_fn = isLazyTcReadyFn,
         .spawn_kwemu_fn = spawnKwemuFn,
         .forward_host_spawn_fn = forwardHostSpawnFn,
     };
@@ -571,6 +741,11 @@ fn abandonOpsForOwner(g: *RuntimeGlobals, owner_ptr: *anyopaque) void {
         if (probe.owner.ptr == owner_ptr and !probe.abandoned) {
             probe.abandoned = true;
             pal_bridge.abi().cancel(&probe.ov);
+        }
+    }
+    for (g.lazy_opens.items) |lop| {
+        if (lop.owner.ptr == owner_ptr and !lop.abandoned) {
+            lop.abandoned = true;
         }
     }
 }
@@ -657,25 +832,29 @@ fn startRootGuest(g: *RuntimeGlobals) void {
         .entry_kind = findEntryKind(&g.module, alloc),
         .path_sep = g.path_sep,
     };
-    if (g.mount_args_parsed.specs.items.len > 0) {
+    if (g.mount_args_parsed.filtered_packed != null or g.env_specs.items.len > 0) {
         const fp = g.mount_args_parsed.filtered_packed orelse &.{};
-        root_ctx.args_packed = alloc.dupe(u8, fp) catch panicMsg("zwasm: OOM root args");
-        root_ctx.args_count = g.mount_args_parsed.filtered_count;
-        root_ctx.has_args_override = true;
-
-        var dummy: [1]u8 = undefined;
-        const r = pal_bridge.abi().get_env(&dummy, 0);
-        const needed: usize = @intCast(r & 0xffff_ffff);
-        var base_env: []u8 = &.{};
-        defer if (base_env.len > 0) alloc.free(base_env);
-        if (needed > 0) {
-            base_env = alloc.alloc(u8, needed) catch panicMsg("zwasm: OOM base_env");
-            _ = pal_bridge.abi().get_env(base_env.ptr, base_env.len);
+        if (fp.len > 0) {
+            root_ctx.args_packed = alloc.dupe(u8, fp) catch panicMsg("zwasm: OOM root args");
+            root_ctx.args_count = g.mount_args_parsed.filtered_count;
+            root_ctx.has_args_override = true;
         }
-        const merged = mount_fs.buildMergedEnv(alloc, base_env, g.mount_args_parsed.specs.items, g.path_list_sep) catch panicMsg("zwasm: OOM merged_env");
-        root_ctx.env_packed = merged.packed_buf;
-        root_ctx.env_count = merged.count;
-        root_ctx.has_env_override = true;
+
+        if (g.env_specs.items.len > 0) {
+            var dummy: [1]u8 = undefined;
+            const r = pal_bridge.abi().get_env(&dummy, 0);
+            const needed: usize = @intCast(r & 0xffff_ffff);
+            var base_env: []u8 = &.{};
+            defer if (base_env.len > 0) alloc.free(base_env);
+            if (needed > 0) {
+                base_env = alloc.alloc(u8, needed) catch panicMsg("zwasm: OOM base_env");
+                _ = pal_bridge.abi().get_env(base_env.ptr, base_env.len);
+            }
+            const merged = mount_fs.buildMergedEnv(alloc, base_env, g.env_specs.items, g.path_list_sep) catch panicMsg("zwasm: OOM merged_env");
+            root_ctx.env_packed = merged.packed_buf;
+            root_ctx.env_count = merged.count;
+            root_ctx.has_env_override = true;
+        }
     }
 
     root_ctx.handles = virtual_io.HandleTable.initRoot(alloc) catch panicMsg("zwasm: OOM root handles");
@@ -691,6 +870,9 @@ fn startRootGuest(g: *RuntimeGlobals) void {
         .ptr = g,
         .submit_wrapped_fn = submitWrappedFn,
         .submit_remap_fn = submitRemapFn,
+        .submit_lazy_open_fn = submitLazyOpenFn,
+        .request_lazy_load_fn = requestLazyLoadFn,
+        .is_lazy_tc_ready_fn = isLazyTcReadyFn,
         .cancel_runtime_op_fn = cancelRuntimeOpFn,
         .start_spawn_fn = startSpawnFn,
     });
@@ -738,7 +920,15 @@ fn readWasmCustomSection(wasm: []const u8, target_name: []const u8) ?[]const u8 
     return null;
 }
 
-fn appendDefaultMountsFromWasm(alloc: std.mem.Allocator, wasm: []const u8, parsed_args: *mount_args.ParsedMountArgs) void {
+fn jsonInt(v: std.json.Value) i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        else => 0,
+    };
+}
+
+fn initDefaultShallowMountsFromWasm(g: *RuntimeGlobals, alloc: std.mem.Allocator, wasm: []const u8) void {
     const cfg_bytes = readWasmCustomSection(wasm, "mohabbat.config") orelse return;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, cfg_bytes, .{}) catch return;
     defer parsed.deinit();
@@ -746,32 +936,123 @@ fn appendDefaultMountsFromWasm(alloc: std.mem.Allocator, wasm: []const u8, parse
         .object => |o| o,
         else => return,
     };
-    const dm_val = root_obj.get("defaultMounts") orelse return;
-    const dm_arr = switch (dm_val) {
-        .array => |a| a,
-        else => return,
-    };
-    for (dm_arr.items) |item| {
-        const s = switch (item) {
-            .string => |str| str,
+
+    if (root_obj.get("defaultMounts")) |dm_val| {
+        if (dm_val == .array) {
+            for (dm_val.array.items) |item| {
+                const s = switch (item) {
+                    .string => |str| str,
+                    else => continue,
+                };
+                if (s.len == 0) continue;
+                var spec = mount_args.parseMountParam(alloc, s) catch continue;
+                var dup = false;
+                for (g.env_specs.items) |existing| {
+                    if (existing.kind == spec.kind and std.mem.eql(u8, existing.mount_path, spec.mount_path)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    spec.deinit(alloc);
+                    continue;
+                }
+                g.env_specs.append(alloc, spec) catch {
+                    spec.deinit(alloc);
+                };
+            }
+        }
+    }
+
+    const sm_val = root_obj.get("shallowMounts") orelse return;
+    if (sm_val != .array) return;
+
+    for (sm_val.array.items) |sm_item| {
+        const sm_obj = switch (sm_item) {
+            .object => |o| o,
             else => continue,
         };
-        if (s.len == 0) continue;
-        var spec = mount_args.parseMountParam(alloc, s) catch continue;
-        var dup = false;
-        for (parsed_args.specs.items) |existing| {
-            if (existing.kind == spec.kind and std.mem.eql(u8, existing.mount_path, spec.mount_path)) {
-                dup = true;
+        const tc_name = switch (sm_obj.get("toolchain") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        const mount_path = switch (sm_obj.get("mountPath") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        const spec = mount_args.parseMountParam(alloc, tc_name) catch continue;
+
+        // If an explicit --mount already loaded this toolchain at startup, skip lazy entry.
+        var already_explicit = false;
+        for (g.mount_args_parsed.specs.items) |exp_sp| {
+            if (exp_sp.kind == spec.kind and std.mem.eql(u8, exp_sp.mount_path, spec.mount_path)) {
+                already_explicit = true;
                 break;
             }
         }
-        if (dup) {
-            spec.deinit(alloc);
+        if (already_explicit) {
+            var tmp = spec;
+            tmp.deinit(alloc);
             continue;
         }
-        parsed_args.specs.append(alloc, spec) catch {
-            spec.deinit(alloc);
+
+        const tc_idx: u16 = @intCast(g.lazy_toolchains.items.len);
+        const m_entry = g.mounts.addMount(alloc, mount_path) catch {
+            var tmp = spec;
+            tmp.deinit(alloc);
+            continue;
         };
+        m_entry.lazy_tc_idx = tc_idx;
+        m_entry.lazy_loaded = false;
+        m_entry.lazy_root_prefixes = switch (spec.kind) {
+            .toolchain_c => &.{ "/usr/include", "/usr/lib/gcc", "/usr/libexec/gcc", "/lib/ld-musl-" },
+            .toolchain_python => &.{ "/usr/lib/python", "/usr/include/python" },
+            .toolchain_node => &.{ "/usr/lib/node_modules", "/usr/include/node" },
+            else => &.{},
+        };
+
+        if (sm_obj.get("entries")) |ents_val| {
+            if (ents_val == .array) {
+                for (ents_val.array.items) |ent_item| {
+                    const eo = switch (ent_item) {
+                        .object => |o| o,
+                        else => continue,
+                    };
+                    const full_p = switch (eo.get("p") orelse continue) {
+                        .string => |s| s,
+                        else => continue,
+                    };
+                    const rel = m_entry.relPath(full_p) orelse continue;
+                    const kind_num = jsonInt(eo.get("k") orelse .{ .integer = 1 });
+                    const kind: mount_fs.NodeKind = switch (kind_num) {
+                        2 => .dir,
+                        3 => .symlink,
+                        else => .file,
+                    };
+                    const mode: u32 = @intCast(@max(0, jsonInt(eo.get("m") orelse .{ .integer = 0o644 })));
+                    const size: u64 = @intCast(@max(0, jsonInt(eo.get("s") orelse .{ .integer = 0 })));
+                    const mtime_sec = jsonInt(eo.get("t") orelse .{ .integer = 0 });
+                    const link = if (eo.get("l")) |lv| (if (lv == .string) lv.string else "") else "";
+                    mount_fs.MountTable.insertShallowNode(
+                        alloc,
+                        m_entry,
+                        rel,
+                        kind,
+                        mode,
+                        size,
+                        mtime_sec * std.time.ns_per_s,
+                        link,
+                    ) catch {};
+                }
+            }
+        }
+
+        g.lazy_toolchains.append(alloc, .{
+            .kind = spec.kind,
+            .spec = spec,
+            .shallow_mount = m_entry,
+            .state = .unloaded,
+        }) catch {};
     }
 }
 
@@ -795,8 +1076,12 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         g.wrapped_ops = .empty;
         g.remap_ops = .empty;
         g.spawn_probes = .empty;
+        g.lazy_opens = .empty;
+        g.lazy_toolchains = .empty;
+        g.lazy_jobs = .empty;
         g.mounts = .{};
         g.mount_args_parsed = .{};
+        g.env_specs = .empty;
         g.initialized = true;
 
         const wasm_ptr = pal_bridge.abi().wasm_bytes orelse panicMsg("zwasm: wasm_bytes is null");
@@ -839,10 +1124,13 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         validateImports(&g.module, alloc);
 
         g.has_explicit_mounts = g.mount_args_parsed.specs.items.len > 0;
-        appendDefaultMountsFromWasm(alloc, wasm_ptr[0..wasm_len], &g.mount_args_parsed);
+        for (g.mount_args_parsed.specs.items) |sp| {
+            g.env_specs.append(alloc, sp) catch panicMsg("zwasm: OOM env_specs");
+        }
+        initDefaultShallowMountsFromWasm(g, alloc, wasm_ptr[0..wasm_len]);
 
         if (g.mount_args_parsed.specs.items.len > 0) {
-            // Ensure rust, python, and node toolchains automatically include crt-musl at /.
+            // Ensure explicit rust, python, and node toolchains automatically include crt-musl at /.
             var needs_c = false;
             var has_c_root = false;
             for (g.mount_args_parsed.specs.items) |sp| {
@@ -870,6 +1158,8 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
             finishMountBootstrap(g, g.mount_bootstrap.?.err_msg);
             g.mount_bootstrap.?.deinit();
             g.mount_bootstrap = null;
+        } else if (!g.mounts.isEmpty()) {
+            wasm_env.setMounts(&g.mounts);
         }
 
         startRootGuest(g);
@@ -892,7 +1182,34 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
     while (true) {
         var progress = false;
 
-        // 1. Poll in-flight wrapped PAL ops, sysroot remaps, and spawn probes.
+        // 1. Poll lazy toolchain jobs, lazy file opens, wrapped PAL ops, sysroot remaps, and spawn probes.
+        var lji: usize = g.lazy_jobs.items.len;
+        while (lji > 0) {
+            lji -= 1;
+            const job = g.lazy_jobs.items[lji];
+            if (job.bootstrap.poll()) {
+                const ok = job.bootstrap.err_msg.len == 0;
+                completeLazyToolchains(g, job.tc_indices, ok);
+                job.deinit();
+                _ = g.lazy_jobs.swapRemove(lji);
+                progress = true;
+            }
+        }
+        var loi: usize = g.lazy_opens.items.len;
+        while (loi > 0) {
+            loi -= 1;
+            const lop = g.lazy_opens.items[loi];
+            if (lop.abandoned) {
+                lop.destroy();
+                _ = g.lazy_opens.swapRemove(loi);
+                progress = true;
+            } else if (isLazyTcReadyFn(g, lop.tc_idx)) {
+                lop.completeAfterLoad();
+                lop.destroy();
+                _ = g.lazy_opens.swapRemove(loi);
+                progress = true;
+            }
+        }
         var wi: usize = g.wrapped_ops.items.len;
         while (wi > 0) {
             wi -= 1;

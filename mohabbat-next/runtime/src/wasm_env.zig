@@ -28,10 +28,62 @@ pub const EntryKind = enum(u8) {
     start = 3,
 };
 
+pub const PendingLazyOpen = struct {
+    alloc: std.mem.Allocator,
+    ctx: *GuestContext,
+    owner: virtual_io.GuestOwner,
+    guest_ov_off: i32,
+    raw_path: []u8,
+    flags: u32,
+    tc_idx: u16,
+    abandoned: bool = false,
+
+    pub fn create(
+        alloc: std.mem.Allocator,
+        ctx: *GuestContext,
+        guest_ov_off: i32,
+        raw_path: []const u8,
+        flags: u32,
+        tc_idx: u16,
+    ) !*PendingLazyOpen {
+        const op = try alloc.create(PendingLazyOpen);
+        errdefer alloc.destroy(op);
+        const dup = try alloc.dupe(u8, raw_path);
+        op.* = .{
+            .alloc = alloc,
+            .ctx = ctx,
+            .owner = ctx.owner(),
+            .guest_ov_off = guest_ov_off,
+            .raw_path = dup,
+            .flags = flags,
+            .tc_idx = tc_idx,
+        };
+        return op;
+    }
+
+    pub fn destroy(self: *PendingLazyOpen) void {
+        const a = self.alloc;
+        a.free(self.raw_path);
+        a.destroy(self);
+    }
+
+    pub fn completeAfterLoad(self: *PendingLazyOpen) void {
+        if (self.abandoned) return;
+        const ov = self.owner.overlappedAt(self.guest_ov_off, pal_abi.Overlapped) orelse return;
+        if (!tryMountOpenNoLazy(self.ctx, ov, self.raw_path, self.flags)) {
+            continueHostPathOpen(self.ctx, ov, self.guest_ov_off, self.raw_path, self.flags);
+        }
+        self.owner.wake();
+    }
+};
+
 pub const RuntimeCallbacks = struct {
     ptr: *anyopaque,
     submit_wrapped_fn: *const fn (*anyopaque, *virtual_io.WrappedHostOp) void,
     submit_remap_fn: *const fn (*anyopaque, *PathRemapOp) void,
+    submit_lazy_open_fn: *const fn (*anyopaque, *PendingLazyOpen) void,
+    request_lazy_load_fn: *const fn (*anyopaque, u16) bool,
+    is_lazy_tc_ready_fn: *const fn (*anyopaque, u16) bool,
     cancel_runtime_op_fn: *const fn (*anyopaque, *anyopaque, i32) bool,
     start_spawn_fn: *const fn (*anyopaque, *GuestContext, i32, []const u8) void,
 };
@@ -431,7 +483,12 @@ fn envGetPlatformInfo(caller: *zwasm.Caller, out_ptr: i32, out_cap: i32) i32 {
 }
 
 fn envTimerSet(caller: *zwasm.Caller, ov_ptr: i32, delay_ms: i32) void {
-    pal_bridge.abi().timer_set(guestOverlapped(caller, ov_ptr), @bitCast(delay_ms));
+    const ctx = caller.data(GuestContext);
+    const ov = guestOverlapped(caller, ov_ptr);
+    pal_bridge.abi().timer_set(ov, @bitCast(delay_ms));
+    if ((@atomicLoad(u32, &ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+        ctx.owner().wake();
+    }
 }
 
 fn envCancel(caller: *zwasm.Caller, ov_ptr: i32) void {
@@ -585,7 +642,15 @@ fn envHandleClose(caller: *zwasm.Caller, handle: i64) void {
     ctx.handles.close(@bitCast(handle), ctx, closeHostHandle);
 }
 
-fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, flags: u32) bool {
+fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, ov_ptr: i32, raw: []const u8, flags: u32) bool {
+    return tryMountOpenImpl(ctx, ov, ov_ptr, raw, flags, true);
+}
+
+fn tryMountOpenNoLazy(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, flags: u32) bool {
+    return tryMountOpenImpl(ctx, ov, 0, raw, flags, false);
+}
+
+fn tryMountOpenImpl(ctx: *GuestContext, ov: *pal_abi.Overlapped, ov_ptr: i32, raw: []const u8, flags: u32, allow_lazy: bool) bool {
     const mt = activeMountsForPath(raw) orelse return false;
     var cwd_scratch: [1024]u8 = undefined;
     const cur_cwd = effectiveCwd(ctx, &cwd_scratch);
@@ -624,6 +689,25 @@ fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, fl
                 virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOTDIR, 0, 0);
                 return true;
             }
+            if (f.mount.lazy_failed) {
+                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_IO, 0, 0);
+                return true;
+            }
+            if (allow_lazy and !f.mount.lazy_loaded) {
+                if (f.mount.lazy_tc_idx) |tc_idx| {
+                    if (g_callbacks) |cb| {
+                        if (!cb.request_lazy_load_fn(cb.ptr, tc_idx)) {
+                            const lop = PendingLazyOpen.create(ctx.alloc, ctx, ov_ptr, raw, flags, tc_idx) catch {
+                                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                                return true;
+                            };
+                            cb.submit_lazy_open_fn(cb.ptr, lop);
+                            return true;
+                        }
+                        return tryMountOpenNoLazy(ctx, ov, raw, flags);
+                    }
+                }
+            }
             const mf = ctx.alloc.create(mount_fs.OpenMemFile) catch {
                 virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
                 return true;
@@ -659,6 +743,21 @@ fn tryMountOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, raw: []const u8, fl
             return true;
         },
         .not_found => {
+            if (allow_lazy) {
+                if (mt.unloadedToolchainForPath(ctx.alloc, raw, cur_cwd)) |tc_idx| {
+                    if (g_callbacks) |cb| {
+                        if (!cb.request_lazy_load_fn(cb.ptr, tc_idx)) {
+                            const lop = PendingLazyOpen.create(ctx.alloc, ctx, ov_ptr, raw, flags, tc_idx) catch {
+                                virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                                return true;
+                            };
+                            cb.submit_lazy_open_fn(cb.ptr, lop);
+                            return true;
+                        }
+                        return tryMountOpenNoLazy(ctx, ov, raw, flags);
+                    }
+                }
+            }
             if (mt.isReadOnlyTarget(ctx.alloc, raw, cur_cwd)) {
                 virtual_io.completeGuestOverlapped(ov, if (is_write) pal_abi.ERROR_ACCES else pal_abi.ERROR_NOENT, 0, 0);
                 return true;
@@ -738,15 +837,18 @@ fn envPathOpen(caller: *zwasm.Caller, ov_ptr: i32, path_ptr: i32, path_len: i32,
     const ov = guestOverlapped(caller, ov_ptr);
     const raw = guestSliceChecked(caller, path_ptr, path_len);
 
-    if (tryMountOpen(ctx, ov, raw, @bitCast(flags))) return;
+    if (tryMountOpen(ctx, ov, ov_ptr, raw, @bitCast(flags))) return;
+    continueHostPathOpen(ctx, ov, ov_ptr, raw, @bitCast(flags));
+}
 
+fn continueHostPathOpen(ctx: *GuestContext, ov: *pal_abi.Overlapped, ov_ptr: i32, raw: []const u8, flags: u32) void {
     if (allocSysrootCandidate(ctx, raw) catch null) |sys_path| {
         const orig_dup = ctx.alloc.dupe(u8, raw) catch {
             ctx.alloc.free(sys_path);
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
-        const remap = PathRemapOp.create(ctx.alloc, .path_open, ctx, ov_ptr, sys_path, orig_dup, @bitCast(flags), 0, 0) catch {
+        const remap = PathRemapOp.create(ctx.alloc, .path_open, ctx, ov_ptr, sys_path, orig_dup, flags, 0, 0) catch {
             ctx.alloc.free(sys_path);
             ctx.alloc.free(orig_dup);
             virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -775,7 +877,7 @@ fn envPathOpen(caller: *zwasm.Caller, ov_ptr: i32, path_ptr: i32, path_len: i32,
         return;
     };
     if (resolved_opt) |r| wop.owned_buf1 = r;
-    pal_bridge.abi().path_open(wop.headerPtr(), eff_path.ptr, eff_path.len, @bitCast(flags));
+    pal_bridge.abi().path_open(wop.headerPtr(), eff_path.ptr, eff_path.len, flags);
     if (!pollOneWrappedOp(wop, ctx)) {
         if (g_callbacks) |cb| {
             cb.submit_wrapped_fn(cb.ptr, wop);

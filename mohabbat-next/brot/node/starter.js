@@ -161,15 +161,19 @@ async function run() {
     process.exit(9);
   }
 
+  let appConfig = null;
   const defaultMountFlags = [];
   const appConfigBytes = entries.get('app-config.json');
   if (appConfigBytes) {
     try {
       const cfg = JSON.parse(new TextDecoder().decode(appConfigBytes));
-      if (cfg && Array.isArray(cfg.defaultMounts)) {
-        for (const dm of cfg.defaultMounts) {
-          if (typeof dm === 'string' && dm.trim()) {
-            defaultMountFlags.push('--mount=' + dm.trim());
+      if (cfg && typeof cfg === 'object') {
+        appConfig = cfg;
+        if ((!Array.isArray(cfg.shallowMounts) || cfg.shallowMounts.length === 0) && Array.isArray(cfg.defaultMounts)) {
+          for (const dm of cfg.defaultMounts) {
+            if (typeof dm === 'string' && dm.trim()) {
+              defaultMountFlags.push('--mount=' + dm.trim());
+            }
           }
         }
       }
@@ -178,6 +182,8 @@ async function run() {
 
   const exitCode = await mod.runHost(brainWasm, [vegPath, ...defaultMountFlags, ...appArgs], ptyAddon, {
     kwemuWasm: kwemuWasm ? Buffer.from(kwemuWasm) : null,
+    brotWasm: zstdWasm,
+    appConfig,
   });
   if (typeof exitCode === 'number' && exitCode !== 0) {
     process.exitCode = exitCode;

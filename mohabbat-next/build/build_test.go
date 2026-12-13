@@ -1012,4 +1012,46 @@ func TestReadAppDefaultMounts(t *testing.T) {
 	}
 }
 
+func TestFilterShallowEntriesFollowsPathSymlinks(t *testing.T) {
+	def, ok := getShallowToolchainDef("node")
+	if !ok {
+		t.Fatal("missing node shallow toolchain def")
+	}
+	all := map[string]ShallowEntry{
+		"/usr/bin/npm": {
+			Path: "/usr/bin/npm",
+			Kind: 3,
+			Mode: 0o777,
+			Link: "../lib/node_modules/npm/bin/npm-cli.js",
+		},
+		"/usr/lib/node_modules/npm/bin/npm-cli.js": {
+			Path: "/usr/lib/node_modules/npm/bin/npm-cli.js",
+			Kind: 1,
+			Mode: 0o755,
+			Size: 42,
+		},
+		"/usr/share/doc/unrelated.txt": {
+			Path: "/usr/share/doc/unrelated.txt",
+			Kind: 1,
+			Mode: 0o644,
+			Size: 10,
+		},
+	}
+	filtered := filterShallowEntries(all, def)
+	got := map[string]ShallowEntry{}
+	for _, e := range filtered {
+		got[e.Path] = e
+	}
+	if _, ok := got["/usr/bin/npm"]; !ok {
+		t.Fatal("expected /usr/bin/npm in shallow entries")
+	}
+	if _, ok := got["/usr/lib/node_modules/npm/bin/npm-cli.js"]; !ok {
+		t.Fatal("expected symlink target /usr/lib/node_modules/npm/bin/npm-cli.js in shallow entries")
+	}
+	if _, ok := got["/usr/share/doc/unrelated.txt"]; ok {
+		t.Fatal("did not expect unrelated /usr/share/doc/unrelated.txt in shallow entries")
+	}
+}
+
+
 
