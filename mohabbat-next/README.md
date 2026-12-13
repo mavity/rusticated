@@ -43,9 +43,8 @@ checkout, initialize git submodules first (`git submodule update --init`, which
 populates `mohabbat/regast`, `u-root`, and `release/dist`). By default the
 builder writes `release/dist/<target>.exe`; `-o <path>` selects another output
 path but does not remove the required target. Building requires Go, Zig
-`0.17.1` (whose bundled `zig ld.lld` handles linking while Go's `debug/elf` and
-`golang.org/x/arch` handle ELF inspection and validation), .NET, and the .NET
-Framework compiler.
+`0.17.1` (whose `zig build` and bundled `zig ld.lld` handle compilation and linking while Go's `debug/elf` and
+`golang.org/x/arch` handle ELF inspection and validation), and the .NET SDK (`dotnet`).
 
 The Windows executable requires a 64-bit CLR. Its application manifest
 advertises AMD64 and ARM64 support, and the CLR selects the matching embedded

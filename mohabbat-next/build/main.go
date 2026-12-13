@@ -79,6 +79,61 @@ func checkTools() error {
 	return nil
 }
 
+func formatStepDuration(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	rounded := d.Round(time.Second)
+	if rounded >= time.Minute {
+		mins := int(rounded / time.Minute)
+		secs := int((rounded % time.Minute) / time.Second)
+		return fmt.Sprintf("%dm %ds", mins, secs)
+	}
+	return fmt.Sprintf("%ds", int(rounded/time.Second))
+}
+
+type stepPrinter struct {
+	start   time.Time
+	verbose bool
+	ended   bool
+}
+
+func beginStep(verbose bool, format string, args ...any) *stepPrinter {
+	msg := fmt.Sprintf(format, args...)
+	if verbose {
+		fmt.Println(msg)
+	} else {
+		fmt.Print(msg)
+	}
+	return &stepPrinter{
+		start:   time.Now(),
+		verbose: verbose,
+	}
+}
+
+func (s *stepPrinter) fail() {
+	if s.ended {
+		return
+	}
+	s.ended = true
+	if !s.verbose {
+		fmt.Println()
+	}
+}
+
+func (s *stepPrinter) done() {
+	if s.ended {
+		return
+	}
+	s.ended = true
+	d := formatStepDuration(time.Since(s.start))
+	if s.verbose {
+		fmt.Printf("🍆  Done (%s)\n", d)
+	} else {
+		fmt.Printf(" %s\n", d)
+	}
+}
+
 func main() {
 	var (
 		verbose    bool
@@ -145,11 +200,13 @@ func main() {
 	}
 
 	// Step 1: Preflight
-	fmt.Println("🍆  [1/5] Checking build tools and prerequisites...")
+	step := beginStep(verbose, "🍆  [1/5] Checking build tools and prerequisites...")
 	if err := checkTools(); err != nil {
+		step.fail()
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
+	step.done()
 
 	var brainWasmPath string
 	var appConfigJsonPath string
@@ -157,25 +214,29 @@ func main() {
 		targetDir := filepath.Join(repoRoot, filepath.FromSlash(targetName))
 		brainName := filepath.Base(targetDir)
 		brainWasmPath = filepath.Join(componentsDir, brainName+".wasm")
-		fmt.Printf("🍆  Compiling WASM brain %s -> %s...\n", targetName, brainWasmPath)
+		step = beginStep(verbose, "🍆  Compiling WASM brain %s -> %s...", targetName, brainWasmPath)
 		if err := mohabbat.BuildProjectToWasm(repoRoot, targetDir, brainWasmPath, verbose); err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error building %s.wasm: %v\n", targetName, err)
 			os.Exit(1)
 		}
 		appConfigJsonPath, err = writeAppConfigIfNeeded(targetDir, filepath.Join(componentsDir, brainName+".app-config.json"))
 		if err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error reading app metadata in %s: %v\n", targetDir, err)
 			os.Exit(1)
 		}
+		step.done()
 	}
 
 	// Step 2: Build Zig flat components and Brot micro-launchers in parallel
-	fmt.Println("🍆  [2/5] Compiling Zig flat components and Unix Brot launchers in parallel...")
+	step = beginStep(verbose, "🍆  [2/5] Compiling Zig flat components and Unix Brot launchers in parallel...")
 
 	darwinStubTbd := filepath.Join(nextDir, "brot", "unix", "darwin-stubs", "libSystem.tbd")
 	palAbiPath := filepath.Join(nextDir, "pal", "abi", "guest.zig")
 	zwasmRootPath, err := prepareZwasmOverlay(zigBuildDir, verbose)
 	if err != nil {
+		step.fail()
 		fmt.Fprintf(os.Stderr, "Error preparing zwasm source overlay: %v\n", err)
 		os.Exit(1)
 	}
@@ -327,81 +388,21 @@ func main() {
 
 	var (
 		compileWg sync.WaitGroup
-		compileMu sync.Mutex
-		builtBins = make(map[string]string)
-		errs      []error
-	)
-
-	// Spawn flat component compilation goroutines
-	for _, def := range flatDefs {
-		if runnerMode && !strings.HasPrefix(def.Name, "runtime-") && !strings.HasPrefix(def.Name, "platform-windows-") {
-			continue
-		}
-		compileWg.Add(1)
-		go func(def ZigFlatConfig) {
-			defer compileWg.Done()
-			binPath, err := buildZigFlatComponent(nextDir, zigBuildDir, componentsDir, def, verbose)
-
-			compileMu.Lock()
-			defer compileMu.Unlock()
-			if err != nil {
-				errs = append(errs, fmt.Errorf("flat component %s: %w", def.Name, err))
-				return
-			}
-			builtBins[def.OutFileName] = binPath
-
-		}(def)
-	}
-
-	// Spawn Brot runner, zstd.wasm, and nodepty compilation goroutines
-	nodeOutDir := filepath.Join(nextDir, "brot", "node", "out")
-	var nodeZstdWasmPath string
-	if !runnerMode {
-		for _, bcfg := range brotConfigs {
-			compileWg.Add(1)
-			go func(bcfg ZigBrotConfig) {
-				defer compileWg.Done()
-				if _, err := buildZigBrotRunner(nextDir, unixOutDir, bcfg, verbose); err != nil {
-					compileMu.Lock()
-					errs = append(errs, fmt.Errorf("brot runner %s: %w", bcfg.Name, err))
-					compileMu.Unlock()
-				}
-			}(bcfg)
-		}
-
-		compileWg.Add(1)
-		go func() {
-			defer compileWg.Done()
-			p, err := buildZigZstdWasm(nextDir, nodeOutDir, verbose)
-			compileMu.Lock()
-			defer compileMu.Unlock()
-			if err != nil {
-				errs = append(errs, fmt.Errorf("zstd.wasm: %w", err))
-				return
-			}
-			nodeZstdWasmPath = p
-		}()
-
-		for _, ncfg := range nodePtyConfigs {
-			compileWg.Add(1)
-			go func(ncfg ZigNodePtyConfig) {
-				defer compileWg.Done()
-				p, err := buildZigNodePty(nextDir, nodeOutDir, ncfg, verbose)
-				compileMu.Lock()
-				defer compileMu.Unlock()
-				if err != nil {
-					errs = append(errs, fmt.Errorf("%s: %w", ncfg.Name, err))
-					return
-				}
-				builtBins[ncfg.OutFileName] = p
-			}(ncfg)
-		}
-	}
-
-	var (
+		zigErr    error
+		kwemuErr  error
 		kwemuWasmPath string
-		kwemuErr      error
 	)
+
+	zigStep := ""
+	if runnerMode {
+		zigStep = "runner"
+	}
+	compileWg.Add(1)
+	go func() {
+		defer compileWg.Done()
+		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
+	}()
+
 	compileWg.Add(1)
 	go func() {
 		defer compileWg.Done()
@@ -409,28 +410,86 @@ func main() {
 	}()
 
 	compileWg.Wait()
+
+	var errs []error
+	if zigErr != nil {
+		errs = append(errs, zigErr)
+	}
 	if kwemuErr != nil {
 		errs = append(errs, fmt.Errorf("kwemu.wasm: %w", kwemuErr))
 	}
 	if len(errs) > 0 {
+		step.fail()
 		for _, e := range errs {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", e)
 		}
 		os.Exit(1)
 	}
 
+	zigOutDir := filepath.Join(nextDir, "zig-out")
+	builtBins := make(map[string]string)
+	for _, def := range flatDefs {
+		if runnerMode && !strings.HasPrefix(def.Name, "runtime-") && !strings.HasPrefix(def.Name, "platform-windows-") {
+			continue
+		}
+		binPath, err := finalizeZigFlatComponent(zigOutDir, componentsDir, def)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("flat component %s: %w", def.Name, err))
+			continue
+		}
+		builtBins[def.OutFileName] = binPath
+	}
+
+	nodeOutDir := filepath.Join(nextDir, "brot", "node", "out")
+	var nodeZstdWasmPath string
+	if !runnerMode {
+		for _, bcfg := range brotConfigs {
+			if _, err := finalizeZigBrotRunner(zigOutDir, unixOutDir, bcfg); err != nil {
+				errs = append(errs, fmt.Errorf("brot runner %s: %w", bcfg.Name, err))
+			}
+		}
+
+		p, err := stageZigArtifact(filepath.Join(zigOutDir, "node", "zstd.wasm"), filepath.Join(nodeOutDir, "zstd.wasm"), 0o644)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("zstd.wasm: %w", err))
+		} else {
+			nodeZstdWasmPath = p
+		}
+
+		for _, ncfg := range nodePtyConfigs {
+			p, err := stageZigArtifact(filepath.Join(zigOutDir, "node", ncfg.OutFileName), filepath.Join(nodeOutDir, ncfg.OutFileName), 0o755)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", ncfg.Name, err))
+				continue
+			}
+			builtBins[ncfg.OutFileName] = p
+		}
+	}
+
+	if len(errs) > 0 {
+		step.fail()
+		for _, e := range errs {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", e)
+		}
+		os.Exit(1)
+	}
+	step.done()
+
 	// Step 3: Windows CLR host embeds only ZstdSharp; all native/WASM components live in the shared compressed pool.
-	fmt.Println("🍆  [3/5] Preparing Windows CLR Host (shared compressed pool will be appended)...")
+	step = beginStep(verbose, "🍆  [3/5] Preparing Windows CLR Host (shared compressed pool will be appended)...")
+	step.done()
 
 	if runnerMode {
-		fmt.Println("🍆  [4/5] Compiling AnyCPU Windows CLR Runner (MohabbatWindowsRunner.exe)...")
+		step = beginStep(verbose, "🍆  [4/5] Compiling AnyCPU Windows CLR Runner (MohabbatWindowsRunner.exe)...")
 		windowsRunnerExe := filepath.Join(workDir, "MohabbatWindowsRunner.exe")
 		if err := buildWindowsRunnerExe(windowsHostDir, workDir, windowsRunnerExe, "anycpu", verbose); err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error building Windows runner: %v\n", err)
 			os.Exit(1)
 		}
+		step.done()
 
-		fmt.Println("🍆  [5/5] Assembling payload-free Windows runner...")
+		step = beginStep(verbose, "🍆  [5/5] Assembling payload-free Windows runner...")
 		runnerAssets := AssemblyAssets{
 			PlatformWindowsX86_64:  builtBins["platform-windows-x86_64"],
 			PlatformWindowsAarch64: builtBins["platform-windows-aarch64"],
@@ -439,25 +498,30 @@ func main() {
 			KwemuWasm:              kwemuWasmPath,
 		}
 		if err := assembleRunner(windowsRunnerExe, runnerAssets, outputPath); err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error during runner assembly: %v\n", err)
 			os.Exit(1)
 		}
+		step.done()
 	} else {
 		// Step 4: Build Windows AnyCPU CLR Host and x64 emulation helper
-		fmt.Println("🍆  [4/5] Compiling Windows CLR Hosts (AnyCPU + x64)...")
+		step = beginStep(verbose, "🍆  [4/5] Compiling Windows CLR Hosts (AnyCPU + x64)...")
 		windowsHostExe := filepath.Join(workDir, "MohabbatWindowsHost.exe")
 		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose); err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error building Windows host: %v\n", err)
 			os.Exit(1)
 		}
 		windowsHostX64Exe := filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
 		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose); err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error building Windows x64 host: %v\n", err)
 			os.Exit(1)
 		}
+		step.done()
 
 		// Step 5: Vegetable Assembly
-		fmt.Println("🍆  [5/5] Assembling unified single-file vegetable...")
+		step = beginStep(verbose, "🍆  [5/5] Assembling unified single-file vegetable...")
 
 		brotNames := []string{
 			"brot-x86_64-unknown-linux-gnu",
@@ -471,6 +535,7 @@ func main() {
 		for _, name := range brotNames {
 			p := filepath.Join(unixOutDir, name)
 			if _, err := os.Stat(p); err != nil {
+				step.fail()
 				fmt.Fprintf(os.Stderr, "Error: missing required Brot runner: %s\n", p)
 				os.Exit(1)
 			}
@@ -517,9 +582,11 @@ func main() {
 		}
 
 		if err := assembleVegetable(windowsHostExe, assemblyAssets, templatesDir, outputPath); err != nil {
+			step.fail()
 			fmt.Fprintf(os.Stderr, "Error during vegetable assembly: %v\n", err)
 			os.Exit(1)
 		}
+		step.done()
 	}
 	outputBytes, err := os.ReadFile(outputPath)
 	if err != nil {

@@ -1,0 +1,291 @@
+const std = @import("std");
+
+const FlatSpec = struct {
+    name: []const u8,
+    root_file: []const u8,
+    arch: std.Target.Cpu.Arch,
+    optimize: std.builtin.OptimizeMode,
+    linker_script: []const u8,
+    is_runtime: bool = false,
+};
+
+const BrotSpec = struct {
+    out_name: []const u8,
+    arch: std.Target.Cpu.Arch,
+    os_tag: std.Target.Os.Tag,
+    darwin_stub: bool = false,
+};
+
+const NodePtySpec = struct {
+    out_name: []const u8,
+    arch: std.Target.Cpu.Arch,
+    os_tag: std.Target.Os.Tag,
+    darwin_stub: bool = false,
+    allow_shlib_undefined: bool = false,
+};
+
+fn freestandingTarget(b: *std.Build, arch: std.Target.Cpu.Arch) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(.{
+        .cpu_arch = arch,
+        .os_tag = .freestanding,
+        .cpu_model = if (arch == .aarch64) .baseline else .determined_by_arch_os,
+        .cpu_features_add = if (arch == .aarch64)
+            std.Target.aarch64.featureSet(&.{.reserve_x18})
+        else
+            std.Target.Cpu.Feature.Set.empty,
+    });
+}
+
+const FlatOutputs = struct {
+    elf: std.Build.LazyPath,
+    pre_elf: ?std.Build.LazyPath,
+};
+
+fn addFlatComponent(
+    b: *std.Build,
+    spec: FlatSpec,
+    pal_abi_mod: *std.Build.Module,
+    zwasm_mod_x86: *std.Build.Module,
+    zwasm_mod_a64: *std.Build.Module,
+) FlatOutputs {
+    const target = freestandingTarget(b, spec.arch);
+    const mod = b.createModule(.{
+        .root_source_file = b.path(spec.root_file),
+        .target = target,
+        .optimize = spec.optimize,
+        .pic = true,
+        .stack_protector = false,
+        .omit_frame_pointer = true,
+        .single_threaded = if (spec.is_runtime) true else null,
+    });
+    mod.addImport("pal_abi", pal_abi_mod);
+    if (spec.is_runtime) {
+        mod.addImport("zwasm", if (spec.arch == .x86_64) zwasm_mod_x86 else zwasm_mod_a64);
+    }
+
+    const obj = b.addObject(.{
+        .name = spec.name,
+        .root_module = mod,
+    });
+
+    const link_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-T" });
+    link_cmd.addFileArg(b.path(spec.linker_script));
+    link_cmd.addArgs(&.{ "--build-id=none", "--gc-sections", "--no-undefined", "-o" });
+    const elf = link_cmd.addOutputFileArg(b.fmt("{s}.elf", .{spec.name}));
+    link_cmd.addArtifactArg(obj);
+
+    const install_elf = b.addInstallFile(elf, b.fmt("components/{s}.elf", .{spec.name}));
+    b.getInstallStep().dependOn(&install_elf.step);
+
+    var pre_elf: ?std.Build.LazyPath = null;
+    if (spec.is_runtime) {
+        const pre_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-T" });
+        pre_cmd.addFileArg(b.path(spec.linker_script));
+        pre_cmd.addArgs(&.{ "--build-id=none", "--gc-sections", "--no-undefined", "--emit-relocs", "-o" });
+        const emitted_pre = pre_cmd.addOutputFileArg(b.fmt(".pre-{s}.elf", .{spec.name}));
+        pre_cmd.addArtifactArg(obj);
+
+        const install_pre = b.addInstallFile(emitted_pre, b.fmt("components/.pre-{s}.elf", .{spec.name}));
+        b.getInstallStep().dependOn(&install_pre.step);
+        pre_elf = emitted_pre;
+    }
+
+    return .{ .elf = elf, .pre_elf = pre_elf };
+}
+
+pub fn build(b: *std.Build) void {
+    const zwasm_root_opt = b.option([]const u8, "zwasm-root", "Path to prepared zwasm-overlay src/zwasm.zig") orelse
+        ".build/zig/zwasm-overlay/src/zwasm.zig";
+
+    const runner_step = b.step("runner", "Build only Windows runner Zig components (runtime + windows PAL)");
+    const zstd_step = b.step("zstd-wasm", "Build zstd.wasm for browser and Node boot");
+
+    const zwasm_root_path: std.Build.LazyPath = if (std.fs.path.isAbsolute(zwasm_root_opt))
+        .{ .cwd_relative = zwasm_root_opt }
+    else
+        b.path(zwasm_root_opt);
+
+    const darwin_stub = b.path("brot/unix/darwin-stubs/libSystem.tbd");
+
+    const flat_specs = [_]FlatSpec{
+        .{
+            .name = "runtime-x86_64",
+            .root_file = "runtime/src/main.zig",
+            .arch = .x86_64,
+            .optimize = .ReleaseFast,
+            .linker_script = "runtime/runtime.ld",
+            .is_runtime = true,
+        },
+        .{
+            .name = "runtime-aarch64",
+            .root_file = "runtime/src/main.zig",
+            .arch = .aarch64,
+            .optimize = .ReleaseFast,
+            .linker_script = "runtime/runtime.ld",
+            .is_runtime = true,
+        },
+        .{
+            .name = "platform-windows-x86_64",
+            .root_file = "pal/windows/platform.zig",
+            .arch = .x86_64,
+            .optimize = .ReleaseSmall,
+            .linker_script = "pal/windows/platform.ld",
+        },
+        .{
+            .name = "platform-windows-aarch64",
+            .root_file = "pal/windows/platform.zig",
+            .arch = .aarch64,
+            .optimize = .ReleaseSmall,
+            .linker_script = "pal/windows/platform.ld",
+        },
+        .{
+            .name = "platform-linux-x86_64",
+            .root_file = "pal/unix/platform_linux.zig",
+            .arch = .x86_64,
+            .optimize = .ReleaseSmall,
+            .linker_script = "pal/unix/platform.ld",
+        },
+        .{
+            .name = "platform-linux-aarch64",
+            .root_file = "pal/unix/platform_linux.zig",
+            .arch = .aarch64,
+            .optimize = .ReleaseSmall,
+            .linker_script = "pal/unix/platform.ld",
+        },
+        .{
+            .name = "platform-darwin-x86_64",
+            .root_file = "pal/unix/platform_darwin.zig",
+            .arch = .x86_64,
+            .optimize = .ReleaseSmall,
+            .linker_script = "pal/unix/platform.ld",
+        },
+        .{
+            .name = "platform-darwin-aarch64",
+            .root_file = "pal/unix/platform_darwin.zig",
+            .arch = .aarch64,
+            .optimize = .ReleaseSmall,
+            .linker_script = "pal/unix/platform.ld",
+        },
+    };
+
+    const pal_abi_x86 = b.createModule(.{
+        .root_source_file = b.path("pal/abi/guest.zig"),
+    });
+    const build_opts_mod = b.createModule(.{
+        .root_source_file = b.path("runtime/src/build_options.zig"),
+    });
+    const zwasm_mod_x86 = b.createModule(.{
+        .root_source_file = zwasm_root_path,
+    });
+    zwasm_mod_x86.addImport("build_options", build_opts_mod);
+    const zwasm_mod_a64 = b.createModule(.{
+        .root_source_file = zwasm_root_path,
+    });
+    zwasm_mod_a64.addImport("build_options", build_opts_mod);
+
+    for (flat_specs) |spec| {
+        const out = addFlatComponent(b, spec, pal_abi_x86, zwasm_mod_x86, zwasm_mod_a64);
+        if (spec.is_runtime or std.mem.startsWith(u8, spec.name, "platform-windows-")) {
+            const install_runner = b.addInstallFile(out.elf, b.fmt("components/{s}.elf", .{spec.name}));
+            runner_step.dependOn(&install_runner.step);
+            if (out.pre_elf) |pre_elf| {
+                const install_pre = b.addInstallFile(pre_elf, b.fmt("components/.pre-{s}.elf", .{spec.name}));
+                runner_step.dependOn(&install_pre.step);
+            }
+        }
+    }
+
+    const brot_specs = [_]BrotSpec{
+        .{ .out_name = "brot-x86_64-unknown-linux-gnu", .arch = .x86_64, .os_tag = .linux },
+        .{ .out_name = "brot-aarch64-unknown-linux-gnu", .arch = .aarch64, .os_tag = .linux },
+        .{ .out_name = "brot-aarch64-linux-android", .arch = .aarch64, .os_tag = .linux },
+        .{ .out_name = "brot-x86_64-apple-darwin", .arch = .x86_64, .os_tag = .macos, .darwin_stub = true },
+        .{ .out_name = "brot-aarch64-apple-darwin", .arch = .aarch64, .os_tag = .macos, .darwin_stub = true },
+    };
+
+    for (brot_specs) |spec| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path("brot/unix/src/main.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = spec.arch, .os_tag = spec.os_tag }),
+            .optimize = .ReleaseSmall,
+            .stack_protector = false,
+            .single_threaded = true,
+        });
+        if (spec.darwin_stub) {
+            mod.addObjectFile(darwin_stub);
+        }
+        const exe = b.addExecutable(.{
+            .name = spec.out_name,
+            .root_module = mod,
+        });
+        exe.pie = true;
+        const install = b.addInstallFile(exe.getEmittedBin(), b.fmt("unix/{s}", .{spec.out_name}));
+        b.getInstallStep().dependOn(&install.step);
+    }
+
+    // zstd.wasm
+    {
+        const base122_mod = b.createModule(.{ .root_source_file = b.path("brot/unix/src/base122.zig") });
+        const decomp_mod = b.createModule(.{ .root_source_file = b.path("brot/unix/src/decompress.zig") });
+        const pool_mod = b.createModule(.{ .root_source_file = b.path("brot/unix/src/pool.zig") });
+
+        const zstd_mod = b.createModule(.{
+            .root_source_file = b.path("brot/node/zstd_wasm.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        });
+        zstd_mod.addImport("base122", base122_mod);
+        zstd_mod.addImport("decompress", decomp_mod);
+        zstd_mod.addImport("pool", pool_mod);
+        zstd_mod.export_symbol_names = &.{
+            "zstd_alloc",
+            "b122_decode_inplace",
+            "zstd_decompress",
+            "pool_ptr",
+            "pool_len",
+            "browser_boot",
+        };
+
+        const zstd_exe = b.addExecutable(.{
+            .name = "zstd",
+            .root_module = zstd_mod,
+        });
+        zstd_exe.entry = .disabled;
+        const install_zstd = b.addInstallFile(zstd_exe.getEmittedBin(), "node/zstd.wasm");
+        b.getInstallStep().dependOn(&install_zstd.step);
+        zstd_step.dependOn(&install_zstd.step);
+    }
+
+    // nodepty dynamic libraries
+    const nodepty_specs = [_]NodePtySpec{
+        .{ .out_name = "nodepty-linux-x64.node", .arch = .x86_64, .os_tag = .linux, .allow_shlib_undefined = true },
+        .{ .out_name = "nodepty-linux-arm64.node", .arch = .aarch64, .os_tag = .linux, .allow_shlib_undefined = true },
+        .{ .out_name = "nodepty-darwin-x64.node", .arch = .x86_64, .os_tag = .macos, .darwin_stub = true, .allow_shlib_undefined = true },
+        .{ .out_name = "nodepty-darwin-arm64.node", .arch = .aarch64, .os_tag = .macos, .darwin_stub = true, .allow_shlib_undefined = true },
+        .{ .out_name = "nodepty-win32-x64.node", .arch = .x86_64, .os_tag = .windows },
+        .{ .out_name = "nodepty-win32-arm64.node", .arch = .aarch64, .os_tag = .windows },
+    };
+
+    for (nodepty_specs) |spec| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path("nodepty/src/lib.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = spec.arch, .os_tag = spec.os_tag }),
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        });
+        if (spec.darwin_stub) {
+            mod.addObjectFile(darwin_stub);
+        }
+        const lib = b.addLibrary(.{
+            .name = spec.out_name,
+            .linkage = .dynamic,
+            .root_module = mod,
+        });
+        if (spec.allow_shlib_undefined) {
+            lib.linker_allow_shlib_undefined = true;
+        }
+        const install = b.addInstallFile(lib.getEmittedBin(), b.fmt("node/{s}", .{spec.out_name}));
+        b.getInstallStep().dependOn(&install.step);
+    }
+}

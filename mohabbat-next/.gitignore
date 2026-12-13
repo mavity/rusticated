@@ -1,4 +1,6 @@
 /.build/
+/.zig-cache/
+/zig-out/
 /target/
 /brot/*/out/
 /brot/*/target/

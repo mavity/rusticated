@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -297,10 +298,6 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 			testManifest := filepath.Join(ws, "rusticated-test", "Cargo.toml")
 			if _, statErr := os.Stat(testManifest); statErr == nil {
 				testTargetDir := filepath.Join(ws, "target", "sysroot-libtest-"+customName)
-				if err := os.RemoveAll(testTargetDir); err != nil {
-					errCh <- fmt.Errorf("remove stale libtest target dir for %s: %w", customName, err)
-					return
-				}
 
 				var testFlags strings.Builder
 				testFlags.WriteString(rustflags)
@@ -313,15 +310,31 @@ func buildTargetSpecs(ws string, verbose bool, scope PrebuildScope) error {
 					fmt.Fprintf(&testFlags, " -L dependency=%s", dependencyDir)
 				}
 
-				testCmd := rustCommand("cargo",
-					"build", "--manifest-path", testManifest, "--release",
-					"--config", "unstable.json-target-spec=true",
-					"--target", targetArg)
-				testCmd.Env = upsertEnv(os.Environ(), "RUSTFLAGS", testFlags.String())
-				testCmd.Env = upsertEnv(testCmd.Env, "RUST_TARGET_PATH", rustTargetPath)
-				testCmd.Env = upsertEnv(testCmd.Env, "CARGO_TARGET_DIR", testTargetDir)
-				testCmd.Dir = ws
-				if err := runCmd(testCmd, "sysroot test build "+customName, verbose); err != nil {
+				newTestCmd := func() *exec.Cmd {
+					cmd := rustCommand("cargo",
+						"build", "--manifest-path", testManifest, "--release",
+						"--config", "unstable.json-target-spec=true",
+						"--target", targetArg)
+					cmd.Env = upsertEnv(os.Environ(), "RUSTFLAGS", testFlags.String())
+					cmd.Env = upsertEnv(cmd.Env, "RUST_TARGET_PATH", rustTargetPath)
+					cmd.Env = upsertEnv(cmd.Env, "CARGO_TARGET_DIR", testTargetDir)
+					cmd.Dir = ws
+					return cmd
+				}
+
+				testLabel := "sysroot test build " + customName
+				testOut, err := runCmdWithOutput(newTestCmd(), testLabel, verbose, true)
+				if err != nil && isStaleSysrootCacheError(testOut) {
+					vlogf(verbose, "🍆  Stale sysroot cache for %s libtest; cleaning %s and retrying...\n", customName, testTargetDir)
+					if cleanErr := os.RemoveAll(testTargetDir); cleanErr != nil {
+						errCh <- fmt.Errorf("remove stale libtest target dir for %s: %w", customName, cleanErr)
+						return
+					}
+					err = runCmd(newTestCmd(), testLabel, verbose)
+				} else if err != nil && !verbose {
+					printCapturedFailure(testLabel, []byte(testOut))
+				}
+				if err != nil {
 					errCh <- fmt.Errorf("sysroot test build failed for %s: %w", customName, err)
 					return
 				}

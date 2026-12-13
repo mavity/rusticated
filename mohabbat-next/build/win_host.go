@@ -19,38 +19,6 @@ func toWindowsPath(p string) string {
 	return p
 }
 
-func findWindowsCompiler() (string, error) {
-	windir := os.Getenv("WINDIR")
-	if windir != "" {
-		candidate := filepath.Join(windir, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate, nil
-		}
-		candidate32 := filepath.Join(windir, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe")
-		if _, err := os.Stat(candidate32); err == nil {
-			return candidate32, nil
-		}
-	}
-	// Check common WSL mount paths
-	wslCandidates := []string{
-		"/mnt/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe",
-		"/mnt/c/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe",
-	}
-	for _, c := range wslCandidates {
-		if _, err := os.Stat(c); err == nil {
-			return c, nil
-		}
-	}
-
-	if path, err := exec.LookPath("csc.exe"); err == nil {
-		return path, nil
-	}
-	if path, err := exec.LookPath("csc"); err == nil {
-		return path, nil
-	}
-	return "", fmt.Errorf(".NET Framework C# compiler (csc.exe) not found in %%WINDIR%%, WSL mount, or PATH")
-}
-
 func findDotnetCommand() (string, error) {
 	if path, err := exec.LookPath("dotnet"); err == nil {
 		return path, nil
@@ -65,27 +33,44 @@ func findDotnetCommand() (string, error) {
 	return "", fmt.Errorf("dotnet command not found in PATH")
 }
 
-func ensureZstdSharpDll(windowsHostDir, workDir string, verbose bool) (string, error) {
+func buildWindowsHostExe(windowsHostDir, workDir, outExePath, platform string, verbose bool) error {
+	return buildWindowsDotnetExe(windowsHostDir, "MohabbatWindowsHost", workDir, outExePath, platform, verbose)
+}
+
+func buildWindowsRunnerExe(windowsHostDir, workDir, outExePath, platform string, verbose bool) error {
+	return buildWindowsDotnetExe(windowsHostDir, "MohabbatWindowsRunner", workDir, outExePath, platform, verbose)
+}
+
+func buildWindowsDotnetExe(windowsHostDir, projectName, workDir, outExePath, platform string, verbose bool) error {
 	dotnetCmd, err := findDotnetCommand()
 	if err != nil {
-		return "", err
+		return err
 	}
 
-	dependencyProj := filepath.Join(windowsHostDir, "ZstdSharpDependency.csproj")
-	dependencyBin := filepath.Join(workDir, "zstdsharp", "bin")
-	dependencyObj := filepath.Join(workDir, "zstdsharp", "obj")
+	if platform == "" {
+		platform = "anycpu"
+	}
+	platformTarget := platform
+	if strings.EqualFold(platform, "anycpu") {
+		platformTarget = "AnyCPU"
+	}
 
-	projArg := dependencyProj
-	baseOutArg := filepath.ToSlash(dependencyBin) + "/"
-	baseIntArg := filepath.ToSlash(dependencyObj) + "/"
+	projPath := filepath.Join(windowsHostDir, projectName+".csproj")
+	stageDir := filepath.Join(workDir, "winhost", projectName+"-"+strings.ToLower(platform))
+	binDir := filepath.Join(stageDir, "bin")
+	objDir := filepath.Join(stageDir, "obj")
 
+	projArg := projPath
+	baseOutArg := filepath.ToSlash(binDir) + "/"
+	baseIntArg := filepath.ToSlash(objDir) + "/"
 	if strings.HasSuffix(dotnetCmd, ".exe") && runtime.GOOS != "windows" {
-		projArg = toWindowsPath(dependencyProj)
-		baseOutArg = toWindowsPath(dependencyBin) + `\`
-		baseIntArg = toWindowsPath(dependencyObj) + `\`
+		projArg = toWindowsPath(projPath)
+		baseOutArg = toWindowsPath(binDir) + `\`
+		baseIntArg = toWindowsPath(objDir) + `\`
 	}
 
 	cmd := exec.Command(dotnetCmd, "build", projArg, "-c", "Release", "--nologo",
+		"-p:PlatformTarget="+platformTarget,
 		"-p:BaseOutputPath="+baseOutArg,
 		"-p:BaseIntermediateOutputPath="+baseIntArg,
 	)
@@ -94,117 +79,21 @@ func ensureZstdSharpDll(windowsHostDir, workDir string, verbose bool) (string, e
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("dotnet build ZstdSharpDependency.csproj: %w", err)
+			return fmt.Errorf("dotnet build %s.csproj (%s): %w", projectName, platformTarget, err)
 		}
 	} else {
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("dotnet build ZstdSharpDependency.csproj: %w\n%s", err, string(out))
+			return fmt.Errorf("dotnet build %s.csproj (%s): %w\n%s", projectName, platformTarget, err, string(out))
 		}
 	}
 
-	net462Dir := filepath.Join(dependencyBin, "Release", "net462")
-	dllPath := filepath.Join(net462Dir, "ZstdSharp.dll")
-	if _, err := os.Stat(dllPath); err != nil {
-		return "", fmt.Errorf("expected ZstdSharp.dll at %s: %w", dllPath, err)
-	}
-	return net462Dir, nil
-}
-
-func buildWindowsHostExe(windowsHostDir, workDir, outExePath, platform string, verbose bool) error {
-	return buildWindowsHostExeWithSource(windowsHostDir, "Program.cs", workDir, outExePath, platform, verbose)
-}
-
-func buildWindowsRunnerExe(windowsHostDir, workDir, outExePath, platform string, verbose bool) error {
-	return buildWindowsHostExeWithSource(windowsHostDir, "Runner.cs", workDir, outExePath, platform, verbose)
-}
-
-func buildWindowsHostExeWithSource(windowsHostDir, sourceFileName, workDir, outExePath, platform string, verbose bool) error {
-	compiler, err := findWindowsCompiler()
+	builtExePath := filepath.Join(binDir, "Release", projectName+".exe")
+	exeBytes, err := os.ReadFile(builtExePath)
 	if err != nil {
-		return err
+		return fmt.Errorf("read built %s.exe at %s: %w", projectName, builtExePath, err)
 	}
-
-	depsDir, err := ensureZstdSharpDll(windowsHostDir, workDir, verbose)
-	if err != nil {
-		return fmt.Errorf("ensure ZstdSharp dependency: %w", err)
+	if err := writeFileIfChanged(outExePath, exeBytes, 0o644); err != nil {
+		return fmt.Errorf("stage %s: %w", outExePath, err)
 	}
-
-	manifest := filepath.Join(windowsHostDir, "WindowsHost.manifest")
-	programCs := filepath.Join(windowsHostDir, sourceFileName)
-	profilerCs := filepath.Join(windowsHostDir, "Profiler.cs")
-
-	isWindowsBinary := strings.HasSuffix(compiler, ".exe") && runtime.GOOS != "windows"
-
-	targetOut := outExePath
-	targetManifest := manifest
-	targetProgramCs := programCs
-	targetProfilerCs := profilerCs
-	if isWindowsBinary {
-		targetOut = toWindowsPath(outExePath)
-		targetManifest = toWindowsPath(manifest)
-		targetProgramCs = toWindowsPath(programCs)
-		targetProfilerCs = toWindowsPath(profilerCs)
-	}
-
-	if platform == "" {
-		platform = "anycpu"
-	}
-
-	if outInfo, err := os.Stat(outExePath); err == nil && outInfo.Size() > 0 {
-		upToDate := true
-		for _, dep := range []string{programCs, profilerCs, manifest, filepath.Join(depsDir, "ZstdSharp.dll")} {
-			if depInfo, depErr := os.Stat(dep); depErr != nil || depInfo.ModTime().After(outInfo.ModTime()) {
-				upToDate = false
-				break
-			}
-		}
-		if upToDate {
-			return nil
-		}
-	}
-
-	args := []string{
-		"/nologo",
-		"/unsafe",
-		"/target:exe",
-		"/platform:" + platform,
-		"/out:" + targetOut,
-		"/win32manifest:" + targetManifest,
-		"/reference:System.dll",
-	}
-
-	// Embed the managed dependencies so the host remains self-contained.
-	entries, err := os.ReadDir(depsDir)
-	if err != nil {
-		return fmt.Errorf("read deps dir %s: %w", depsDir, err)
-	}
-
-	dllCount := 0
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".dll") {
-			continue
-		}
-		dllCount++
-		fullPath := filepath.Join(depsDir, entry.Name())
-		resourceName := "MohabbatNext.Internal." + entry.Name()
-		refPath := fullPath
-		if isWindowsBinary {
-			refPath = toWindowsPath(fullPath)
-		}
-		args = append(args, "/reference:"+refPath)
-		args = append(args, fmt.Sprintf("/resource:%s,%s", refPath, resourceName))
-	}
-	if dllCount == 0 {
-		return fmt.Errorf("no managed runtime dependencies found in %s", depsDir)
-	}
-
-	args = append(args, targetProgramCs, targetProfilerCs)
-
-	cmd := exec.Command(compiler, args...)
-	cmd.Dir = windowsHostDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("compile Windows CLR host (csc.exe): %w\n%s", err, string(out))
-	}
-
 	return nil
 }

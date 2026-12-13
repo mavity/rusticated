@@ -22,7 +22,7 @@ Make HTML a full peer in the brotherhood of `mohabbat-next` platforms. Every non
 
 ## 2. Polyglot Binary Layout
 
-The Windows PE header leaves two small regions before `PE\0\0` (at offset `0x80` in `csc.exe` output):
+The Windows PE header leaves two small regions before `PE\0\0` (at offset `0x80` in the compiled .NET host PE):
 * `0x00..0x3B` (60 bytes; capped at 59 bytes in `mohabbat-next/build/assemble.go`): holds the `MZ` magic and the POSIX shell trampoline.
 * `0x3C..0x3F` (4 bytes): `e_lfanew` (`0x80 0x00 0x00 0x00`).
 * `0x40..0x7F` (64 bytes): DOS stub slack before `PE\0\0`, **well inside HTML5's 1024-byte encoding prescan window**.
@@ -86,7 +86,7 @@ All non-depleted vegetables encode the single compressed `MHBTPOOL` blob with **
 
 ## 4. Shared `zstd.wasm` & Browser Boot Sequence
 
-`mohabbat-next` compiles `zstd.wasm` (`mohabbat-next/brot/node/zstd_wasm.zig`, built by `buildZigZstdWasm` in `mohabbat-next/build/steps_zig.go`).
+`mohabbat-next` compiles `zstd.wasm` (`mohabbat-next/brot/node/zstd_wasm.zig`, defined in `mohabbat-next/build.zig` and staged by `mohabbat-next/build/steps_zig.go`).
 
 ### 4.1 WASM Interface
 
@@ -254,7 +254,7 @@ To make every CLI parameter work naturally on the HTML platform, `browser-mount.
 | `mohabbat-next/brot/unix/src/base122.zig` | Shared Base122h decoder (used by `zstd.wasm` and Unix Brot). |
 | `mohabbat-next/brot/unix/src/linux.zig` & `darwin.zig` | Decode Base122h in-place on `MHBTPOOL` before `decompressZstd`. |
 | `mohabbat-next/brot/node/zstd_wasm.zig` | `env.js_eval` import, `b122_decode_inplace`, `zstd_decompress`, `browser_boot`, `pool_ptr`, `pool_len` exports, and `MHBTPOOL` TOC lookup. |
-| `mohabbat-next/build/steps_zig.go` | Export `b122_decode_inplace`, `browser_boot`, `pool_ptr`, `pool_len` in `buildZigZstdWasm()`. |
+| `mohabbat-next/build.zig` & `steps_zig.go` | Export `b122_decode_inplace`, `browser_boot`, `pool_ptr`, `pool_len` in the `zstd.wasm` target. |
 | `mohabbat-next/brot/node/starter.js` | Decode Base64 `zstd.wasm`, pass `{ env: { js_eval() {} } }`, and call `b122_decode_inplace` before `zstd_decompress`. |
 | `mohabbat-next/brot/windows-host/Program.cs` | Decode Base122h `MHBTPOOL` (`Runner.cs` remains raw). |
 | `mohabbat-next/build/assemble.go` & `main.go` | Encode `zstd.wasm` (Base64) and `MHBTPOOL` (Base122h), patch `<meta charset=utf-8><noembed>` at `0x40`, run `validatePolyglot(bytes)`, bundle loader JS modules + vendored `xterm.js`/addons/`xterm.css` into `MHBTPOOL`, emit HTML tail + `<plaintext hidden>` before `bootstrapOffset`. |
