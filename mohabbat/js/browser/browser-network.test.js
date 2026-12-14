@@ -58,6 +58,8 @@ function loadServiceWorker(netBridge) {
     Set,
     Map,
     Uint8Array,
+    setTimeout,
+    clearTimeout,
     console
   });
   vm.runInContext(swSource, ctx, { filename: 'sw.js' });
@@ -383,8 +385,8 @@ test('Subdomain Service Worker handles cold shell, recursion guard, warm proxy, 
   });
 
   try {
-    sw.handleMessage({ data: { type: 'register-bridge' }, ports: [mc1.port2] });
     sw.handleMessage({ data: { type: 'register-bridge' }, ports: [mc2.port2] });
+    sw.handleMessage({ data: { type: 'register-bridge' }, ports: [mc1.port2] });
 
     // Warm iframe fetch -> served via brother 1 with relaxed X-Frame-Options
     const warm1 = await runFetch({
@@ -410,6 +412,74 @@ test('Subdomain Service Worker handles cold shell, recursion guard, warm proxy, 
     assert.equal(warm2.status, 200);
     assert.equal(await warm2.text(), 'from-brother-2');
     assert.equal(port2Calls, 1);
+
+    // Top-level navigation always returns shell.html even while brother 2 is registered
+    const topNav = await runFetch({
+      url: 'https://8080.kabi.bi/reload-page',
+      method: 'GET',
+      mode: 'navigate',
+      destination: 'document',
+      headers: new Headers()
+    });
+    assert.equal(topNav.status, 200);
+    assert.equal(await topNav.text(), '<html><body>OUTER-SHELL</body></html>');
+
+    // Unregister by bridgeId removes the port cleanly
+    const mc3 = new MessageChannel();
+    const mc4 = new MessageChannel();
+    let mc4GotBody = null;
+    mc4.port1.on('message', (msg) => {
+      if (msg.type === 'http-request') {
+        mc4GotBody = new TextDecoder().decode(msg.body);
+        mc4.port1.postMessage({
+          type: 'http-headers',
+          id: msg.id,
+          status: 200,
+          statusText: 'OK',
+          headers: [['Content-Type', 'text/plain']]
+        });
+        mc4.port1.postMessage({ type: 'http-chunk', id: msg.id, chunk: new TextEncoder().encode('post-ok') });
+        mc4.port1.postMessage({ type: 'http-end', id: msg.id });
+      }
+    });
+    try {
+      sw.handleMessage({ data: { type: 'register-bridge', bridgeId: 'b-3' }, ports: [mc3.port2] });
+      sw.handleMessage({ data: { type: 'unregister-bridge', bridgeId: 'b-3' } });
+      assert.equal(sw.bridgePorts.has(mc3.port2), false);
+
+      // POST body retry across ports does not detach body.buffer
+      sw.removeBridgePort(mc2.port2);
+      const deadMc = new MessageChannel();
+      const swWithShortTimeout = createSw(
+        { location: { origin: 'https://8080.kabi.bi' }, fetch: async () => new Response('<html>shell</html>') },
+        { shellHtml: '<html>shell</html>', headersTimeoutMs: 25 }
+      );
+      swWithShortTimeout.handleMessage({ data: { type: 'register-bridge', bridgeId: 'dead' }, ports: [deadMc.port2] });
+      swWithShortTimeout.handleMessage({ data: { type: 'register-bridge', bridgeId: 'live' }, ports: [mc4.port2] });
+      let retryHandler = null;
+      swWithShortTimeout.handleFetch({
+        request: {
+          url: 'https://8080.kabi.bi/submit',
+          method: 'POST',
+          mode: 'cors',
+          destination: '',
+          headers: new Headers(),
+          arrayBuffer: async () => new TextEncoder().encode('hello-post').buffer
+        },
+        respondWith(p) { retryHandler = p; }
+      });
+      const postRes = await retryHandler;
+      assert.equal(postRes.status, 200);
+      assert.equal(await postRes.text(), 'post-ok');
+      assert.equal(mc4GotBody, 'hello-post');
+      deadMc.port1.close();
+      deadMc.port2.close();
+    } finally {
+      mc3.port1.close();
+      mc3.port2.close();
+      mc4.port1.close();
+      mc4.port2.close();
+    }
   } finally {
     mc1.port1.close();
     mc1.port2.close();

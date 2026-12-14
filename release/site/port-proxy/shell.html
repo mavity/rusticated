@@ -147,9 +147,36 @@
       if (!controller) return;
       var bridgeFrame = await mountBridgeFrame();
 
+      var bridgeId = Math.random().toString(36).slice(2) + '-' + Date.now();
       var mc = new MessageChannel();
       bridgeFrame.contentWindow.postMessage({ type: 'bridge-init' }, bridgeOrigin, [mc.port1]);
-      controller.postMessage({ type: 'register-bridge' }, [mc.port2]);
+
+      await new Promise(function (resolve) {
+        var settled = false;
+        function done() {
+          if (settled) return;
+          settled = true;
+          navigator.serviceWorker.removeEventListener('message', onSwMsg);
+          resolve();
+        }
+        function onSwMsg(ev) {
+          if (ev.data && ev.data.type === 'bridge-registered' && ev.data.bridgeId === bridgeId) {
+            done();
+          }
+        }
+        navigator.serviceWorker.addEventListener('message', onSwMsg);
+        controller.postMessage({ type: 'register-bridge', bridgeId: bridgeId }, [mc.port2]);
+        setTimeout(done, 500);
+      });
+
+      globalThis.addEventListener('pagehide', function () {
+        var target = navigator.serviceWorker.controller || controller;
+        if (target && typeof target.postMessage === 'function') {
+          try { target.postMessage({ type: 'unregister-bridge', bridgeId: bridgeId }); } catch (_) {}
+        }
+        try { mc.port1.close(); } catch (_) {}
+        try { mc.port2.close(); } catch (_) {}
+      });
 
       appFrame.addEventListener('load', function () {
         statusEl.style.display = 'none';

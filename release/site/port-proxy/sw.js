@@ -31,9 +31,11 @@ function sanitizeFramingHeaders(headers, destination) {
 
 function createSubdomainServiceWorker(scope = self, options = {}) {
   const bridgePorts = new Set();
-  let rrCursor = 0;
+  const bridgePortById = new Map();
+  const bridgeIdByPort = new Map();
   let reqSeq = 1;
   const inflight = new Map(); // id -> { onMessage, port }
+  const headersTimeoutMs = typeof options.headersTimeoutMs === 'number' ? options.headersTimeoutMs : 15000;
 
   const shellHtmlPromise = typeof options.shellHtml === 'string'
     ? Promise.resolve(options.shellHtml)
@@ -50,16 +52,30 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
 
   const removeBridgePort = (port) => {
     bridgePorts.delete(port);
+    const bridgeId = bridgeIdByPort.get(port);
+    if (bridgeId !== undefined) {
+      bridgeIdByPort.delete(port);
+      if (bridgePortById.get(bridgeId) === port) {
+        bridgePortById.delete(bridgeId);
+      }
+    }
     for (const [id, entry] of inflight.entries()) {
       if (entry.port === port) {
         inflight.delete(id);
         entry.onDisconnect();
       }
     }
+    try { if (typeof port.close === 'function') port.close(); } catch (_) {}
   };
 
-  const registerBridgePort = (port) => {
+  const registerBridgePort = (port, bridgeId) => {
     if (!port) return;
+    if (bridgeId !== undefined && bridgeId !== null) {
+      const prev = bridgePortById.get(bridgeId);
+      if (prev && prev !== port) removeBridgePort(prev);
+      bridgePortById.set(bridgeId, port);
+      bridgeIdByPort.set(port, bridgeId);
+    }
     bridgePorts.add(port);
     const onMessage = (event) => {
       const msg = event && event.data;
@@ -82,9 +98,9 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
       if (!excluded.has(p)) candidates.push(p);
     }
     if (candidates.length === 0) return null;
-    const picked = candidates[rrCursor % candidates.length];
-    rrCursor = (rrCursor + 1) >>> 0;
-    return picked;
+    // Prefer the most recently registered bridge port so a fresh tab's appFrame
+    // never stalls behind an older dead/crashed tab's port.
+    return candidates[candidates.length - 1];
   };
 
   const proxyOverBridge = async (request) => {
@@ -119,8 +135,20 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
           let headersReceived = false;
           let streamController = null;
           let streamClosed = false;
+          const headersTimer = headersTimeoutMs > 0
+            ? setTimeout(() => {
+              if (!headersReceived) {
+                inflight.delete(id);
+                reject(new Error('Bridge port timed out waiting for headers'));
+              }
+            }, headersTimeoutMs)
+            : null;
+          const clearHeadersTimer = () => {
+            if (headersTimer !== null) clearTimeout(headersTimer);
+          };
 
           const closeStream = () => {
+            clearHeadersTimer();
             if (streamClosed) return;
             streamClosed = true;
             inflight.delete(id);
@@ -130,6 +158,7 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
           };
 
           const errorStream = (err) => {
+            clearHeadersTimer();
             if (streamClosed) return;
             streamClosed = true;
             inflight.delete(id);
@@ -143,6 +172,7 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
           inflight.set(id, {
             port,
             onDisconnect: () => {
+              clearHeadersTimer();
               if (!headersReceived) {
                 reject(new Error('Bridge port disconnected before headers'));
               } else {
@@ -152,6 +182,7 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
             onMessage: (msg) => {
               if (msg.type === 'http-headers') {
                 headersReceived = true;
+                clearHeadersTimer();
                 const rawHeaders = sanitizeFramingHeaders(msg.headers, request.destination);
                 const respHeaders = new Headers();
                 for (const [k, v] of rawHeaders) {
@@ -184,6 +215,7 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
             }
           });
 
+          const attemptBody = body ? body.slice() : null;
           const payload = {
             type: 'http-request',
             id,
@@ -191,9 +223,9 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
             path,
             host: url.host,
             headers,
-            body
+            body: attemptBody
           };
-          port.postMessage(payload, body ? [body.buffer] : []);
+          port.postMessage(payload, attemptBody ? [attemptBody.buffer] : []);
         });
       } catch (_) {
         removeBridgePort(port);
@@ -209,11 +241,6 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
       return;
     }
 
-    if (bridgePorts.size > 0) {
-      event.respondWith(proxyOverBridge(request));
-      return;
-    }
-
     if (request.mode === 'navigate' && request.destination !== 'iframe') {
       event.respondWith(
         getShellHtml().then((html) => new Response(html, {
@@ -221,6 +248,11 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
           headers: { 'Content-Type': 'text/html; charset=utf-8' }
         }))
       );
+      return;
+    }
+
+    if (bridgePorts.size > 0) {
+      event.respondWith(proxyOverBridge(request));
       return;
     }
 
@@ -235,7 +267,13 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
     const data = event && event.data;
     if (!data || typeof data !== 'object') return;
     if (data.type === 'register-bridge' && event.ports && event.ports[0]) {
-      registerBridgePort(event.ports[0]);
+      registerBridgePort(event.ports[0], data.bridgeId);
+      if (event.source && typeof event.source.postMessage === 'function') {
+        try { event.source.postMessage({ type: 'bridge-registered', bridgeId: data.bridgeId }); } catch (_) {}
+      }
+    } else if (data.type === 'unregister-bridge' && data.bridgeId !== undefined) {
+      const port = bridgePortById.get(data.bridgeId);
+      if (port) removeBridgePort(port);
     }
   };
 
