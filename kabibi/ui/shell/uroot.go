@@ -387,6 +387,9 @@ func urootBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc 
 		}
 
 		hc := interp.HandlerCtx(ctx)
+		if handled, err := tryDirectPromptURoot(ctx, hc, name, args[1:]); handled {
+			return err
+		}
 		stdoutIsTerminal := false
 		stdinIsTerminal := false
 		terminalWidth := 0
@@ -487,6 +490,7 @@ func urootBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc 
 				return 0
 			},
 			ShellRunner: func(runCtx context.Context, subIO core.IO, command string) (int, error) {
+				runCtx = withoutDirectPrompt(runCtx)
 				file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
 				if err != nil {
 					return 2, err
@@ -505,7 +509,7 @@ func urootBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc 
 				return 1, err
 			},
 			IsBuiltin: func(cmdName string) bool {
-				if cmdName == "echo" || cmdName == "curl" {
+				if cmdName == "echo" || cmdName == "curl" || cmdName == "edit" {
 					return true
 				}
 				_, ok := LookupURootCommand(cmdName)
@@ -515,6 +519,12 @@ func urootBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc 
 
 		exitCode := runner(ctx, ioEnv, args[1:]...)
 		if exitCode == 0 {
+			if dp, ok := directPromptFromContext(ctx); ok && dp.hooks.RefreshPanels != nil {
+				switch name {
+				case "cp", "mv", "rm", "mkdir":
+					dp.hooks.RefreshPanels()
+				}
+			}
 			return nil
 		}
 		return interp.ExitStatus(uint8(exitCode))

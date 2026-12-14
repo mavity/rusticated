@@ -518,7 +518,8 @@ func NewMkdirDialog(directory *widgets.TextInput, onSubmit func(string), onCance
 func (d *MkdirDialog) submit() {
 	val := strings.TrimSpace(d.Directory.Value())
 	if val == "" {
-		d.cancel()
+		d.shell.FocusIndex = 0
+		d.shell.syncFocus()
 		return
 	}
 	if d.OnSubmit != nil {
@@ -739,6 +740,9 @@ func NewCopyPathDialog(source, destination *widgets.TextInput, onSubmit func(sou
 		OnSubmit:   d.submit,
 		OnCancel:   d.cancel,
 	}
+	if strings.TrimSpace(d.Source.Value()) != "" {
+		d.shell.FocusIndex = 1
+	}
 	d.shell.syncFocus()
 	return d
 }
@@ -747,8 +751,14 @@ func (d *CopyDialog) submit() {
 	if d.Source != nil {
 		src := strings.TrimSpace(d.Source.Value())
 		dst := strings.TrimSpace(d.Destination.Value())
-		if src == "" || dst == "" {
-			d.cancel()
+		if src == "" {
+			d.shell.FocusIndex = 0
+			d.shell.syncFocus()
+			return
+		}
+		if dst == "" {
+			d.shell.FocusIndex = 1
+			d.shell.syncFocus()
 			return
 		}
 		if d.OnSubmitPaths != nil {
@@ -758,7 +768,8 @@ func (d *CopyDialog) submit() {
 	}
 	dst := strings.TrimSpace(d.Destination.Value())
 	if dst == "" {
-		d.cancel()
+		d.shell.FocusIndex = 0
+		d.shell.syncFocus()
 		return
 	}
 	if d.OnSubmitSelected != nil {
@@ -798,13 +809,17 @@ type MoveDialog struct {
 }
 
 func NewMoveSelectedDialog(sourceSummary string, destination *widgets.TextInput, onSubmit func(destination string), onCancel func()) *MoveDialog {
+	return NewMoveOrRenameSelectedDialog("Move / Rename", fmt.Sprintf("Move %s to:", sourceSummary), "Move", "m", destination, onSubmit, onCancel)
+}
+
+func NewMoveOrRenameSelectedDialog(title, prompt, actionLabel, actionHotkey string, destination *widgets.TextInput, onSubmit func(destination string), onCancel func()) *MoveDialog {
 	d := &MoveDialog{
-		Prompt:           &widgets.Label{Text: fmt.Sprintf("Move %s to:", sourceSummary)},
+		Prompt:           &widgets.Label{Text: prompt},
 		Destination:      ensureInput(destination, "."),
 		OnSubmitSelected: onSubmit,
 		OnCancel:         onCancel,
 	}
-	d.Move = &widgets.Button{Label: "Move", Hotkey: "m", OnClick: d.submit}
+	d.Move = &widgets.Button{Label: actionLabel, Hotkey: actionHotkey, OnClick: d.submit}
 	d.Cancel = &widgets.Button{Label: "Cancel", OnClick: d.cancel}
 	d.Buttons = widgets.NewButtonPtrRow(d.Move, d.Cancel)
 	d.Layout = &widgets.Grid{
@@ -816,7 +831,7 @@ func NewMoveSelectedDialog(sourceSummary string, destination *widgets.TextInput,
 		},
 	}
 	d.shell = dialogShell{
-		Title:      "Move",
+		Title:      title,
 		MinWidth:   48,
 		MaxWidth:   72,
 		Layout:     d.Layout,
@@ -851,13 +866,16 @@ func NewMovePathDialog(source, destination *widgets.TextInput, onSubmit func(sou
 		},
 	}
 	d.shell = dialogShell{
-		Title:      "Move",
+		Title:      "Move / Rename",
 		MinWidth:   48,
 		MaxWidth:   72,
 		Layout:     d.Layout,
 		FocusOrder: []ui.Widget{d.Source, d.Destination, d.Buttons},
 		OnSubmit:   d.submit,
 		OnCancel:   d.cancel,
+	}
+	if strings.TrimSpace(d.Source.Value()) != "" {
+		d.shell.FocusIndex = 1
 	}
 	d.shell.syncFocus()
 	return d
@@ -867,8 +885,14 @@ func (d *MoveDialog) submit() {
 	if d.Source != nil {
 		src := strings.TrimSpace(d.Source.Value())
 		dst := strings.TrimSpace(d.Destination.Value())
-		if src == "" || dst == "" {
-			d.cancel()
+		if src == "" {
+			d.shell.FocusIndex = 0
+			d.shell.syncFocus()
+			return
+		}
+		if dst == "" {
+			d.shell.FocusIndex = 1
+			d.shell.syncFocus()
 			return
 		}
 		if d.OnSubmitPaths != nil {
@@ -878,7 +902,8 @@ func (d *MoveDialog) submit() {
 	}
 	dst := strings.TrimSpace(d.Destination.Value())
 	if dst == "" {
-		d.cancel()
+		d.shell.FocusIndex = 0
+		d.shell.syncFocus()
 		return
 	}
 	if d.OnSubmitSelected != nil {
@@ -947,7 +972,8 @@ func NewDeletePathDialog(path *widgets.TextInput, onSubmit func(path string), on
 func (d *DeletePathDialog) submit() {
 	val := strings.TrimSpace(d.Path.Value())
 	if val == "" {
-		d.cancel()
+		d.shell.FocusIndex = 0
+		d.shell.syncFocus()
 		return
 	}
 	if d.OnSubmit != nil {
@@ -1090,7 +1116,8 @@ func NewEditDialog(path *widgets.TextInput, onSubmit func(path string), onCancel
 func (d *EditDialog) submit() {
 	val := strings.TrimSpace(d.Path.Value())
 	if val == "" {
-		d.cancel()
+		d.shell.FocusIndex = 0
+		d.shell.syncFocus()
 		return
 	}
 	if d.OnSubmit != nil {
@@ -1453,8 +1480,7 @@ type ProgressDialog struct {
 	OverwriteAll    *widgets.Button
 	SkipAll         *widgets.Button
 	CollisionCancel *widgets.Button
-	CollisionRow1   *widgets.ButtonRow
-	CollisionRow2   *widgets.ButtonRow
+	CollisionRow    *widgets.ButtonRow
 	CollisionFrame  *widgets.Frame
 	Layout          *widgets.Grid
 
@@ -1505,8 +1531,7 @@ func NewProgressDialog(title string, progress filemanager.FileOpProgress, onCanc
 		Hotkey:  "c",
 		OnClick: func() { d.resolveCollision(filemanager.ColCancel) },
 	}
-	d.CollisionRow1 = widgets.NewButtonPtrRow(d.Overwrite, d.Skip, d.OverwriteAll)
-	d.CollisionRow2 = widgets.NewButtonPtrRow(d.SkipAll, d.CollisionCancel)
+	d.CollisionRow = widgets.NewButtonPtrRow(d.Skip, d.Overwrite, d.SkipAll, d.OverwriteAll, d.CollisionCancel)
 	d.CollisionFrame = &widgets.Frame{
 		Title: "Conflict",
 		Child: &widgets.Grid{
@@ -1514,8 +1539,7 @@ func NewProgressDialog(title string, progress filemanager.FileOpProgress, onCanc
 			Children: []widgets.GridChild{
 				{Row: 0, Child: d.CollisionPrompt},
 				{Row: 1, Child: d.ConflictingItem},
-				{Row: 2, Child: d.CollisionRow1},
-				{Row: 3, Child: d.CollisionRow2},
+				{Row: 2, Child: d.CollisionRow},
 			},
 		},
 	}
@@ -1531,8 +1555,8 @@ func NewProgressDialog(title string, progress filemanager.FileOpProgress, onCanc
 	}
 	d.shell = dialogShell{
 		Title:      title,
-		MinWidth:   48,
-		MaxWidth:   72,
+		MinWidth:   56,
+		MaxWidth:   80,
 		Layout:     d.Layout,
 		FocusOrder: []ui.Widget{d.CancelRow},
 		OnSubmit:   d.cancel,
@@ -1558,16 +1582,12 @@ func (d *ProgressDialog) SetCollision(path string, onChoice func(filemanager.Col
 	d.Collision = true
 	d.CollisionPath = path
 	d.OnCollision = onChoice
-	d.ConflictingItem.Text = filepath.Base(path)
-	if d.ConflictingItem.Text == "" {
-		d.ConflictingItem.Text = path
-	}
-	d.CollisionRow1.Index = 0
-	d.CollisionRow2.Index = 0
+	d.ConflictingItem.Text = elideMiddlePath(path, 52)
+	d.CollisionRow.Index = 0 // Skip is initially selected for safety
 	d.Layout.Children[3].Child = d.CollisionFrame
-	d.shell.MinWidth = 60
-	d.shell.MaxWidth = 88
-	d.shell.FocusOrder = []ui.Widget{d.CollisionRow1, d.CollisionRow2}
+	d.shell.MinWidth = 56
+	d.shell.MaxWidth = 80
+	d.shell.FocusOrder = []ui.Widget{d.CollisionRow}
 	d.shell.FocusIndex = 0
 	d.shell.syncFocus()
 }
@@ -1581,11 +1601,21 @@ func (d *ProgressDialog) ClearCollision() {
 	d.OnCollision = nil
 	d.ConflictingItem.Text = ""
 	d.Layout.Children[3].Child = d.CancelRow
-	d.shell.MinWidth = 48
-	d.shell.MaxWidth = 72
+	d.shell.MinWidth = 56
+	d.shell.MaxWidth = 80
 	d.shell.FocusOrder = []ui.Widget{d.CancelRow}
 	d.shell.FocusIndex = 0
 	d.shell.syncFocus()
+}
+
+func elideMiddlePath(path string, maxRunes int) string {
+	runes := []rune(path)
+	if len(runes) <= maxRunes || maxRunes < 7 {
+		return path
+	}
+	head := (maxRunes - 1) / 2
+	tail := maxRunes - 1 - head
+	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
 }
 
 func (d *ProgressDialog) resolveCollision(choice filemanager.CollisionChoice) {

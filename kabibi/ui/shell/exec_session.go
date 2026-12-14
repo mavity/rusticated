@@ -147,10 +147,31 @@ type ExecutionSession struct {
 	bgMu       sync.Mutex
 	bgProcs    map[int]*ManagedPTY
 	nextProcID int
-	uiSink     AICommandUISink
-	runHooks   *managedRunHooks
+	uiSink            AICommandUISink
+	runHooks          *managedRunHooks
+	directPromptHooks *DirectPromptHooks
 
 	pathCache *pathCommandCache
+}
+
+// SetDirectPromptHooks registers TUI hooks for direct-prompt cp/mv/rm/mkdir/edit invocations.
+func (es *ExecutionSession) SetDirectPromptHooks(hooks *DirectPromptHooks) {
+	if es == nil {
+		return
+	}
+	es.mu.Lock()
+	es.directPromptHooks = hooks
+	es.mu.Unlock()
+}
+
+// DirectPromptHooks returns the registered direct-prompt hooks, if any.
+func (es *ExecutionSession) DirectPromptHooks() *DirectPromptHooks {
+	if es == nil {
+		return nil
+	}
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	return es.directPromptHooks
 }
 
 // ErrShellBusy is returned when a command is submitted while the session's
@@ -749,7 +770,7 @@ func isAlwaysResolvedCommand(name string) bool {
 		return true
 	}
 	switch name {
-	case "help", "git", "ai", "web", "cdp", "curl":
+	case "help", "git", "ai", "web", "cdp", "curl", "edit":
 		return true
 	}
 	_, ok := LookupURootCommand(name)
@@ -895,6 +916,11 @@ func (es *ExecutionSession) RunCommand(
 	if source == SourceUserShell {
 		if offset, ok := firstNonSpaceOffset(command); ok {
 			runCtx = withTopLevelStartOffset(runCtx, offset)
+		}
+		if rawArgCount, ok := isDirectTopLevelCall(parsed); ok {
+			if hooks := es.DirectPromptHooks(); hooks != nil {
+				runCtx = withDirectPrompt(runCtx, rawArgCount, hooks)
+			}
 		}
 	}
 

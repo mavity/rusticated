@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -37,10 +38,12 @@ func (k FileOpKind) Verb() string {
 
 // FileOp describes a requested filesystem operation.
 type FileOp struct {
-	Kind        FileOpKind
-	Sources     []string // absolute source paths
-	Dest        string   // destination directory (copy/move only)
-	NoOverwrite bool     // fail rather than replace or merge an existing destination
+	Kind         FileOpKind
+	Sources      []string // absolute source paths
+	Dest         string   // destination directory or target path (copy/move only)
+	NoOverwrite  bool     // fail rather than replace or merge an existing destination
+	Force        bool     // overwrite existing destinations without prompting
+	SkipExisting bool     // skip existing destinations without prompting
 }
 
 type fileOp = FileOp
@@ -184,16 +187,27 @@ func RunFileOp(
 
 	now := time.Now()
 	s := &opSink{
-		ctx:         ctx,
-		onProgress:  onProgress,
-		onCollide:   onCollide,
-		resume:      resume,
-		noOverwrite: op.NoOverwrite,
-		batchTotal:  total,
-		start:       now,
-		last:        now,
+		ctx:          ctx,
+		onProgress:   onProgress,
+		onCollide:    onCollide,
+		resume:       resume,
+		noOverwrite:  op.NoOverwrite,
+		overwriteAll: op.Force,
+		skipAll:      op.SkipExisting,
+		batchTotal:   total,
+		start:        now,
+		last:         now,
 	}
 	s.emit(true)
+
+	intoDir := true
+	if op.Kind == OpCopy || op.Kind == OpMove {
+		var destErr error
+		intoDir, destErr = resolveTransferDest(op.Sources, op.Dest)
+		if destErr != nil {
+			return destErr
+		}
+	}
 
 	var err error
 	for _, src := range op.Sources {
@@ -201,11 +215,23 @@ func RunFileOp(
 			err = ctx.Err()
 			break
 		}
+		dst := op.Dest
+		if intoDir {
+			dst = filepath.Join(op.Dest, filepath.Base(src))
+		}
 		switch op.Kind {
 		case OpCopy:
-			err = copyPath(s, src, filepath.Join(op.Dest, filepath.Base(src)))
+			if filepath.Clean(src) == filepath.Clean(dst) {
+				err = fmt.Errorf("%q and %q are the same file", src, dst)
+				break
+			}
+			err = copyPath(s, src, dst)
 		case OpMove:
-			err = movePath(s, src, filepath.Join(op.Dest, filepath.Base(src)))
+			if filepath.Clean(src) == filepath.Clean(dst) {
+				err = fmt.Errorf("%q and %q are the same file", src, dst)
+				break
+			}
+			err = movePath(s, src, dst)
 		case OpDelete:
 			err = deletePath(s, src)
 		}
@@ -219,6 +245,26 @@ func RunFileOp(
 		s.emit(true)
 	}
 	return err
+}
+
+func resolveTransferDest(sources []string, dest string) (intoDir bool, err error) {
+	if len(sources) > 1 {
+		info, statErr := os.Stat(dest)
+		if statErr != nil {
+			return false, statErr
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("target %q is not a directory", dest)
+		}
+		return true, nil
+	}
+	if strings.HasSuffix(dest, "/") || strings.HasSuffix(dest, string(filepath.Separator)) {
+		return true, nil
+	}
+	if info, statErr := os.Stat(dest); statErr == nil && info.IsDir() {
+		return true, nil
+	}
+	return false, nil
 }
 
 // pathSize returns the total byte size of a file or directory tree.

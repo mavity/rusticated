@@ -6,19 +6,19 @@ import (
 )
 
 func TestMatchesFiltersBrowserCommands(t *testing.T) {
-	nonBrowser := Matches("/de", false)
-	if len(nonBrowser) != 1 || nonBrowser[0].Name != "/delete" {
-		t.Fatalf("non-browser /de matches = %#v", nonBrowser)
+	nonBrowser := Matches("/pa", false)
+	if len(nonBrowser) != 1 || nonBrowser[0].Name != "/panels" {
+		t.Fatalf("non-browser /pa matches = %#v", nonBrowser)
 	}
 
-	browser := Matches("/d", true)
+	browser := Matches("/mo", true)
 	names := make([]string, len(browser))
 	for i, command := range browser {
 		names[i] = command.Name
 	}
-	want := []string{"/delete", "/download"}
+	want := []string{"/model", "/mount"}
 	if !reflect.DeepEqual(names, want) {
-		t.Fatalf("browser /d matches = %#v, want %#v", names, want)
+		t.Fatalf("browser /mo matches = %#v, want %#v", names, want)
 	}
 }
 
@@ -45,9 +45,9 @@ func TestInputToken(t *testing.T) {
 		args  string
 		slash bool
 	}{
-		{input: "/copy", token: "/copy", slash: true},
-		{input: "  /copy  one two", token: "/copy", args: "one two", slash: true},
-		{input: "echo /copy", slash: false},
+		{input: "/panels", token: "/panels", slash: true},
+		{input: "  /panels  one two", token: "/panels", args: "one two", slash: true},
+		{input: "echo /panels", slash: false},
 	} {
 		token, args, isSlash := InputToken(tt.input)
 		if token != tt.token || args != tt.args || isSlash != tt.slash {

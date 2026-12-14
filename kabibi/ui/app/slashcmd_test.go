@@ -34,15 +34,15 @@ func TestSlashCompletionCandidatesUseSharedSyntax(t *testing.T) {
 		t.Fatalf("case-insensitive slash completion = (%v, %t), want /settings", candidates, handled)
 	}
 
-	candidates, handled = slashCompletionCandidates("/mve", 2, false)
-	if !handled || len(candidates) != 1 || candidates[0].Display != "/move" || candidates[0].Insert != "o" {
-		t.Fatalf("middle-of-token completion = (%v, %t), want /move inserting o", candidates, handled)
+	candidates, handled = slashCompletionCandidates("/pels", 2, false)
+	if !handled || len(candidates) != 1 || candidates[0].Display != "/panels" || candidates[0].Insert != "an" {
+		t.Fatalf("middle-of-token completion = (%v, %t), want /panels inserting an", candidates, handled)
 	}
 	if candidates[0].Space {
 		t.Fatal("middle-of-token completion appended a space")
 	}
 
-	candidates, handled = slashCompletionCandidates("/move file", len([]rune("/move file")), false)
+	candidates, handled = slashCompletionCandidates("/panels extra", len([]rune("/panels extra")), false)
 	if handled || len(candidates) != 0 {
 		t.Fatalf("completion in slash arguments = (%v, %t), want default provider", candidates, handled)
 	}
@@ -100,7 +100,7 @@ func TestSlashCommandHintsAndUniqueCompletion(t *testing.T) {
 func TestSlashWeakCompletionPromotesAndEscapeRestores(t *testing.T) {
 	widget := NewWidget(AppWidgetOptions{})
 	defer widget.Close()
-	widget.Shell().SetInput("/m")
+	widget.Shell().SetInput("/")
 
 	deadline := time.Now().Add(2 * time.Second)
 	for !widget.Shell().Input().CompletionVisible() && time.Now().Before(deadline) {
@@ -115,7 +115,7 @@ func TestSlashWeakCompletionPromotesAndEscapeRestores(t *testing.T) {
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyTab}) {
 		t.Fatal("Tab did not promote speculative slash candidates")
 	}
-	if got, want := widget.Shell().Input().Value(), "/mkdir "; got != want {
+	if got, want := widget.Shell().Input().Value(), "/model "; got != want {
 		t.Fatalf("first speculative preview = %q, want %q", got, want)
 	}
 	if !widget.Shell().Input().CompletionActive() {
@@ -124,7 +124,7 @@ func TestSlashWeakCompletionPromotesAndEscapeRestores(t *testing.T) {
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEscape}) {
 		t.Fatal("Escape did not restore the partial slash input")
 	}
-	if got, want := widget.Shell().Input().Value(), "/m"; got != want {
+	if got, want := widget.Shell().Input().Value(), "/"; got != want {
 		t.Fatalf("Escape-restored slash input = %q, want %q", got, want)
 	}
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEscape}) {
@@ -138,7 +138,7 @@ func TestSlashWeakCompletionPromotesAndEscapeRestores(t *testing.T) {
 func TestSlashCommandArrowSelectionAndDispatch(t *testing.T) {
 	widget := NewWidget(AppWidgetOptions{})
 	defer widget.Close()
-	widget.Shell().SetInput("/m")
+	widget.Shell().SetInput("/")
 
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeySpace, Mod: input.ModCtrl}) {
 		t.Fatal("Ctrl+Space did not activate slash completion")
@@ -153,50 +153,50 @@ func TestSlashCommandArrowSelectionAndDispatch(t *testing.T) {
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyLeft}) {
 		t.Fatal("Left did not select a slash completion")
 	}
-	if got, want := widget.Shell().Input().Value(), "/move "; got != want {
+	if got, want := widget.Shell().Input().Value(), "/settings "; got != want {
 		t.Fatalf("inline slash preview = %q, want %q", got, want)
 	}
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter}) {
 		t.Fatal("Enter did not dispatch the selected slash command")
 	}
 	if widget.Dialog() == nil {
-		t.Fatal("Left then Enter did not open /move dialog")
+		t.Fatal("Left then Enter did not open /settings dialog")
 	}
 	if widget.PanelsVisible() {
-		t.Fatal("/move dialog unexpectedly opened blue panels")
+		t.Fatal("/settings dialog unexpectedly opened blue panels")
 	}
 	if got := widget.Shell().Input().Value(); got != "" {
-		t.Fatalf("input after running /move = %q, want empty", got)
+		t.Fatalf("input after running /settings = %q, want empty", got)
 	}
 }
 
 func TestSlashCommandTabCompletesUniqueMatch(t *testing.T) {
 	widget := NewWidget(AppWidgetOptions{})
 	defer widget.Close()
-	widget.Shell().SetInput("/mov")
+	widget.Shell().SetInput("/set")
 
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyTab}) {
 		t.Fatal("Tab did not request slash completion")
 	}
 	deadline := time.Now().Add(time.Second)
-	for widget.Shell().Input().Value() != "/move " && time.Now().Before(deadline) {
+	for widget.Shell().Input().Value() != "/settings " && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if got := widget.Shell().Input().Value(); got != "/move " {
-		t.Fatalf("input after unique completion = %q, want /move ", got)
+	if got := widget.Shell().Input().Value(); got != "/settings " {
+		t.Fatalf("input after unique completion = %q, want /settings ", got)
 	}
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter}) {
 		t.Fatal("Enter did not dispatch the completed slash command")
 	}
 	if widget.Dialog() == nil {
-		t.Fatal("Tab then Enter did not open /move dialog")
+		t.Fatal("Tab then Enter did not open /settings dialog")
 	}
 	if widget.PanelsVisible() {
 		t.Fatal("Tab then Enter unexpectedly opened blue panels")
 	}
 }
 
-func TestSlashCopyOpensPathFormWithoutPanels(t *testing.T) {
+func TestDirectPromptCopyOpensPathFormWithoutPanels(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "source.txt")
 	destDir := filepath.Join(dir, "destination")
@@ -209,24 +209,32 @@ func TestSlashCopyOpensPathFormWithoutPanels(t *testing.T) {
 	widget := NewWidget(AppWidgetOptions{WorkingDir: dir})
 	defer widget.Close()
 
-	widget.Shell().SetInput("/copy")
+	widget.Shell().SetInput("cp")
 	widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
-	dlg, ok := widget.Dialog().(*dialog.CopyDialog)
-	if !ok || dlg == nil {
-		t.Fatalf("/copy dialog = %T, want *dialog.CopyDialog", widget.Dialog())
+	var dlg *dialog.CopyDialog
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, ok := widget.Dialog().(*dialog.CopyDialog); ok && d != nil {
+			dlg = d
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dlg == nil {
+		t.Fatalf("cp dialog = %T, want *dialog.CopyDialog", widget.Dialog())
 	}
 	if dlg.Source == nil || dlg.Destination == nil {
-		t.Fatalf("/copy dialog missing source/destination path fields: %#v", dlg)
+		t.Fatalf("cp dialog missing source/destination path fields: %#v", dlg)
 	}
 	if widget.PanelsVisible() {
-		t.Fatal("/copy unexpectedly opened blue panels")
+		t.Fatal("cp unexpectedly opened blue panels")
 	}
 	dlg.Source.SetValue("source.txt")
 	dlg.Destination.SetValue("destination")
 	widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
 
 	copied := filepath.Join(destDir, "source.txt")
-	deadline := time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if widget.Dialog() == nil {
 			break
@@ -334,34 +342,56 @@ func TestSlashCommandEnterDoesNotCompletePartialName(t *testing.T) {
 	}
 }
 
-func TestSlashCommandCompletionThenPathArgument(t *testing.T) {
+func TestDirectPromptEditOpensEditor(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("contents"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	widget := NewWidget(AppWidgetOptions{WorkingDir: dir})
 	defer widget.Close()
-	widget.Shell().SetInput("/edi")
-	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyTab}) {
-		t.Fatal("Tab did not request /edit completion")
-	}
-	deadline := time.Now().Add(time.Second)
-	for widget.Shell().Input().Value() != "/edit " && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if got, want := widget.Shell().Input().Value(), "/edit "; got != want {
-		t.Fatalf("completed command = %q, want %q", got, want)
-	}
-	widget.Shell().SetInput("/edit file.txt")
 
+	widget.Shell().SetInput("edit file.txt")
 	if !widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter}) {
-		t.Fatal("Enter did not run /edit with its path argument")
+		t.Fatal("Enter did not run edit with its path argument")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for widget.Editor() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if widget.Editor() == nil {
-		t.Fatal("Enter did not run the selected /edit command with its path argument")
+		t.Fatal("edit file.txt did not open the built-in editor")
 	}
-	if got := widget.Shell().Input().Value(); got != "" {
-		t.Fatalf("input after running /edit = %q, want empty", got)
+	// Closing the editor unblocks the running edit builtin.
+	widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEscape})
+	deadline = time.Now().Add(2 * time.Second)
+	for (widget.Editor() != nil || widget.Shell().IsRunning()) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if widget.Editor() != nil {
+		t.Fatal("Escape did not close the editor")
+	}
+	if widget.Shell().IsRunning() {
+		t.Fatal("edit builtin remained running after editor closed")
+	}
+}
+
+func TestMicroScriptLoopDoesNotOpenPopups(t *testing.T) {
+	dir := t.TempDir()
+	widget := NewWidget(AppWidgetOptions{WorkingDir: dir})
+	defer widget.Close()
+
+	widget.Shell().SetInput("for i in 1; do mv; done")
+	widget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for widget.Shell().IsRunning() && time.Now().Before(deadline) {
+		if widget.Dialog() != nil {
+			t.Fatalf("micro-script loop unexpectedly opened dialog %T", widget.Dialog())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if widget.Dialog() != nil {
+		t.Fatalf("micro-script loop left dialog %T open", widget.Dialog())
 	}
 }
 

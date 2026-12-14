@@ -610,7 +610,7 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 
 			// Builtin nested shells: bash, sh, kabibi (when invoked as a command name, not an explicit path to another binary)
 			if !strings.ContainsAny(path, `/\`) && isNestedShellBuiltinName(path) {
-				return runNestedShellBuiltin(withoutTopLevelStart(ctx), hc, path, args[1:])
+				return runNestedShellBuiltin(withoutDirectPrompt(withoutTopLevelStart(ctx)), hc, path, args[1:])
 			}
 
 			// Check if it is a script relative to current dir or absolute path
@@ -634,7 +634,7 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 				}
 
 				if isScript {
-					return runNestedScriptFile(withoutTopLevelStart(ctx), hc, absPath, path, nil, args[1:])
+					return runNestedScriptFile(withoutDirectPrompt(withoutTopLevelStart(ctx)), hc, absPath, path, nil, args[1:])
 				}
 			}
 
@@ -678,6 +678,7 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 		aiBuiltinMiddleware,
 		webBuiltinMiddleware,
 		curlBuiltinMiddleware,
+		editBuiltinMiddleware,
 		urootBuiltinMiddleware,
 		hostExecMiddleware,
 	))

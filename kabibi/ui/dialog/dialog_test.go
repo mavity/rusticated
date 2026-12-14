@@ -168,8 +168,11 @@ func TestProgressCollisionFrameExpandsInPlaceAndResolves(t *testing.T) {
 		selected = choice
 	})
 	after := d.Measure(Constraints{MaxW: 100, MaxH: 24})
-	if !d.Collision || after.H <= before.H || after.W <= before.W {
-		t.Fatalf("collision state did not expand into CollisionFrame profile: before=%+v after=%+v", before, after)
+	if !d.Collision || after.H <= before.H {
+		t.Fatalf("collision state did not expand vertically into CollisionFrame: before=%+v after=%+v", before, after)
+	}
+	if d.CollisionRow.Index != 0 {
+		t.Fatalf("collision default focus = index %d, want Skip (0)", d.CollisionRow.Index)
 	}
 	buf, _ := renderDialogANSIForTest(t, d.Render(Rect{W: after.W, H: after.H}, RenderContext{Focused: true}), after.W, after.H)
 	text := bufText(buf)

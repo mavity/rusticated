@@ -1090,6 +1090,13 @@ func TestAppTUI_BluePanels_FileOpsAndEditor(t *testing.T) {
 		appWidget.HandleEvent(input.KeyPressEvent{Code: r, Text: string(r)})
 	}
 	appWidget.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
+	renameDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(renameDeadline) {
+		if _, err := os.Stat(filepath.Join(workDir, "renamed.txt")); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if _, err := os.Stat(filepath.Join(workDir, "renamed.txt")); err != nil {
 		t.Fatalf("expected renamed.txt after F2 rename: %v", err)
 	}

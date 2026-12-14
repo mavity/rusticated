@@ -105,6 +105,7 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 		CompletionProvider: func(value string, cursor int) ([]shell.CompletionCandidate, bool) {
 			return slashCompletionCandidates(value, cursor, browser.Available())
 		},
+		DirectPromptHooks: w.directPromptHooks(),
 	})
 
 	w.panels = filemanager.NewDualPaneWidget()
@@ -1047,9 +1048,6 @@ func (w *AppWidget) dispatchSlashCommand(invocation slashcmd.Invocation) {
 	}
 
 	name := command.Name
-	if name == "/remove" {
-		name = "/delete"
-	}
 	switch name {
 	case "/panels":
 		if len(invocation.Args) != 0 {
@@ -1090,98 +1088,6 @@ func (w *AppWidget) dispatchSlashCommand(invocation slashcmd.Invocation) {
 		if err := browser.Download(); err != nil {
 			w.showSlashError(err)
 		}
-	case "/mkdir":
-		if len(invocation.Args) == 0 {
-			w.openMkdirDialog()
-			return
-		}
-		if len(invocation.Args) != 1 {
-			w.showSlashError(slashcmd.UsageError(name, " [path]"))
-			return
-		}
-		target := w.slashPath(invocation.Args[0])
-		if err := os.MkdirAll(target, 0o755); err != nil {
-			w.showSlashError(fmt.Errorf("create directory %q: %w", target, err))
-			return
-		}
-		w.refreshPanels()
-	case "/edit":
-		if len(invocation.Args) == 0 {
-			if w.PanelsVisible() {
-				if len(w.opSources()) == 0 {
-					w.showSlashError(fmt.Errorf("no file is selected"))
-					return
-				}
-				w.openEditorOnSelected()
-				return
-			}
-			w.openEditPathDialog()
-			return
-		}
-		if len(invocation.Args) != 1 {
-			w.showSlashError(slashcmd.UsageError(name, " [path]"))
-			return
-		}
-		if err := w.OpenEditor(w.slashPath(invocation.Args[0]), false); err != nil {
-			w.showSlashError(fmt.Errorf("open %q: %w", invocation.Args[0], err))
-		}
-	case "/copy", "/move":
-		if len(invocation.Args) == 0 {
-			kind := filemanager.OpCopy
-			if name == "/move" {
-				kind = filemanager.OpMove
-			}
-			w.openTransferDialog(kind)
-			return
-		}
-		if len(invocation.Args) < 2 {
-			w.showSlashError(slashcmd.UsageError(name, " <source>... <destination-directory>"))
-			return
-		}
-		sources := make([]string, len(invocation.Args)-1)
-		for i, path := range invocation.Args[:len(invocation.Args)-1] {
-			sources[i] = w.slashPath(path)
-		}
-		dest := w.slashPath(invocation.Args[len(invocation.Args)-1])
-		kind := filemanager.OpCopy
-		if name == "/move" {
-			kind = filemanager.OpMove
-		}
-		w.startFileOp(filemanager.FileOp{Kind: kind, Sources: sources, Dest: dest})
-	case "/delete":
-		if len(invocation.Args) == 0 {
-			if w.PanelsVisible() && len(w.opSources()) > 0 {
-				w.openDeleteDialog()
-			} else {
-				w.openDeletePathDialog()
-			}
-			return
-		}
-		sources := make([]string, len(invocation.Args))
-		for i, path := range invocation.Args {
-			sources[i] = w.slashPath(path)
-		}
-		w.openDeleteDialogForSources(sources)
-	case "/rename":
-		if len(invocation.Args) == 0 {
-			if w.PanelsVisible() && len(w.opSources()) > 0 {
-				w.openRenameDialog()
-			} else {
-				w.openRenamePathDialog()
-			}
-			return
-		}
-		if len(invocation.Args) != 2 {
-			w.showSlashError(slashcmd.UsageError(name, " <source> <destination>"))
-			return
-		}
-		oldPath := w.slashPath(invocation.Args[0])
-		newPath := w.slashPath(invocation.Args[1])
-		if err := os.Rename(oldPath, newPath); err != nil {
-			w.showSlashError(fmt.Errorf("rename %q to %q: %w", oldPath, newPath, err))
-			return
-		}
-		w.refreshPanels()
 	default:
 		w.showSlashError(fmt.Errorf("unsupported slash command %q", name))
 	}
@@ -1530,7 +1436,7 @@ func (w *AppWidget) openRenameDialog() {
 		sources = w.opSources()
 	}
 	if len(sources) == 0 {
-		w.openRenamePathDialog()
+		w.openTransferDialog(filemanager.OpMove)
 		return
 	}
 	if len(sources) > 1 {
@@ -1538,40 +1444,27 @@ func (w *AppWidget) openRenameDialog() {
 		return
 	}
 	oldPath := sources[0]
+	oldDir := filepath.Dir(oldPath)
 	name := filepath.Base(oldPath)
-	dlg := dialog.NewRenameSelectedDialog(
-		name,
+	dlg := dialog.NewMoveOrRenameSelectedDialog(
+		"Rename",
+		"Rename "+name+" to:",
+		"Rename",
+		"r",
 		w.newPathInput(name),
 		func(val string) {
 			w.rememberPaths(val)
 			w.closeDialog()
-			newPath := w.resolveShellPath(val)
-			if err := os.Rename(oldPath, newPath); err != nil {
-				w.showSlashError(fmt.Errorf("rename %q to %q: %w", oldPath, newPath, err))
-				return
+			newPath := val
+			if !filepath.IsAbs(newPath) {
+				newPath = filepath.Join(oldDir, newPath)
 			}
-			w.refreshPanels()
-			w.invalidate()
-		},
-		w.closeDialog,
-	)
-	w.setDialog(dlg)
-}
-
-func (w *AppWidget) openRenamePathDialog() {
-	dlg := dialog.NewRenamePathDialog(
-		w.newPathInput(""),
-		w.newPathInput(""),
-		func(src, dst string) {
-			w.rememberPaths(src, dst)
-			oldPath, newPath := w.resolveShellPath(src), w.resolveShellPath(dst)
-			w.closeDialog()
-			if err := os.Rename(oldPath, newPath); err != nil {
-				w.showSlashError(fmt.Errorf("rename %q to %q: %w", oldPath, newPath, err))
-				return
-			}
-			w.refreshPanels()
-			w.invalidate()
+			newPath = filepath.Clean(newPath)
+			w.startFileOp(filemanager.FileOp{
+				Kind:    filemanager.OpMove,
+				Sources: []string{oldPath},
+				Dest:    newPath,
+			})
 		},
 		w.closeDialog,
 	)
@@ -1768,4 +1661,203 @@ func (w *AppWidget) openEditorOnSelected() {
 	if err := w.OpenEditor(fullPath, false); err != nil {
 		w.showSlashError(fmt.Errorf("open %q: %w", fullPath, err))
 	}
+}
+
+func (w *AppWidget) directPromptHooks() *shell.DirectPromptHooks {
+	return &shell.DirectPromptHooks{
+		PromptIncomplete: w.handleDirectPromptIncomplete,
+		RunFileOp:        w.handleDirectPromptFileOp,
+		RefreshPanels:    w.refreshPanels,
+		OpenEditor:       w.openEditorAndWait,
+	}
+}
+
+func (w *AppWidget) handleDirectPromptIncomplete(ctx context.Context, cmd string, args []string) error {
+	switch cmd {
+	case "mkdir":
+		w.openMkdirDialog()
+		return nil
+	case "rm":
+		w.openDeleteDialog()
+		return nil
+	case "cp", "mv":
+		kind := filemanager.OpCopy
+		if cmd == "mv" {
+			kind = filemanager.OpMove
+		}
+		if len(args) == 1 {
+			dest := "."
+			if w.PanelsVisible() && w.panels != nil {
+				if other := w.panels.OtherDir(); other != "" {
+					dest = other
+				} else if active := w.panels.ActiveDir(); active != "" {
+					dest = active
+				}
+			}
+			submitPaths := func(src, dst string) {
+				w.rememberPaths(src, dst)
+				w.closeDialog()
+				w.startFileOp(filemanager.FileOp{
+					Kind:    kind,
+					Sources: []string{w.resolveShellPath(src)},
+					Dest:    w.resolveShellPath(dst),
+				})
+			}
+			if kind == filemanager.OpMove {
+				w.setDialog(dialog.NewMovePathDialog(w.newPathInput(args[0]), w.newPathInput(dest), submitPaths, w.closeDialog))
+			} else {
+				w.setDialog(dialog.NewCopyPathDialog(w.newPathInput(args[0]), w.newPathInput(dest), submitPaths, w.closeDialog))
+			}
+			return nil
+		}
+		w.openTransferDialog(kind)
+		return nil
+	case "edit":
+		if w.PanelsVisible() && len(w.opSources()) > 0 {
+			active := w.panels.ActivePane()
+			if active != nil {
+				item, ok := active.SelectedItem()
+				if ok && item.Name() != ".." && !item.IsDir() {
+					return w.openEditorAndWait(ctx, filepath.Join(active.Dir(), item.Name()))
+				}
+			}
+		}
+		w.openEditPathDialog()
+		return nil
+	}
+	return nil
+}
+
+func (w *AppWidget) openEditorAndWait(ctx context.Context, path string) error {
+	if err := w.OpenEditor(path, false); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	ed := w.editor
+	if ed == nil {
+		w.mu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	prevClose := ed.OnCloseFunc
+	ed.OnCloseFunc = func() {
+		if prevClose != nil {
+			prevClose()
+		}
+		close(done)
+	}
+	w.mu.Unlock()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		w.mu.Lock()
+		if w.editor == ed {
+			w.editor = nil
+		}
+		w.mu.Unlock()
+		w.invalidate()
+		return ctx.Err()
+	}
+}
+
+func (w *AppWidget) handleDirectPromptFileOp(ctx context.Context, req shell.DirectFileOpRequest) error {
+	var kind filemanager.FileOpKind
+	switch req.Kind {
+	case "cp":
+		kind = filemanager.OpCopy
+	case "mv":
+		kind = filemanager.OpMove
+	case "rm":
+		kind = filemanager.OpDelete
+	default:
+		return fmt.Errorf("unsupported file operation %q", req.Kind)
+	}
+	op := filemanager.FileOp{
+		Kind:         kind,
+		Sources:      req.Sources,
+		Dest:         req.Dest,
+		Force:        req.Force,
+		SkipExisting: req.SkipExisting,
+	}
+
+	opCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resume := make(chan filemanager.CollisionChoice, 1)
+	progressDialog := dialog.NewProgressDialog(op.Kind.Verb(), filemanager.FileOpProgress{}, func() {
+		cancel()
+		w.closeDialog()
+	})
+
+	w.mu.Lock()
+	if w.opCancel != nil {
+		w.opCancel()
+	}
+	w.opCancel = cancel
+	w.opResume = resume
+	w.mu.Unlock()
+
+	showDialog := func() {
+		w.mu.Lock()
+		if w.opResume == resume && w.dialog == nil {
+			w.dialog = progressDialog
+		}
+		w.mu.Unlock()
+		w.invalidate()
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- filemanager.RunFileOp(
+			opCtx,
+			op,
+			func(prog filemanager.FileOpProgress) {
+				w.mu.Lock()
+				if w.dialog == progressDialog {
+					progressDialog.SetProgress(prog)
+				}
+				w.mu.Unlock()
+				w.invalidate()
+			},
+			func(collidePath string) {
+				w.mu.Lock()
+				if w.opResume == resume && w.dialog == nil {
+					w.dialog = progressDialog
+				}
+				if w.dialog == progressDialog {
+					progressDialog.SetCollision(collidePath, func(choice filemanager.CollisionChoice) {
+						resume <- choice
+					})
+				}
+				w.mu.Unlock()
+				w.invalidate()
+			},
+			resume,
+		)
+	}()
+
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+
+	var opErr error
+	select {
+	case opErr = <-done:
+	case <-timer.C:
+		showDialog()
+		opErr = <-done
+	}
+
+	w.mu.Lock()
+	if w.opResume == resume {
+		w.opCancel = nil
+		w.opResume = nil
+	}
+	if w.dialog == progressDialog {
+		w.dialog = nil
+	}
+	w.mu.Unlock()
+	w.refreshPanels()
+	w.invalidate()
+	return opErr
 }

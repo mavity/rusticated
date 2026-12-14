@@ -129,6 +129,7 @@ type ShellOptions struct {
 	OnCommandStarted   func()            // Optional callback invoked before a shell command or AI turn starts
 	OnCommandFinished  func(cwd string)  // Optional callback invoked after a command or AI turn finishes
 	CompletionProvider CompletionProvider
+	DirectPromptHooks  *DirectPromptHooks
 	OpenURL            func(url string) error
 	WorkingDir         string    // Optional initial working directory for the shell runner
 	DisableAI          bool      // Disable AI fallback, commands, and setup in extension-launched shells
@@ -242,6 +243,7 @@ func New(opts ShellOptions) *Shell {
 	if execSess != nil {
 		execSess.SetCommandTerminalAttached(true)
 		execSess.SetAICommandUISink(s)
+		execSess.SetDirectPromptHooks(opts.DirectPromptHooks)
 	}
 
 	// Add initial pompous retro startup banner as BlockBanner (block 0)
@@ -2005,7 +2007,7 @@ func (s *Shell) submitAndExecuteAsync(animate bool) {
 	execSess := s.execSess
 	s.mu.Unlock()
 
-	if onStarted != nil {
+	if onStarted != nil && !(route == RouteShell && isDirectPanelExemptCommand(parsed)) {
 		onStarted()
 	}
 	s.invalidate()

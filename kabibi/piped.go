@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/mavity/rusticated/kabibi/browser"
 	"github.com/mavity/rusticated/kabibi/config"
 	"github.com/mavity/rusticated/kabibi/slashcmd"
-	"github.com/mavity/rusticated/kabibi/ui/filemanager"
 	"github.com/mavity/rusticated/kabibi/ui/shell"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -158,9 +156,6 @@ func runPipedSlash(
 	}
 
 	name := command.Name
-	if name == "/remove" {
-		name = "/delete"
-	}
 	switch name {
 	case "/settings":
 		if !es.AIEnabled() {
@@ -185,7 +180,7 @@ func runPipedSlash(
 			return pipedSlashError(stderr, fmt.Errorf("/model: %w", err))
 		}
 		return 0
-	case "/panels", "/edit", "/mount":
+	case "/panels", "/mount":
 		if len(invocation.Args) != 0 {
 			return pipedSlashError(stderr, slashcmd.UsageError(name, ""))
 		}
@@ -198,68 +193,9 @@ func runPipedSlash(
 			return pipedSlashError(stderr, err)
 		}
 		return 0
-	case "/copy", "/move":
-		if len(invocation.Args) < 2 {
-			return pipedSlashError(stderr, slashcmd.UsageError(name, " <source>... <destination-directory>"))
-		}
-		sources := make([]string, len(invocation.Args)-1)
-		for i, path := range invocation.Args[:len(invocation.Args)-1] {
-			sources[i] = pipedSlashPath(es.Dir(), path)
-		}
-		op := filemanager.FileOp{
-			Kind:        filemanager.OpCopy,
-			Sources:     sources,
-			Dest:        pipedSlashPath(es.Dir(), invocation.Args[len(invocation.Args)-1]),
-			NoOverwrite: true,
-		}
-		if name == "/move" {
-			op.Kind = filemanager.OpMove
-		}
-		if err := filemanager.RunFileOp(ctx, op, nil, nil, nil); err != nil {
-			return pipedSlashError(stderr, err)
-		}
-		return 0
-	case "/delete":
-		if len(invocation.Args) < 2 || invocation.Args[0] != "--yes" {
-			return pipedSlashError(stderr, slashcmd.UsageError(name, " --yes <path>..."))
-		}
-		sources := make([]string, len(invocation.Args)-1)
-		for i, path := range invocation.Args[1:] {
-			sources[i] = pipedSlashPath(es.Dir(), path)
-		}
-		if err := filemanager.RunFileOp(ctx, filemanager.FileOp{
-			Kind:        filemanager.OpDelete,
-			Sources:     sources,
-			NoOverwrite: true,
-		}, nil, nil, nil); err != nil {
-			return pipedSlashError(stderr, err)
-		}
-		return 0
-	case "/rename":
-		if len(invocation.Args) != 2 {
-			return pipedSlashError(stderr, slashcmd.UsageError(name, " <source> <destination>"))
-		}
-		source := pipedSlashPath(es.Dir(), invocation.Args[0])
-		dest := pipedSlashPath(es.Dir(), invocation.Args[1])
-		if _, err := os.Lstat(dest); err == nil {
-			return pipedSlashError(stderr, fmt.Errorf("destination already exists: %s", dest))
-		} else if !os.IsNotExist(err) {
-			return pipedSlashError(stderr, fmt.Errorf("check rename destination %s: %w", dest, err))
-		}
-		if err := os.Rename(source, dest); err != nil {
-			return pipedSlashError(stderr, fmt.Errorf("rename %s to %s: %w", source, dest, err))
-		}
-		return 0
 	default:
 		return pipedSlashError(stderr, fmt.Errorf("unsupported slash command %q", name))
 	}
-}
-
-func pipedSlashPath(cwd, path string) string {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(cwd, path)
-	}
-	return filepath.Clean(path)
 }
 
 func pipedSlashError(stderr io.Writer, err error) int {

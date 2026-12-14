@@ -100,7 +100,7 @@ func TestRunPipedReader_ExecutesIncrementallyAndRetainsShellState(t *testing.T) 
 	}
 }
 
-func TestRunPipedReader_RoutesSlashFileCommandsBeforeAI(t *testing.T) {
+func TestRunPipedReader_RoutesFileCommandsBeforeAI(t *testing.T) {
 	dir := t.TempDir()
 	es, err := shell.NewExecutionSession(dir)
 	if err != nil {
@@ -115,37 +115,30 @@ func TestRunPipedReader_RoutesSlashFileCommandsBeforeAI(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	runner := &pipedAIRunner{toolFeedback: "📝 user_input.txt ... ok "}
-	input := "/copy source dest\n/rename dest/source dest/renamed\n/delete --yes dest/renamed\n"
+	input := "cp source dest\nmv dest/source dest/renamed\nrm dest/renamed\n"
 	if code := runPipedReader(context.Background(), strings.NewReader(input), &stdout, &stderr, cliOptions{}, es, runner); code != 0 {
 		t.Fatalf("runPipedReader() = %d, want 0; stderr=%q", code, stderr.String())
 	}
 	if len(runner.prompts) != 0 {
-		t.Fatalf("slash commands were routed to AI: %v", runner.prompts)
+		t.Fatalf("file commands were routed to AI: %v", runner.prompts)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "dest", "renamed")); !os.IsNotExist(err) {
 		t.Fatalf("renamed file still exists or stat failed: %v", err)
 	}
 }
 
-func TestRunPipedReader_RequiresDeleteConfirmationFlag(t *testing.T) {
+func TestRunPipedReader_RetiredSlashFileCommandsReturnError(t *testing.T) {
 	dir := t.TempDir()
 	es, err := shell.NewExecutionSession(dir)
 	if err != nil {
 		t.Fatalf("NewExecutionSession: %v", err)
 	}
-	path := filepath.Join(dir, "keep")
-	if err := os.WriteFile(path, []byte("safe"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	var stdout, stderr bytes.Buffer
-	if code := runPipedReader(context.Background(), strings.NewReader("/delete keep\n"), &stdout, &stderr, cliOptions{}, es, &pipedAIRunner{}); code != 1 {
+	if code := runPipedReader(context.Background(), strings.NewReader("/copy a b\n"), &stdout, &stderr, cliOptions{}, es, &pipedAIRunner{}); code != 1 {
 		t.Fatalf("runPipedReader() = %d, want 1; stderr=%q", code, stderr.String())
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("file was deleted without --yes: %v", err)
-	}
-	if !strings.Contains(stderr.String(), "--yes") {
-		t.Fatalf("stderr = %q, want --yes usage", stderr.String())
+	if !strings.Contains(stderr.String(), "unknown slash command") {
+		t.Fatalf("stderr = %q, want unknown slash command", stderr.String())
 	}
 }
 
