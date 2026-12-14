@@ -4,13 +4,29 @@
 // unmodified HTTP responses from the listening vegetable in kabi.bi.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/* global self, importScripts, Response, ReadableStream, URL */
+/* global self, Response, ReadableStream, URL */
 'use strict';
 
-if (typeof importScripts === 'function' && typeof self.MohabbatNetBridge === 'undefined') {
-  try {
-    importScripts('/net-bridge.js');
-  } catch (_) {}
+function sanitizeFramingHeaders(headers, destination) {
+  const entries = Array.isArray(headers)
+    ? headers.filter((pair) => Array.isArray(pair) && pair.length >= 2).map(([k, v]) => [String(k), String(v)])
+    : [];
+  if (destination !== 'iframe') return entries;
+
+  const out = [];
+  for (const [name, value] of entries) {
+    const lower = name.toLowerCase();
+    if (lower === 'x-frame-options' && /^deny$/i.test(value.trim())) {
+      out.push([name, 'SAMEORIGIN']);
+      continue;
+    }
+    if (lower === 'content-security-policy') {
+      out.push([name, value.replace(/frame-ancestors\s+'none'/gi, "frame-ancestors 'self'")]);
+      continue;
+    }
+    out.push([name, value]);
+  }
+  return out;
 }
 
 function createSubdomainServiceWorker(scope = self, options = {}) {
@@ -136,10 +152,7 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
             onMessage: (msg) => {
               if (msg.type === 'http-headers') {
                 headersReceived = true;
-                const bridge = scope.MohabbatNetBridge;
-                const rawHeaders = bridge && typeof bridge.sanitizeFramingHeaders === 'function'
-                  ? bridge.sanitizeFramingHeaders(msg.headers, request.destination)
-                  : (msg.headers || []);
+                const rawHeaders = sanitizeFramingHeaders(msg.headers, request.destination);
                 const respHeaders = new Headers();
                 for (const [k, v] of rawHeaders) {
                   try { respHeaders.append(k, v); } catch (_) {}
@@ -192,7 +205,7 @@ function createSubdomainServiceWorker(scope = self, options = {}) {
     const request = event.request;
     const url = new URL(request.url);
     if (url.origin !== scope.location.origin) return;
-    if (url.pathname === '/sw.js' || url.pathname === '/net-bridge.js' || url.pathname === '/shell.html') {
+    if (url.pathname === '/sw.js' || url.pathname === '/shell.html') {
       return;
     }
 

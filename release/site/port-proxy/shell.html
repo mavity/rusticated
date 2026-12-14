@@ -127,7 +127,7 @@
       var bridgeFrame = document.createElement('iframe');
       bridgeFrame.hidden = true;
       bridgeFrame.style.display = 'none';
-      bridgeFrame.src = bridgeOrigin + '/bridge.html';
+      bridgeFrame.src = bridgeOrigin + '/?bridge=1';
 
       function onMsg(event) {
         if (event.origin !== bridgeOrigin) return;

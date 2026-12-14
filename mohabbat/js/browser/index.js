@@ -5612,6 +5612,73 @@ function parseMhbtPoolToc(pool) {
   return entries;
 }
 
+function decodeBase64Bytes(b64Bytes) {
+  const str = new TextDecoder().decode(b64Bytes);
+  if (typeof Buffer === 'function') {
+    return new Uint8Array(Buffer.from(str, 'base64'));
+  }
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function decodeBase122h(data) {
+  if (!data || data.length === 0) return new Uint8Array(0);
+  const forbidden = [0x00, 0x0d, 0x3c];
+  const out = new Uint8Array(data.length);
+  let outLen = 0;
+  let acc = 0;
+  let bits = 0;
+
+  const push7 = (v) => {
+    acc = (acc << 7) | v;
+    bits += 7;
+    if (bits >= 8) {
+      bits -= 8;
+      out[outLen++] = (acc >> bits) & 0xff;
+      acc &= (1 << bits) - 1;
+    }
+  };
+
+  let i = 0;
+  while (i < data.length) {
+    const b0 = data[i];
+    if (b0 < 0x80) {
+      i++;
+      push7(b0);
+      continue;
+    }
+    if (i + 1 >= data.length) {
+      throw new Error(`Truncated UTF-8 in Base122h at ${i}`);
+    }
+    const b1 = data[i + 1];
+    if ((b0 & 0xe0) !== 0xc0 || (b1 & 0xc0) !== 0x80) {
+      throw new Error(`Invalid UTF-8 in Base122h at ${i}`);
+    }
+    const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+    if (cp < 0x100 || cp >= 0x300) {
+      throw new Error(`Invalid Base122h code point U+${cp.toString(16)} at ${i}`);
+    }
+    i += 2;
+    const val = cp - 0x100;
+    const k = val >> 7;
+    const lo = val & 0x7f;
+    if (k < 3) {
+      push7(forbidden[k]);
+      push7(lo);
+    } else {
+      if (i !== data.length) {
+        throw new Error(`Trailing data after Base122h EOF sentinel at ${i}`);
+      }
+      push7(lo);
+    }
+  }
+  return out.subarray(0, outLen);
+}
+
 async function unpackMohabbatNextBundle(bytes) {
   const len = bytes.length;
   if (len < 64) return null;
@@ -5634,14 +5701,24 @@ async function unpackMohabbatNextBundle(bytes) {
     throw new Error('Invalid mohabbat vegetable: zstd.wasm bounds out of range');
   }
 
-  const zstdWasm = bytes.subarray(zstdOff, zstdOff + zstdLen);
-  const { instance } = await WebAssembly.instantiate(zstdWasm, {});
+  const rawZstdSlice = bytes.subarray(zstdOff, zstdOff + zstdLen);
+  const isRawWasm = rawZstdSlice.length >= 4 &&
+    rawZstdSlice[0] === 0x00 && rawZstdSlice[1] === 0x61 &&
+    rawZstdSlice[2] === 0x73 && rawZstdSlice[3] === 0x6d;
+  const zstdWasm = isRawWasm ? rawZstdSlice : decodeBase64Bytes(rawZstdSlice);
+  const { instance } = await WebAssembly.instantiate(zstdWasm, {
+    env: { js_eval: () => {} }
+  });
   const { memory, zstd_alloc, zstd_decompress } = instance.exports;
   if (!zstd_alloc || !zstd_decompress || !memory) {
     throw new Error('Vegetable zstd.wasm missing required exports');
   }
 
-  const compressedPool = bytes.subarray(poolOff, poolOff + poolLen);
+  const rawPoolSlice = bytes.subarray(poolOff, poolOff + poolLen);
+  const isRawZstd = rawPoolSlice.length >= 4 &&
+    rawPoolSlice[0] === 0x28 && rawPoolSlice[1] === 0xb5 &&
+    rawPoolSlice[2] === 0x2f && rawPoolSlice[3] === 0xfd;
+  const compressedPool = isRawZstd ? rawPoolSlice : decodeBase122h(rawPoolSlice);
   const inPtr = zstd_alloc(compressedPool.length);
   if (!inPtr) {
     throw new Error('Vegetable zstd_alloc failed');

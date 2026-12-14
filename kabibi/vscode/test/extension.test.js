@@ -46,7 +46,7 @@ test('development vegetable resolves from the source checkout layout', async (t)
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kabibi-extension-dev-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const extensionPath = path.join(root, 'kabibi', 'vscode');
-  const vegetablePath = path.join(root, 'release', 'dist', 'kabibi.sh');
+  const vegetablePath = path.join(root, 'release', 'dist', 'kabibi.html');
   await fs.mkdir(extensionPath, { recursive: true });
   await fs.mkdir(path.dirname(vegetablePath), { recursive: true });
   await fs.writeFile(path.join(root, 'go.mod'), 'module test\n');
@@ -71,7 +71,7 @@ test('source checkout selects the development artifact even before it is built',
 
   assert.equal(
     extension.findDevelopmentVegetable(extensionPath),
-    path.join(root, 'release', 'dist', 'kabibi.sh')
+    path.join(root, 'release', 'dist', 'kabibi.html')
   );
 });
 
@@ -248,4 +248,23 @@ test('applyEnvLayers joins PATH using provided delimiter without duplicating ent
   assert.equal(env.PATH, '/opt/zig;/opt/go/bin;C:\\Windows\\System32;C:\\Tools');
   assert.equal(env.ZIG_GLOBAL_CACHE_DIR, '/tmp/zig-cache');
   assert.equal(env.GOROOT, '/opt/go');
+});
+
+test('washmhost-browser unpackVegetableBundle decodes .html vegetables', async (t) => {
+  const htmlPath = path.resolve(__dirname, '..', '..', '..', 'release', 'dist', 'kabibi.html');
+  let bytes;
+  try {
+    bytes = await fs.readFile(htmlPath);
+  } catch {
+    t.skip('release/dist/kabibi.html not built');
+    return;
+  }
+  const browserHostPath = path.resolve(__dirname, '..', '..', '..', 'mohabbat', 'js', 'browser', 'index.js');
+  const browserHostSrc = await fs.readFile(browserHostPath, 'utf8');
+  (0, eval)(browserHostSrc);
+  const bundle = await globalThis.washmhostExports.unpackVegetableBundle(bytes);
+  assert.ok(bundle.brain instanceof ArrayBuffer && bundle.brain.byteLength > 4);
+  const brainMagic = new Uint8Array(bundle.brain, 0, 4);
+  assert.deepEqual([...brainMagic], [0x00, 0x61, 0x73, 0x6d]);
+  assert.ok(bundle.kwemu instanceof ArrayBuffer && bundle.kwemu.byteLength > 4);
 });

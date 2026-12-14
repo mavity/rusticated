@@ -5,8 +5,5 @@ test/**
 node_modules/**
 *.vsix
 .gitignore
-!kabibi.sh
-!washmhost.js
-!washmhost-node.mjs
+!kabibi.html
 !icon.png
-!nodepty-*.node

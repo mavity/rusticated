@@ -532,31 +532,193 @@
     return path.join(repositoryRoot, 'release', 'dist', 'kabibi.html');
   }
 
+  function decodeBase64Bytes(b64Bytes) {
+    const str = new TextDecoder().decode(b64Bytes);
+    if (typeof Buffer === 'function') {
+      return new Uint8Array(Buffer.from(str, 'base64'));
+    }
+    const bin = atob(str);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function decodeBase122h(data) {
+    if (!data || data.length === 0) return new Uint8Array(0);
+    const forbidden = [0x00, 0x0d, 0x3c];
+    const out = new Uint8Array(data.length);
+    let outLen = 0;
+    let acc = 0;
+    let bits = 0;
+
+    const push7 = (v) => {
+      acc = (acc << 7) | v;
+      bits += 7;
+      if (bits >= 8) {
+        bits -= 8;
+        out[outLen++] = (acc >> bits) & 0xff;
+        acc &= (1 << bits) - 1;
+      }
+    };
+
+    let i = 0;
+    while (i < data.length) {
+      const b0 = data[i];
+      if (b0 < 0x80) {
+        i++;
+        push7(b0);
+        continue;
+      }
+      if (i + 1 >= data.length) {
+        throw new Error(`Truncated UTF-8 in Base122h at ${i}`);
+      }
+      const b1 = data[i + 1];
+      if ((b0 & 0xe0) !== 0xc0 || (b1 & 0xc0) !== 0x80) {
+        throw new Error(`Invalid UTF-8 in Base122h at ${i}`);
+      }
+      const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      if (cp < 0x100 || cp >= 0x300) {
+        throw new Error(`Invalid Base122h code point U+${cp.toString(16)} at ${i}`);
+      }
+      i += 2;
+      const val = cp - 0x100;
+      const k = val >> 7;
+      const lo = val & 0x7f;
+      if (k < 3) {
+        push7(forbidden[k]);
+        push7(lo);
+      } else {
+        if (i !== data.length) {
+          throw new Error(`Trailing data after Base122h EOF sentinel at ${i}`);
+        }
+        push7(lo);
+      }
+    }
+    return out.subarray(0, outLen);
+  }
+
+  function parseMhbtPoolToc(pool) {
+    if (pool.length < 16) throw new Error('MHBTPOOL header truncated');
+    const dec = new TextDecoder();
+    if (dec.decode(pool.subarray(0, 8)) !== 'MHBTPOOL') {
+      throw new Error('Invalid MHBTPOOL magic');
+    }
+    const view = new DataView(pool.buffer, pool.byteOffset, pool.byteLength);
+    if (view.getUint32(8, true) !== 1) throw new Error('Unsupported MHBTPOOL version');
+    const count = view.getUint32(12, true);
+    if (pool.length < 16 + count * 40) throw new Error('MHBTPOOL TOC truncated');
+    const entries = new Map();
+    for (let i = 0; i < count; i++) {
+      const base = 16 + i * 40;
+      const rawName = pool.subarray(base, base + 32);
+      const nul = rawName.indexOf(0);
+      const name = dec.decode(nul === -1 ? rawName : rawName.subarray(0, nul));
+      const offset = view.getUint32(base + 32, true);
+      const length = view.getUint32(base + 36, true);
+      if (offset + length > pool.length) {
+        throw new Error(`MHBTPOOL entry out of bounds: ${name}`);
+      }
+      entries.set(name, pool.slice(offset, offset + length));
+    }
+    return entries;
+  }
+
+  async function extractMhbtPoolFromBytes(bytes) {
+    const len = bytes.length;
+    if (len < 64) return null;
+    const dec = new TextDecoder();
+    if (dec.decode(bytes.subarray(len - 8, len)) !== 'MHBTTAIL') {
+      return null;
+    }
+    if (dec.decode(bytes.subarray(len - 32, len - 24)) !== 'MHBTNODE') {
+      throw new Error('Invalid mohabbat vegetable: missing MHBTNODE trailer');
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const poolOff = Number(view.getBigUint64(len - 24, true));
+    const poolLen = Number(view.getBigUint64(len - 16, true));
+    const zstdOff = Number(view.getBigUint64(len - 48, true));
+    const zstdLen = Number(view.getBigUint64(len - 40, true));
+    if (poolOff < 0 || poolLen <= 0 || poolOff + poolLen > len - 64) {
+      throw new Error('Invalid mohabbat vegetable: pool bounds out of range');
+    }
+    if (zstdOff < 0 || zstdLen <= 0 || zstdOff + zstdLen > len - 64) {
+      throw new Error('Invalid mohabbat vegetable: zstd.wasm bounds out of range');
+    }
+
+    const rawZstdSlice = bytes.subarray(zstdOff, zstdOff + zstdLen);
+    const isRawWasm = rawZstdSlice.length >= 4 &&
+      rawZstdSlice[0] === 0x00 && rawZstdSlice[1] === 0x61 &&
+      rawZstdSlice[2] === 0x73 && rawZstdSlice[3] === 0x6d;
+    const zstdWasm = isRawWasm ? rawZstdSlice : decodeBase64Bytes(rawZstdSlice);
+    const { instance } = await WebAssembly.instantiate(zstdWasm, {
+      env: { js_eval: () => {} }
+    });
+    const { memory, zstd_alloc, zstd_decompress } = instance.exports;
+    if (!zstd_alloc || !zstd_decompress || !memory) {
+      throw new Error('Vegetable zstd.wasm missing required exports');
+    }
+
+    const rawPoolSlice = bytes.subarray(poolOff, poolOff + poolLen);
+    const isRawZstd = rawPoolSlice.length >= 4 &&
+      rawPoolSlice[0] === 0x28 && rawPoolSlice[1] === 0xb5 &&
+      rawPoolSlice[2] === 0x2f && rawPoolSlice[3] === 0xfd;
+    const compressedPool = isRawZstd ? rawPoolSlice : decodeBase122h(rawPoolSlice);
+    const inPtr = zstd_alloc(compressedPool.length);
+    if (!inPtr) {
+      throw new Error('Vegetable zstd_alloc failed');
+    }
+    new Uint8Array(memory.buffer, inPtr >>> 0, compressedPool.length).set(compressedPool);
+    const packed = zstd_decompress(inPtr, compressedPool.length);
+    if (packed === 0n) {
+      throw new Error('Vegetable pool zstd decompression failed');
+    }
+    const outPtr = Number(packed & 0xFFFFFFFFn);
+    const outLen = Number(packed >> 32n);
+    const pool = new Uint8Array(memory.buffer, outPtr, outLen);
+    return parseMhbtPoolToc(pool);
+  }
+
+  async function readKabibiVegetableBytes(vscode, extensionUri, options = {}) {
+    const devPath = options.developmentVegetablePath !== undefined
+      ? options.developmentVegetablePath
+      : developmentVegetablePath;
+    if (devPath) {
+      const rawBytes = await require('node:fs/promises').readFile(devPath);
+      return rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    }
+    let lastError = null;
+    for (const name of ['kabibi.html', 'kabibi.sh', 'kabibi.exe', 'kabibi.wasm']) {
+      try {
+        const rawBytes = await vscode.workspace.fs.readFile(
+          vscode.Uri.joinPath(extensionUri, name)
+        );
+        if (rawBytes && rawBytes.byteLength > 0) {
+          return rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+        }
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw new Error(
+      `Unable to read packaged kabibi.html: ${lastError ? lastError.message : 'not found'}`
+    );
+  }
+
   async function ensureRuntimeModules(vscode, extensionUri) {
     if (globalThis.washmhostExports) {
       return { washmhostExports: globalThis.washmhostExports };
     }
     if (!runtimeModulesPromise) {
       runtimeModulesPromise = (async () => {
-        let bytes;
-        if (developmentVegetablePath && extensionUri && extensionUri.fsPath) {
-          const path = require('node:path');
-          const devBrowserPath = path.resolve(
-            extensionUri.fsPath,
-            '..',
-            '..',
-            'mohabbat',
-            'washmhost',
-            'js',
-            'browser',
-            'index.js'
-          );
-          bytes = await require('node:fs/promises').readFile(devBrowserPath);
-        } else {
-          const uri = vscode.Uri.joinPath(extensionUri, 'washmhost.js');
-          bytes = await vscode.workspace.fs.readFile(uri);
+        const bytes = await readKabibiVegetableBytes(vscode, extensionUri);
+        const poolEntries = await extractMhbtPoolFromBytes(bytes);
+        const browserJsBytes = poolEntries && poolEntries.get('washmhost-browser.js');
+        if (!browserJsBytes) {
+          throw new Error('kabibi.html MHBTPOOL missing washmhost-browser.js');
         }
-        (0, eval)(new TextDecoder('utf-8').decode(bytes));
+        (0, eval)(new TextDecoder('utf-8').decode(browserJsBytes));
         if (!globalThis.washmhostExports) {
           throw new Error('Failed to initialize washmhostExports');
         }
@@ -569,14 +731,32 @@
     return runtimeModulesPromise;
   }
 
-  async function ensureNodeWashmhost(extensionPath) {
+  function materializePoolBinary(name, bytes) {
+    const crypto = require('node:crypto');
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+    const dir = path.join(os.tmpdir(), `kabibi-vscode-${hash}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const targetPath = path.join(dir, name);
+    try {
+      const stat = fs.statSync(targetPath);
+      if (stat.size === bytes.byteLength) return targetPath;
+    } catch (_) {}
+    fs.writeFileSync(targetPath, bytes);
+    return targetPath;
+  }
+
+  async function ensureNodeWashmhost(poolEntries) {
     if (!nodeWashmhostPromise) {
       nodeWashmhostPromise = (async () => {
-        const path = require('node:path');
         const { pathToFileURL } = require('node:url');
-        const modulePath = developmentVegetablePath
-          ? path.resolve(extensionPath, '..', '..', 'mohabbat', 'washmhost', 'js', 'node', 'index.js')
-          : path.join(extensionPath, 'washmhost-node.mjs');
+        const nodeJsBytes = poolEntries && poolEntries.get('washmhost-node.js');
+        if (!nodeJsBytes) {
+          throw new Error('kabibi.html MHBTPOOL missing washmhost-node.js');
+        }
+        const modulePath = materializePoolBinary('washmhost-node.mjs', nodeJsBytes);
         return import(pathToFileURL(modulePath).href);
       })().catch((err) => {
         nodeWashmhostPromise = null;
@@ -587,42 +767,32 @@
   }
 
   async function unpackKabibiBundleBytes(vscode, extensionUri, washmhostExports, options = {}) {
-    const devPath = options.developmentVegetablePath !== undefined
-      ? options.developmentVegetablePath
-      : developmentVegetablePath;
-    let rawBytes;
-    if (devPath) {
-      rawBytes = await require('node:fs/promises').readFile(devPath);
-    } else {
-      let lastError = null;
-      for (const name of ['kabibi.html', 'kabibi.sh', 'kabibi.exe', 'kabibi.wasm']) {
-        try {
-          rawBytes = await vscode.workspace.fs.readFile(
-            vscode.Uri.joinPath(extensionUri, name)
-          );
-          if (rawBytes && rawBytes.byteLength > 0) break;
-        } catch (err) {
-          lastError = err;
-        }
-      }
-      if (!rawBytes || rawBytes.byteLength === 0) {
-        throw new Error(
-          `Unable to read packaged kabibi.sh, kabibi.exe, or kabibi.wasm: ${lastError ? lastError.message : 'not found'}`
-        );
-      }
-    }
-    const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    const bytes = await readKabibiVegetableBytes(vscode, extensionUri, options);
     let brain;
     let kwemu = null;
+    let poolEntries = null;
     if (bytes.length >= 4 &&
         bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) {
       brain = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    } else if (typeof washmhostExports.unpackVegetableBundle === 'function') {
-      const bundle = await washmhostExports.unpackVegetableBundle(bytes);
-      brain = bundle.brain;
-      kwemu = bundle.kwemu || null;
     } else {
-      brain = await washmhostExports.unpackVegetable(bytes);
+      poolEntries = await extractMhbtPoolFromBytes(bytes);
+      if (poolEntries) {
+        const brainSlice = poolEntries.get('brain.wasm');
+        if (!brainSlice) {
+          throw new Error('MHBTPOOL missing brain.wasm');
+        }
+        brain = brainSlice.buffer.slice(brainSlice.byteOffset, brainSlice.byteOffset + brainSlice.byteLength);
+        const kwemuSlice = poolEntries.get('kwemu.wasm');
+        if (kwemuSlice && kwemuSlice.length > 0) {
+          kwemu = kwemuSlice.buffer.slice(kwemuSlice.byteOffset, kwemuSlice.byteOffset + kwemuSlice.byteLength);
+        }
+      } else if (typeof washmhostExports.unpackVegetableBundle === 'function') {
+        const bundle = await washmhostExports.unpackVegetableBundle(bytes);
+        brain = bundle.brain;
+        kwemu = bundle.kwemu || null;
+      } else {
+        brain = await washmhostExports.unpackVegetable(bytes);
+      }
     }
     let kwemuModule = null;
     if (kwemu && (kwemu instanceof ArrayBuffer || ArrayBuffer.isView(kwemu)) &&
@@ -633,7 +803,7 @@
         console.warn('[Kabibi] Failed to precompile kwemu.wasm:', err);
       }
     }
-    return { brain, kwemu, kwemuModule };
+    return { brain, kwemu, kwemuModule, poolEntries };
   }
 
   async function loadCachedKabibiBundle(vscode, extensionUri, washmhostExports, options = {}) {
@@ -839,22 +1009,16 @@
   }
 
   async function createNodeWashmhost(vscode, context, options) {
-    const fs = require('node:fs');
     const path = require('node:path');
     const { washmhostExports } = await ensureRuntimeModules(vscode, context.extensionUri);
-    const [nodeModule, bundle] = await Promise.all([
-      ensureNodeWashmhost(context.extensionUri.fsPath),
-      loadCachedKabibiBundle(vscode, context.extensionUri, washmhostExports)
-    ]);
+    const bundle = await loadCachedKabibiBundle(vscode, context.extensionUri, washmhostExports);
+    const nodeModule = await ensureNodeWashmhost(bundle.poolEntries);
     const addonName = `nodepty-${process.platform}-${process.arch}.node`;
-    const devAddonPath = developmentVegetablePath
-      ? path.resolve(context.extensionUri.fsPath, '..', '..', 'mohabbat-next', 'brot', 'node', 'out', addonName)
-      : null;
-    const stagedAddonPath = path.join(context.extensionUri.fsPath, addonName);
-    const addonPath = (devAddonPath && fs.existsSync(devAddonPath)) ? devAddonPath : stagedAddonPath;
-    if (!fs.existsSync(addonPath)) {
-      throw new Error(`Node PTY addon is missing: ${addonPath}`);
+    const addonBytes = bundle.poolEntries && bundle.poolEntries.get(addonName);
+    if (!addonBytes) {
+      throw new Error(`Node PTY addon is missing from kabibi.html MHBTPOOL: ${addonName}`);
     }
+    const addonPath = materializePoolBinary(addonName, addonBytes);
     const { mounts, envLayers } = await getSharedNodeMounts(vscode, nodeModule, washmhostExports);
     let env = {
       ...process.env,

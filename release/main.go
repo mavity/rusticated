@@ -201,7 +201,7 @@ func main() {
 
 	// Step 3: Stage website bundle into release/dist
 	fmt.Println("\n--------------------------------------------------------------------------------")
-	fmt.Println("🍆  [Website Bundle] Staging index.html with embedded icons, README.md, washmhost.js, and .nojekyll")
+	fmt.Println("🍆  [Website Bundle] Staging index.html with embedded icons, README.md, port-proxy, and .nojekyll")
 	fmt.Println("--------------------------------------------------------------------------------")
 
 	siteAssets := []struct {
@@ -209,31 +209,9 @@ func main() {
 		dst string
 	}{
 		{src: filepath.Join(ws, "README.md"), dst: filepath.Join(distDir, "README.md")},
-		{src: filepath.Join(ws, "mohabbat", "js", "browser", "index.js"), dst: filepath.Join(distDir, "washmhost.js")},
-		{src: filepath.Join(ws, "mohabbat", "js", "browser", "net-bridge.js"), dst: filepath.Join(distDir, "net-bridge.js")},
-		{src: filepath.Join(ws, "release", "site", "bridge.html"), dst: filepath.Join(distDir, "bridge.html")},
-		{src: filepath.Join(ws, "mohabbat", "js", "browser", "net-bridge.js"), dst: filepath.Join(distDir, "port-proxy", "net-bridge.js")},
 		{src: filepath.Join(ws, "release", "site", "port-proxy", "sw.js"), dst: filepath.Join(distDir, "port-proxy", "sw.js")},
 		{src: filepath.Join(ws, "release", "site", "port-proxy", "shell.html"), dst: filepath.Join(distDir, "port-proxy", "shell.html")},
-		{src: filepath.Join(ws, "mohabbat", "js", "browser", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost.js")},
-		{src: filepath.Join(ws, "mohabbat", "js", "node", "index.js"), dst: filepath.Join(ws, "kabibi", "vscode", "washmhost-node.mjs")},
 		{src: filepath.Join(distDir, "kabibi.html"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.html")},
-	}
-	for _, name := range []string{
-		"linux-x64",
-		"linux-arm64",
-		"darwin-x64",
-		"darwin-arm64",
-		"win32-x64",
-		"win32-arm64",
-	} {
-		siteAssets = append(siteAssets, struct {
-			src string
-			dst string
-		}{
-			src: filepath.Join(ws, "mohabbat", "brot", "node", "out", "nodepty-"+name+".node"),
-			dst: filepath.Join(ws, "kabibi", "vscode", "nodepty-"+name+".node"),
-		})
 	}
 
 	for _, sa := range siteAssets {
@@ -246,12 +224,29 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	for _, staleMountAsset := range []string{
+	staleAssets := []string{
 		filepath.Join(distDir, "mount_fs.js"),
+		filepath.Join(distDir, "washmhost.js"),
+		filepath.Join(distDir, "net-bridge.js"),
+		filepath.Join(distDir, "bridge.html"),
+		filepath.Join(distDir, "port-proxy", "net-bridge.js"),
 		filepath.Join(ws, "kabibi", "vscode", "mount_fs.js"),
+		filepath.Join(ws, "kabibi", "vscode", "washmhost.js"),
+		filepath.Join(ws, "kabibi", "vscode", "washmhost-node.mjs"),
+	}
+	for _, name := range []string{
+		"linux-x64",
+		"linux-arm64",
+		"darwin-x64",
+		"darwin-arm64",
+		"win32-x64",
+		"win32-arm64",
 	} {
-		if err := os.Remove(staleMountAsset); err != nil && !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "\n🍆  FAILED: remove obsolete mount filesystem asset %s: %v\n", staleMountAsset, err)
+		staleAssets = append(staleAssets, filepath.Join(ws, "kabibi", "vscode", "nodepty-"+name+".node"))
+	}
+	for _, staleAsset := range staleAssets {
+		if err := os.Remove(staleAsset); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "\n🍆  FAILED: remove obsolete staged asset %s: %v\n", staleAsset, err)
 			os.Exit(1)
 		}
 	}

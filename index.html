@@ -15,6 +15,442 @@
       'use strict';
 
       const params = new URLSearchParams(location.search);
+      if (params.get('bridge') === '1') {
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+
+        const parsePortOrigin = (origin) => {
+          if (typeof origin !== 'string') return null;
+          let match = /^https:\/\/([1-9][0-9]{0,4})\.kabi\.bi$/i.exec(origin);
+          if (!match) {
+            match = /^https?:\/\/([1-9][0-9]{0,4})\.localhost(?::\d+)?$/i.exec(origin);
+          }
+          if (!match) return null;
+          const port = Number(match[1]);
+          return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+        };
+
+        const concatBytes = (...parts) => {
+          let total = 0;
+          for (const p of parts) if (p) total += p.length;
+          const out = new Uint8Array(total);
+          let offset = 0;
+          for (const p of parts) {
+            if (!p || p.length === 0) continue;
+            out.set(p, offset);
+            offset += p.length;
+          }
+          return out;
+        };
+
+        const serializeHttpRequest = (reqInfo, bodyInput = null) => {
+          const method = String((reqInfo && reqInfo.method) || 'GET').toUpperCase();
+          const rawUrl = String((reqInfo && (reqInfo.path || reqInfo.url)) || '/');
+          const target = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`;
+          const defaultHost = reqInfo && reqInfo.host ? String(reqInfo.host) : 'localhost';
+          let bodyBytes = null;
+          if (bodyInput !== null && bodyInput !== undefined) {
+            if (bodyInput instanceof Uint8Array) bodyBytes = bodyInput;
+            else if (bodyInput instanceof ArrayBuffer) bodyBytes = new Uint8Array(bodyInput);
+            else if (ArrayBuffer.isView(bodyInput)) {
+              bodyBytes = new Uint8Array(bodyInput.buffer, bodyInput.byteOffset, bodyInput.byteLength);
+            }
+          }
+          const hopByHop = new Set([
+            'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-length'
+          ]);
+          const lines = [`${method} ${target} HTTP/1.1`];
+          let hasHost = false;
+          for (const pair of (reqInfo && Array.isArray(reqInfo.headers) ? reqInfo.headers : [])) {
+            if (!Array.isArray(pair) || pair.length < 2) continue;
+            const name = String(pair[0]);
+            const lower = name.toLowerCase();
+            if (hopByHop.has(lower)) continue;
+            if (lower === 'host') hasHost = true;
+            lines.push(`${name}: ${pair[1]}`);
+          }
+          if (!hasHost) lines.push(`Host: ${defaultHost}`);
+          lines.push('Connection: close');
+          if (bodyBytes && bodyBytes.length > 0) lines.push(`Content-Length: ${bodyBytes.length}`);
+          const headBytes = encoder.encode(lines.join('\r\n') + '\r\n\r\n');
+          return bodyBytes && bodyBytes.length > 0 ? concatBytes(headBytes, bodyBytes) : headBytes;
+        };
+
+        const indexOfCRLFCRLF = (buf) => {
+          for (let i = 0; i <= buf.length - 4; i++) {
+            if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+          }
+          return -1;
+        };
+
+        const indexOfCRLF = (buf) => {
+          for (let i = 0; i <= buf.length - 2; i++) {
+            if (buf[i] === 13 && buf[i + 1] === 10) return i;
+          }
+          return -1;
+        };
+
+        const createHttpResponseParser = (opts) => {
+          const method = String(opts.method || 'GET').toUpperCase();
+          let buffer = new Uint8Array(0);
+          let headersDone = false;
+          let finished = false;
+          let bodyMode = 'eof';
+          let remainingLength = 0;
+          let chunkState = 'size';
+          let chunkRemaining = 0;
+
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            opts.onEnd();
+          };
+          const fail = (err) => {
+            if (finished) return;
+            finished = true;
+            opts.onError(err instanceof Error ? err : new Error(String(err)));
+          };
+          const processBody = () => {
+            if (finished) return;
+            if (bodyMode === 'none') {
+              buffer = new Uint8Array(0);
+              finish();
+              return;
+            }
+            if (bodyMode === 'eof') {
+              if (buffer.length > 0) {
+                const out = buffer;
+                buffer = new Uint8Array(0);
+                opts.onBodyChunk(out);
+              }
+              return;
+            }
+            if (bodyMode === 'length') {
+              if (remainingLength === 0) {
+                buffer = new Uint8Array(0);
+                finish();
+                return;
+              }
+              if (buffer.length === 0) return;
+              const take = Math.min(remainingLength, buffer.length);
+              const out = buffer.subarray(0, take);
+              buffer = buffer.subarray(take);
+              remainingLength -= take;
+              if (out.length > 0) opts.onBodyChunk(out);
+              if (remainingLength === 0) finish();
+              return;
+            }
+            while (!finished) {
+              if (chunkState === 'size') {
+                const lineEnd = indexOfCRLF(buffer);
+                if (lineEnd === -1) return;
+                const rawLine = decoder.decode(buffer.subarray(0, lineEnd));
+                buffer = buffer.subarray(lineEnd + 2);
+                const semi = rawLine.indexOf(';');
+                const hex = (semi >= 0 ? rawLine.slice(0, semi) : rawLine).trim();
+                const size = parseInt(hex, 16);
+                if (!Number.isFinite(size) || size < 0) {
+                  fail(new Error(`Invalid HTTP chunk size: "${rawLine}"`));
+                  return;
+                }
+                if (size === 0) {
+                  chunkState = 'trailers';
+                  continue;
+                }
+                chunkRemaining = size;
+                chunkState = 'data';
+              } else if (chunkState === 'data') {
+                if (buffer.length === 0) return;
+                const take = Math.min(chunkRemaining, buffer.length);
+                const out = buffer.subarray(0, take);
+                buffer = buffer.subarray(take);
+                chunkRemaining -= take;
+                if (out.length > 0) opts.onBodyChunk(out);
+                if (chunkRemaining === 0) chunkState = 'data-crlf';
+                else return;
+              } else if (chunkState === 'data-crlf') {
+                if (buffer.length < 2) return;
+                if (buffer[0] !== 13 || buffer[1] !== 10) {
+                  fail(new Error('Invalid HTTP chunk terminator'));
+                  return;
+                }
+                buffer = buffer.subarray(2);
+                chunkState = 'size';
+              } else if (chunkState === 'trailers') {
+                if (buffer.length >= 2 && buffer[0] === 13 && buffer[1] === 10) {
+                  buffer = buffer.subarray(2);
+                  finish();
+                  return;
+                }
+                const endIdx = indexOfCRLFCRLF(buffer);
+                if (endIdx === -1) return;
+                buffer = buffer.subarray(endIdx + 4);
+                finish();
+                return;
+              }
+            }
+          };
+
+          return {
+            push(chunk) {
+              if (finished || !chunk || chunk.length === 0) return;
+              const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+              buffer = buffer.length === 0 ? bytes : concatBytes(buffer, bytes);
+              if (!headersDone) {
+                const hdrEnd = indexOfCRLFCRLF(buffer);
+                if (hdrEnd === -1) return;
+                const headerText = decoder.decode(buffer.subarray(0, hdrEnd));
+                buffer = buffer.subarray(hdrEnd + 4);
+                const lines = headerText.split('\r\n');
+                const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})(?:\s+(.*))?$/i.exec(lines[0] || '');
+                if (!statusMatch) {
+                  fail(new Error(`Invalid HTTP status line: "${lines[0] || ''}"`));
+                  return;
+                }
+                const status = Number(statusMatch[1]);
+                const statusText = statusMatch[2] || '';
+                const headers = [];
+                let contentLength = null;
+                let isChunked = false;
+                for (let i = 1; i < lines.length; i++) {
+                  const colon = lines[i].indexOf(':');
+                  if (colon <= 0) continue;
+                  const name = lines[i].slice(0, colon).trim();
+                  const value = lines[i].slice(colon + 1).trim();
+                  headers.push([name, value]);
+                  const lower = name.toLowerCase();
+                  if (lower === 'transfer-encoding' && /\bchunked\b/i.test(value)) isChunked = true;
+                  else if (lower === 'content-length' && /^\d+$/.test(value)) contentLength = Number(value);
+                }
+                if (method === 'HEAD' || (status >= 100 && status < 200) || status === 204 || status === 304) {
+                  bodyMode = 'none';
+                } else if (isChunked) {
+                  bodyMode = 'chunked';
+                } else if (contentLength !== null) {
+                  bodyMode = 'length';
+                  remainingLength = contentLength;
+                } else {
+                  bodyMode = 'eof';
+                }
+                headersDone = true;
+                opts.onHeaders({ status, statusText, headers });
+              }
+              processBody();
+            },
+            eof() {
+              if (finished) return;
+              if (!headersDone) {
+                fail(new Error('Unexpected EOF before HTTP response headers'));
+                return;
+              }
+              if (bodyMode === 'eof') {
+                processBody();
+                finish();
+                return;
+              }
+              if (bodyMode === 'none' || (bodyMode === 'length' && remainingLength === 0)) {
+                finish();
+                return;
+              }
+              fail(new Error('Unexpected EOF in HTTP response body'));
+            }
+          };
+        };
+
+        const nodeId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+          ? crypto.randomUUID()
+          : ('bridge-' + Math.random().toString(36).slice(2) + '-' + Date.now());
+        const channel = (typeof BroadcastChannel === 'function' && globalThis.location && globalThis.location.origin !== 'null')
+          ? new BroadcastChannel('mohabbat-net-v1')
+          : null;
+        const pendingConnects = new Map();
+        const activeConns = new Map();
+        const makeId = () => (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+          ? crypto.randomUUID()
+          : (nodeId + '-' + Math.random().toString(36).slice(2) + '-' + Date.now());
+        const postNet = (msg) => {
+          if (!channel) return;
+          try { channel.postMessage(msg); } catch (_) {}
+        };
+
+        if (channel) {
+          channel.addEventListener('message', (event) => {
+            const msg = event && event.data;
+            if (!msg || typeof msg !== 'object' || msg.from === nodeId) return;
+            if (msg.to && msg.to !== nodeId) return;
+            if (msg.type === 'connect-ack') {
+              const pending = pendingConnects.get(msg.connId);
+              if (!pending) return;
+              clearTimeout(pending.timer);
+              pendingConnects.delete(msg.connId);
+              pending.onConnected(msg.from);
+              return;
+            }
+            if (msg.type === 'connect-err') {
+              const pendingErr = pendingConnects.get(msg.connId);
+              if (!pendingErr) return;
+              clearTimeout(pendingErr.timer);
+              pendingConnects.delete(msg.connId);
+              activeConns.delete(msg.connId);
+              pendingErr.onError(msg.code || 'ECONNREFUSED');
+              return;
+            }
+            const conn = activeConns.get(msg.connId);
+            if (!conn) return;
+            if (msg.type === 'data') conn.onData(msg.seq, msg.payload);
+            else if (msg.type === 'eof') conn.onEof();
+            else if (msg.type === 'close') conn.onClose();
+          });
+        }
+
+        const handleHttpRequest = (portNum, req, reply) => {
+          if (!channel) {
+            reply({
+              type: 'http-headers', id: req.id, status: 503, statusText: 'Service Unavailable',
+              headers: [['Content-Type', 'text/plain; charset=utf-8']]
+            });
+            reply({ type: 'http-chunk', id: req.id, chunk: encoder.encode('BroadcastChannel unavailable') });
+            reply({ type: 'http-end', id: req.id });
+            return;
+          }
+          const connId = makeId();
+          let peerId = null;
+          let outSeq = 0;
+          let inSeq = 0;
+          const outOfOrder = new Map();
+          let headersSent = false;
+          let closed = false;
+          const parser = createHttpResponseParser({
+            method: req.method,
+            onHeaders: (res) => {
+              headersSent = true;
+              reply({ type: 'http-headers', id: req.id, status: res.status, statusText: res.statusText, headers: res.headers });
+            },
+            onBodyChunk: (chunk) => {
+              const copy = chunk.slice();
+              reply({ type: 'http-chunk', id: req.id, chunk: copy }, [copy.buffer]);
+            },
+            onEnd: () => {
+              if (closed) return;
+              closed = true;
+              activeConns.delete(connId);
+              postNet({ type: 'close', connId, from: nodeId, to: peerId });
+              reply({ type: 'http-end', id: req.id });
+            },
+            onError: (err) => {
+              if (closed) return;
+              closed = true;
+              activeConns.delete(connId);
+              postNet({ type: 'close', connId, from: nodeId, to: peerId });
+              if (!headersSent) {
+                reply({
+                  type: 'http-headers', id: req.id, status: 502, statusText: 'Bad Gateway',
+                  headers: [['Content-Type', 'text/plain; charset=utf-8']]
+                });
+                reply({ type: 'http-chunk', id: req.id, chunk: encoder.encode('Bad Gateway: ' + err.message) });
+                reply({ type: 'http-end', id: req.id });
+              } else {
+                reply({ type: 'http-error', id: req.id, message: err.message });
+              }
+            }
+          });
+          activeConns.set(connId, {
+            onData: (seq, payload) => {
+              if (closed) return;
+              const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+              if (seq === inSeq) {
+                inSeq++;
+                parser.push(bytes);
+                while (outOfOrder.has(inSeq)) {
+                  const next = outOfOrder.get(inSeq);
+                  outOfOrder.delete(inSeq);
+                  inSeq++;
+                  parser.push(next);
+                }
+              } else if (seq > inSeq) {
+                outOfOrder.set(seq, bytes);
+              }
+            },
+            onEof: () => { if (!closed) parser.eof(); },
+            onClose: () => {
+              if (closed) return;
+              parser.eof();
+              closed = true;
+              activeConns.delete(connId);
+            }
+          });
+          const timer = setTimeout(() => {
+            pendingConnects.delete(connId);
+            activeConns.delete(connId);
+            if (closed) return;
+            closed = true;
+            reply({
+              type: 'http-headers', id: req.id, status: 502, statusText: 'Bad Gateway',
+              headers: [['Content-Type', 'text/plain; charset=utf-8']]
+            });
+            reply({
+              type: 'http-chunk', id: req.id,
+              chunk: encoder.encode('No vegetable is currently listening on port ' + portNum + '.')
+            });
+            reply({ type: 'http-end', id: req.id });
+          }, 300);
+          pendingConnects.set(connId, {
+            timer,
+            onConnected: (remotePeerId) => {
+              peerId = remotePeerId;
+              const rawReq = serializeHttpRequest({
+                method: req.method, path: req.path, host: req.host || (portNum + '.kabi.bi'), headers: req.headers
+              }, req.body);
+              postNet({ type: 'data', connId, from: nodeId, to: peerId, seq: outSeq++, payload: rawReq });
+              postNet({ type: 'eof', connId, from: nodeId, to: peerId });
+            },
+            onError: (code) => {
+              if (closed) return;
+              closed = true;
+              reply({
+                type: 'http-headers', id: req.id, status: 502, statusText: 'Bad Gateway',
+                headers: [['Content-Type', 'text/plain; charset=utf-8']]
+              });
+              reply({
+                type: 'http-chunk', id: req.id,
+                chunk: encoder.encode('Connection refused on port ' + portNum + ' (' + code + ').')
+              });
+              reply({ type: 'http-end', id: req.id });
+            }
+          });
+          postNet({ type: 'connect-req', connId, from: nodeId, port: portNum, scope: 'loopback' });
+        };
+
+        globalThis.addEventListener('message', (event) => {
+          const portNum = parsePortOrigin(event.origin);
+          if (!portNum) return;
+          const data = event.data;
+          if (!data || typeof data !== 'object') return;
+          if (data.type === 'bridge-init' && event.ports && event.ports[0]) {
+            const swPort = event.ports[0];
+            swPort.addEventListener('message', (swEvent) => {
+              const req = swEvent && swEvent.data;
+              if (!req || req.type !== 'http-request') return;
+              handleHttpRequest(portNum, req, (msg, transfer) => {
+                try { swPort.postMessage(msg, transfer || []); } catch (_) {}
+              });
+            });
+            if (typeof swPort.start === 'function') swPort.start();
+            return;
+          }
+          if (data.type === 'http-request' && event.source) {
+            handleHttpRequest(portNum, data, (msg, transfer) => {
+              try { event.source.postMessage(msg, event.origin, transfer || []); } catch (_) {}
+            });
+          }
+        });
+
+        if (globalThis.parent && globalThis.parent !== globalThis) {
+          try { globalThis.parent.postMessage({ type: 'bridge-ready' }, '*'); } catch (_) {}
+        }
+        return;
+      }
+
       const customArtifact = params.get('artifact') || params.get('wasm');
       const candidates = customArtifact
         ? [customArtifact]
