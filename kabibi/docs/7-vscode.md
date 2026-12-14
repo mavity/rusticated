@@ -14,7 +14,7 @@ minimum release.
 
 Use stable public APIs only. The stable tool API does not expose a chat-session
 identifier or a chat-session-ended event. This design does not require either:
-each `exec` is a one-shot shell invocation, and only an execution ejected into
+each `run` is a one-shot shell invocation, and only an execution ejected into
 the background remains addressable by its returned job ID. Do not add a
 Copilot-session shell ID or depend on proposed/private chat APIs.
 
@@ -25,10 +25,10 @@ user interaction. The VS Code product intentionally separates those concerns:
 
 - The **visible Kabibi terminal** is a shell, not a Kabibi AI chat.
 - **Copilot integration** is provided by extension-owned language model tools.
-  Each `exec` starts a one-shot shell; a completed invocation is discarded.
-- Visible terminals are independent persistent shells. A Copilot `exec` never
-  attaches to one; only a command ejected by `exec` remains available to
-  `term_read`, `term_input`, or `term_kill` by its returned job ID.
+  Each `run` starts a one-shot shell; a completed invocation is discarded.
+- Visible terminals are independent persistent shells. A Copilot `run` never
+  attaches to one; only a command ejected by `run` remains available to
+  `run_read` or `run_send` by its returned job ID.
 
 The extension must not attach Copilot to a particular visible terminal or
 redirect terminal keystrokes to it.
@@ -70,48 +70,47 @@ In this mode:
 - Shell commands and the Ctrl+O file manager remain available.
 
 This restriction applies to the shell processes used by both the visible
-terminal and individual Copilot `exec` invocations. It does **not** disable the
+terminal and individual Copilot `run` invocations. It does **not** disable the
 extension's separate Copilot-facing tools.
 
 ## Copilot-facing tools
 
 The extension contributes its own VS Code Language Model Tools. These are not
 VS Code's built-in `run_in_terminal` tool and do not control a visible terminal.
-The first release exposes Kabibi's terminal-tool contract:
+The extension exposes Kabibi's aligned terminal-tool contract:
 
-- `exec`
-- `term_read`
-- `term_input`
-- `term_kill`
+- `run`
+- `run_read`
+- `run_send`
 
-Tool input and output should remain compatible with Kabibi's existing tool
-definitions in [`ui/shell/tools_exec.go`](../ui/shell/tools_exec.go). Preserve
-the structured status fields and textual result/footer. In particular, an
-`exec` result must communicate its exit status, cwd, and background job ID when
-applicable. `exec` has no shell/session ID input. Each call starts a fresh
-execution session with the extension's configured starting environment and
+Tool input and output remain aligned with Kabibi's tool definitions in
+[`ui/shell/tools_exec.go`](../ui/shell/tools_exec.go), returning tuned Markdown
+tailored to the execution state. In particular, a `run` result communicates
+output, non-zero exit status, `cwd` when relevant, and the unified job `id` when
+ejected or truncated. `run` has no shell/session ID input. Each call starts a
+fresh execution session with the extension's configured starting environment and
 working directory; changes to cwd, environment, or functions are not carried
-into the next `exec`. A normally completed invocation disposes its session. If
-it is ejected, the result returns an ID for that still-running execution; only
-`term_*` calls use that ID.
+into the next `run`. A normally completed invocation disposes its session. If
+it is ejected, the result returns an `id` for that still-running execution; only
+`run_read` and `run_send` calls use that `id`.
 
 ### One-shot execution and ejected-job lifetime
 
-Every `exec` invocation is independent. A completed command leaves no shell
+Every `run` invocation is independent. A completed command leaves no shell
 state for a later invocation to resume. A command that exceeds its foreground
 timeout is the exception: its live execution is ejected and remains addressable
-through the returned job ID. `term_read`, `term_input`, and `term_kill` accept
-that ID; they do not accept or require a shell-session ID.
+through the returned job `id`. `run_read` and `run_send` (including termination
+sentinels) accept that `id`; they do not accept or require a shell-session ID.
 
-The extension's job registry must route every returned ID to exactly one
+The extension's job registry must route every returned `id` to exactly one
 ejected execution, including when ejections come from separate or concurrent
-Copilot calls. IDs must not collide while their executions remain live. Existing `pid_id`
-values are local to an `ExecutionSession`, so the extension must allocate a
-unique tool-visible integer ID and map it to the originating execution session
-and its local `pid_id`. The `exec` result and footer expose the tool-visible ID;
-`term_*` inputs are translated back to the local ID. Unknown or expired IDs are
-explicit tool errors; they must never target another execution or a visible
-terminal.
+Copilot calls. IDs must not collide while their executions remain live. Local
+IDs are scoped to an `ExecutionSession`, so the extension allocates a unique
+tool-visible integer `id` and maps it to the originating execution session and
+its local `id`. The `run` Markdown result exposes the tool-visible `id`;
+`run_read` and `run_send` inputs are translated back to the local `id`. Unknown
+or expired IDs are explicit tool errors; they must never target another
+execution or a visible terminal.
 
 An ejected execution may outlive the Copilot call that created it. Reclaim
 abandoned background executions through a bounded, extension-owned idle lease,
@@ -121,24 +120,25 @@ deactivation terminates every remaining ejected execution.
 
 ### Background ejection
 
-Ejection applies only to the current `exec` invocation. The ejected execution
+Ejection applies only to the current `run` invocation. The ejected execution
 keeps running with its original runner and state; it is not resumed by a later
-`exec` and is never transferred to a visible terminal.
+`run` and is never transferred to a visible terminal.
 
-When an `exec` exceeds its foreground timeout:
+When a `run` exceeds its foreground timeout:
 
 1. Kabibi ejects the still-running command into a managed background job.
 2. The command keeps running with its original runner and state.
-3. The `exec` result reports the job ID and directs Copilot to `term_read`,
-   `term_input`, or `term_kill` with that ID.
-4. The one-shot shell is not reused by a later `exec`; state changes made by
+3. The `run` result reports the job `id` and directs Copilot to `run_read` or
+   `run_send` with that `id`.
+4. The one-shot shell is not reused by a later `run`; state changes made by
    the ejected execution do not flow into later invocations.
-5. Once the job exits, is killed, or expires, its execution state is disposed.
+5. Once the job exits, is terminated via `run_send`, or expires, its execution
+   state is disposed.
 
 The implementation must use Kabibi's existing eject behavior rather than
 reimplementing state copying or job ownership in JavaScript. The extension
-owns only the routing map from its unique tool-visible ID to the originating
-`ExecutionSession` and local `pid_id`. Relevant behavior and coverage are in
+owns only the routing map from its unique tool-visible `id` to the originating
+`ExecutionSession` and local `id`. Relevant behavior and coverage are in
 [`ui/shell/exec_session.go`](../ui/shell/exec_session.go) and
 [`ui/shell/exec_session_eject_test.go`](../ui/shell/exec_session_eject_test.go).
 
@@ -146,17 +146,17 @@ owns only the routing map from its unique tool-visible ID to the originating
 
 The extension uses VS Code's Language Model Tool API and its normal tool
 acceptance flow. `prepareInvocation` supplies useful confirmation context,
-including the command and explanation for `exec`, or the addressed job and
-action for a `term_*` call. It must be side-effect-free; shell creation and
-command execution happen only in `invoke`. Returning confirmation messages
-requests VS Code's normal confirmation UI, but remembered approvals or
+including the command and explanation for `run`, or the addressed job and
+action for a `run_read` / `run_send` call. It must be side-effect-free; shell
+creation and command execution happen only in `invoke`. Returning confirmation
+messages requests VS Code's normal confirmation UI, but remembered approvals or
 auto-approval policies may bypass a fresh prompt. The extension must not add a
 competing Kabibi-specific prompt or claim that confirmation is a sandbox.
 
 The invocation cancellation token is passed to the active tool operation. If
 the user cancels a foreground invocation, the active command is cancelled using
-Kabibi's cancellation path. Cancelling a `term_read` must not kill its job.
-Timeout is different: it ejects the command and returns a job ID rather than
+Kabibi's cancellation path. Cancelling a `run_read` must not kill its job.
+Timeout is different: it ejects the command and returns a job `id` rather than
 cancelling it. Cancellation is per invocation, not a chat-session-end signal.
 
 Errors must be returned as errors to VS Code, not disguised as successful tool
@@ -340,12 +340,12 @@ guest environment data; they are not a host-control channel.
 The extension is responsible for:
 
 1. Constructing an in-process washmhost instance for each visible terminal.
-2. Starting a fresh in-process washmhost instance for each `exec`, disposing it on normal completion,
+2. Starting a fresh in-process washmhost instance for each `run`, disposing it on normal completion,
    and retaining only executions ejected into the background.
 3. Hosting the Kabibi tool-server guest in-process and routing tool requests
-   directly, with an extension-owned registry routing `term_*` calls by the
-   returned ejected-job ID. Do not create a child process or machine-wide
-   listener.
+   directly, with an extension-owned registry routing `run_read` and `run_send`
+   calls by the returned ejected-job ID. Do not create a child process or
+   machine-wide listener.
 4. Passing the AI-disabled startup mode as guest arguments to every
    extension-launched Kabibi shell.
 5. Mapping tool confirmation and cancellation to VS Code's tool lifecycle.
@@ -354,12 +354,12 @@ The extension is responsible for:
    all remaining hosts on extension deactivation. Do not depend on a Copilot
    chat-ended event.
 
-The tool server should invoke the existing terminal tools against a fresh
-one-shot execution session for each `exec`. It must retain an ejected session
-under its unique tool-visible job ID so `term_*` reaches that exact session and
-local `pid_id`. Dispose a normally completed invocation session. The extension
-must not attach Copilot to a visible terminal or reimplement Kabibi's underlying
-execution/ejection behavior.
+The tool server invokes the aligned terminal tools (`run`, `run_read`,
+`run_send`) against a fresh one-shot execution session for each `run`. It
+retains an ejected session under its unique tool-visible job `id` so `run_read`
+and `run_send` reach that exact session and local `id`. Dispose a normally
+completed invocation session. The extension must not attach Copilot to a visible
+terminal or reimplement Kabibi's underlying execution/ejection behavior.
 
 ### `kwemu`, toolchains, and mounts
 

@@ -175,11 +175,9 @@ To guarantee we **never** do unnecessary full-screen redraws on every keystroke 
    - While a command or AI turn is `StatusActive`:
      - AI deliberation updates from `OnFeedback` (`\r[goal]…`, `\r[steps]…`, tool progress) and an active spinner/pulse frame update `AnimLine` on the active block (driven by a lightweight 80ms ticker goroutine that only calls `s.invalidate()` while an animation is active).
      - When `OnContent` streams or the command finishes, the transient animation line is cleared or replaced by the settled output in `block.Output`, so only clean permanent output remains in the block and gets ejected to scrollback.
-3. **Full Output Retention & LLM Inspection Tools (`kabibi/ui/shell/tools_context.go`):**
+3. **Full Output Retention & Unified `run_read` Inspection:**
    - Remove the destructive 32KB truncation on stored block history; retain full output in the unified block store (with optional temp-file spill if a single block exceeds a high memory threshold, e.g., 8MB).
-   - Expose clean query methods on `ExecutionSession` / block store:
-     - `shell_history`: lists recent blocks (`id`, `kind`, `source`, `command`, `cwd`, `exit_code`, `duration`, `line_count`, `byte_len`, and bounded preview or full output).
-     - `read_command_output`: new tool allowing the AI to inspect full or sliced output of any block by `id` (`offset_lines`, `limit_lines`, `search` regex/substring) at any time.
+   - Recent user-run shell blocks are injected automatically into the next AI prompt with their unified `id` (`formatShellActivityPromptSuffix`), and `run_read(id, ...)` inspects full, sliced, or searched output of any block by `id` (retiring separate `shell_history` and `read_command_output` tool schemas).
 
 ---
 
@@ -285,7 +283,7 @@ Instead of re-rendering every block from scratch or slicing from the top:
 | `kabibi/ui/shell/prompt_input.go` | Default `promptFn` returns `"፧"`. |
 | `kabibi/ui/shell/shell.go` | Add `BlockKind` (`BlockBanner`, `BlockCommand`, `BlockAITurn`), block render caching fields, and PTY execution in `runResolvedCommand` when stdio is unredirected. |
 | `kabibi/ui/shell/exec_session.go` | Unify block/record IDs, retain full command output without 32KB truncation, track active PTY handle (`Resize`, `Write`, `Close`), and expose block lookup by ID. |
-| `kabibi/ui/shell/tools_context.go` | Enhance `shell_history` and register `read_command_output` tool for inspecting full block output by ID/range. |
+| `kabibi/ui/shell/tools_exec.go` | Register `run`, `run_read`, and `run_send` over the unified ID store for live PTYs and completed command blocks (replacing legacy `tools_context.go` tools). |
 | `kabibi/ui/shell/shell_widget.go` | Build retro `BlockBanner` on startup; implement bottom-up viewport fitting, per-block `CellBuf` caching, animated artifact ticker on active block, 1-row blank footer below `PromptInput`, and slack-aware scrollback ejection watermark. |
 | `kabibi/ui/host.go` | Upgrade inline renderer to track `allocHeight` (slack gap $G = H_{\text{alloc}} - H_{\text{occ}}$) and perform per-row dirty diffing (`currBuf` vs `prevBuf`) using relative cursor motion. |
 | `kabibi/ui/app/app_snapshot_test.go` & `app_tui_e2e_test.go` | Verify 3-part startup stack (banner + `፧` prompt + blank footer), incremental row-only diffs, wrap-then-delete slack-gap closure before upward ejection, and PTY command execution. |

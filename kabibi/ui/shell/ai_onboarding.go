@@ -429,8 +429,8 @@ func runAIBuiltinTool(
 		return interp.ExitStatus(2)
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		tools := BuildKabibiTools(execSess)
-		return writeAIBuiltinOutput(stdout, stderr, "ai "+name+" --help", formatAIToolHelp(normalizeAIToolName(name), tools[normalizeAIToolName(name)]))
+		tool, canonical, _ := lookupAITool(execSess, name)
+		return writeAIBuiltinOutput(stdout, stderr, "ai "+name+" --help", formatAIToolHelp(canonical, tool))
 	}
 
 	var err error
@@ -455,31 +455,19 @@ func runAIBuiltinTool(
 	switch normalizeAIToolName(name) {
 	case "find_files":
 		needsEmbedder = findFilesNeedsEmbedder(findFilesInput)
-	case "read_file":
-		rawArguments, parseErr := parseAIToolArguments(BuildKabibiTools(execSess)["read_file"], args)
+	case "file_read":
+		tool, _, _ := lookupAITool(execSess, "file_read")
+		rawArguments, parseErr := parseAIToolArguments(tool, args)
 		if parseErr != nil {
-			fmt.Fprintf(stderr, "ai read_file: %v\n", parseErr)
+			fmt.Fprintf(stderr, "ai file_read: %v\n", parseErr)
 			return interp.ExitStatus(1)
 		}
-		var input ReadFileInput
+		var input FileReadInput
 		if parseErr := json.Unmarshal(rawArguments, &input); parseErr != nil {
-			fmt.Fprintf(stderr, "ai read_file: decode arguments: %v\n", parseErr)
+			fmt.Fprintf(stderr, "ai file_read: decode arguments: %v\n", parseErr)
 			return interp.ExitStatus(1)
 		}
 		needsEmbedder = strings.TrimSpace(input.Search) != ""
-	case "git_inspect":
-		rawArguments, parseErr := parseAIToolArguments(BuildKabibiTools(execSess)["git_inspect"], args)
-		if parseErr != nil {
-			fmt.Fprintf(stderr, "ai git_inspect: %v\n", parseErr)
-			return interp.ExitStatus(1)
-		}
-		var input GitInspectInput
-		if parseErr := json.Unmarshal(rawArguments, &input); parseErr != nil {
-			fmt.Fprintf(stderr, "ai git_inspect: decode arguments: %v\n", parseErr)
-			return interp.ExitStatus(1)
-		}
-		needsEmbedder = strings.EqualFold(strings.TrimSpace(input.Action), "log") &&
-			strings.TrimSpace(input.Search) != ""
 	}
 
 	var embedder ai.PartEmbedder
@@ -559,8 +547,28 @@ func withEscapeCancellation(ctx context.Context, term *CommandTerminal) (context
 	}
 }
 
+func searchBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
+	return func(ctx context.Context, args []string) error {
+		if len(args) == 0 || args[0] != "search" {
+			return next(ctx, args)
+		}
+		hc := interp.HandlerCtx(ctx)
+		ctx = withShellInvocationState(ctx, hc)
+		execSess, _ := execSessionFromContext(ctx)
+		cmdTerm := commandTerminalFromContext(ctx)
+		isTTY := execSess != nil && execSess.IsUnredirectedTTY(hc) && cmdTerm != nil
+		var term ai.TerminalSession
+		if isTTY {
+			term = newCommandTerminalSession(cmdTerm, hc.Stdout, true)
+		} else {
+			term = newCommandTerminalSession(nil, hc.Stdout, false)
+		}
+		return runAIBuiltinTool(ctx, execSess, "find_files", args[1:], hc.Stdout, hc.Stderr, cmdTerm, isTTY, term)
+	}
+}
+
 func parseFindFilesInput(execSess *ExecutionSession, args []string) (FindFilesInput, error) {
-	tool := BuildKabibiTools(execSess)["find_files"]
+	tool := findFilesBuiltinTool(execSess)
 	rawArguments, err := parseAIToolArguments(tool, args)
 	if err != nil {
 		return FindFilesInput{}, err

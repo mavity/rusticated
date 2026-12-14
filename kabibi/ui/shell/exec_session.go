@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -147,6 +148,7 @@ type ExecutionSession struct {
 	bgMu       sync.Mutex
 	bgProcs    map[int]*ManagedPTY
 	nextProcID int
+	idSeq      atomic.Int64
 	uiSink            AICommandUISink
 	runHooks          *managedRunHooks
 	directPromptHooks *DirectPromptHooks
@@ -252,11 +254,9 @@ func (es *ExecutionSession) beginManagedRun(command string, job *ManagedPTY) (*r
 	if es.bgProcs == nil {
 		es.bgProcs = make(map[int]*ManagedPTY)
 	}
-	if es.nextProcID <= 0 {
-		es.nextProcID = 1
+	if job.ID <= 0 {
+		job.ID = es.nextUnifiedID()
 	}
-	job.ID = es.nextProcID
-	es.nextProcID++
 	es.bgProcs[job.ID] = job
 	es.bgMu.Unlock()
 
@@ -770,7 +770,7 @@ func isAlwaysResolvedCommand(name string) bool {
 		return true
 	}
 	switch name {
-	case "help", "git", "ai", "web", "cdp", "curl", "edit":
+	case "help", "git", "ai", "search", "web", "cdp", "curl", "edit":
 		return true
 	}
 	_, ok := LookupURootCommand(name)
@@ -1029,7 +1029,24 @@ func countOutputLines(s string) int {
 	return strings.Count(norm, "\n") + 1
 }
 
+func (es *ExecutionSession) nextUnifiedID() int {
+	return int(es.idSeq.Add(1))
+}
+
 func (es *ExecutionSession) appendRecord(
+	kind BlockKind,
+	source CommandSource,
+	command string,
+	cwd string,
+	output string,
+	exitCode int,
+	startedAt time.Time,
+) CommandRecord {
+	return es.appendRecordWithID(es.nextUnifiedID(), kind, source, command, cwd, output, exitCode, startedAt)
+}
+
+func (es *ExecutionSession) appendRecordWithID(
+	id int,
 	kind BlockKind,
 	source CommandSource,
 	command string,
@@ -1041,11 +1058,14 @@ func (es *ExecutionSession) appendRecord(
 	es.mu.Lock()
 	defer es.mu.Unlock()
 
+	if id <= 0 {
+		id = es.nextUnifiedID()
+	}
 	if kind == "" {
 		kind = BlockCommand
 	}
 	rec := CommandRecord{
-		ID:        es.nextRecordID,
+		ID:        id,
 		Kind:      kind,
 		Source:    source,
 		Command:   command,
@@ -1398,11 +1418,9 @@ func (es *ExecutionSession) RegisterManagedPTY(m *ManagedPTY) int {
 	if es.bgProcs == nil {
 		es.bgProcs = make(map[int]*ManagedPTY)
 	}
-	if es.nextProcID <= 0 {
-		es.nextProcID = 1
+	if m.ID <= 0 {
+		m.ID = es.nextUnifiedID()
 	}
-	m.ID = es.nextProcID
-	es.nextProcID++
 	es.bgProcs[m.ID] = m
 	return m.ID
 }
@@ -1464,7 +1482,7 @@ func (es *ExecutionSession) ExecuteAIToolCommand(
 		rawOut := m.rawBuf.String()
 		finalCwd := m.Cwd
 		m.mu.Unlock()
-		es.appendRecord(BlockCommand, SourceAITool, command, finalCwd, rawOut, code, startedAt)
+		es.appendRecordWithID(m.ID, BlockCommand, SourceAITool, command, finalCwd, rawOut, code, startedAt)
 		if uiOnFinish != nil {
 			uiOnFinish(code, elapsed)
 		}

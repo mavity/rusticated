@@ -16,8 +16,8 @@ Using `tree-sitter` in Go requires CGO or a bulky WASM-in-WASM runtime, which cl
 
 3. **Self-Healing Hashlines (`LINE:HASH|content`):**
 Following the emerging `hashline` standard (pioneered by `oh-my-pi` / `quangdang46/hashline` / `hashlines-mcp`), prefixing lines with `42:a3|func foo() {` where `a3` is a 2-hex-char hash of the **whitespace-stripped** line makes edits immune to indentation mistakes by the LLM. Even better: if lines shifted above the target since the last read, the edit tool can **auto-relocate** the anchor if the hash still appears uniquely within a $\pm 30$ line window.
-4. **TFLite OCR Routing inside `read_file`:**
-Since Kabibi already integrates the two-phase TFLite (CRAFT/DBNet + SVTR) and Gemma 4 ViT refinement pipeline (`ocr4`), `read_file` shouldn't fail on `.png`, `.jpg`, or `.webp` files. If pointed at an image, it should transparently run Phase 1 TFLite OCR (and optional search filtering over the extracted lines) so the AI can "read" screenshots and diagrams with the same tool.
+4. **TFLite OCR Routing inside `file_read`:**
+Since Kabibi already integrates the two-phase TFLite (CRAFT/DBNet + SVTR) and Gemma 4 ViT refinement pipeline (`ocr4`), `file_read` shouldn't fail on `.png`, `.jpg`, or `.webp` files. If pointed at an image, it should transparently run Phase 1 TFLite OCR (and optional search filtering over the extracted lines) so the AI can "read" screenshots and diagrams with the same tool.
 
 
 5. **PTY Column-Squeeze & Gutter Composition:**
@@ -44,9 +44,9 @@ To keep builds fast and maintain 100% compatibility with both native Go and the 
 
 ## 3. Detailed Subsystem Designs
 
-### Subsystem A: Smart `read_file` with Multi-Tier Search, Fabric Expansion & Hashlines
+### Subsystem A: Smart `file_read` with Multi-Tier Search, Fabric Expansion & Hashlines
 
-#### 1. Tool Schema (`read_file`)
+#### 1. Tool Schema (`file_read`)
 
 Keep the schema compact so it consumes minimal system prompt tokens:
 
@@ -57,7 +57,7 @@ Keep the schema compact so it consumes minimal system prompt tokens:
   "end_line": { "type": "integer", "description": "1-based end line (optional)." },
   "search": { "type": "string", "description": "Filter file to blocks matching query. Tries exact -> regex -> fuzzy -> semantic embeddings." },
   "search_mode": { "type": "string", "enum": ["auto", "plain", "regex", "semantic"], "description": "Default 'auto' (progressive fallback)." },
-  "hashline": { "type": "boolean", "description": "Prefix lines with LINE:HASH| (e.g. '42:a3|code') and file header [path#TAG] for safe editing with edit_file. Default true." }
+  "hashline": { "type": "boolean", "description": "Prefix lines with LINE:HASH| (e.g. '42:a3|code') and file header [path#TAG] for safe editing with file_write. Default true." }
 }
 
 ```
@@ -116,7 +116,7 @@ Once match anchor lines $\{m_1, m_2, \dots\}$ are identified, expand each anchor
 
 ---
 
-### Subsystem B: Hashline-Native `edit_file`
+### Subsystem B: Unified `file_write` (Whole-File Write or Hashline-Anchored Edits)
 
 #### 1. Hashing Algorithm (Deterministic & Whitespace-Tolerant)
 
@@ -126,16 +126,17 @@ Once match anchor lines $\{m_1, m_2, \dots\}$ are identified, expand each anchor
 
 * **File Snapshot Tag (4 hex chars):** `xxhash.Sum64(rawFileBytes) & 0xFFFF` formatted as `%04x` in the header `[path#TAG]`.
 
-#### 2. Tool Schema (`edit_file`)
+#### 2. Tool Schema (`file_write`)
 
-Instead of fragile unified diffs where LLMs miscount hunk line counts (`@@ -14,7 +14,9 @@`), use structured anchor operations:
+`file_write` handles both whole-file creation/overwrite (`content` without anchors) and atomic, anchor-verified edits (`edits` with `LINE:HASH` anchors):
 
 ```json
 {
-  "path": { "type": "string", "description": "File path (may include #TAG from read_file, e.g. 'main.go#8f2a')." },
+  "path": { "type": "string", "description": "File path (may include #TAG from file_read, e.g. 'main.go#8f2a')." },
+  "content": { "type": "string", "description": "Full file content to create or overwrite the file (mutually exclusive with edits)." },
   "edits": {
     "type": "array",
-    "description": "List of hashline edit operations applied atomically.",
+    "description": "List of hashline edit operations applied atomically (mutually exclusive with content).",
     "items": {
       "type": "object",
       "properties": {
@@ -154,26 +155,19 @@ Instead of fragile unified diffs where LLMs miscount hunk line counts (`@@ -14,7
 #### 3. Infallible Validation & Self-Healing Pipeline
 
 1. **Bottom-Up Application:** Sort all resolved hunks by `start_line` descending so earlier edits never shift line numbers for subsequent edits in the same call.
-2. **Fuzzy Anchor Relocation ($\pm 30$ lines):** If `start_anchor` is `42:a3`, check line 42 first. If line 42's hash is not `a3`, scan lines $[12 \dots 72]$ for `a3`. If `a3` (and `end_anchor` at the same relative offset) matches **uniquely** in that window, relocate the edit automatically! If ambiguous or missing, reject cleanly and return the current 10-line hashline snippet around line 42 in the error payload so the AI doesn't even need an extra `read_file` turn to recover.
+2. **Fuzzy Anchor Relocation ($\pm 30$ lines):** If `start_anchor` is `42:a3`, check line 42 first. If line 42's hash is not `a3`, scan lines $[12 \dots 72]$ for `a3`. If `a3` (and `end_anchor` at the same relative offset) matches **uniquely** in that window, relocate the edit automatically! If ambiguous or missing, reject cleanly and return the current 10-line hashline snippet around line 42 in the error payload so the AI doesn't even need an extra `file_read` turn to recover.
 3. **LLM Prefix Sanitizer:** Models occasionally copy `42:a3|` into `content`. Check if lines in `content` match `^\d+:[0-9a-f]{2}\|` when the original file does *not* contain such patterns; strip the prefix automatically.
-4. **Return Fresh Anchors:** On success, return the new `[path#NEW_TAG]` and the updated `LINE:HASH|content` lines for the modified region ($\pm 3$ context lines) so the AI can chain further edits with zero re-reads.
+4. **Return Fresh Anchors:** On success, return tuned Markdown with the new `[path#NEW_TAG]` and the updated `LINE:HASH|content` lines for the modified region ($\pm 3$ context lines) so the AI can chain further edits with zero re-reads.
 
 ---
 
-### Subsystem C: Progressive `find_files` Tool
+### Subsystem C: Progressive Search Shell Builtin (`search` / `ai find-files`)
 
-#### 1. Tool Schema (`find_files`)
+File and semantic content search is exposed as a **shell builtin** (`search` / `ai find-files`) invoked via `run` rather than a separate AI tool schema.
 
-```json
-{
-  "find_paths": { "type": "string", "description": "Structural glob, exact path/name, or directory prefix. Default '**'; never interpreted semantically." },
-  "find_content": { "type": "string", "description": "Semantic content query. Content search uses embeddings by default, even when literal matches exist." },
-  "no_semantic": { "type": "boolean", "description": "Opt out of embeddings and match find_content literally." },
-  "directory": { "type": "string", "description": "Search root, defaulting to the shell CWD." },
-  "max_results": { "type": "integer", "description": "Max entries to return (default 50)." }
-}
+#### 1. CLI / Builtin Interface (`search` / `ai find-files`)
 
-```
+Flags: `--find-paths` (default `**`, structural glob/path/prefix), `--find-content` (semantic content query using embeddings by default), `--no-semantic` (opt out of embeddings for literal matching), `--directory` (default shell CWD), and `--max-results` (default `50`).
 
 `find_paths` and `find_content` may be combined. Apply the directory root and
 structural path filter before reading content. A path-only request does not
@@ -214,7 +208,7 @@ fences and line numbers. Unknown file extensions use unlabeled code fences.
 
 In `kabibi/ui/shell`:
 
-1. When the AI invokes `exec`, allocate a new `CommandBlock` with `Source: SourceAITool`.
+1. When the AI invokes `run`, allocate a new `CommandBlock` with `Source: SourceAITool` and a unified numeric `id`.
 
 
 2. Start the process via `pty.Start(cmd, pty.Options{Cols: max(20, termWidth - 2), Rows: termHeight, Term: "xterm-256color"})`.
@@ -242,45 +236,28 @@ Sending raw PTY bytes (full of 24-bit color escapes, `\r` spinner redraws, and c
 
 
 
-#### 3. Timeout Promotion & Background Process Registry
+#### 3. Timeout Promotion, Unified IDs & Tuned Markdown Output
 
-Equip `ExecutionSession` with a background PTY table (`bgProcs map[int]*ManagedPTY`):
+Equip `ExecutionSession` with a unified ID registry covering both active `ManagedPTY` processes and recorded command blocks:
 
-* **When `exec(command, timeout_sec=15)` runs:**
+* **When `run(command, timeout_sec=15)` runs:**
 * Wait on `select { case <-proc.done: ... case <-time.After(timeout): ... }`.
-* **Case A — Finishes within threshold (e.g., `1.42s`):**
-Append the settled footer to the block and return to the AI:
-```text
-<cleaned PTY output>
-[exit: 0 | elapsed: 1.423s | cwd: /Users/mihai/rustica/kabibi]
+* **Case A — Finishes fast and output fits:**
+Return concise Markdown with the cleaned output (omitting routine `exit_code: 0` or unchanged `cwd` noise; proactively showing non-zero exit status or `cwd` change when relevant).
+* **Case B — Finishes with truncated output:**
+Return the unified `id`, truncated output, and line/byte summary so the agent can slice or search the remainder via `run_read(id=...)`.
+* **Case C — Exceeds threshold (e.g., `15.000s`):**
+* Do **not** kill the process. Keep it registered under its unified `id` (and keep streaming its live output to its `CommandBlock` in the UI if visible).
+* Snapshot the current `CellBuf`, strip colors/control codes, and return concise Markdown with `id`, running status, `cwd`, and output so far (`use run_read or run_send with id=3`).
 
-```
+#### 4. Companion Terminal Tools (`run_read`, `run_send`)
 
-
-* **Case B — Exceeds threshold (e.g., `15.000s`):**
-* Do **not** kill the process. Keep it registered in `bgProcs[procID]` (and keep streaming its live output to its `CommandBlock` in the UI if visible).
-* Snapshot the current `CellBuf`, strip colors/control codes, and return to the AI:
-
-
-```text
-<cleaned PTY output so far>
-[status: STILL RUNNING (pid_id: 3) after 15.004s | use term_read, term_input, or term_kill with id=3]
-
-```
-
-
-
-
-
-#### 4. Companion Terminal Tools
-
-Register three lightweight companion tools in `kabibi/ui/shell/ai_tools.go`:
+Register two companion tools alongside `run` in `kabibi/ui/shell/ai_tools.go`:
 
 | Tool | Parameters | Behavior |
 | --- | --- | --- |
-| **`term_read`** | `id` (int, req), `wait_ms` (int, opt, default `2000`, max `30000`), `only_new` (bool, default `true`), `keep_ansi` (bool, default `false`) | Waits up to `wait_ms` for new output or process exit. Returns new settled lines (or full screen if a TUI redraw occurred) + current status (`RUNNING` or `EXITED (code) after X.XXXs`). |
-| **`term_input`** | `id` (int, req), `keys` (string, req), `wait_ms` (int, opt, default `1000`) | Translates symbolic key tokens (`<enter>` $\rightarrow$ `\r`, `<ctrl+c>` $\rightarrow$ `\x03`, `<ctrl+d>` $\rightarrow$ `\x04`, `<up>` $\rightarrow$ `\x1b[A`, `<esc>` $\rightarrow$ `\x1b`, or literal text) and writes to `pty.Write()`. Waits `wait_ms` and returns the resulting `term_read` output immediately (saving a round-trip tool call!). |
-| **`term_kill`** | `id` (int, req), `signal` (string, opt: `"SIGINT"`, `"SIGTERM"`, `"SIGKILL"`) | Terminates or interrupts the background PTY process, closes the PTY handle, marks the UI `CommandBlock` completed, and returns final output + exit stats. |
+| **`run_read`** | `id` (int, req), `wait_ms` (int, opt, default `2000`, max `30000`), `only_new` (bool, default `true`), `start_line` / `end_line` (int, opt), `search` (string, opt), `keep_ansi` (bool, default `false`) | For a running `id`, waits up to `wait_ms` for new settled output or exit and returns new output + state (`running`/`exited`, `cwd`). For a completed/truncated `id` (including user commands from inter-turn context), returns the requested line slice or search matches in tuned Markdown. |
+| **`run_send`** | `id` (int, req), `input` (string, opt), `signal` (string, opt: `"SIGINT"`, `"SIGTERM"`, `"SIGKILL"`), `wait_ms` (int, opt, default `1000`) | Sends stdin/symbolic key tokens (`<enter>` $\rightarrow$ `\r`, `<ctrl+c>` $\rightarrow$ `\x03`, `<ctrl+d>` $\rightarrow$ `\x04`, `<up>` $\rightarrow$ `\x1b[A`, `<esc>` $\rightarrow$ `\x1b`) or a termination sentinel (`SIGINT`/`SIGTERM`/`SIGKILL`) to a running `id`, waits briefly, and returns the resulting Markdown output and updated state. |
 
 ---
 
@@ -288,5 +265,5 @@ Register three lightweight companion tools in `kabibi/ui/shell/ai_tools.go`:
 
 1. **`kabibi/tools/hashline` (New Package):** Implement `FormatHashlines(path, content, ranges)`, `ComputeLineHash(line)`, `ComputeFileTag(bytes)`, and `ApplyHashlineEdits(path, edits)` with $\pm 30$-line auto-relocation and unit tests.
 2. **`kabibi/tools/fabric` (New Package):** Implement `ExpandAndMergeSlices(lines, matchIndices, budget)` using the indentation-gravity walker and `…` separator, plus the 4-tier search funnel (`plain` $\rightarrow$ `regex` $\rightarrow$ `fuzzy` $\rightarrow$ `EmbeddingGemma 2`).
-3. **`kabibi/tools/filelist` (New Package):** Implement `ListFiles(cwd, query, opts)` with `doublestar`, fuzzy/embedding fallbacks, and compact `d/x/l/-` human-readable formatting.
-4. **`kabibi/ui/shell/pty_manager.go` & `shell_widget.go`:** Add the `W - 2` AI gutter stripe rendering in `renderBlock`, `CleanCellBufToText` ANSI stripping, and the `bgProcs` timeout-promotion registry (`exec`, `term_read`, `term_input`, `term_kill`).
+3. **`kabibi/tools/filelist` (New Package):** Implement `ListFiles(cwd, query, opts)` with `doublestar`, fuzzy/embedding fallbacks, and compact `d/x/l/-` human-readable formatting, exposed via the `search` / `ai find-files` shell builtin.
+4. **`kabibi/ui/shell/pty_manager.go` & `shell_widget.go`:** Add the `W - 2` AI gutter stripe rendering in `renderBlock`, `CleanCellBufToText` ANSI stripping, unified `id` tracking, and the 3-tool execution family (`run`, `run_read`, `run_send`).

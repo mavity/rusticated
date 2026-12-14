@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"ai"
 )
 
 const vscodeJobIdleLease = 10 * time.Minute
@@ -65,46 +63,45 @@ func RunVSCodeToolServer(ctx context.Context, input io.Reader, output io.Writer,
 	return NewVSCodeToolServer(cwd, vscodeJobIdleLease).Serve(ctx, input, output)
 }
 
-// Dispatch executes one tool request and returns its structured result.
+// Dispatch executes one tool request and returns its tuned Markdown result.
 func (s *VSCodeToolServer) Dispatch(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
 	switch name {
-	case "exec":
-		return s.exec(ctx, arguments)
-	case "term_read", "term_input", "term_kill":
-		return s.term(ctx, name, arguments)
+	case "run":
+		return s.run(ctx, arguments)
+	case "run_read", "run_send":
+		return s.runFollowup(ctx, name, arguments)
 	default:
 		return nil, fmt.Errorf("unknown Kabibi terminal tool %q", name)
 	}
 }
 
-func (s *VSCodeToolServer) exec(ctx context.Context, arguments json.RawMessage) (any, error) {
+func (s *VSCodeToolServer) run(ctx context.Context, arguments json.RawMessage) (any, error) {
 	session, err := NewExecutionSession(s.cwd)
 	if err != nil {
 		return nil, fmt.Errorf("initialize shell execution: %w", err)
 	}
 	session.SetAIEnabled(false)
-	tool := BuildKabibiTools(session)["exec"]
-	result, err := tool.Execute(ctx, ai.ToolCall{
-		Name:         "exec",
-		RawArguments: nonEmptyJSON(arguments),
-	}, nil)
+	var input RunInput
+	if err := json.Unmarshal(nonEmptyJSON(arguments), &input); err != nil {
+		return nil, closeSessionAfterError(session, fmt.Errorf("decode run arguments: %w", err))
+	}
+	if strings.TrimSpace(input.Command) == "" {
+		return nil, closeSessionAfterError(session, errors.New("command argument is required"))
+	}
+	meta, err := executeRunTool(ctx, session, input)
 	if err != nil {
 		return nil, closeSessionAfterError(session, err)
 	}
-	resultMap, ok := result.(map[string]any)
-	if !ok {
-		return nil, closeSessionAfterError(session, fmt.Errorf("exec returned unexpected result type %T", result))
-	}
-	if resultMap["still_running"] != true {
+	if !meta.StillRunning {
 		if closeErr := session.Close(); closeErr != nil {
 			return nil, fmt.Errorf("close completed shell execution: %w", closeErr)
 		}
-		return resultMap, nil
+		return meta.Markdown, nil
 	}
 
-	localID, ok := resultMap["pid_id"].(int)
-	if !ok || localID <= 0 {
-		return nil, closeSessionAfterError(session, fmt.Errorf("exec returned invalid background pid_id %v", resultMap["pid_id"]))
+	localID := meta.ID
+	if localID <= 0 {
+		return nil, closeSessionAfterError(session, fmt.Errorf("run returned invalid background id %d", localID))
 	}
 	managed, ok := session.LookupManagedPTY(localID)
 	if !ok {
@@ -135,13 +132,11 @@ func (s *VSCodeToolServer) exec(ctx context.Context, arguments json.RawMessage) 
 		return nil, errors.Join(append([]error{allocErr}, cleanupErrs...)...)
 	}
 
-	resultMap["pid_id"] = visibleID
-	remapToolResultText(resultMap, localID, visibleID)
 	go s.releaseSessionOnExit(job)
-	return resultMap, nil
+	return remapIDInMarkdown(meta.Markdown, localID, visibleID), nil
 }
 
-func (s *VSCodeToolServer) term(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
+func (s *VSCodeToolServer) runFollowup(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -169,26 +164,20 @@ func (s *VSCodeToolServer) term(ctx context.Context, name string, arguments json
 	if err != nil {
 		return nil, err
 	}
-	var result map[string]any
+	var meta runExecMeta
 	switch name {
-	case "term_read":
-		var input TermReadInput
+	case "run_read":
+		var input RunReadInput
 		if err := json.Unmarshal(localArgs, &input); err != nil {
-			return nil, fmt.Errorf("decode term_read arguments: %w", err)
+			return nil, fmt.Errorf("decode run_read arguments: %w", err)
 		}
-		result, err = readManagedPTY(ctx, job.managed, idInput.ID, input)
-	case "term_input":
-		var input TermInputInput
+		meta, err = executeRunReadTool(ctx, job.session, input)
+	case "run_send":
+		var input RunSendInput
 		if err := json.Unmarshal(localArgs, &input); err != nil {
-			return nil, fmt.Errorf("decode term_input arguments: %w", err)
+			return nil, fmt.Errorf("decode run_send arguments: %w", err)
 		}
-		result, err = inputManagedPTY(ctx, job.managed, idInput.ID, input)
-	case "term_kill":
-		var input TermKillInput
-		if err := json.Unmarshal(localArgs, &input); err != nil {
-			return nil, fmt.Errorf("decode term_kill arguments: %w", err)
-		}
-		result, err = killManagedPTY(job.managed, idInput.ID, input)
+		meta, err = executeRunSendTool(ctx, job.session, input)
 	}
 	if err != nil {
 		return nil, err
@@ -196,7 +185,16 @@ func (s *VSCodeToolServer) term(ctx context.Context, name string, arguments json
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return result, nil
+	return remapIDInMarkdown(meta.Markdown, job.localID, idInput.ID), nil
+}
+
+func remapIDInMarkdown(md string, localID, visibleID int) string {
+	if localID == visibleID || md == "" {
+		return md
+	}
+	md = strings.ReplaceAll(md, fmt.Sprintf("id: %d", localID), fmt.Sprintf("id: %d", visibleID))
+	md = strings.ReplaceAll(md, fmt.Sprintf("id=%d", localID), fmt.Sprintf("id=%d", visibleID))
+	return md
 }
 
 func (s *VSCodeToolServer) allocateIDLocked() (int, error) {

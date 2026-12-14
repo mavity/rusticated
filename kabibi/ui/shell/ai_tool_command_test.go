@@ -15,8 +15,7 @@ import (
 )
 
 func TestParseAIToolArguments(t *testing.T) {
-	tools := BuildKabibiTools(nil)
-	findFiles := tools["find_files"]
+	findFiles := findFilesBuiltinTool(nil)
 	for _, field := range []string{"directory", "find_paths", "find_content", "no_semantic", "max_results"} {
 		if _, ok := findFiles.Parameters[field]; !ok {
 			t.Errorf("find_files schema missing %q", field)
@@ -72,36 +71,20 @@ func TestParseAIToolArguments(t *testing.T) {
 		t.Fatalf("no-semantic flag = %#v, want true", listArgs["no_semantic"])
 	}
 
-	raw, err = parseAIToolArguments(tools["git_mutate"], []string{
-		"--action", "stage",
-		"--paths", "one.go",
-		"--paths", "two.go",
+	tools := BuildKabibiTools(nil)
+	raw, err = parseAIToolArguments(tools["file_write"], []string{
+		"--path", "main.go",
+		"--edits", `[{"op":"replace","start_anchor":"1:aa","content":"package main"}]`,
 	})
 	if err != nil {
-		t.Fatalf("parse git_mutate arguments: %v", err)
+		t.Fatalf("parse file_write arguments: %v", err)
 	}
-	var gitArgs map[string]any
-	if err := json.Unmarshal(raw, &gitArgs); err != nil {
+	var writeArgs map[string]any
+	if err := json.Unmarshal(raw, &writeArgs); err != nil {
 		t.Fatal(err)
 	}
-	if got := gitArgs["paths"].([]any); len(got) != 2 || got[0] != "one.go" || got[1] != "two.go" {
-		t.Fatalf("parsed git paths = %#v", got)
-	}
-
-	raw, err = parseAIToolArguments(tools["browser_cdp"], []string{
-		"--nickname", "main",
-		"--method", "Page.getFrameTree",
-		"--params", `{"include":true}`,
-	})
-	if err != nil {
-		t.Fatalf("parse browser_cdp arguments: %v", err)
-	}
-	var cdpArgs map[string]any
-	if err := json.Unmarshal(raw, &cdpArgs); err != nil {
-		t.Fatal(err)
-	}
-	if got := cdpArgs["params"].(map[string]any)["include"]; got != true {
-		t.Fatalf("parsed CDP params = %#v", cdpArgs["params"])
+	if got := writeArgs["edits"].([]any); len(got) != 1 {
+		t.Fatalf("parsed file_write edits = %#v", got)
 	}
 }
 
@@ -187,7 +170,7 @@ func TestExecuteAIToolFindFilesAndMarkdownResult(t *testing.T) {
 	var toolsHelp strings.Builder
 	tools := BuildKabibiTools(execSess)
 	toolsHelp.WriteString(formatAIToolsHelp(tools))
-	for _, want := range []string{"read-file", "edit-file", "write-file", "find-files", "exec", "term-read", "shell-history", "git-inspect", "browser-cdp"} {
+	for _, want := range []string{"file-read", "file-write", "run", "run-read", "run-send"} {
 		if !strings.Contains(toolsHelp.String(), want) {
 			t.Errorf("AI tools help missing %q", want)
 		}
@@ -195,8 +178,8 @@ func TestExecuteAIToolFindFilesAndMarkdownResult(t *testing.T) {
 	if strings.Contains(toolsHelp.String(), "list-files") {
 		t.Fatal("AI tools help retains the removed list-files tool")
 	}
-	if len(tools) != 21 {
-		t.Errorf("registered tool count = %d, want 21", len(tools))
+	if len(tools) != 5 {
+		t.Errorf("registered tool count = %d, want 5", len(tools))
 	}
 }
 
@@ -367,9 +350,13 @@ func TestAIBuiltinMiddlewareRendersForAttachedTTY(t *testing.T) {
 	defer execSess.Close()
 	execSess.SetCommandTerminalAttached(true)
 
+	tmpFile := filepath.Join(t.TempDir(), "hello.txt")
+	if err := os.WriteFile(tmpFile, []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	record, err := execSess.RunCommand(
 		context.Background(),
-		`ai shell-state`,
+		fmt.Sprintf(`ai file-read --path %q`, tmpFile),
 		nil,
 		SourceUserShell,
 		nil,
@@ -397,8 +384,8 @@ func TestRunAIBuiltinToolRendersMarkdownForTTY(t *testing.T) {
 	err = runAIBuiltinTool(
 		context.Background(),
 		execSess,
-		"shell-state",
-		nil,
+		"run",
+		[]string{"--command", "echo hello"},
 		&stdout,
 		&stderr,
 		newCommandTerminal(context.Background(), 80, 20),
@@ -417,12 +404,12 @@ func TestRunAIBuiltinToolRendersMarkdownForTTY(t *testing.T) {
 }
 
 func TestIsAIToolNameAcceptsNewToolAndRejectsLegacyListFiles(t *testing.T) {
-	for _, name := range []string{"find_files", "find-files", "browser_cdp", "browser-cdp"} {
+	for _, name := range []string{"find_files", "find-files", "run", "run_read", "run-read", "run_send", "run-send", "file_read", "file-read", "file_write", "file-write"} {
 		if !IsAIToolName(name) {
 			t.Errorf("IsAIToolName(%q) = false", name)
 		}
 	}
-	for _, name := range []string{"list_files", "list-files"} {
+	for _, name := range []string{"list_files", "list-files", "helper", "browser_cdp", "git_inspect", "shell_state"} {
 		if IsAIToolName(name) {
 			t.Errorf("IsAIToolName(%q) = true; legacy name must be removed", name)
 		}
@@ -434,7 +421,7 @@ func TestIsAIToolNameAcceptsNewToolAndRejectsLegacyListFiles(t *testing.T) {
 
 func TestParseAIToolArgumentsRejectsMissingRequiredOption(t *testing.T) {
 	tools := BuildKabibiTools(nil)
-	_, err := parseAIToolArguments(tools["read_file"], nil)
+	_, err := parseAIToolArguments(tools["file_read"], nil)
 	if err == nil || !strings.Contains(err.Error(), "--path is required") {
 		t.Fatalf("parse missing required argument error = %v", err)
 	}

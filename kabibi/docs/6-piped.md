@@ -172,8 +172,8 @@ Even though Kabibi itself reads from a non-TTY `stdin` and streams to `stdout`/`
 1. **User Shell Child Processes (`runResolvedCommand` in `shell.go`):**
    - Continue to launch external executables in a PTY (`pty.Start` with `80x24` default geometry from `ExecutionSession`), pumping output chunks directly to `stdout`.
    - Because `ExecutionSession.ttyIn` is a closed pipe reader, unredirected child commands receive immediate EOF on their stdin rather than stealing remaining command lines from Kabibi's `stdin` script stream. Commands with explicit input redirection or pipelines (`echo foo | grep foo`, `cat <<EOF`) receive their redirected stdin normally.
-2. **AI `exec` Tool Child Processes (`ExecuteAIToolCommand` in `exec_session.go`):**
-   - Continue to use `ManagedPTY` (`pty.Start`) + virtual terminal settling (`terminal.FromANSI` / `CleanBytesToText`) and background promotion (`term_read`, `term_input`, `term_kill`).
+2. **AI `run` Tool Child Processes (`ExecuteAIToolCommand` in `exec_session.go`):**
+   - Continue to use `ManagedPTY` (`pty.Start`) + virtual terminal settling (`terminal.FromANSI` / `CleanBytesToText`) and background promotion (`run_read`, `run_send`).
 
 ---
 

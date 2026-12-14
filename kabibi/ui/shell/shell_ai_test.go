@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -39,7 +40,7 @@ func TestKabibiSystemMessageAppendsCLIHelpContext(t *testing.T) {
 	if !strings.Contains(got, help) {
 		t.Fatalf("system message does not contain additional context: %q", got)
 	}
-	for _, guidance := range []string{"delegate investigation to the helper", "find_files", "find_content", "find_paths only for structural path filters"} {
+	for _, guidance := range []string{"search --find-content", "file_read", "file_write", "run_read", "run_send"} {
 		if !strings.Contains(got, guidance) {
 			t.Errorf("system message missing code-search guidance %q", guidance)
 		}
@@ -769,49 +770,49 @@ func TestKabibiTools_RespectShellCwdAndInterstitialHistory(t *testing.T) {
 
 	tools := BuildKabibiTools(es)
 
-	// 1. write_file with a relative path must write inside subDir (the shell's current cwd)
-	writeTool := tools["write_file"]
+	// 1. file_write with a relative path must write inside subDir (the shell's current cwd)
+	writeTool := tools["file_write"]
 	_, err = writeTool.Execute(context.Background(), ai.ToolCall{
-		Name:         "write_file",
+		Name:         "file_write",
 		RawArguments: json.RawMessage(`{"path":"notes.txt","content":"line1\nline2\nline3"}`),
 	}, nil)
 	if err != nil {
-		t.Fatalf("write_file failed: %v", err)
+		t.Fatalf("file_write failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(subDir, "notes.txt")); err != nil {
 		t.Fatalf("expected notes.txt in shell cwd %q: %v", subDir, err)
 	}
 
-	// 2. read_file with relative path and line range reads from subDir
-	readTool := tools["read_file"]
+	// 2. file_read with relative path and line range reads from subDir
+	readTool := tools["file_read"]
 	readOut, err := readTool.Execute(context.Background(), ai.ToolCall{
-		Name:         "read_file",
-		RawArguments: json.RawMessage(`{"path":"notes.txt","start_line":2,"end_line":3}`),
+		Name:         "file_read",
+		RawArguments: json.RawMessage(`{"path":"notes.txt","start_line":2,"end_line":3,"hashline":false}`),
 	}, nil)
 	if err != nil {
-		t.Fatalf("read_file failed: %v", err)
+		t.Fatalf("file_read failed: %v", err)
 	}
-	readMap := readOut.(map[string]any)
-	if got := readMap["content"]; got != "line2\nline3" {
-		t.Fatalf("read_file content = %q, want %q", got, "line2\nline3")
+	readStr, ok := readOut.(string)
+	if !ok || !strings.Contains(readStr, "2|line2\n3|line3") {
+		t.Fatalf("file_read output = %#v, want 2|line2\\n3|line3", readOut)
 	}
 
-	// 3. shell_history retrieves the interstitial user commands since last AI turn
-	histTool := tools["shell_history"]
-	histOut, err := histTool.Execute(context.Background(), ai.ToolCall{
-		Name:         "shell_history",
-		RawArguments: json.RawMessage(`{"since_last_ai_turn":true}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("shell_history failed: %v", err)
-	}
-	histMap := histOut.(map[string]any)
-	cmds := histMap["commands"].([]CommandRecord)
+	// 3. run_read retrieves a user command's output by its unified id
+	_, _, cmds := es.UserShellActivitySinceLastAITurn()
 	if len(cmds) != 2 {
 		t.Fatalf("expected 2 commands since last AI turn, got %d", len(cmds))
 	}
-	if !strings.Contains(cmds[0].Output, "first_cmd") {
-		t.Fatalf("expected first command output to contain 'first_cmd', got %q", cmds[0].Output)
+	readRunTool := tools["run_read"]
+	histOut, err := readRunTool.Execute(context.Background(), ai.ToolCall{
+		Name:         "run_read",
+		RawArguments: json.RawMessage(fmt.Sprintf(`{"id":%d}`, cmds[0].ID)),
+	}, nil)
+	if err != nil {
+		t.Fatalf("run_read failed: %v", err)
+	}
+	histStr, _ := histOut.(string)
+	if !strings.Contains(histStr, "first_cmd") {
+		t.Fatalf("expected first command output to contain 'first_cmd', got %q", histStr)
 	}
 
 	// Mark AI turn completed and verify since_last_ai_turn is now empty until another command runs
@@ -820,34 +821,33 @@ func TestKabibiTools_RespectShellCwdAndInterstitialHistory(t *testing.T) {
 		t.Fatalf("expected 0 commands after MarkAITurnCompleted, got %d", len(got))
 	}
 
-	// 4. exec tool executes inside Kabibi's shell runner in subDir
-	execTool := tools["exec"]
-	execOut, err := execTool.Execute(context.Background(), ai.ToolCall{
-		Name:         "exec",
+	// 4. run tool executes inside Kabibi's shell runner in subDir
+	runTool := tools["run"]
+	runOut, err := runTool.Execute(context.Background(), ai.ToolCall{
+		Name:         "run",
 		RawArguments: json.RawMessage(`{"command":"cat notes.txt"}`),
 	}, nil)
 	if err != nil {
-		t.Fatalf("exec tool failed: %v", err)
+		t.Fatalf("run tool failed: %v", err)
 	}
-	execMap := execOut.(map[string]any)
-	if got := strings.TrimSpace(execMap["output"].(string)); got != "line1\nline2\nline3" {
-		t.Fatalf("exec tool output = %q, want %q", got, "line1\nline2\nline3")
+	runStr, _ := runOut.(string)
+	if !strings.Contains(runStr, "line1\nline2\nline3") {
+		t.Fatalf("run tool output = %q, want line1\\nline2\\nline3", runStr)
 	}
 
-	// 5. read_command_output inspects a specific command block by ID with line range and search
-	readCmdTool := tools["read_command_output"]
+	// 5. run_read inspects a specific command block by ID with line range
 	allRecs := es.Records()
 	lastRec := allRecs[len(allRecs)-1]
-	rcOut, err := readCmdTool.Execute(context.Background(), ai.ToolCall{
-		Name:         "read_command_output",
-		RawArguments: json.RawMessage(`{"id":` + string(rune('0'+lastRec.ID)) + `,"start_line":2,"end_line":3}`),
+	rcOut, err := readRunTool.Execute(context.Background(), ai.ToolCall{
+		Name:         "run_read",
+		RawArguments: json.RawMessage(fmt.Sprintf(`{"id":%d,"start_line":2,"end_line":3}`, lastRec.ID)),
 	}, nil)
 	if err != nil {
-		t.Fatalf("read_command_output failed: %v", err)
+		t.Fatalf("run_read failed: %v", err)
 	}
-	rcMap := rcOut.(map[string]any)
-	if got := rcMap["output"]; got != "line2\nline3" {
-		t.Fatalf("read_command_output sliced output = %q, want %q", got, "line2\nline3")
+	rcStr, _ := rcOut.(string)
+	if !strings.Contains(rcStr, "line2\nline3") {
+		t.Fatalf("run_read sliced output = %q, want line2\\nline3", rcStr)
 	}
 }
 

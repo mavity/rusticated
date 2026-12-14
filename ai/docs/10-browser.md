@@ -250,19 +250,19 @@ Since Kabibi is both an interactive shell (`mvdan.cc/sh`) and an AI supervisor, 
 
 ---
 
-## 4. Proposed Tool Consolidation (7 Tools Total)
+## 4. Shell Builtin Surface (`web` / `cdp` via `run`)
 
-To keep tool schemas cheap in Gemma 4's context window, we can expose your 10 capabilities as **7 laser-focused tools** (where #7 Network Summary, #8 Settling, and #9 AX Diff run automatically inside every interactive tool):
+Rather than exposing 7 separate `browser_*` AI tool schemas to the LLM (which bloats local Gemma 4 prompts), all browser automation capabilities are exposed through the **`web` / `cdp` shell builtin** (invoked by humans at the prompt or by the AI via `run`). Automatic network summary (#7), settling (#8), and AX diff (#9) run inside every interactive `web` subcommand:
 
-| Tool Name | Covers Your Points | Key Parameters (`nickname` required on all) |
+| Subcommand | Covers Your Points | Key Arguments (`nickname` selects the tab) |
 | --- | --- | --- |
-| **`browser_navigate`** | #0, #5, #7, #8, #9 | `nickname`, `url`, `back`/`forward`/`reload` (opt) |
-| **`browser_ax`** | #1, #5 | `nickname`, `search` (opt: exact $\rightarrow$ regex $\rightarrow$ EmbeddingGemma 2), `root_selector` (opt) |
-| **`browser_click`** | #2, #5, #7, #8, #9 | `nickname`, `target` (CSS, `@ref`, or AX name), `button` (`left`/`right`/`double`) |
-| **`browser_type`** | #3, #5, #7, #8, #9 | `nickname`, `target` (CSS, `@ref`, or AX name), `text`, `clear_first` (bool), `press_enter` (bool) |
-| **`browser_screenshot`** | #4, #5 | `nickname`, `save_path`, `target` (opt element), `full_page` (bool), `adorn_chrome` (bool) |
-| **`browser_eval`** | #6, #5, #7, #8, #9 | `nickname`, `expression` (JS snippet, auto-awaited if Promise) |
-| **`browser_cdp`** | Raw CDP escape hatch | `nickname`, `method` (e.g. `"Network.getCookies"`), `params` (JSON object) |
+| **`web open` / `navigate`** | #0, #5, #7, #8, #9 | `<nick> <url>` or `--back`/`--forward`/`--reload` |
+| **`web ax`** | #1, #5 | `<nick>` with optional `--search` (exact $\rightarrow$ regex $\rightarrow$ EmbeddingGemma 2), `--root` |
+| **`web click`** | #2, #5, #7, #8, #9 | `<nick> <target>` (CSS or AX caption), `--button` (`left`/`right`/`double`) |
+| **`web type`** | #3, #5, #7, #8, #9 | `<nick> [target] <text>`, `--clear`, `--enter` |
+| **`web shot` / `screenshot`** | #4, #5 | `<nick> <save_path>`, optional `--target`, `--full-page`, `--adorn` |
+| **`web eval`** | #6, #5, #7, #8, #9 | `<nick> <expression>` (JS snippet, auto-awaited if Promise) |
+| **`cdp`** | Raw CDP escape hatch | `<nick> <method>` (e.g. `Network.getCookies`) `[params-json]` |
 
 > Also don't include angle brackets in HTML tags, header is fine no need to make it three times more token as \<header\>.
 >

@@ -17,9 +17,18 @@ func normalizeAIToolName(name string) string {
 	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
 }
 
+func lookupAITool(execSess *ExecutionSession, name string) (ai.Tool, string, bool) {
+	canonicalName := normalizeAIToolName(name)
+	if canonicalName == "find_files" {
+		return findFilesBuiltinTool(execSess), canonicalName, true
+	}
+	tool, ok := BuildKabibiTools(execSess)[canonicalName]
+	return tool, canonicalName, ok
+}
+
 // IsAIToolName reports whether name resolves to a registered Kabibi AI tool.
 func IsAIToolName(name string) bool {
-	_, ok := BuildKabibiTools(nil)[normalizeAIToolName(name)]
+	_, _, ok := lookupAITool(nil, name)
 	return ok
 }
 
@@ -37,15 +46,25 @@ func ExecuteOneShotAITool(ctx context.Context, name string, args []string, out i
 	defer execSess.Close()
 
 	var embedder ai.PartEmbedder
-	needsEmbedder := true
-	if normalizeAIToolName(name) == "find_files" {
-		needsEmbedder = false
+	needsEmbedder := false
+	switch normalizeAIToolName(name) {
+	case "find_files":
 		if !(len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
 			input, parseErr := parseFindFilesInput(execSess, args)
 			if parseErr != nil {
 				return fmt.Errorf("ai find_files: %w", parseErr)
 			}
 			needsEmbedder = findFilesNeedsEmbedder(input)
+		}
+	case "file_read":
+		if !(len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
+			tool, _, _ := lookupAITool(execSess, "file_read")
+			if rawArguments, parseErr := parseAIToolArguments(tool, args); parseErr == nil {
+				var input FileReadInput
+				if json.Unmarshal(rawArguments, &input) == nil {
+					needsEmbedder = strings.TrimSpace(input.Search) != ""
+				}
+			}
 		}
 	}
 	if needsEmbedder {
@@ -80,9 +99,7 @@ func ExecuteOneShotAITool(ctx context.Context, name string, args []string, out i
 }
 
 func executeAITool(ctx context.Context, execSess *ExecutionSession, name string, args []string, embedder ai.PartEmbedder) (string, error) {
-	tools := BuildKabibiTools(execSess)
-	canonicalName := normalizeAIToolName(name)
-	tool, ok := tools[canonicalName]
+	tool, canonicalName, ok := lookupAITool(execSess, name)
 	if !ok {
 		return "", fmt.Errorf("unknown AI tool %q (try 'ai --help')", name)
 	}

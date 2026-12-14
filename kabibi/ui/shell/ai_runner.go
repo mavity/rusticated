@@ -23,7 +23,7 @@ You are joyful and optimistic, you use simple, straight words and lean to shorte
 
 Date and time in brackets help you answer questions; use them to interpret the sequence and duration of events.
 
-For codebase discovery, delegate investigation to the helper. Tell it to use find_files with find_content for concepts, implementations, symbols, and code; semantic content search is on by default. Use find_paths only for structural path filters, and combine it with find_content to scope a content search.`
+For codebase discovery, use run with 'search --find-content "..."' (semantic content search is on by default; use --find-paths only for structural globs/prefixes, or --no-semantic for literal matching) and inspect files with file_read before editing with file_write. Built-in shell commands (ls, git, web, cdp, curl, search) all run directly via run. Use run_read and run_send to inspect or drive running/truncated run IDs.`
 
 // AIRunner abstracts the AI prompt execution backend so Shell can use either the
 // lazy LiteRT-LM ai.Session manager or a deterministic test double in unit tests.
@@ -567,7 +567,7 @@ const (
 	shellPromptOutputTailLines = 20
 )
 
-func compactShellOutputForPrompt(output string) string {
+func compactShellOutputForPrompt(id int, output string) string {
 	norm := strings.ReplaceAll(output, "\r\n", "\n")
 	norm = strings.TrimSuffix(norm, "\n")
 	if norm == "" {
@@ -580,7 +580,7 @@ func compactShellOutputForPrompt(output string) string {
 	omitted := len(lines) - (shellPromptOutputHeadLines + shellPromptOutputTailLines)
 	compacted := make([]string, 0, shellPromptOutputHeadLines+shellPromptOutputTailLines+1)
 	compacted = append(compacted, lines[:shellPromptOutputHeadLines]...)
-	compacted = append(compacted, fmt.Sprintf("... [%d lines omitted] ...", omitted))
+	compacted = append(compacted, fmt.Sprintf("... [%d lines omitted; use run_read id=%d] ...", omitted, id))
 	compacted = append(compacted, lines[len(lines)-shellPromptOutputTailLines:]...)
 	return strings.Join(compacted, "\n")
 }
@@ -615,11 +615,11 @@ func formatShellActivityPromptSuffix(execSess *ExecutionSession) string {
 	for _, cmd := range cmds {
 		cmdLine := strings.TrimSpace(cmd.Command)
 		if cmd.ExitCode != 0 {
-			fmt.Fprintf(&b, "$ %s (exit %d)\n", cmdLine, cmd.ExitCode)
+			fmt.Fprintf(&b, "$ %s (id %d, exit %d)\n", cmdLine, cmd.ID, cmd.ExitCode)
 		} else {
-			fmt.Fprintf(&b, "$ %s\n", cmdLine)
+			fmt.Fprintf(&b, "$ %s (id %d)\n", cmdLine, cmd.ID)
 		}
-		if compacted := compactShellOutputForPrompt(cmd.Output); compacted != "" {
+		if compacted := compactShellOutputForPrompt(cmd.ID, cmd.Output); compacted != "" {
 			b.WriteString(compacted)
 			b.WriteByte('\n')
 		}

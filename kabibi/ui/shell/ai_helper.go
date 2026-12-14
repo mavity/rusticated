@@ -156,15 +156,13 @@ func lastHelperToolResponse(history []ai.PromptPart) *helperToolResponse {
 }
 
 func buildKabibiMainTools(
-	embedder ai.PartEmbedder,
+	_ ai.PartEmbedder,
 	execSess *ExecutionSession,
-	compactionLimit int,
-	verbose bool,
-	onFeedback ai.LogFeedback,
+	_ int,
+	_ bool,
+	_ ai.LogFeedback,
 ) map[string]ai.Tool {
-	return map[string]ai.Tool{
-		"helper": newKabibiHelperTool(embedder, execSess, compactionLimit, verbose, onFeedback),
-	}
+	return BuildKabibiTools(execSess)
 }
 
 func newKabibiHelperTool(

@@ -448,9 +448,9 @@ func TestAICompletionUsesRuntimeToolSchemas(t *testing.T) {
 		t.Fatalf("completion for %q = %#v, context=%#v, want %q", line, got, ctx, want)
 	}
 	assertCandidate("ai find-", "find_files")
-	assertCandidate("ai read_file --pa", "--path")
-	assertCandidate("ai read_file --path ", "notes.txt")
-	assertCandidate("ai read_file --hashline tru", "true")
+	assertCandidate("ai file_read --pa", "--path")
+	assertCandidate("ai file_read --path ", "notes.txt")
+	assertCandidate("ai file_read --hashline tru", "true")
 	assertCandidate("ai find_files --find_p", "--find-paths")
 	assertCandidate("ai login git", "github-copilot")
 }

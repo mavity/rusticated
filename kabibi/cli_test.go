@@ -136,16 +136,15 @@ func TestRunCLI_ExecutesAIToolDirectly(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	if code := runCLI(
-		[]string{"ai", "shell-state"},
+		[]string{"ai", "run", "--command", "echo hello"},
 		&stdout,
 		&stderr,
 		false,
 	); code != 0 {
-		t.Fatalf("runCLI(ai shell-state) = %d; stderr=%q", code, stderr.String())
+		t.Fatalf("runCLI(ai run) = %d; stderr=%q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "### shell_state") ||
-		!strings.Contains(stdout.String(), "```json") ||
-		!strings.Contains(stdout.String(), `"cwd"`) {
+	if !strings.Contains(stdout.String(), "### run") ||
+		!strings.Contains(stdout.String(), "hello") {
 		t.Fatalf("unexpected direct tool output: %q", stdout.String())
 	}
 	if stderr.Len() != 0 {
@@ -165,12 +164,12 @@ func TestRunCLIPropagatesVerboseToDirectAITool(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	if code := runCLI(
-		[]string{"--verbose", "ai", "shell-state"},
+		[]string{"--verbose", "ai", "run", "--command", "echo hello"},
 		&stdout,
 		&stderr,
 		false,
 	); code != 0 {
-		t.Fatalf("runCLI(verbose ai shell-state) = %d; stderr=%q", code, stderr.String())
+		t.Fatalf("runCLI(verbose ai run) = %d; stderr=%q", code, stderr.String())
 	}
 	if !ai.Verbose {
 		t.Fatal("verbose flag was not propagated to the direct AI tool")

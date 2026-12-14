@@ -676,6 +676,7 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 		nestedShellAndScriptMiddleware,
 		gitBuiltinMiddleware,
 		aiBuiltinMiddleware,
+		searchBuiltinMiddleware,
 		webBuiltinMiddleware,
 		curlBuiltinMiddleware,
 		editBuiltinMiddleware,

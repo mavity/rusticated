@@ -18,32 +18,18 @@ import (
 	"ai"
 )
 
-func TestKabibiMainToolsExposeOnlyHelper(t *testing.T) {
+func TestKabibiMainToolsExposeFiveDirectTools(t *testing.T) {
 	tools := buildKabibiMainTools(nil, nil, 0, false, nil)
-	if len(tools) != 1 {
-		t.Fatalf("main agent tool count = %d, want 1", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("main agent tool count = %d, want 5", len(tools))
 	}
-	helper, ok := tools["helper"]
-	if !ok {
-		t.Fatal("main agent tools do not include helper")
+	for _, name := range []string{"run", "run_read", "run_send", "file_read", "file_write"} {
+		if _, ok := tools[name]; !ok {
+			t.Fatalf("main agent tools missing %q", name)
+		}
 	}
-	required := make(map[string]bool, len(helper.Required))
-	for _, field := range helper.Required {
-		required[field] = true
-	}
-	if !required["task"] || !required["description"] {
-		t.Fatalf("helper required fields = %#v, want task and description", helper.Required)
-	}
-
-	result, err := helper.ExecuteWithContext(context.Background(), &ai.ToolContext{}, ai.ToolCall{
-		Name:      "helper",
-		Arguments: map[string]any{"task": "inspect", "description": ""},
-	})
-	if err == nil || result != nil {
-		t.Fatalf("helper with empty description returned (%#v, %v), want an error", result, err)
-	}
-	if got, want := err.Error(), `helper received task is "inspect" and description is empty.`; got != want {
-		t.Fatalf("helper validation error = %q, want %q", got, want)
+	if _, ok := tools["helper"]; ok {
+		t.Fatal("main agent tools still expose retired helper tool")
 	}
 }
 
@@ -111,7 +97,7 @@ func TestKabibiHelperSystemMessageExplainsSemanticFileSearch(t *testing.T) {
 	}
 }
 
-func TestKabibiHelperUsesSemanticContentSearchForConceptDiscovery(t *testing.T) {
+func TestKabibiMainAgentUsesRunAndFileReadDirectly(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "browser.go"), []byte("func startBrowserRuntime() {}\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -136,42 +122,35 @@ func TestKabibiHelperUsesSemanticContentSearchForConceptDiscovery(t *testing.T) 
 			} `json:"tools"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Errorf("decode helper request: %v", err)
+			t.Errorf("decode main agent request: %v", err)
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
 		switch requests.Add(1) {
 		case 1:
-			if len(request.Messages) < 2 || request.Messages[0].Role != "system" ||
-				!strings.Contains(request.Messages[0].Content, "The absolute unconditional mandate:") ||
-				!strings.Contains(request.Messages[0].Content, "task-specific discovery constraints") ||
-				request.Messages[1].Role != "user" ||
-				!strings.Contains(request.Messages[1].Content, "Find the browser runtime initialization") {
-				t.Errorf("helper request messages do not include baseline and task instructions: %#v", request.Messages)
-			}
-			hasFindFiles := false
+			hasRun := false
 			for _, tool := range request.Tools {
-				if tool.Function.Name == "find_files" {
-					hasFindFiles = true
+				if tool.Function.Name == "run" {
+					hasRun = true
 					break
 				}
 			}
-			if !hasFindFiles {
-				t.Errorf("helper request tools do not include find_files: %#v", request.Tools)
+			if !hasRun {
+				t.Errorf("main agent request tools do not include run: %#v", request.Tools)
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"find_files","arguments":"{\"find_content\":\"browser runtime initialization\",\"max_results\":4}"}}]}}]}`)
+			_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"run","arguments":"{\"command\":\"search --find-paths '**/*.go' --no-semantic --find-content startBrowserRuntime\"}"}}]}}]}`)
 			_, _ = fmt.Fprintln(w)
 			_, _ = fmt.Fprintln(w, "data: [DONE]")
 			_, _ = fmt.Fprintln(w)
 		case 2:
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"Found the browser runtime implementation."}}]}`)
+			_, _ = fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"Found startBrowserRuntime in browser.go."}}]}`)
 			_, _ = fmt.Fprintln(w)
 			_, _ = fmt.Fprintln(w, "data: [DONE]")
 			_, _ = fmt.Fprintln(w)
 		default:
-			t.Errorf("unexpected helper request %d", requests.Load())
+			t.Errorf("unexpected main agent request %d", requests.Load())
 			http.Error(w, "unexpected request", http.StatusInternalServerError)
 		}
 	}))
@@ -190,27 +169,20 @@ func TestKabibiHelperUsesSemanticContentSearchForConceptDiscovery(t *testing.T) 
 	defer engine.Close()
 
 	embedder := &commandTestEmbedder{}
-	parentSess, err := ai.NewSession(ai.SessionConfig{Engine: engine})
+	sess, err := ai.NewSession(ai.SessionConfig{
+		Engine:        engine,
+		Embedder:      embedder,
+		SystemMessage: kabibiSystemMessage("", ""),
+		Tools:         buildKabibiMainTools(embedder, execSess, 0, false, nil),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	helper := newKabibiHelperTool(embedder, execSess, 0, false, nil)
-	_, err = helper.ExecuteWithContext(context.Background(), &ai.ToolContext{Session: parentSess}, ai.ToolCall{
-		Name: "helper",
-		Arguments: map[string]any{
-			"task":        "Find the browser runtime initialization",
-			"description": "task-specific discovery constraints",
-		},
-	})
-	if err != nil {
-		t.Fatalf("execute controlled helper session: %v", err)
+	if err := sess.RunTurn(context.Background(), "Find the browser runtime initialization"); err != nil {
+		t.Fatalf("execute main agent turn: %v", err)
 	}
 	if got := requests.Load(); got != 2 {
-		t.Fatalf("helper made %d model requests, want a search call and final response", got)
-	}
-	if embedder.batchCalls == 0 {
-		t.Fatalf("semantic content search made no embedding batches: query calls=%d, batch calls=%d",
-			embedder.queryCalls, embedder.batchCalls)
+		t.Fatalf("main agent made %d model requests, want 2", got)
 	}
 }
 

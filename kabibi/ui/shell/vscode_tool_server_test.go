@@ -12,22 +12,22 @@ func TestVSCodeToolServerExecUsesFreshSessions(t *testing.T) {
 	initialDir := t.TempDir()
 	server := NewVSCodeToolServer(initialDir, time.Minute)
 
-	first, err := server.Dispatch(context.Background(), "exec", json.RawMessage(`{"command":"cd .."}`))
+	first, err := server.Dispatch(context.Background(), "run", json.RawMessage(`{"command":"cd .. && pwd"}`))
 	if err != nil {
-		t.Fatalf("first exec: %v", err)
+		t.Fatalf("first run: %v", err)
 	}
-	firstResult := first.(map[string]any)
-	if firstResult["cwd"] == initialDir {
-		t.Fatalf("first exec did not change its working directory: %v", firstResult["cwd"])
+	firstResult, ok := first.(string)
+	if !ok || strings.Contains(firstResult, initialDir) {
+		t.Fatalf("first run did not change its working directory: %v", first)
 	}
 
-	second, err := server.Dispatch(context.Background(), "exec", json.RawMessage(`{"command":"pwd"}`))
+	second, err := server.Dispatch(context.Background(), "run", json.RawMessage(`{"command":"pwd"}`))
 	if err != nil {
-		t.Fatalf("second exec: %v", err)
+		t.Fatalf("second run: %v", err)
 	}
-	secondResult := second.(map[string]any)
-	if secondResult["cwd"] != initialDir {
-		t.Fatalf("second exec inherited the first exec cwd: got %v, want %q", secondResult["cwd"], initialDir)
+	secondResult, ok := second.(string)
+	if !ok || !strings.Contains(strings.ReplaceAll(secondResult, `\`, "/"), strings.ReplaceAll(initialDir, `\`, "/")) {
+		t.Fatalf("second run inherited the first run cwd: got %v, want %q", second, initialDir)
 	}
 }
 

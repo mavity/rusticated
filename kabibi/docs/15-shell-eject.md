@@ -251,11 +251,9 @@ background job:
 
 1. They must take cwd, environment and stdio from `hc` (`hc.Dir`, `hc.Env`,
    `hc.Stdout`), never from `es.Dir()`, `es.EnvMap()` or the UI sink. Audit:
-   - `aiBuiltinMiddleware`;
+   - `aiBuiltinMiddleware` (`ai find-files` / `search`);
    - `git`;
-   - `web`/`cdp`;
-   - `git_mutate`, which calls `es.RunCommand` and already fails with
-     `ErrShellBusy` when re-entered.
+   - `web`/`cdp`.
 2. They must not call `hc.Builtin` for state-changing builtins while away. Today
    Kabibi never calls `hc.Builtin`.
 
@@ -277,7 +275,7 @@ background job:
 
 ## 11. Open decisions
 
-1. **Who can eject.** This spec covers only the agent `exec` timeout. Letting the
+1. **Who can eject.** This spec covers only the agent `run` timeout. Letting the
    user eject their own long command with a key works the same way (`es.eject` on
    the current token). Should it be included now?
 2. **The background job's output in the UI.** Should an ejected agent job's block
@@ -294,25 +292,25 @@ aliases, directory stack, options and global variables; and actual ejection
 during a function, synchronous subshell, command substitution and unsafe
 pipeline wait. They also
 verify that the foreground accepts a new command, the ejected job continues
-with its own state, `term_kill` cancels an interpreted loop, and direct-PTY
-admission stays busy before timeout and is released on eject. The registered
-`term_read`, `term_input`, and `term_kill` handlers are exercised through their
-tool interface, including `term_kill`'s default signal, result shape, and
-unknown-job error.
+with its own state, `run_send` with a termination signal cancels an interpreted
+loop, and direct-PTY admission stays busy before timeout and is released on
+eject. The registered `run_read` and `run_send` handlers are exercised through
+their tool interface, including signal termination, tuned Markdown result shape,
+and unknown-job error.
 
 The helper-process and PTY integration tests require a native OS and skip under
 `wasip1`. Process-substitution ancestry is skipped there because mvdan/sh's
 non-Unix implementation does not support creating the required FIFO. The
-hot-loop `term_kill` test runs under Rusticated too; the JIT patch makes the
-interpreter yield to the async timer periodically on `wasip1`, allowing timeout
-and cancellation to be observed without blocking I/O.
+hot-loop `run_send` termination test runs under Rusticated too; the JIT patch
+makes the interpreter yield to the async timer periodically on `wasip1`,
+allowing timeout and cancellation to be observed without blocking I/O.
 
-The timed-out ejection integration test also runs registered AI `find_files`,
-`git_inspect`, and `browser_screenshot` tools from the still-running background
-job. It distinguishes background-only files and repository roots, and verifies
-that the screenshot is written in the background working directory. A separate
-test checks that nested tool execution keeps session environment entries while
-letting handler-specific values override them.
+The timed-out ejection integration test also exercises `search` / `ai find-files`,
+`git`, and `web shot` builtins from the still-running background job. It
+distinguishes background-only files and repository roots, and verifies that the
+screenshot is written in the background working directory. A separate test
+checks that nested execution keeps session environment entries while letting
+handler-specific values override them.
 
 The patch-generator test applies the generated files to a writable copy of the
 pinned mvdan source and runs `go test -run=^$ ./interp`; this compile-checks the

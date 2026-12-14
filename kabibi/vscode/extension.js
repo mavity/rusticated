@@ -13,10 +13,9 @@
   const FILE_TYPE_SYMLINK = 64;
 
   const TOOL_DEFINITIONS = [
-    { name: 'kabibi_exec', operation: 'exec' },
-    { name: 'kabibi_term_read', operation: 'term_read' },
-    { name: 'kabibi_term_input', operation: 'term_input' },
-    { name: 'kabibi_term_kill', operation: 'term_kill' }
+    { name: 'kabibi_run', operation: 'run' },
+    { name: 'kabibi_run_read', operation: 'run_read' },
+    { name: 'kabibi_run_send', operation: 'run_send' }
   ];
 
   let runtimeModulesPromise = null;
@@ -1296,8 +1295,9 @@
         bridge.send({ type: 'cancel', request_id: requestId });
       }
       const result = await response;
+      const text = typeof result === 'string' ? result : JSON.stringify(result);
       return new vscode.LanguageModelToolResult([
-        new vscode.LanguageModelTextPart(JSON.stringify(result))
+        new vscode.LanguageModelTextPart(text)
       ]);
     } catch (err) {
       bridge.state.pending.delete(requestId);
@@ -1319,7 +1319,7 @@
         prepareInvocation: (options) => {
           const input = options.input || {};
           let message;
-          if (definition.operation === 'exec') {
+          if (definition.operation === 'run') {
             message = `Run this command: ${input.command || '(empty command)'}`;
             if (input.explanation) message += `\n\nReason: ${input.explanation}`;
           } else {

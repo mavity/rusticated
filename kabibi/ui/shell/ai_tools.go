@@ -13,14 +13,11 @@ func truncateToolOutput(s string) string {
 	return s
 }
 
-// BuildKabibiTools assembles Kabibi's AI tool registry from its file, exec,
-// browser, shell-context, and Git tool buckets.
+// BuildKabibiTools assembles Kabibi's 5-tool main-agent registry:
+// run, run_read, run_send, file_read, and file_write.
 func BuildKabibiTools(execSess *ExecutionSession) map[string]ai.Tool {
-	tools := make(map[string]ai.Tool, 16)
+	tools := make(map[string]ai.Tool, 5)
 	registerExecTools(tools, execSess)
 	registerFileTools(tools, execSess)
-	registerShellContextTools(tools, execSess)
-	registerGitTools(tools, execSess)
-	registerBrowserTools(tools, execSess)
 	return tools
 }

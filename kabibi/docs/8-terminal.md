@@ -180,7 +180,7 @@ Use the same UI-owned live-output state for every active foreground command and 
 2. **Process and view lifecycle:**
    - Initialize the live-output state when a foreground command or AI `exec` process begins, using the source's configured frame policy. The state survives command completion long enough to freeze the final display and, for AI `exec`, timeout promotion into `bgProcs`.
    - Keep the initial AI `exec` block at its original position in the append-only stack. It continues to reflect output while the process runs; if its rows are ejected, they continue into scrollback/Plume.
-   - When a later AI `term_read` probes a process that has been promoted to the background, append a new `CommandBlock` view at the current stack position, linked to the same `ManagedPTY.ID` and live-output state. Do not restart or move the process, and do not remove the original view. Repeated probes update the reactivated view rather than appending one block per poll.
+   - When a later AI `run_read` probes a process that has been promoted to the background, append a new `CommandBlock` view at the current stack position, linked to the same unified `id` (`ManagedPTY.ID`) and live-output state. Do not restart or move the process, and do not remove the original view. Repeated probes update the reactivated view rather than appending one block per poll.
    - Each view snapshots the shared terminal state using its source's frame geometry. Completion updates the shared status; all views remain in their respective stack positions and show the final state without ingesting or ejecting the same output more than once.
 3. **Terminal rendering and resize:**
    - The foreground profile uses `(width, max(height - 1, 1))`; the AI `exec` profile uses `(max(width - 2, 1), min(max(height - 1, 1), 20))`.
@@ -195,15 +195,15 @@ Use the same UI-owned live-output state for every active foreground command and 
    - On command completion, freeze the final terminal state for the command block. Normal main-screen output and its terminal scrollback remain available as command output; alternate-screen contents are discarded when the command leaves that screen, matching terminal application behavior. Keep the raw output transcript separately for command history/tool inspection, but do not treat raw escape sequences as rendered plume text.
    - Verify the pinned emulator's alternate-screen behavior before relying on it. If it cannot distinguish active alternate-screen state from main-screen scrollback, add the smallest required adapter support or defer full-screen applications; do not silently route their redraws into plume.
 
-### 4.3 AI `exec` PTY Lifecycle (`kabibi/ui/shell/pty_manager.go`, `exec_session.go`)
+### 4.3 AI `run` PTY Lifecycle (`kabibi/ui/shell/pty_manager.go`, `exec_session.go`)
 
-The AI `exec` tool is similar to a foreground command for live VT output, but it uses the AI `exec` frame and input routing defined above. Reuse the live-output rendering backend for its `SourceAITool` UI block; do not route shell UI keystrokes to its background PTY.
+The AI `run` tool is similar to a foreground command for live VT output, but it uses the AI `run` frame and input routing defined above. Reuse the live-output rendering backend for its `SourceAITool` UI block; do not route shell UI keystrokes to its background PTY.
 
-1. Configure AI `exec` PTYs with `cols = max(width - 2, 1)` and `rows = min(max(height - 1, 1), 20)`. Keep these dimensions in sync with the AI `exec` block's UI terminal when the viewport changes.
-2. Direct executable children receive stdin through their PTY, and `term_input` remains available to the AI tool. Shell UI keystrokes continue to target only the foreground user-shell PTY. Do not add a separate inherited host-stdin path. In-process shell/script commands retain the runner's configured stdin behavior.
+1. Configure AI `run` PTYs with `cols = max(width - 2, 1)` and `rows = min(max(height - 1, 1), 20)`. Keep these dimensions in sync with the AI `run` block's UI terminal when the viewport changes.
+2. Direct executable children receive stdin through their PTY, and `run_send` remains available to the AI tool (for stdin/keystrokes and termination sentinels). Shell UI keystrokes continue to target only the foreground user-shell PTY. Do not add a separate inherited host-stdin path. In-process shell/script commands retain the runner's configured stdin behavior.
 3. `ManagedPTY` remains the owner of raw output for the AI tool read API. Its `appendOutput` updates `rawBuf` under `m.mu`, then invokes the UI callback outside that lock. The callback enqueues bytes into the process's shared live-output state. Keep `ManagedPTY.Snapshot(onlyNew, keepANSI)` as a raw-output API.
-4. Register the `ManagedPTY` and obtain its stable ID before creating its initial UI view. Associate the view and shared live-output state with that ID.
-5. When `term_read` probes a background process with a UI sink, request a reactivated view in the current stack. Reuse the same process state and keep the initial view in place; later probes update the reactivated view.
+4. Register the `ManagedPTY` and obtain its unified stable ID before creating its initial UI view. Associate the view and shared live-output state with that ID.
+5. When `run_read` probes a background process with a UI sink, request a reactivated view in the current stack. Reuse the same process state and keep the initial view in place; later probes update the reactivated view.
 6. Route viewport changes to every live AI `ManagedPTY` and its shared UI terminal using `aiExecPTYFrameSize`, regardless of whether the process currently has a visible or reactivated view. Do not resize exited processes.
 
 ### 4.4 Built-In Paging and Incremental `git log`

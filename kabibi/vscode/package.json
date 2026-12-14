@@ -105,11 +105,11 @@
     },
     "languageModelTools": [
       {
-        "name": "kabibi_exec",
-        "toolReferenceName": "kabibi_exec",
+        "name": "kabibi_run",
+        "toolReferenceName": "kabibi_run",
         "canBeReferencedInPrompt": true,
-        "displayName": "🐚︎ Kabibi exec",
-        "modelDescription": "Run a shell command in a fresh Kabibi shell execution session. Commands that outlive the foreground timeout return an ID for term_read, term_input, and term_kill.",
+        "displayName": "🐚︎ Kabibi run",
+        "modelDescription": "Run a shell command in a fresh Kabibi shell execution session. Commands that outlive the foreground timeout return an id for run_read and run_send.",
         "userDescription": "Execute a command in an independent Kabibi shell.",
         "inputSchema": {
           "type": "object",
@@ -137,18 +137,18 @@
         }
       },
       {
-        "name": "kabibi_term_read",
-        "toolReferenceName": "kabibi_term_read",
+        "name": "kabibi_run_read",
+        "toolReferenceName": "kabibi_run_read",
         "canBeReferencedInPrompt": true,
-        "displayName": "🐚︎ Kabibi term_read",
-        "modelDescription": "Read output from a running or finished Kabibi background job by its ID returned from exec.",
+        "displayName": "🐚︎ Kabibi run_read",
+        "modelDescription": "Read output and state from a running or finished Kabibi background job by its id returned from run.",
         "userDescription": "Read output from a Kabibi background job.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "id": {
               "type": "integer",
-              "description": "Background job ID returned by exec."
+              "description": "Background job id returned by run."
             },
             "wait_ms": {
               "type": "integer",
@@ -169,47 +169,22 @@
         }
       },
       {
-        "name": "kabibi_term_input",
-        "toolReferenceName": "kabibi_term_input",
+        "name": "kabibi_run_send",
+        "toolReferenceName": "kabibi_run_send",
         "canBeReferencedInPrompt": true,
-        "displayName": "🐚︎ Kabibi term_input",
-        "modelDescription": "Send text or symbolic key tokens to a Kabibi background job by its ID returned from exec.",
-        "userDescription": "Send input to a Kabibi background job.",
+        "displayName": "🐚︎ Kabibi run_send",
+        "modelDescription": "Send text, symbolic key tokens, or a termination signal to a Kabibi background job by its id returned from run.",
+        "userDescription": "Send input or a signal to a Kabibi background job.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "id": {
               "type": "integer",
-              "description": "Background job ID returned by exec."
+              "description": "Background job id returned by run."
             },
-            "keys": {
+            "input": {
               "type": "string",
               "description": "Text or symbolic key tokens to send."
-            },
-            "wait_ms": {
-              "type": "integer",
-              "description": "Maximum wait for output after input, up to 30000 ms."
-            }
-          },
-          "required": [
-            "id",
-            "keys"
-          ]
-        }
-      },
-      {
-        "name": "kabibi_term_kill",
-        "toolReferenceName": "kabibi_term_kill",
-        "canBeReferencedInPrompt": true,
-        "displayName": "🐚︎ Kabibi term_kill",
-        "modelDescription": "Terminate or interrupt a Kabibi background job by its ID returned from exec.",
-        "userDescription": "Terminate a Kabibi background job.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "integer",
-              "description": "Background job ID returned by exec."
             },
             "signal": {
               "type": "string",
@@ -218,7 +193,11 @@
                 "SIGTERM",
                 "SIGKILL"
               ],
-              "description": "Signal to send; defaults to SIGTERM."
+              "description": "Termination signal to send."
+            },
+            "wait_ms": {
+              "type": "integer",
+              "description": "Maximum wait for output after input, up to 30000 ms."
             }
           },
           "required": [

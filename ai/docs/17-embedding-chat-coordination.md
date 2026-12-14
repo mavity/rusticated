@@ -84,11 +84,11 @@ Keep `s.operationMu` as the single mutex guarding admission and lifecycle state.
 - When `RunTurnWithTiming` or `CompactContext` sees `s.engine == nil`, it invokes the reopen hook, updates `r.engine` under `r.lifeMu`, and calls `s.replaceEngine(engine)` to recreate `s.conv` from `CompactedHistory`.
 - If reopening fails, the error is returned to the caller and `s.engine` remains `nil` so a subsequent turn can retry or surface the failure cleanly.
 
-### 4.3 In-Turn Embeddings & `helper` Tool
+### 4.3 In-Turn Embeddings
 
-- Tool calls (e.g. `find_files`) and `compactContextForRetry` (`flushEmbeddingsInline`) run **inside** an active foreground turn (`s.activeOperation` is held, `bgEmbedRunning` is `false`, and `s.engine` is open).
+- Tool calls (e.g. `run` invoking `search` / `ai find-files`, or `file_read` semantic search) and `compactContextForRetry` (`flushEmbeddingsInline`) run **inside** an active foreground turn (`s.activeOperation` is held, `bgEmbedRunning` is `false`, and `s.engine` is open).
 - In sequential mode, an in-turn embedding call still suspends `s.conv`, closes `engine`, opens/runs/closes the embedder, reopens `engine`, and restores `s.conv` via `ReplaceEngineDuringOperation`.
-- Update `newKabibiHelperTool` (`kabibi/ui/shell/ai_helper.go`) to read the current engine via `tc.Session.Engine()` (instead of capturing the initial `engine` pointer by value) so `helper` always uses the live reopened engine.
+- *(Note: the legacy `helper` sub-session in `ai_helper.go` has been retired in favor of direct main-agent tools, eliminating stale helper engine pointers entirely.)*
 
 ### 4.4 Shutdown & Cleanup
 

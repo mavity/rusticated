@@ -164,9 +164,9 @@ operands are consistently path-like; mixed-role arguments remain conservative.
 For builtins that do not use FlagSet, expose their existing runtime-owned
 definition through the same registry:
 
-- **AI:** expose the tool argument schemas consumed by
-  `scanAIToolArguments`/`parseAIToolArguments`, plus control-command and
-  provider definitions used by runtime dispatch.
+- **`search` / `ai`:** expose the search flags (`--find-paths`,
+  `--find-content`, `--no-semantic`, `--directory`, `--max-results`) plus
+  `ai` control-command and provider definitions used by runtime dispatch.
 - **`web`/`cdp`:** use existing shared subcommand/argument definitions where
   available, including runtime nickname and CDP-method providers.
 - **Other Kabibi builtins:** use their existing parser/schema/provider when

@@ -1,50 +1,29 @@
-# Two-Stroke Tooling: Helper-Only Main Loop
+# Direct 5-Tool Main-Agent Surface (Superseding Two-Stroke `helper`)
+
+> **Superseded:** The two-stroke `helper(task, description)` gate has been retired. Rather than routing every tool call through a fresh inner `helper` conversation (which added a 2× LLM round-trip and lossy context re-summarization), the main agent now calls a lean, coherent **5-tool** surface directly.
 
 ## Goal
 
-Replace the main agent's existing tool set with a single tool, `helper`. The main agent delegates tool-using work to a fresh helper conversation, while retaining responsibility for understanding the request, choosing the task, and supplying the helper with the context it needs.
+Give the main agent direct access to a minimal, uniform, Gemma-friendly toolset—converging CLI capabilities (`ls`, `search` / `ai find-files`, `git`, `web` / `cdp`, `curl`, `edit`, etc.) onto Kabibi's shell builtins while keeping file I/O structured and anchor-safe.
 
-## Tool Interface
+## Main-Agent Tool Surface (5 Tools)
 
-The main agent exposes exactly one tool:
+1. **Shell / Terminal Family (unified `id` space, tuned Markdown output):**
+   - `run(command, timeout_sec?, keep_ansi?)` — execute a shell/terminal command or builtin. Fast completions return concise Markdown output (and exit status when non-zero); runs exceeding the threshold or producing truncated output return a unified `id`, output summary, and useful state (`cwd`).
+   - `run_read(id, wait_ms?, start_line?, end_line?, search?, keep_ansi?)` — read output and state (`cwd`, running/exited) for an incomplete/running `id`, or slice/search output for a completed/truncated `id` (including user-run commands whose `id` was injected via `[Shell activity since last prompt]`).
+   - `run_send(id, input?, signal?, wait_ms?)` — send stdin/keystrokes (`<enter>`, `<ctrl+c>`, `<ctrl+d>`, …) or a termination sentinel (`SIGINT`, `SIGTERM`, `SIGKILL`) to a running `id`, returning the resulting Markdown output and state.
+2. **File Family:**
+   - `file_read(path, start_line?, end_line?, search?, search_mode?, hashline?)` — read files with progressive search, fabric expansion, `LINE:HASH|` anchors, and transparent TFLite OCR for images.
+   - `file_write(path, content?, edits?)` — create/overwrite a file with `content` (without anchors) or apply atomic, anchor-verified hashline `edits` (with `LINE:HASH` anchors).
 
-```text
-helper(task, description)
-```
+## Retired Tools & Shell Builtin Convergence
 
-- `task` states what the helper must do. It should be concrete and actionable.
-- `description` supplies the detailed context the helper needs to understand and complete that task. It should be populated rigorously, including relevant requirements and constraints.
+- **Retired `helper`**: Main agent calls the 5 tools directly.
+- **Retired `list_dir`, `find_files`**: Use `ls`, `search` / `ai find-files`, `rg`, or `find` via `run`.
+- **Retired `git_inspect`, `git_mutate`**: Use in-process `git` via `run`.
+- **Retired `browser_*` (all 7 tools)**: Use in-process `web` / `cdp` builtins via `run`.
+- **Retired `shell_history`, `read_command_output`, `shell_state`, `term_kill`**: Inter-turn user shell activity is already injected into the prompt with unified `id`s; `run_read` reads both live and completed `id`s; `run_send` handles termination sentinels.
 
-Both arguments are strongly encouraged to be thorough. The task describes the requested work; the description provides its supporting context.
+## Output Formatting
 
-## Helper Conversation
-
-Every invocation starts a brand-new conversation. It does not inherit the main agent's conversation history.
-
-- Put `description` in the helper's system prompt.
-- Put `task` in the helper's user prompt.
-- Give the helper access to all tools currently available to the main agent.
-- The helper performs the delegated work using those tools and produces a final text response.
-
-The main agent's tool surface remains limited to `helper`; existing tools are available only inside the helper conversation.
-
-## Returning the Result
-
-When the helper finishes, return its final text output and, if it made tool calls, its last normalized tool response as the result of the `helper` tool call. The result has `final_text` and optional `last_tool_response` fields; the latter contains the tool `name` and its `response`. If no tool call was made, omit `last_tool_response`.
-
-## Expected Interaction
-
-1. The main agent identifies work that requires tools and formulates a clear `task`.
-2. The main agent supplies the helper with the detailed context and constraints in `description`.
-3. The helper starts a fresh conversation, receives those values in their designated prompts, and uses the existing tools to do the work.
-4. The helper's final text and optional last tool response are delivered back to the main agent.
-5. The main agent uses that result to continue its response or work.
-
-## Requirements
-
-- The main agent exposes no tools other than `helper`.
-- Each helper call creates an isolated, fresh conversation.
-- The `description` is part of the helper's system prompt, and the `task` is part of its user prompt.
-- The helper has access to the existing tools.
-- The helper result includes its final text and its last tool response when one exists.
-- The main agent must include sufficient context in `description`, since the helper cannot rely on the main conversation history.
+Every tool returns **tuned Markdown** tailored to the situation—omitting routine/obvious boilerplate (such as unchanged `cwd` or `exit_code: 0` on clean fast runs) while proactively surfacing what matters (non-zero exit codes, `cwd` changes, `id` when running or truncated, and fresh anchors after edits).

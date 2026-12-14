@@ -256,6 +256,7 @@ func (s *Shell) completeInput(value string, cursor int) []completionCandidate {
 
 func (s *Shell) completeAI(ctx completionContext) []completionCandidate {
 	tools := BuildKabibiTools(s.execSess)
+	tools["find_files"] = findFilesBuiltinTool(s.execSess)
 	if len(ctx.args) == 0 {
 		var candidates []completionCandidate
 		candidates = append(candidates, completeWords(ctx, aiControlSubcommands, true)...)
