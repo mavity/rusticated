@@ -696,7 +696,8 @@ func TestDefaultCacheDirAndUserHomeDirAreNativePaths(t *testing.T) {
 	}
 }
 
-func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
+func loadCachedGemmaForTest(t *testing.T) (libPath, modelPath, chosenBackend string, info *ModelInfo) {
+	t.Helper()
 	if platform.HostOS() == "windows" && platform.HostArch() == "arm64" {
 		t.Skip("LiteRT-LM 0.19.0 does not publish a windows/arm64 wheel")
 	}
@@ -706,9 +707,9 @@ func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
 	}
 	ctx := context.Background()
 	if sz, err := assets.RuntimeDownloadSize(ctx, cacheDir); err != nil || sz != 0 {
-		t.Skip("LiteRT-LM runtime is not cached locally; skipping live DLL model inspection test")
+		t.Skip("LiteRT-LM runtime is not cached locally; skipping live LiteRT-LM test")
 	}
-	libPath, err := assets.EnsureRuntime(ctx, assets.FetchOptions{CacheDir: cacheDir})
+	libPath, err = assets.EnsureRuntime(ctx, assets.FetchOptions{CacheDir: cacheDir})
 	if err != nil {
 		t.Fatalf("EnsureRuntime() error = %v", err)
 	}
@@ -720,13 +721,13 @@ func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
 		}
 	}
 	if cachedTierID == "" {
-		t.Skip("no Gemma 4 model tier is cached locally; skipping live LoadModelInfo test")
+		t.Skip("no Gemma 4 model tier is cached locally; skipping live LiteRT-LM test")
 	}
-	modelPath, err := assets.EnsureModelTier(ctx, cachedTierID, assets.FetchOptions{CacheDir: cacheDir})
+	modelPath, err = assets.EnsureModelTier(ctx, cachedTierID, assets.FetchOptions{CacheDir: cacheDir})
 	if err != nil {
 		t.Fatalf("EnsureModelTier(%q) error = %v", cachedTierID, err)
 	}
-	info, err := LoadModelInfo(libPath, modelPath)
+	info, err = LoadModelInfo(libPath, modelPath)
 	if err != nil {
 		if strings.Contains(err.Error(), "not a valid Win32 application") {
 			t.Skipf("cached litert_lm_ext.dll is for a different host architecture (e.g. amd64 vs arm64): %v", err)
@@ -742,9 +743,7 @@ func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
 	t.Logf("Verified cached tier %s (%s): MaxContextTokens=%d SupportedBackends=%v",
 		cachedTierID, modelPath, info.MaxContextTokens, info.SupportedBackends)
 
-	// Verify backend selection chooses GPU/NPU over CPU when supported by the model,
-	// and that NewEngine succeeds with the selected backend.
-	chosenBackend := "auto"
+	chosenBackend = "auto"
 	for _, want := range []string{"npu", "gpu", "cpu"} {
 		for _, b := range info.SupportedBackends {
 			if strings.EqualFold(b, want) {
@@ -759,6 +758,11 @@ func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
 	if chosenBackend == "cpu" && len(info.SupportedBackends) > 1 {
 		t.Fatalf("chosenBackend selected cpu despite accelerator backends in %v", info.SupportedBackends)
 	}
+	return libPath, modelPath, chosenBackend, info
+}
+
+func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
+	libPath, modelPath, chosenBackend, _ := loadCachedGemmaForTest(t)
 	eng, err := NewEngine(libPath, modelPath, chosenBackend, 2048)
 	if err != nil || eng == nil {
 		t.Fatalf("NewEngine(%q, %q, %q) failed: %v", libPath, modelPath, chosenBackend, err)
@@ -768,6 +772,120 @@ func TestLocalGemmaLoadModelInfoAndBackendDiscoveryWhenCached(t *testing.T) {
 		t.Fatalf("eng.Backend() = %q, expected accelerator backend %q", got, chosenBackend)
 	}
 	t.Logf("Successfully created local Gemma engine on backend=%q", eng.Backend())
+}
+
+func TestLocalGemmaConversationAndToolCallWhenCached(t *testing.T) {
+	libPath, modelPath, chosenBackend, info := loadCachedGemmaForTest(t)
+	eng, err := NewEngine(libPath, modelPath, chosenBackend, 2048)
+	if err != nil || eng == nil {
+		t.Fatalf("NewEngine(%q, %q, %q) failed: %v", libPath, modelPath, chosenBackend, err)
+	}
+	defer eng.Close()
+
+	var streamed strings.Builder
+	var toolCalls int
+	type vaultCodeInput struct {
+		_     struct{} `doc:"Look up a deterministic vault code by label."`
+		Label string   `json:"label" doc:"Lookup label"`
+	}
+	tools := map[string]Tool{
+		"lookup_vault_code": NewTool(func(_ context.Context, _ vaultCodeInput, _ LogFeedback) (any, error) {
+			toolCalls++
+			return "BRIDGE-1607", nil
+		}),
+	}
+	sess, err := NewSession(SessionConfig{
+		Engine:        eng,
+		SystemMessage: "You are concise and accurate. Always use tools when asked.",
+		Tools:         tools,
+		OnContent: func(chunk string) {
+			streamed.WriteString(chunk)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession() error = %v", err)
+	}
+	if err := sess.Init(); err != nil {
+		t.Fatalf("sess.Init() error = %v", err)
+	}
+	defer sess.Shutdown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	// 1. Factual conversation prompt: must stream and mention "pont" (Pont Neuf).
+	if err := sess.RunTurn(ctx, "What is the oldest bridge in Paris? Reply briefly."); err != nil {
+		t.Fatalf("RunTurn(bridge) error = %v", err)
+	}
+	bridgeResp := streamed.String()
+	if !strings.Contains(strings.ToLower(bridgeResp), "pont") {
+		t.Fatalf("bridge response = %q, want substring %q", bridgeResp, "pont")
+	}
+
+	// 2. Real constrained-decoding tool call round-trip when supported by the model.
+	if info.SupportsFunctionCalling {
+		streamed.Reset()
+		if err := sess.RunTurn(ctx, "Call lookup_vault_code with label 'paris' and reply with the exact code it returns."); err != nil {
+			t.Fatalf("RunTurn(tool) error = %v", err)
+		}
+		if toolCalls == 0 {
+			t.Fatal("LiteRT-LM model did not invoke lookup_vault_code")
+		}
+		if toolResp := streamed.String(); !strings.Contains(toolResp, "BRIDGE-1607") {
+			t.Fatalf("tool response = %q, want BRIDGE-1607", toolResp)
+		}
+	}
+}
+
+func TestLocalEmbedderWhenCached(t *testing.T) {
+	if platform.HostOS() == "windows" && platform.HostArch() == "arm64" {
+		t.Skip("LiteRT-LM 0.19.0 does not publish a windows/arm64 wheel")
+	}
+	cacheDir, err := assets.DefaultCacheDir()
+	if err != nil {
+		t.Skipf("DefaultCacheDir unavailable: %v", err)
+	}
+	ctx := context.Background()
+	if sz, err := assets.RuntimeDownloadSize(ctx, cacheDir); err != nil || sz != 0 {
+		t.Skip("LiteRT-LM runtime is not cached locally; skipping live embedder test")
+	}
+	if sz, err := assets.EmbeddingModelDownloadSize(cacheDir); err != nil || sz != 0 {
+		t.Skip("default embedding model is not cached locally; skipping live embedder test")
+	}
+	libPath, err := assets.EnsureRuntime(ctx, assets.FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("EnsureRuntime() error = %v", err)
+	}
+	embPath, err := assets.EnsureDefaultEmbeddingModel(ctx, assets.FetchOptions{CacheDir: cacheDir})
+	if err != nil {
+		t.Fatalf("EnsureDefaultEmbeddingModel() error = %v", err)
+	}
+	emb, err := NewEmbedder(libPath, embPath, "auto")
+	if err != nil {
+		if strings.Contains(err.Error(), "not a valid Win32 application") {
+			t.Skipf("cached litert_lm_ext.dll is for a different host architecture: %v", err)
+		}
+		t.Fatalf("NewEmbedder() error = %v", err)
+	}
+	defer emb.Close()
+
+	v1, err := EmbedWithContext(ctx, emb, []PromptPart{{Role: RoleUser, Text: "Pont Neuf is the oldest standing bridge in Paris."}})
+	if err != nil {
+		t.Fatalf("EmbedWithContext(v1) error = %v", err)
+	}
+	v2, err := EmbedWithContext(ctx, emb, []PromptPart{{Role: RoleUser, Text: "The oldest bridge across the Seine in Paris is Pont Neuf."}})
+	if err != nil {
+		t.Fatalf("EmbedWithContext(v2) error = %v", err)
+	}
+	v3, err := EmbedWithContext(ctx, emb, []PromptPart{{Role: RoleUser, Text: "TCP congestion control window size and packet retransmission"}})
+	if err != nil {
+		t.Fatalf("EmbedWithContext(v3) error = %v", err)
+	}
+	simRelated := cosineSimilarity(v1, v2)
+	simUnrelated := cosineSimilarity(v1, v3)
+	if simRelated <= simUnrelated {
+		t.Fatalf("expected related similarity (%v) > unrelated similarity (%v)", simRelated, simUnrelated)
+	}
 }
 
 func TestLoopbackListenerPortZeroAndCloseWhileAccepting(t *testing.T) {
