@@ -94,11 +94,14 @@ explicit path prefix such as `./`, `../`, or an absolute path uses filesystem
 completion; a working-directory file is not a bare command candidate unless
 the directory is in PATH.
 
-AppWidget-owned slash commands contribute their names and descriptions to the
-same prompt completion state through an app-supplied provider. This applies
-only while the cursor is in the initial slash-prefixed command token; slash
-syntax parsing and dispatch remain in `slashcmd.Parse`. Enter dispatches the
-literal input and never turns a partial command name into a different command.
+AppWidget-owned UI/app slash commands (such as `/panels`, `/settings`, `/model`,
+`/mount`, `/download`) contribute their names and descriptions to the same
+prompt completion state through an app-supplied provider. This applies only
+while the cursor is in the initial slash-prefixed command token; slash syntax
+parsing and dispatch remain in `slashcmd.Parse`. File operations (`cp`, `mv`,
+`rm`, `mkdir`) and the built-in editor (`edit`) participate as regular shell
+builtins rather than slash commands. Enter dispatches the literal input and
+never turns a partial command name into a different command.
 
 ### 3.3 Runtime argument-definition registry
 
@@ -153,7 +156,7 @@ For a small set of commands whose positional operands are unambiguously
 filesystem paths, the registry adds an explicit positional-path signal. This
 enables bare prefixes such as `ls ka` without treating every unknown positional
 value as a path. The current set is `base64`, `cat`, `cmp`, `comm`, `cp`,
-`dirname`, `gpgv`, `head`, `hexdump`, `ln`, `ls`, `md5sum`, `mkdir`, `mv`,
+`dirname`, `edit`, `gpgv`, `head`, `hexdump`, `ln`, `ls`, `md5sum`, `mkdir`, `mv`,
 `readlink`, `realpath`, `rm`, `sort`, `strings`, `tail`, `tar`, `tee`,
 `touch`, `truncate`, `uniq`, and `wc`. Add commands only when their positional
 operands are consistently path-like; mixed-role arguments remain conservative.

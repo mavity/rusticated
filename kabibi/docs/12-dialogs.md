@@ -7,12 +7,14 @@ Kabibi's modal dialogs follow the same core philosophy as the rest of the shell 
 Inspired by FAR Manager's ergonomics while retaining Kabibi's modern dark-gray aesthetic (`#1A1F26` surface, `#FFD700` gold borders/highlights, `#E5E5E5` text), the dialog system is built around four principles:
 
 1. **Start Simple, Intervene Only When Needed:**
-   - Upfront operation dialogs (`Copy`, `Move`, `Rename`, `Mkdir`, `Delete`) ask only for the essential path parameters—no pre-emptive conflict policy matrix (`Ask / Overwrite / Skip`) cluttering the initial form.
-   - When a file collision or recoverable error actually occurs mid-operation, the **active progress dialog dynamically expands in-place** to reveal conflict-resolution controls (`[Overwrite]`, `[Skip]`, `[All]`, `[Skip all]`, `[Cancel]`), pausing the worker until resolved and then shrinking back to progress view.
-2. **Self-Sufficient Without Blue Panels:**
-   - Invoking `/copy`, `/move`, `/rename`, `/delete` (or `/remove`), and `/edit` without arguments when the blue file panels are hidden **must not** force-open the blue panels.
+   - Upfront operation dialogs (`Copy`, `Move / Rename`, `Mkdir`, `Delete`) ask only for the essential path parameters—no pre-emptive conflict policy matrix (`Ask / Overwrite / Skip`) cluttering the initial form.
+   - When `cp`, `mv`, or `rm` runs directly from the shell prompt with complete arguments, it starts headlessly so fast commands finish inline without modal flicker. If the operation runs longer than a brief threshold (~250ms), it escalates into `ProgressDialog`; if a file collision or recoverable conflict occurs mid-operation (without `-f`/`-n`), it escalates immediately into the **active progress dialog expanded in-place** with conflict-resolution controls (`[Overwrite]`, `[Skip]`, `[Overwrite all]`, `[Skip all]`, `[Cancel]`, defaulting focus to `[Skip]`), pausing the worker until resolved and shrinking back to progress view.
+2. **Self-Sufficient Without Blue Panels (Smart Shell Builtins):**
+   - File operations are triggered through normal shell commands—`cp`, `mv` (conflating move and rename), `rm`, `mkdir`, and `edit`—rather than separate `/copy`, `/move`, `/rename`, `/delete`, `/remove`, `/mkdir`, or `/edit` slash commands.
+   - Invoking `cp`, `mv`, `rm`, `mkdir`, or `edit` directly from the shell prompt with incomplete arguments (e.g. bare `rm`, `mkdir`, `edit`, `cp`, `mv`, or `cp <src>` / `mv <src>` missing a destination) when the blue file panels are hidden **must not** force-open the blue panels.
    - Instead, the dialog opens directly over the inline shell stack (`ShellMode = ModeStack`) with editable path inputs (resolved against the shell's current working directory), Tab path auto-completion, and Up/Down history recall of previously used paths.
-   - When the blue panels *are* visible, panel selection/marks and opposite-pane directory continue to pre-fill the dialog fields for one-key (`F5`/`F6`/`F2`/`F8`) workflows.
+   - When the blue panels *are* visible, panel selection/marks and opposite-pane directory continue to pre-fill the dialog fields for one-key (`F5`/`F6`/`F2`/`F7`/`F8`/`F4`) and bare-command workflows.
+   - **Direct-Prompt Guard:** Smart TUI escalation for `cp`, `mv`, `rm`, and `mkdir` applies **only** to a single top-level simple command entered directly at the user shell prompt—never inside loops, pipelines, conditionals, subshells, multi-statement micro-scripts, nested scripts, or AI tool invocations (which run standard non-interactive `u-root` behavior). By contrast, `edit <path>` is an all-weather blocking builtin that launches the built-in editor from both the prompt and scripts, waiting until the editor closes like `nano`.
 3. **Dynamic Layout Across Small and Large Screens:**
    - No hardcoded `54x10` geometry. Every dialog computes its `Measure(c ui.Constraints) ui.Size` from its child controls and current terminal constraints, growing comfortably on wide terminals (up to a sensible max width) and compacting gracefully on narrow/short viewports without clipping essential controls.
    - When a modal dialog is active while blue panels are hidden, `AppWidget` overlays the dialog onto the current viewport without permanently claiming full-screen panel mode after the dialog closes.
@@ -33,7 +35,7 @@ Research across the existing `kabibi/ui` packages establishes the following patt
 | **Single-Line / Wrapped Input** (`kabibi/ui/shell/prompt_input.go`) | `PromptInput` handles `input.PasteEvent`, `Home`/`End`, `Ctrl+A`/`Ctrl+E`, `Left`/`Right`, `Backspace`/`Delete`, and `Up`/`Down` history. | `PromptInput` wraps across lines for shell commands; dialogs need a **single-line horizontal-scrolling `TextInput`** that adds selection/clipboard (`Ctrl+C`/`Ctrl+X`/`Ctrl+V` like `editor.go`), edge overflow indicators (`…`), Tab path completion, and history recall. |
 | **Selection & Clipboard** (`kabibi/ui/editor/editor.go`) | Uses `github.com/atotto/clipboard` with an in-memory fallback string (`clip`), `Shift+Left/Right/Home/End`, `Ctrl+Left/Right` word jumps, `Ctrl+A` select all, `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, plus `input.PasteEvent`. | Extract/share the single-line selection, word-motion, and clipboard fallback mechanics in `TextInput` so pasting paths or editing filenames works identically in dialogs and the editor. |
 | **File Operations & Collisions** (`kabibi/ui/filemanager/fileops.go`) | `RunFileOp` emits `FileOpProgress` (throttled to 40ms) and blocks on `resume <-chan CollisionChoice` when `onCollide(dst)` fires. Supports `ColOverwrite`, `ColSkip`, `ColOverwriteAll`, `ColSkipAll`, `ColCancel`. | Keep `RunFileOp` channel protocol intact! Instead of swapping `w.dialog` to a separate `DialogChoice` and losing progress context, `AppWidget` mutates the existing `DialogProgress` into its expanded collision state and exposes `ColSkipAll` alongside `ColOverwriteAll`. |
-| **Slash Command Dispatch** (`kabibi/ui/app/app_widget.go`) | `/copy`, `/move`, `/delete`, `/rename`, `/edit` with 0 args call `showPanelsForFileAction()`, which forces `SetPanelsVisible(true)` and returns early. | Remove `showPanelsForFileAction()`. Zero-arg slash commands open their respective dialog directly (with a source field when no panel selection exists). Also add `/mkdir` slash command for symmetry with `F7`. |
+| **Smart File-Op & Editor Builtins** (`kabibi/ui/shell/uroot.go`, `kabibi/ui/app/app_widget.go`) | `/copy`, `/move`, `/rename`, `/delete`, `/remove`, `/mkdir`, and `/edit` were previously handled in `dispatchSlashCommand` separately from shell `cp`, `mv`, `rm`, `mkdir`. | Retire those file-op slash commands (keeping UI/app slash commands such as `/panels`, `/settings`, `/model`, `/mount`, `/download`). Embed direct-prompt TUI triggers and delayed progress/collision escalation inside `cp`, `mv`, `rm`, and `mkdir`, conflate move/rename into `mv` (`MoveDialog`), and expose `edit` as a blocking shell builtin. |
 
 ---
 
@@ -155,33 +157,37 @@ A `DialogWidget` maintains an ordered slice of focusable items (`focusIndex int`
 
 When `startFileOp` runs `Copy`, `Move`, or `Delete`:
 
-1. **Normal Running State (`DialogProgress`):**
+1. **Normal Running State (`ProgressDialog`):**
    - Shows Title (`Copying`, `Moving`, `Deleting`), `ProgressBar` (current path, adaptive bar, throughput), and a bottom `[ Cancel ]` button (`Esc` or `Enter` on Cancel aborts via `opCancel()`).
+   - When invoked with complete arguments from the direct shell prompt (e.g., `cp a b`, `mv a b`, `rm -r dir`), execution starts silently and escalates to `ProgressDialog` only if it exceeds the ~250ms threshold or hits a collision.
 2. **Collision State (In-Place Expansion):**
-   - When `RunFileOp` invokes `onCollide(collidePath)`, `AppWidget` **does not** replace `w.dialog` with a separate `ChoiceDialog`.
-   - Instead, `w.dialog.SetCollision(collidePath, resolveFn)` transitions the active `DialogProgress` into its expanded **Collision Prompt** state:
+   - When `RunFileOp` invokes `onCollide(collidePath)`, `AppWidget` **does not** replace `w.dialog` with a separate `ChoiceDialog` (and if running silently from a direct prompt command, it escalates immediately to `ProgressDialog` in collision state).
+   - Instead, `w.dialog.SetCollision(collidePath, resolveFn)` transitions the active `ProgressDialog` into its expanded **Collision Prompt** state:
      - The top half of the dialog continues displaying the `ProgressBar` (frozen at the current percentage and byte count so the user sees how far the batch has progressed).
-     - Below a horizontal divider `├──────────┤`, the dialog expands vertically by 4 rows to display:
-       - Warning prompt: `File already exists: <filename>` (and target directory/size context).
-       - Embedded `ButtonRow`: `[ Overwrite ]  [ Skip ]  [ All ]  [ Skip all ]  [ Cancel ]` (hotkeys `O`, `S`, `A`, `K`, `C`).
-     - Focus automatically moves to the collision `ButtonRow` (defaulting to `[ Overwrite ]`).
-   - Once the user picks an option (via `Enter`/`Space` or hotkey `o`/`s`/`a`/`k`/`c` or `Esc` $\rightarrow$ `ColCancel`), `resolveFn(choice)`:
-     - Clears the collision state on `DialogProgress` (shrinking the dialog smoothly back to its compact progress height).
+     - Below a steady-width conflict section, the dialog expands vertically to display:
+       - Warning prompt: `File already exists:` with the full (or middle-elided) conflicting destination path so directory context is preserved.
+       - Embedded collision action buttons: `[ Skip ]  [ Overwrite ]  [ Skip all ]  [ Overwrite all ]  [ Cancel ]` (hotkeys `S`, `O`, `K`, `A`, `C`).
+     - Focus automatically moves to the collision `ButtonRow`, **defaulting to `[ Skip ]`** for safety rather than `[ Overwrite ]`.
+   - Once the user picks an option (via `Enter`/`Space` or hotkey `s`/`o`/`k`/`a`/`c` or `Esc` $\rightarrow$ `ColCancel`), `resolveFn(choice)`:
+     - Clears the collision state on `ProgressDialog` (shrinking the dialog smoothly back to its compact progress height).
      - Sends `choice` over the `resume` channel to unblock `RunFileOp`.
 3. **Mid-Operation Error State:**
-   - If a file operation fails (or `Mkdir` / `Rename` returns an OS error), the error is surfaced in a modal error dialog rather than silently ignored.
+   - If a file operation fails (or `Mkdir` returns an OS error), the error is surfaced in a modal error dialog (or inline command error when running headlessly) rather than silently ignored.
 
-### 5.2 Standalone Slash-Command Dialogs (No Forced Blue Panels)
+### 5.2 Smart Builtin Dialogs (No Forced Blue Panels)
 
-When the user executes a file-oriented slash command with **no arguments** (or missing destination):
+When the user executes `cp`, `mv`, `rm`, `mkdir`, or `edit` **directly at the shell prompt** (not inside a loop, pipeline, subshell, or micro-script) with **incomplete arguments** (or presses the matching panel hotkey):
 
-| Command | Panels Visible (`panelsVisible == true`) | Panels Hidden (`panelsVisible == false`) |
+| Trigger | Panels Visible (`panelsVisible == true`) | Panels Hidden (`panelsVisible == false`) |
 |---|---|---|
-| `/mkdir` or `F7` | Opens **Make Directory** dialog with 1 `TextInput` (`Create directory:`). | Opens **Make Directory** dialog over the inline shell stack. Creates dir relative to `w.sh.Dir()`. |
-| `/rename` or `F2` | Pre-fills source from selected item; opens 1-field **Rename** dialog (`Rename <item> to:`) initialized with `<item>`. | Opens 2-field **Rename** dialog (`Rename:` source `TextInput`, `To:` target `TextInput`), focused on source. |
-| `/copy` (`F5`) / `/move` (`F6`) | Pre-fills sources from selected/marked items and destination from `OtherDir()`. Opens 1-field **Copy/Move** dialog focused on destination. | Opens 2-field **Copy / Move** dialog (`Source path(s):` `TextInput` + `Destination:` `TextInput` pre-filled with `.`), focused on `Source`. |
-| `/delete` (`/remove`, `F8`) | Opens **Delete** confirmation dialog for selected/marked panel items (`[ Delete ] [ Cancel ]`, safe focus on `Cancel` or `Delete` per FAR style with `Y`/`N` hotkeys). | Opens **Delete** input/confirm dialog (`Delete path:` `TextInput` + `[ Delete ] [ Cancel ]`). |
-| `/edit` (`F4`) | Opens editor on selected file in active pane. | Opens **Edit File** dialog with 1 `TextInput` (`File to edit:`) with path completion, then launches editor on submit. |
+| `mkdir` (0 args) or `F7` | Opens **Make Directory** dialog with 1 `TextInput` (`Create directory:`). | Opens **Make Directory** dialog over the inline shell stack. Creates dir relative to `w.sh.Dir()`. |
+| `mv` (0 args) / `F6` / `F2` | Conflated **Move / Rename** dialog backed by `filemanager.RunFileOp`. `F2` (1 selected item) pre-fills `filepath.Base(src)` (resolved relative to `filepath.Dir(src)`); `F6` or bare `mv` pre-fills `OtherDir()` (or current name if no separate target panel). | Opens 2-field **Move / Rename** dialog (`Source path:` `TextInput` + `Destination:` `TextInput` pre-filled with `.`), focused on `Source`. `mv <src>` (1 arg) pre-fills `Source` and focuses `Destination`. |
+| `cp` (0–1 args) or `F5` | Pre-fills sources from selected/marked items and destination from `OtherDir()`. Opens 1-field **Copy** dialog focused on destination. | Opens 2-field **Copy** dialog (`Source path:` `TextInput` + `Destination:` `TextInput` pre-filled with `.`), focused on `Source`. `cp <src>` (1 arg) pre-fills `Source` and focuses `Destination`. |
+| `rm` (0 args) or `F8` / `Delete` | Opens **Delete** confirmation dialog for selected/marked panel items (`[ Delete ] [ Cancel ]`, safe default focus on `Cancel` with `Y`/`N` hotkeys). | Opens **Delete** path dialog (`Path to delete:` `TextInput` + `[ Continue ] [ Cancel ]`), followed by confirmation. |
+| `edit` (0 args) or `F4` | Opens built-in editor on selected file in active pane. | Opens **Edit File** dialog with 1 `TextInput` (`File path:`) with path completion, then launches the built-in editor on submit. |
+| `edit <path>` (prompt or script) | Launches the built-in editor on `<path>` and blocks the calling shell/script until the editor closes (all-weather `nano`-like builtin). | Same—launches the full-screen built-in editor and blocks until closed. |
+
+*Note on Empty-Input Validation:* Pressing `Enter` on an empty required `TextInput` in `MkdirDialog`, `CopyDialog`, `MoveDialog`, `DeletePathDialog`, or `EditDialog` keeps focus on the missing field (with an inline hint) rather than silently cancelling; `Esc` or `[ Cancel ]` explicitly cancels.
 
 *Note on Inline Shell Viewport (`ModeStack`):*
 In `AppWidget.Measure`, when `dlg != nil` and `panelsVisible == false`, `AppWidget` ensures the returned `ui.Size` is at least large enough to host the dialog (`max(shellSize.H, dlgSize.H + 2)` capped at `c.MaxH`), rather than forcing `fullScreenClaimed = true`. When the dialog closes, the shell stack remains in its inline height without leaving empty full-screen slack.
@@ -208,21 +214,22 @@ In `AppWidget.Measure`, when `dlg != nil` and `panelsVisible == false`, `AppWidg
 3. Extend `DialogProgress` with in-place collision state (`SetCollision` / `ClearCollision`) and add `[Skip all]` (`filemanager.ColSkipAll`) support.
 4. Update and expand `kabibi/ui/dialog/dialog_test.go` for dynamic layout, multi-field focus traversal, and embedded progress collision resolution. Add focused integration tests showing that the same shared controls can be configured/composed outside dialog styling or behavior; do not force unrelated surfaces to migrate as part of this phase.
 
-### Phase 3: `AppWidget` Integration & Panel-Free Slash Commands
-1. Update `startFileOp` in `kabibi/ui/app/app_widget.go` so `onCollide` expands the existing `DialogProgress` in-place instead of replacing it, and maps all 5 collision choices (`ColOverwrite`, `ColSkip`, `ColOverwriteAll`, `ColSkipAll`, `ColCancel`).
-2. Surface `os.MkdirAll` and `os.Rename` errors via `w.showSlashError(err)` instead of silently dropping them.
-3. Update `dispatchSlashCommand` in `kabibi/ui/app/app_widget.go` (and `kabibi/slashcmd/commands.go` to include `/mkdir`) so zero-argument `/copy`, `/move`, `/rename`, `/delete`, `/remove`, `/edit`, and `/mkdir` open self-contained dialogs without forcing blue panels visible, while preserving pre-fill when panels are visible.
+### Phase 3: `AppWidget` Integration & Smart File-Op Builtins
+1. Update `startFileOp` in `kabibi/ui/app/app_widget.go` so `onCollide` expands the existing `ProgressDialog` in-place instead of replacing it, maps all 5 collision choices (`ColOverwrite`, `ColSkip`, `ColOverwriteAll`, `ColSkipAll`, `ColCancel`) with `Skip` focused by default, and supports delayed progress escalation (~250ms) for direct-prompt invocations.
+2. Surface `os.MkdirAll` and file-op errors via `w.showSlashError(err)` (or inline command output) instead of silently dropping them.
+3. Retire `/copy`, `/move`, `/rename`, `/delete`, `/remove`, `/mkdir`, and `/edit` from `kabibi/slashcmd/commands.go` and `dispatchSlashCommand`; wire direct-prompt triggers into `cp`, `mv`, `rm`, and `mkdir` in `urootBuiltinMiddleware` (guarded so micro-scripts/loops stay non-interactive), conflate rename into `MoveDialog` (`F2`/`F6`/`mv`), and expose `edit` as a blocking shell builtin.
 4. Maintain shared path input history on `AppWidget` so paths entered in dialogs can be recalled across subsequent dialogs.
 5. Add integration and snapshot tests in `kabibi/ui/app/app_tui_e2e_test.go` and `kabibi/ui/app/slashcmd_test.go` verifying:
-   - Zero-arg slash commands opening dialogs without showing blue panels.
-   - Mid-operation collision expanding the progress dialog and resuming on choice selection.
+   - Bare `cp`, `mv`, `rm`, `mkdir`, and `edit` from the direct prompt opening dialogs without forcing blue panels visible, while `for ...; do mv; done` stays non-interactive.
+   - Mid-operation collision expanding the progress dialog and resuming on choice selection, and long operations escalating to `ProgressDialog`.
+   - `edit <file>` blocking a script until the editor closes.
    - Copy-paste and horizontal scrolling inside dialog inputs.
 
 ## 7. Implementation Status
 
-The shared controls, responsive dialog composition, collision-in-progress flow, and panel-free slash-command forms are implemented. The widget contract now returns ANSI strings from every production `Render` method; parents interpret child frames in an isolated VT and compose the resulting cells internally. The shell prompt, editor, file panes, dialogs, wizard, and `CommandBlock` use this contract. The app integration also includes `/mkdir`, path history and completion relative to the shell working directory, and surfaced errors for directory creation and rename.
+The shared controls, responsive dialog composition, collision-in-progress flow, and panel-free dialog forms are implemented. The widget contract now returns ANSI strings from every production `Render` method; parents interpret child frames in an isolated VT and compose the resulting cells internally. The shell prompt, editor, file panes, dialogs, wizard, and `CommandBlock` use this contract.
 
-Focused tests cover ANSI round-tripping, widget editing and layout, dialog sizing/focus/collision behavior, slash-command routing, panel-free copy, collision continuation, and asynchronous relative-path completion. Some broader app snapshots still encode the older startup banner and therefore need separate fixture maintenance.
+*Planned amendment:* Migrate file operations from slash commands (`/copy`, `/move`, `/rename`, `/delete`, `/remove`, `/mkdir`, `/edit`) into smart direct-prompt `cp`/`mv`/`rm`/`mkdir` builtins (with move/rename conflation and delayed progress/collision escalation) plus the blocking `edit` builtin, and apply the dialog polish/defaults overhaul.
 
 # Widgets Followups
 
@@ -797,13 +804,12 @@ profiles are:
 
 | Dialog | Minimum | Maximum |
 |---|---:|---:|
-| Mkdir, selected Rename, Edit, Delete path | 36 | 60 |
-| Path-based Rename, Copy, Move | 48 | 72 |
+| Mkdir, Edit, Delete path | 36 | 60 |
+| Copy, Move / Rename (selected or path-based) | 48 | 72 |
 | Find Files | 52 | 76 |
 | Mount, Error | 48 | 80 |
 | Settings | 36 | 56 |
-| Progress | 48 | 72 |
-| Progress with collision | 60 | 88 |
+| Progress (normal and collision) | 56 | 80 |
 
 These are dialog-level policies, not minimum widths imposed on every child.
 The dialog keeps its selected width while controls edit their values. A
@@ -872,29 +878,7 @@ Grid, one fractional column:
   row 2: ButtonRow(Create, Cancel)
 ```
 
-#### Selected `RenameDialog`
-
-```text
-Grid, one fractional column:
-  row 0: Label("Rename <selected name> to:")
-  row 1: TextInput(new name)
-  row 2: ButtonRow(Rename, Cancel)
-```
-
-The existing name is selected initially.
-
-#### Path-based `RenameDialog`
-
-```text
-Grid, one fractional column:
-  row 0: Label("Source path")
-  row 1: TextInput(source)
-  row 2: Label("New path")
-  row 3: TextInput(destination)
-  row 4: ButtonRow(Rename, Cancel)
-```
-
-#### Selected `CopyDialog` and `MoveDialog`
+#### Selected `CopyDialog` and `MoveDialog` (Move / Rename)
 
 ```text
 Grid, one fractional column:
@@ -903,7 +887,9 @@ Grid, one fractional column:
   row 2: ButtonRow(<Copy|Move>, Cancel)
 ```
 
-#### Path-based `CopyDialog` and `MoveDialog`
+`MoveDialog` handles both moving and renaming: `F2` on a single selected item pre-fills `filepath.Base(src)` (selected initially for fast overwrite typing) and resolves relative paths against `filepath.Dir(src)`; `F6` or bare `mv` pre-fills `OtherDir()`.
+
+#### Path-based `CopyDialog` and `MoveDialog` (Move / Rename)
 
 ```text
 Grid, one fractional column:
@@ -913,6 +899,8 @@ Grid, one fractional column:
   row 3: TextInput(destination)
   row 4: ButtonRow(<Copy|Move>, Cancel)
 ```
+
+When triggered with a single source argument (`cp <src>` or `mv <src>`), `source` is pre-filled and focus starts on `destination`.
 
 #### `DeletePathDialog`
 
@@ -1016,15 +1004,11 @@ Grid, one fractional column:
   row 3: CollisionFrame
            Grid:
              row 0: Text("File already exists:")
-             row 1: Text(conflicting item)
-             row 2: ButtonRow(Overwrite, Skip, Overwrite all)
-             row 3: ButtonRow(Skip all, Cancel)
+             row 1: Text(conflicting path — full or middle-elided)
+             row 2: ButtonRow(Skip, Overwrite, Skip all, Overwrite all, Cancel)
 ```
 
-Collision resolution remains part of the same running operation. The
-`CollisionFrame` is a nested sub-concern, not a replacement generic choice
-dialog. Future collision options, such as a checkbox applying the decision to
-remaining conflicts, belong inside this frame.
+`Skip` is initially focused for safety. `ButtonRow` wraps responsively if the terminal is narrow, keeping dialog width steady instead of jumping mid-flight. Collision resolution remains part of the same running operation. The `CollisionFrame` is a nested sub-concern, not a replacement generic choice dialog. Future collision options, such as a checkbox applying the decision to remaining conflicts, belong inside this frame.
 
 ### 8.8 Control Callbacks and Raw Input Routing
 
@@ -1091,7 +1075,7 @@ time:
 
 1. Introduce and test recursive `Grid` and `Frame` measurement/rendering.
 2. Implement concrete `MkdirDialog` and `DeleteConfirmDialog`.
-3. Implement concrete path forms for Rename, Copy, Move, Edit, Mount, and
+3. Implement concrete path forms for Copy, Move / Rename, Edit, Mount, and
    Find Files.
 4. Implement grouped `SettingsDialog` frames.
 5. Move progress and collision state into the concrete `ProgressDialog`.
@@ -1100,7 +1084,8 @@ time:
 7. Remove `Kind`, operation-wide action switches, positional `Fields`, and
    generic rendering branches once no callers depend on them.
 
-The migration must preserve panel-free slash-command behavior, path
-completion/history, cancellation, collision resume channels, and current
-keyboard semantics. Visual polish such as dialog shadow gradients is separate
-from this decomposition and should follow it, not determine its layout model.
+The migration must preserve panel-free direct-prompt builtin behavior (`cp`,
+`mv`, `rm`, `mkdir`, `edit`), path completion/history, cancellation, collision
+resume channels, and current keyboard semantics. Visual polish such as dialog
+shadow gradients is separate from this decomposition and should follow it, not
+determine its layout model.

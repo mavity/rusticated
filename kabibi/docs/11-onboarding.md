@@ -102,9 +102,10 @@ Make panel visibility follow command intent centrally, instead of handling
 - Restore the prior panel visibility when execution finishes, fails, or is
   cancelled.
 - Exempt commands whose purpose is to show or operate on the file panels,
-  including `/panels`, `/copy`, `/move`, `/edit`, `/delete` (and `/remove`),
-  and `/rename`. These commands retain their existing panel-opening and
-  file-operation behavior.
+  including `/panels` and direct-prompt file-operation / editor builtins
+  (`cp`, `mv`, `rm`, `mkdir`, and `edit`) when escalating to panel-aware TUI
+  dialogs or the built-in editor. These commands retain their panel-aware
+  interaction without forcing hidden panels open.
 - Do not change visibility for commands submitted while panels were already
   hidden.
 - Preserve existing callbacks and ensure restoration happens once on every

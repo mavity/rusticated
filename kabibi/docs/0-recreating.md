@@ -66,7 +66,7 @@ When the user presses `Enter` on a non-empty input line $L$:
    - **Case 3 — Simple Command (`*syntax.CallExpr`):** Extract the first literal word $W_0$ (the command name) and check resolvability in order:
      1. **Shell Builtin / Keyword:** `cd`, `pwd`, `echo`, `export`, `set`, `unset`, `alias`, `type`, `true`, `false`, `test`, `[`, `source`, `.`, `eval`, `exec`, `shift`, `wait`, etc.
      2. **User-Defined Shell Function:** Present in `runner.Funcs`.
-     3. **u-root Coreutils Builtin:** Registered in `moreinterp/coreutils` (`ls`, `cat`, `grep`, `find`, `cp`, `mv`, `rm`, `mkdir`, `head`, `tail`, `wc`, `sort`, `uniq`, `touch`, `chmod`, etc.).
+     3. **Kabibi & u-root Builtins:** Registered in Kabibi's builtin middleware (`git`, `ai`, `web`, `curl`, `edit`) and u-root coreutils (`ls`, `cat`, `grep`, `find`, `cp`, `mv`, `rm`, `mkdir`, `head`, `tail`, `wc`, `sort`, `uniq`, `touch`, `chmod`, etc.).
      4. **Explicit Path / Script / Host Executable:** Resolved against the shell's current `runner.Dir` and `runner.Env` (`PATH` + Windows `PATHEXT` / `.sh` / shebang via `resolvePlatformExecutable` and `interp.LookPathDir`).
    - **If $W_0$ resolves to any of (1)–(4):**
      - **Action:** Execute immediately in the `mvdan` shell runner.
