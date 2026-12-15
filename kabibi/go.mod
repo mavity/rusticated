@@ -99,6 +99,7 @@ replace (
 	github.com/atotto/clipboard => ../mohabbat/rusticated-jit/github.com/atotto/clipboard
 	github.com/charmbracelet/x/term => ../mohabbat/rusticated-jit/github.com/charmbracelet/x/term
 	github.com/cyphar/filepath-securejoin => ../mohabbat/rusticated-jit/github.com/cyphar/filepath-securejoin
+	github.com/go-git/go-billy/v5 => ../mohabbat/rusticated-jit/github.com/go-git/go-billy/v5
 	github.com/go-git/go-git/v5 => ../mohabbat/rusticated-jit/github.com/go-git/go-git/v5
 	github.com/mattn/go-isatty => ../mohabbat/rusticated-jit/github.com/mattn/go-isatty
 	github.com/mavity/rusticated/platform => ../platform

@@ -151,6 +151,12 @@ func applyWasip1DepPatches(ws, projectDir, goroot string) (*depPatchResult, erro
 			addGoGitWasip1Compatibility(files)
 		}
 
+		if target.module == "github.com/go-git/go-billy/v5" {
+			if err := patchGoBillyInMemory(files); err != nil {
+				return nil, fmt.Errorf("patch %s: %w", target.module, err)
+			}
+		}
+
 		if target.module == "github.com/cyphar/filepath-securejoin" {
 			if err := patchFilepathSecurejoinInMemory(files); err != nil {
 				return nil, fmt.Errorf("patch %s: %w", target.module, err)
@@ -470,6 +476,7 @@ func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
 		// mvdan/sh's !unix implementations work for wasip1; broadening its
 		// Unix-only tags also selects implementations that need Unix syscalls.
 		if target.module != "github.com/go-git/go-git/v5" &&
+			target.module != "github.com/go-git/go-billy/v5" &&
 			target.module != "github.com/mattn/go-isatty" &&
 			target.module != "mvdan.cc/sh/v3" {
 			sfx = applyGateFlipsInMemory(target.jitDir, files)
@@ -803,6 +810,22 @@ func patchFilepathSecurejoinInMemory(files map[string][]byte) error {
 		return fmt.Errorf("expected exactly one filepath separator scan, found %d", strings.Count(content, old))
 	}
 	files["join.go"] = []byte(strings.Replace(content, old, patched, 1))
+	return nil
+}
+
+func patchGoBillyInMemory(files map[string][]byte) error {
+	const sourcePath = "memfs/memory.go"
+	const old = "const separator = filepath.Separator"
+	const patched = "var separator = filepath.Separator"
+	data, ok := files[sourcePath]
+	if !ok {
+		return fmt.Errorf("%s is missing", sourcePath)
+	}
+	content := string(data)
+	if strings.Count(content, old) != 1 {
+		return fmt.Errorf("expected exactly one separator constant in %s, found %d", sourcePath, strings.Count(content, old))
+	}
+	files[sourcePath] = []byte(strings.Replace(content, old, patched, 1))
 	return nil
 }
 

@@ -23,6 +23,7 @@ type goModule struct {
 	Path       string
 	NativeGOOS []string
 	WasmTest   bool
+	WasmOnly   bool
 	Mod        string
 }
 
@@ -172,6 +173,9 @@ func (r *testRun) buildHost() {
 func (r *testRun) runNativeGo() {
 	target := "native-" + runtime.GOOS + "-" + runtime.GOARCH
 	for _, module := range workspaceGoModules {
+		if module.WasmOnly {
+			continue
+		}
 		if !supportsNativeGOOS(module) {
 			if r.matchesModuleOrPackage(module.Path) {
 				r.disable("go", target, module.Path,
@@ -224,6 +228,9 @@ func (r *testRun) runX64EmulatedGo() {
 		"GOARCH": "amd64",
 	})
 	for _, module := range workspaceGoModules {
+		if module.WasmOnly {
+			continue
+		}
 		if !supportsGOOS(module, "windows") {
 			if r.matchesModuleOrPackage(module.Path) {
 				r.disable("go", target, module.Path,
@@ -380,6 +387,17 @@ func (r *testRun) listNativeTestPackages(module goModule) ([]wasmTestPackage, er
 
 func (r *testRun) listTestPackages(module goModule, env []string) ([]wasmTestPackage, error) {
 	moduleDir := filepath.Join(r.root, filepath.FromSlash(module.Path))
+	workFile, err := mohabbat.EnsureDependencyTestGoWork(r.root, moduleDir)
+	if err != nil {
+		return nil, err
+	}
+	if workFile != "" {
+		baseEnv := env
+		if len(baseEnv) == 0 {
+			baseEnv = os.Environ()
+		}
+		env = setEnvironment(baseEnv, map[string]string{"GOWORK": workFile})
+	}
 	args := []string{"list", "-e"}
 	if module.Mod != "" {
 		args = append(args, "-mod="+module.Mod)
@@ -855,6 +873,7 @@ var workspaceGoModules = []goModule{
 	{Path: "ai/perftest"},
 	{Path: "dload", WasmTest: true},
 	{Path: "kabibi", WasmTest: true},
+	{Path: "mohabbat/rusticated-jit/github.com/go-git/go-git/v5", WasmTest: true, WasmOnly: true},
 	{Path: "demo-go", WasmTest: true},
 	{Path: "demo-go/curl", WasmTest: true},
 	{Path: "demo-go/server", WasmTest: true},

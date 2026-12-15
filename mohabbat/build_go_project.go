@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // BuildGoBrainWasm generates the Go stdlib overlay if needed and compiles a Go
@@ -43,10 +44,19 @@ func buildGoProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) erro
 		goModDir = absProjectDir
 	}
 
+	patchDir := goModDir
+	workFile, err := EnsureDependencyTestGoWork(ws, goModDir)
+	if err != nil {
+		return fmt.Errorf("prepare dependency go.work: %w", err)
+	}
+	if workFile != "" {
+		patchDir = filepath.Join(ws, "kabibi")
+	}
+
 	// Apply dependency patches to modules replaced by project-local rusticated-jit
 	// copies. The project's go.mod resolves those copies directly; overlayExtra
 	// contains only mappings needed for suffix-flipped file aliases.
-	patchResult, err := applyWasip1DepPatches(ws, goModDir, goroot)
+	patchResult, err := applyWasip1DepPatches(ws, patchDir, goroot)
 	if err != nil {
 		return fmt.Errorf("wasip1 dep patches: %w", err)
 	}
@@ -83,6 +93,9 @@ func buildGoProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) erro
 	env = upsertEnv(env, "CGO_ENABLED", "0")
 	env = upsertEnv(env, "GOTMPDIR", goTmpDir)
 	env = upsertEnv(env, "GOCACHE", goCacheDir)
+	if workFile != "" {
+		env = upsertEnv(env, "GOWORK", workFile)
+	}
 	cmd.Env = env
 	if err := runCmd(cmd, "go build "+filepath.Base(absProjectDir)+" (wasm)", verbose); err != nil {
 		return fmt.Errorf("go build failed for %s: %w", absProjectDir, err)
@@ -111,6 +124,7 @@ func BuildGoTestWasmWithMod(ws, absProjectDir, outputWasm, modMode string, verbo
 
 // buildGoTestWasm compiles a Go project's tests to rusticated WASM.
 func buildGoTestWasm(ws, absProjectDir, outputWasm, modMode string, verbose bool) error {
+	absProjectDir = normalizeWindowsDrive(absProjectDir)
 	overlayPath := filepath.Join(ws, "target", "overlay.json")
 	goroot, rootSource, err := resolveGoroot(ws)
 	if err != nil {
@@ -131,10 +145,19 @@ func buildGoTestWasm(ws, absProjectDir, outputWasm, modMode string, verbose bool
 		goModDir = absProjectDir
 	}
 
+	patchDir := goModDir
+	workFile, err := EnsureDependencyTestGoWork(ws, goModDir)
+	if err != nil {
+		return fmt.Errorf("prepare dependency go.work: %w", err)
+	}
+	if workFile != "" {
+		patchDir = filepath.Join(ws, "kabibi")
+	}
+
 	// Apply dependency patches to modules replaced by project-local rusticated-jit
 	// copies. The project's go.mod resolves those copies directly; overlayExtra
 	// contains only mappings needed for suffix-flipped file aliases.
-	patchResult, err := applyWasip1DepPatches(ws, goModDir, goroot)
+	patchResult, err := applyWasip1DepPatches(ws, patchDir, goroot)
 	if err != nil {
 		return fmt.Errorf("wasip1 dep patches: %w", err)
 	}
@@ -172,6 +195,9 @@ func buildGoTestWasm(ws, absProjectDir, outputWasm, modMode string, verbose bool
 	env = upsertEnv(env, "CGO_ENABLED", "0")
 	env = upsertEnv(env, "GOTMPDIR", goTmpDir)
 	env = upsertEnv(env, "GOCACHE", goCacheDir)
+	if workFile != "" {
+		env = upsertEnv(env, "GOWORK", workFile)
+	}
 	cmd.Env = env
 	if err := runCmd(cmd, "go test -c "+filepath.Base(absProjectDir)+" (wasm)", verbose); err != nil {
 		return fmt.Errorf("go test -c failed for %s: %w", absProjectDir, err)
@@ -293,4 +319,137 @@ func goBuild(ws, pkgDir string, s slot, buildDir string, verbose bool) error {
 		return fmt.Errorf("write %s to %s: %w", pkgDir, outPath, err)
 	}
 	return nil
+}
+
+func normalizeWindowsDrive(p string) string {
+	if len(p) >= 2 && p[1] == ':' {
+		return strings.ToUpper(p[:1]) + p[1:]
+	}
+	return p
+}
+
+// EnsureDependencyTestGoWork generates a temporary go.work file injecting
+// kabibi/go.mod's canonical replace directives when absModuleDir is a
+// dependency module (under mohabbat/rusticated-jit or outside the workspace).
+// Returns "" for normal workspace modules.
+func EnsureDependencyTestGoWork(ws, absModuleDir string) (string, error) {
+	if !isDependencyModuleDir(ws, absModuleDir) {
+		return "", nil
+	}
+	absModuleDir = normalizeWindowsDrive(absModuleDir)
+	kabibiDir := filepath.Join(ws, "kabibi")
+	gomodBytes, err := os.ReadFile(filepath.Join(kabibiDir, "go.mod"))
+	if err != nil {
+		return "", fmt.Errorf("read kabibi/go.mod: %w", err)
+	}
+	selfMod := parseGoModModulePath(absModuleDir)
+	replaces := parseGoModReplaces(string(gomodBytes), kabibiDir, selfMod)
+	var sb strings.Builder
+	sb.WriteString("go 1.27.1\n\n")
+	fmt.Fprintf(&sb, "use %q\n", absModuleDir)
+	if len(replaces) > 0 {
+		sb.WriteString("\nreplace (\n")
+		for _, r := range replaces {
+			fmt.Fprintf(&sb, "\t%s\n", r)
+		}
+		sb.WriteString(")\n")
+	}
+	buildDir := filepath.Join(ws, "target", "mohabbat-build")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		return "", err
+	}
+	workPath := filepath.Join(buildDir, filepath.Base(absModuleDir)+"-dep-test.work")
+	if err := writeFileIfChangedMode(workPath, []byte(sb.String()), 0o644); err != nil {
+		return "", err
+	}
+	return workPath, nil
+}
+
+func isDependencyModuleDir(ws, absDir string) bool {
+	jitRoot := filepath.Clean(filepath.Join(ws, "mohabbat", "rusticated-jit"))
+	cleanDir := filepath.Clean(absDir)
+	cleanWS := filepath.Clean(ws)
+	if rel, err := filepath.Rel(jitRoot, cleanDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	if rel, err := filepath.Rel(cleanWS, cleanDir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	return false
+}
+
+func parseGoModModulePath(absModuleDir string) string {
+	data, err := os.ReadFile(filepath.Join(absModuleDir, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "module ") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				return fields[1]
+			}
+		}
+	}
+	return ""
+}
+
+func parseGoModReplaces(gomodContent, baseDir, skipModule string) []string {
+	var replaces []string
+	inReplace := false
+	resolveLine := func(entry string) string {
+		if idx := strings.Index(entry, "//"); idx >= 0 {
+			entry = entry[:idx]
+		}
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return ""
+		}
+		parts := strings.SplitN(entry, "=>", 2)
+		if len(parts) != 2 {
+			return ""
+		}
+		lhs := strings.TrimSpace(parts[0])
+		if skipModule != "" {
+			lhsFields := strings.Fields(lhs)
+			if len(lhsFields) > 0 && lhsFields[0] == skipModule {
+				return ""
+			}
+		}
+		rhs := strings.TrimSpace(parts[1])
+		if strings.HasPrefix(rhs, ".") || strings.HasPrefix(rhs, "/") || filepath.IsAbs(rhs) {
+			if !filepath.IsAbs(rhs) {
+				rhs = filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(rhs)))
+			}
+			rhs = fmt.Sprintf("%q", filepath.ToSlash(rhs))
+		}
+		return lhs + " => " + rhs
+	}
+	for _, raw := range strings.Split(gomodContent, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if line == "replace (" {
+			inReplace = true
+			continue
+		}
+		if inReplace {
+			if line == ")" {
+				inReplace = false
+				continue
+			}
+			if r := resolveLine(line); r != "" {
+				replaces = append(replaces, r)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "replace ") {
+			if r := resolveLine(strings.TrimPrefix(line, "replace ")); r != "" {
+				replaces = append(replaces, r)
+			}
+		}
+	}
+	return replaces
 }

@@ -743,6 +743,45 @@ pub fn pathMkdir(s: *PalState, ov: *pal_abi.Overlapped, path: [*]const u8, len: 
     mem.completeInline(ov, 0, 0, 0);
 }
 
+const FileRenameInfoExHeader = extern struct {
+    flags: u32 = 0,
+    root_directory: win.HANDLE = null,
+    file_name_length: u32 = 0,
+    first_char: u16 = 0,
+};
+
+fn tryPosixRenameOverOpen(s: *PalState, w_old: [*:0]const u16, w_new: [*:0]const u16) bool {
+    const create_file = s.p_create_file_w orelse return false;
+    const close_handle = s.p_close_handle orelse return false;
+    const p_set_info = mem.resolveKernel32(s, "SetFileInformationByHandle") orelse return false;
+    const p_get_full = mem.resolveKernel32(s, "GetFullPathNameW") orelse return false;
+
+    const GetFullFn = *const fn ([*:0]const u16, u32, [*]u16, ?*?[*]u16) callconv(win.win_cc) u32;
+    const get_full: GetFullFn = @ptrCast(@alignCast(p_get_full));
+    var full_buf: [1024]u16 = undefined;
+    const full_len = get_full(w_new, @intCast(full_buf.len), &full_buf, null);
+    if (full_len == 0 or full_len >= full_buf.len) return false;
+
+    // DELETE (0x10000), FILE_SHARE_READ|WRITE|DELETE (0x7), OPEN_EXISTING (3),
+    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT (0x02200000)
+    const handle = create_file(w_old, 0x0001_0000, 0x7, null, 3, 0x0220_0000, null);
+    if (handle == win.INVALID_HANDLE_VALUE or handle == null) return false;
+    defer _ = close_handle(handle);
+
+    const name_off = @offsetOf(FileRenameInfoExHeader, "first_char");
+    const name_bytes: usize = @as(usize, full_len) * 2;
+    var info_bytes: [name_off + 1024 * 2]u8 align(@alignOf(FileRenameInfoExHeader)) = std.mem.zeroes([name_off + 1024 * 2]u8);
+    const hdr: *FileRenameInfoExHeader = @ptrCast(&info_bytes);
+    hdr.flags = 0x1 | 0x2; // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+    hdr.root_directory = null;
+    hdr.file_name_length = @intCast(name_bytes);
+    @memcpy(info_bytes[name_off .. name_off + name_bytes], std.mem.sliceAsBytes(full_buf[0..full_len]));
+
+    const SetInfoFn = *const fn (win.HANDLE, u32, [*]const u8, u32) callconv(win.win_cc) i32;
+    const set_info: SetInfoFn = @ptrCast(@alignCast(p_set_info));
+    return set_info(handle, 22, &info_bytes, @intCast(name_off + name_bytes + 2)) != 0;
+}
+
 pub fn pathRename(s: *PalState, ov: *pal_abi.Overlapped, old_p: [*]const u8, o_len: usize, new_p: [*]const u8, n_len: usize) void {
     var wstack_old: [512]u16 = undefined;
     const w_old = mem.utf8ToWideBuf(s, old_p, o_len, &wstack_old) orelse {
@@ -770,7 +809,13 @@ pub fn pathRename(s: *PalState, ov: *pal_abi.Overlapped, old_p: [*]const u8, o_l
             mem.completeInline(ov, pal_abi.ERROR_IO, 0, 0);
             return;
         };
-        mem.completeInline(ov, win.mapWinError(gle()), 0, 0);
+        const err_code = gle();
+        if ((err_code == 5 or err_code == 32) and tryPosixRenameOverOpen(s, w_old, w_new)) {
+            moveModeOverride(s, old_p[0..o_len], new_p[0..n_len]);
+            mem.completeInline(ov, 0, 0, 0);
+            return;
+        }
+        mem.completeInline(ov, win.mapWinError(err_code), 0, 0);
         return;
     }
     moveModeOverride(s, old_p[0..o_len], new_p[0..n_len]);

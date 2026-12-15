@@ -3,6 +3,7 @@
 package wasmabitest
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -63,6 +64,59 @@ func TestRusticatedABIRenameAndRemove(t *testing.T) {
 	}
 	if err := os.Remove(to); err != nil {
 		t.Fatalf("remove: %v", err)
+	}
+}
+
+func TestRusticatedABIRenameOverOpenFiles(t *testing.T) {
+	root := t.TempDir()
+	from := filepath.Join(root, "._packed-refs-new")
+	to := filepath.Join(root, "packed-refs")
+	if err := os.WriteFile(from, []byte("new-content"), 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	if err := os.WriteFile(to, []byte("old-content"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	openFrom, err := os.Open(from)
+	if err != nil {
+		t.Fatalf("open source: %v", err)
+	}
+	defer openFrom.Close()
+
+	openTo, err := os.Open(to)
+	if err != nil {
+		t.Fatalf("open target: %v", err)
+	}
+	defer openTo.Close()
+
+	if err := os.Rename(from, to); err != nil {
+		t.Fatalf("rename over open files: %v", err)
+	}
+
+	oldBytes, err := io.ReadAll(openTo)
+	if err != nil {
+		t.Fatalf("read unlinked target handle: %v", err)
+	}
+	if string(oldBytes) != "old-content" {
+		t.Fatalf("unlinked target bytes = %q, want %q", oldBytes, "old-content")
+	}
+	if err := openFrom.Close(); err != nil {
+		t.Fatalf("close source: %v", err)
+	}
+	if err := openTo.Close(); err != nil {
+		t.Fatalf("close target: %v", err)
+	}
+
+	if _, err := os.Stat(from); !os.IsNotExist(err) {
+		t.Fatalf("source stat error = %v, want not-exist", err)
+	}
+	got, err := os.ReadFile(to)
+	if err != nil {
+		t.Fatalf("read replaced target: %v", err)
+	}
+	if string(got) != "new-content" {
+		t.Fatalf("replaced target bytes = %q, want %q", got, "new-content")
 	}
 }
 
