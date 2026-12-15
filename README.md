@@ -33,7 +33,7 @@ Depends on what it is running as, that bootstrap code extracts and decompresses 
 
 Bootstrapping in HTML is an odd case: WASM runtime is already present, but the rusticated ABIs need to be laid on top of JavaScript and DOM APIs (which Mohabbat successfully does).
 
-That custom set of low-level APIs (rusticated platform) can be loosely considered analogoous to WASI but asynchronous and richer. Unlike WASI, for rusticated the sandboxing is explicitly **not** a goal in itself.
+That custom set of low-level APIs (rusticated platform) can be loosely considered analogous to WASI but asynchronous and richer. Unlike WASI, for rusticated the sandboxing is explicitly **not** a goal in itself.
 
 # Building and running
 
@@ -55,7 +55,7 @@ Those are 3-20Mb in size.
 
 ## Node.js fallback
 
-Every 🍆vegetable also contains a fallback to run on an unsupported platforms — if Node.js ≥ 18 is found, it is used as a host to run WASM, and Rusticated ABI is then implemented in JavaScript against node APIs.
+Every 🍆vegetable also contains a fallback to run on less supported platforms — if Node.js ≥ 18 is found, it is used as a host to run WASM, and Rusticated ABI is then implemented in JavaScript against node APIs.
 
 The fallback activates **automatically** when no native brot matches the current OS/CPU. It can also be **forced** on any platform with the parameter:
 
