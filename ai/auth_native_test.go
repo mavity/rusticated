@@ -699,7 +699,7 @@ func TestDefaultCacheDirAndUserHomeDirAreNativePaths(t *testing.T) {
 func loadCachedGemmaForTest(t *testing.T) (libPath, modelPath, chosenBackend string, info *ModelInfo) {
 	t.Helper()
 	if platform.HostOS() == "windows" && platform.HostArch() == "arm64" {
-		t.Skip("LiteRT-LM 0.19.0 does not publish a windows/arm64 wheel")
+		t.Skip("LiteRT-LM 0.20.1 does not publish a windows/arm64 wheel")
 	}
 	cacheDir, err := assets.DefaultCacheDir()
 	if err != nil {
@@ -744,7 +744,7 @@ func loadCachedGemmaForTest(t *testing.T) (libPath, modelPath, chosenBackend str
 		cachedTierID, modelPath, info.MaxContextTokens, info.SupportedBackends)
 
 	chosenBackend = "auto"
-	for _, want := range []string{"npu", "gpu", "cpu"} {
+	for _, want := range []string{"gpu", "cpu"} {
 		for _, b := range info.SupportedBackends {
 			if strings.EqualFold(b, want) {
 				chosenBackend = want
@@ -839,7 +839,7 @@ func TestLocalGemmaConversationAndToolCallWhenCached(t *testing.T) {
 
 func TestLocalEmbedderWhenCached(t *testing.T) {
 	if platform.HostOS() == "windows" && platform.HostArch() == "arm64" {
-		t.Skip("LiteRT-LM 0.19.0 does not publish a windows/arm64 wheel")
+		t.Skip("LiteRT-LM 0.20.1 does not publish a windows/arm64 wheel")
 	}
 	cacheDir, err := assets.DefaultCacheDir()
 	if err != nil {

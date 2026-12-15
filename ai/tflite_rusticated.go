@@ -38,7 +38,7 @@ func resolveTFLiteSymbol(target *uint64, name, libPath string) error {
 	symbol, err := dload.DylibSym(tflLib, name)
 	if err != nil {
 		return fmt.Errorf(
-			"runtime library %q does not provide required TFLite C API symbol %q; LiteRT-LM 0.19.0 Unix wheels omit TfLite* exports, so Unix OCR needs a compatible TFLite runtime: %w",
+			"runtime library %q does not provide required TFLite C API symbol %q; LiteRT-LM 0.20.1 Unix wheels omit TfLite* exports, so Unix OCR needs a compatible TFLite runtime: %w",
 			libPath,
 			name,
 			err,

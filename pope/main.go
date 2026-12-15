@@ -108,7 +108,7 @@ func main() {
 	// We allocate 75% of the model's reported max capacity (or a reasonable 8k default)
 	// to avoid OOMs on limited devices while giving enough room for chat history.
 	maxTokens := 8192
-	if info != nil && info.MaxContextTokens > 0 {
+	if info != nil && info.MaxContextTokens > 0 && (!info.IsDynamicContext || info.MaxContextTokens > maxTokens) {
 		maxTokens = int(float64(info.MaxContextTokens) * 0.5)
 	}
 
@@ -131,7 +131,7 @@ func main() {
 			}
 		}
 		if embedPath != "" {
-			if emb, err := ai.NewEmbedder(libPath, embedPath, chosenBackend); err == nil {
+			if emb, err := ai.NewEmbedder(libPath, embedPath, "auto"); err == nil {
 				embedder = emb
 				defer emb.Close()
 			} else if cfg.VerboseFlag {

@@ -17,7 +17,7 @@ import (
 // LiteRT-LM runtime wheel for the current host platform.
 const (
 	litertlmPyPIURL       = "https://pypi.org/pypi/litert-lm-api/json"
-	PinnedLiteRTLMVersion = "0.19.0"
+	PinnedLiteRTLMVersion = "0.20.1"
 )
 
 // Default model URLs and minimum expected byte sizes.

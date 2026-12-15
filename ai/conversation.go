@@ -79,7 +79,30 @@ func (ToolCallEvent) isModelEvent() {}
 type ConversationConfig struct {
 	SystemMessage string
 	Tools         []map[string]any // OpenAI-style tool declarations
+	ToolChoice    string           // Optional OpenAI-style tool_choice JSON ("\"auto\"", "\"none\"", "\"required\"", etc.)
 	History       []PromptPart     // Initial turns for seeding history
+}
+
+type toolChoiceCtxKey struct{}
+
+// WithToolChoice attaches a per-turn OpenAI-style tool_choice JSON string to ctx
+// (e.g. `"auto"`, `"none"`, `"required"`, or a forced function object).
+func WithToolChoice(ctx context.Context, toolChoiceJSON string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, toolChoiceCtxKey{}, toolChoiceJSON)
+}
+
+// ToolChoiceFromContext extracts any per-turn tool_choice JSON attached to ctx.
+func ToolChoiceFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(toolChoiceCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
 }
 
 // NewConversationWithConfig starts an isolated conversation on the engine with

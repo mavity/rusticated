@@ -15,6 +15,9 @@ type backendOpenStatusTestDriver struct {
 	logLevelErr       error
 	logLevel          int32
 	specMode          int32
+	specLenience      float32
+	specLenienceSets  int
+	selectedSigs      []string
 	lastString        string
 	dispatchDir       string
 	visionBackend     uint64
@@ -60,11 +63,20 @@ func (d *backendOpenStatusTestDriver) speculativeDecodingConfigSetMode(_ uint64,
 	d.specMode = mode
 	return d.specSetModeErr
 }
+func (d *backendOpenStatusTestDriver) speculativeDecodingConfigSetLenience(_ uint64, lenience float32) error {
+	d.specLenience = lenience
+	d.specLenienceSets++
+	return nil
+}
 func (d *backendOpenStatusTestDriver) settingsSetSpeculativeDecodingConfig(uint64, uint64) error {
 	return d.specSettingsErr
 }
 func (d *backendOpenStatusTestDriver) settingsSetLitertDispatchLibDir(uint64, uint64) error {
 	d.dispatchDir = d.lastString
+	return nil
+}
+func (d *backendOpenStatusTestDriver) settingsSetSelectedSignatures(_ uint64, signatures []string) error {
+	d.selectedSigs = append([]string(nil), signatures...)
 	return nil
 }
 func (d *backendOpenStatusTestDriver) settingsSetUseRingbuffersLocalAttention(uint64, bool) error {
@@ -87,7 +99,7 @@ func (*backendOpenStatusTestDriver) engineDelete(uint64) {}
 
 func TestSharedOpenBackendOwnsSpeculativeConfigUntilCopied(t *testing.T) {
 	driver := &backendOpenStatusTestDriver{specSupported: true}
-	engine, err := sharedOpenBackend(driver, "library", "model", "cpu", 0)
+	engine, err := sharedOpenBackend(driver, "library", "model", "cpu", EngineOptions{})
 	if err != nil {
 		t.Fatalf("sharedOpenBackend() error = %v", err)
 	}
@@ -110,7 +122,7 @@ func TestSharedOpenBackendPropagatesSpeculativeConfigStatus(t *testing.T) {
 		specSupported:   true,
 		specSettingsErr: statusErr,
 	}
-	engine, err := sharedOpenBackend(driver, "library", "model", "cpu", 0)
+	engine, err := sharedOpenBackend(driver, "library", "model", "cpu", EngineOptions{})
 	if !errors.Is(err, statusErr) {
 		t.Fatalf("sharedOpenBackend() error = %v, want speculative config error", err)
 	}
@@ -126,7 +138,7 @@ func TestSharedOpenBackendPropagatesSpeculativeConfigStatus(t *testing.T) {
 
 func TestSharedOpenBackendConfiguresWindowsNPUDispatchDirectory(t *testing.T) {
 	driver := &backendOpenStatusTestDriver{}
-	engine, err := sharedOpenBackend(driver, `C:\cache\litert_lm\litert-lm.dll`, "model", "npu", 0)
+	engine, err := sharedOpenBackend(driver, `C:\cache\litert_lm\litert-lm.dll`, "model", "npu", EngineOptions{})
 	if err != nil {
 		t.Fatalf("sharedOpenBackend() error = %v", err)
 	}
@@ -153,7 +165,7 @@ func TestSharedOpenBackendUsesBackendCompatibleSettings(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.backend, func(t *testing.T) {
 			driver := &backendOpenStatusTestDriver{}
-			engine, err := sharedOpenBackend(driver, "library", "model", test.backend, 0)
+			engine, err := sharedOpenBackend(driver, "library", "model", test.backend, EngineOptions{})
 			if err != nil {
 				t.Fatalf("sharedOpenBackend() error = %v", err)
 			}
@@ -199,7 +211,7 @@ func TestConfigureLMLoggingUsesValidSeverityAndPropagatesFailure(t *testing.T) {
 
 func TestSharedOpenBackendDoesNotEnableVisionByDefault(t *testing.T) {
 	driver := &backendOpenStatusTestDriver{}
-	engine, err := sharedOpenBackend(driver, "library", "model", "gpu", 0)
+	engine, err := sharedOpenBackend(driver, "library", "model", "gpu", EngineOptions{})
 	if err != nil {
 		t.Fatalf("sharedOpenBackend() error = %v", err)
 	}
@@ -208,6 +220,26 @@ func TestSharedOpenBackendDoesNotEnableVisionByDefault(t *testing.T) {
 	}
 	if err := engine.Close(); err != nil {
 		t.Fatalf("engine.Close() error = %v", err)
+	}
+}
+
+func TestSharedOpenBackendConfiguresSelectedSignaturesAndLenience(t *testing.T) {
+	driver := &backendOpenStatusTestDriver{specSupported: true}
+	lenience := float32(0.25)
+	sigs := []string{"prefill_1024", "decode", "verify"}
+	engine, err := sharedOpenBackend(driver, "library", "model", "cpu", EngineOptions{
+		SelectedSignatures:  sigs,
+		SpeculativeLenience: &lenience,
+	})
+	if err != nil {
+		t.Fatalf("sharedOpenBackend() error = %v", err)
+	}
+	defer engine.Close()
+	if driver.specLenienceSets != 1 || driver.specLenience != lenience {
+		t.Fatalf("speculative lenience = (%d, %v), want (1, %v)", driver.specLenienceSets, driver.specLenience, lenience)
+	}
+	if len(driver.selectedSigs) != 3 || driver.selectedSigs[0] != "prefill_1024" || driver.selectedSigs[2] != "verify" {
+		t.Fatalf("selected signatures = %v, want %v", driver.selectedSigs, sigs)
 	}
 }
 

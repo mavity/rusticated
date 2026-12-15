@@ -90,7 +90,7 @@ func ensureTFLiteLoaded(libPath string) error {
 		for _, binding := range bindings {
 			if err = registerTFLiteNativeFunc(binding.target, binding.name); err != nil {
 				tflLibErr = fmt.Errorf(
-					"runtime library %q does not provide the required TFLite C API (LiteRT-LM 0.19.0 Unix wheels omit TfLite* exports; use a compatible TFLite library for OCR): %w",
+					"runtime library %q does not provide the required TFLite C API (LiteRT-LM 0.20.1 Unix wheels omit TfLite* exports; use a compatible TFLite library for OCR): %w",
 					libPath,
 					err,
 				)

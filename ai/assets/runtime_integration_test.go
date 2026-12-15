@@ -43,8 +43,14 @@ func TestEnsureRuntimeLoadsLiteRTLibrary(t *testing.T) {
 	}()
 
 	for _, symbol := range []string{
+		"litert_lm_get_api_version",
 		"litert_lm_engine_settings_create",
+		"litert_lm_engine_settings_set_selected_signatures",
+		"litert_lm_speculative_decoding_config_set_lenience",
 		"litert_lm_engine_create",
+		"litert_lm_conversation_optional_args_create",
+		"litert_lm_conversation_optional_args_delete",
+		"litert_lm_conversation_optional_args_set_tool_choice",
 		"litert_lm_conversation_send_message_stream",
 	} {
 		if address, err := dload.DylibSym(handle, symbol); err != nil || address == 0 {

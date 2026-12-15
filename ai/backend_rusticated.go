@@ -17,6 +17,7 @@ import (
 const (
 	i32 = 0x7F
 	i64 = 0x7E
+	f32 = 0x7D
 )
 
 // ── Symbol handles (one per exported DLL symbol) ─────────────────────────
@@ -31,18 +32,23 @@ var (
 
 	symLMSettingsCreate         uint64
 	symLMSettingsDelete         uint64
-	symLMSpecConfigCreate       uint64
-	symLMSpecConfigDelete       uint64
-	symLMSpecConfigSetMode      uint64
-	symLMSettingsSetSpecConfig  uint64
-	symLMSettingsSetDispatchDir uint64
-	symLMEngineCreate           uint64
-	symLMEngineDelete           uint64
-	symLMCfgCreate              uint64
-	symLMCfgDelete              uint64
-	symLMConvCreate             uint64
-	symLMConvDelete             uint64
-	symLMConvSendStream         uint64
+	symLMSpecConfigCreate            uint64
+	symLMSpecConfigDelete            uint64
+	symLMSpecConfigSetMode           uint64
+	symLMSpecConfigSetLenience       uint64
+	symLMSettingsSetSpecConfig       uint64
+	symLMSettingsSetDispatchDir      uint64
+	symLMSettingsSetSelectedSignatures uint64
+	symLMEngineCreate                uint64
+	symLMEngineDelete                uint64
+	symLMCfgCreate                   uint64
+	symLMCfgDelete                   uint64
+	symLMConvCreate                  uint64
+	symLMConvDelete                  uint64
+	symLMConvOptArgsCreate           uint64
+	symLMConvOptArgsDelete           uint64
+	symLMConvOptArgsSetToolChoice    uint64
+	symLMConvSendStream              uint64
 	symLMConvCancelProcess      uint64
 	symLMSetLogLevel            uint64
 	symLMStreamChunkGetText     uint64
@@ -223,6 +229,10 @@ func (d *rusticatedDriver) speculativeDecodingConfigSetMode(config uint64, mode 
 	return d.callStatus("litert_lm_speculative_decoding_config_set_mode", symLMSpecConfigSetMode,
 		[]byte{i64, i32}, config, uint64(mode))
 }
+func (d *rusticatedDriver) speculativeDecodingConfigSetLenience(config uint64, lenience float32) error {
+	return d.callStatus("litert_lm_speculative_decoding_config_set_lenience", symLMSpecConfigSetLenience,
+		[]byte{i64, f32}, config, uint64(math.Float32bits(lenience)))
+}
 func (d *rusticatedDriver) settingsSetSpeculativeDecodingConfig(settings, config uint64) error {
 	return d.callStatus("litert_lm_engine_settings_set_speculative_decoding_config", symLMSettingsSetSpecConfig,
 		[]byte{i64, i64}, settings, config)
@@ -230,6 +240,38 @@ func (d *rusticatedDriver) settingsSetSpeculativeDecodingConfig(settings, config
 func (d *rusticatedDriver) settingsSetLitertDispatchLibDir(settings, libDir uint64) error {
 	return d.callStatus("litert_lm_engine_settings_set_litert_dispatch_lib_dir", symLMSettingsSetDispatchDir,
 		[]byte{i64, i64}, settings, libDir)
+}
+func (d *rusticatedDriver) settingsSetSelectedSignatures(settings uint64, signatures []string) error {
+	if len(signatures) == 0 {
+		return nil
+	}
+	rawPtrs := make([]byte, len(signatures)*8)
+	frees := make([]func(), 0, len(signatures))
+	defer func() {
+		for _, free := range frees {
+			free()
+		}
+	}()
+	for i, sig := range signatures {
+		cPtr, free, err := d.stringToCPtr(sig)
+		if err != nil {
+			return fmt.Errorf("marshal signature %q: %w", sig, err)
+		}
+		frees = append(frees, free)
+		binary.LittleEndian.PutUint64(rawPtrs[i*8:(i+1)*8], cPtr)
+	}
+	ptrBuf, err := dload.DylibAlloc(lmLib, uint64(len(rawPtrs)))
+	if err != nil {
+		return fmt.Errorf("allocate selected signatures array: %w", err)
+	}
+	defer func() {
+		reportRusticatedCleanupError("LiteRT-LM selected signatures array", dload.DylibFree(lmLib, ptrBuf))
+	}()
+	if err := dload.DylibWriteMem(lmLib, ptrBuf, rawPtrs); err != nil {
+		return fmt.Errorf("write selected signatures array: %w", err)
+	}
+	return d.callStatus("litert_lm_engine_settings_set_selected_signatures", symLMSettingsSetSelectedSignatures,
+		[]byte{i64, i64, i64}, settings, ptrBuf, uint64(len(signatures)))
 }
 func (d *rusticatedDriver) settingsSetUseRingbuffersLocalAttention(settings uint64, enable bool) error {
 	return d.callStatus("litert_lm_engine_settings_set_use_ringbuffers_local_attention", symLMSettingsSetUseRingbuffersLocalAttention,
@@ -287,6 +329,17 @@ func (d *rusticatedDriver) convCreate(engine, cfg uint64) (uint64, error) {
 func (d *rusticatedDriver) convDelete(conv uint64) {
 	_, err := callDylib(symLMConvDelete, []byte{i64}, nil, conv)
 	reportRusticatedCleanupError("LiteRT-LM conversation", err)
+}
+func (d *rusticatedDriver) convOptArgsCreate() (uint64, error) {
+	return d.callStatusOut("litert_lm_conversation_optional_args_create", symLMConvOptArgsCreate, nil, nil, 8)
+}
+func (d *rusticatedDriver) convOptArgsDelete(optArgs uint64) {
+	_, err := callDylib(symLMConvOptArgsDelete, []byte{i64}, nil, optArgs)
+	reportRusticatedCleanupError("LiteRT-LM conversation optional args", err)
+}
+func (d *rusticatedDriver) convOptArgsSetToolChoice(optArgs, toolChoiceJSON uint64) error {
+	return d.callStatus("litert_lm_conversation_optional_args_set_tool_choice", symLMConvOptArgsSetToolChoice,
+		[]byte{i64, i64}, optArgs, toolChoiceJSON)
 }
 func (d *rusticatedDriver) convSendStream(conv, msg, extraCtx, optArgs, callback, userData uint64) error {
 	return d.callStatus("litert_lm_conversation_send_message_stream", symLMConvSendStream,
@@ -683,8 +736,8 @@ func verifyRusticatedAPIVersion() error {
 	major := int32(binary.LittleEndian.Uint32(raw[0:4]))
 	minor := int32(binary.LittleEndian.Uint32(raw[4:8]))
 	patch := int32(binary.LittleEndian.Uint32(raw[8:12]))
-	if major != 1 || minor < 0 {
-		return fmt.Errorf("unsupported LiteRT-LM C API version %d.%d.%d; require 1.0 or newer within major version 1", major, minor, patch)
+	if major != 1 || minor < 1 {
+		return fmt.Errorf("unsupported LiteRT-LM C API version %d.%d.%d; require 1.1 or newer within major version 1", major, minor, patch)
 	}
 	return nil
 }
@@ -722,8 +775,10 @@ func ensureLMLibLoadedImpl(libPath string) error {
 			{&symLMSpecConfigCreate, "litert_lm_speculative_decoding_config_create"},
 			{&symLMSpecConfigDelete, "litert_lm_speculative_decoding_config_delete"},
 			{&symLMSpecConfigSetMode, "litert_lm_speculative_decoding_config_set_mode"},
+			{&symLMSpecConfigSetLenience, "litert_lm_speculative_decoding_config_set_lenience"},
 			{&symLMSettingsSetSpecConfig, "litert_lm_engine_settings_set_speculative_decoding_config"},
 			{&symLMSettingsSetDispatchDir, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"},
+			{&symLMSettingsSetSelectedSignatures, "litert_lm_engine_settings_set_selected_signatures"},
 			{&symLMSettingsSetUseRingbuffersLocalAttention, "litert_lm_engine_settings_set_use_ringbuffers_local_attention"},
 			{&symLMSettingsSetGpuDecodeStepsPerSync, "litert_lm_engine_settings_set_gpu_decode_steps_per_sync"},
 			{&symLMSettingsSetNumThreads, "litert_lm_engine_settings_set_num_threads"},
@@ -740,6 +795,9 @@ func ensureLMLibLoadedImpl(libPath string) error {
 			{&symLMCfgSetMessages, "litert_lm_conversation_config_set_messages"},
 			{&symLMConvCreate, "litert_lm_conversation_create"},
 			{&symLMConvDelete, "litert_lm_conversation_delete"},
+			{&symLMConvOptArgsCreate, "litert_lm_conversation_optional_args_create"},
+			{&symLMConvOptArgsDelete, "litert_lm_conversation_optional_args_delete"},
+			{&symLMConvOptArgsSetToolChoice, "litert_lm_conversation_optional_args_set_tool_choice"},
 			{&symLMConvSendStream, "litert_lm_conversation_send_message_stream"},
 			{&symLMConvCancelProcess, "litert_lm_conversation_cancel_process"},
 			{&symLMStreamChunkGetText, "litert_lm_stream_chunk_get_text"},
@@ -785,11 +843,11 @@ func ensureLMLibLoadedImpl(libPath string) error {
 
 // ── Thin public wrappers ───────────────────────────────────────────────────
 
-func openBackend(libPath, modelPath, backend string, maxTokens int) (engineBackend, error) {
+func openBackend(libPath, modelPath, backend string, opts EngineOptions) (engineBackend, error) {
 	if isBrowserHost() || libPath == "eval" {
-		return openWebBackend(libPath, modelPath, backend, maxTokens)
+		return openWebBackend(libPath, modelPath, backend, opts.MaxTokens)
 	}
-	return sharedOpenBackend(&rusticatedDrv, libPath, modelPath, backend, maxTokens)
+	return sharedOpenBackend(&rusticatedDrv, libPath, modelPath, backend, opts)
 }
 
 func openEmbedderBackend(libPath, modelPath, backend string) (embedderBackend, error) {

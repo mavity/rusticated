@@ -24,7 +24,7 @@ func (roundTripper testRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 
 func TestRuntimeWheelSourcesWithPyPIOffline(t *testing.T) {
 	platform := RuntimePlatformInfo{OS: "windows", Arch: "arm64", ExecutionMode: "mohabbat"}
-	const filename = "litert_lm_api-0.19.0-py3-none-win_amd64.whl"
+	const filename = "litert_lm_api-0.20.1-py3-none-win_amd64.whl"
 	root := "https://assets.kabi.bi/" + filename
 	prefixed := "https://assets.kabi.bi/gemma4/" + filename
 	var requests []string
@@ -52,13 +52,13 @@ func TestRuntimeWheelSourcesWithPyPIOffline(t *testing.T) {
 
 func TestRuntimeWheelSourcesPrefersPyPI(t *testing.T) {
 	platform := RuntimePlatformInfo{OS: "linux", Arch: "arm64"}
-	const filename = "litert_lm_api-0.19.0-py3-none-manylinux_2_27_aarch64.whl"
+	const filename = "litert_lm_api-0.20.1-py3-none-manylinux_2_27_aarch64.whl"
 	const primary = "https://files.pythonhosted.org/" + filename
 	client := &http.Client{Transport: testRoundTripper(func(req *http.Request) (*http.Response, error) {
 		if req.Method != http.MethodGet || req.URL.String() != litertlmPyPIURL {
 			t.Errorf("unexpected request: %s %s", req.Method, req.URL)
 		}
-		payload := `{"releases":{"0.19.0":[{"filename":"` + filename + `","url":"` + primary + `","size":123}]}}`
+		payload := `{"releases":{"0.20.1":[{"filename":"` + filename + `","url":"` + primary + `","size":123}]}}`
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
 	})}
 	urls, name, size, err := runtimeWheelSources(context.Background(), client, platform)
@@ -132,7 +132,7 @@ func TestSelectWheelURLUsesHostCompatibleWheel(t *testing.T) {
 			},
 			PinnedLiteRTLMVersion: {
 				{Filename: want, URL: "https://example.test/" + want, Size: 123},
-				{Filename: "litert_lm_api-0.19.0-py3-none-any.whl", URL: "https://example.test/incompatible.whl", Size: 456},
+				{Filename: "litert_lm_api-0.20.1-py3-none-any.whl", URL: "https://example.test/incompatible.whl", Size: 456},
 			},
 			"0.20.0": {
 				{Filename: strings.Replace(want, PinnedLiteRTLMVersion, "0.20.0", 1), URL: "https://example.test/new.whl", Size: 789},
@@ -178,34 +178,34 @@ func TestWheelMatchesRuntimePlatform(t *testing.T) {
 	}{
 		{
 			name:     "native Windows ARM64 rejects x64 wheel",
-			filename: "litert_lm_api-0.19.0-py3-none-win_amd64.whl",
+			filename: "litert_lm_api-0.20.1-py3-none-win_amd64.whl",
 			platform: RuntimePlatformInfo{OS: "windows", Arch: "arm64", ExecutionMode: "native"},
 		},
 		{
 			name:     "Rusticated Windows ARM64 can use x64 worker",
-			filename: "litert_lm_api-0.19.0-py3-none-win_amd64.whl",
+			filename: "litert_lm_api-0.20.1-py3-none-win_amd64.whl",
 			platform: RuntimePlatformInfo{OS: "windows", Arch: "arm64", ExecutionMode: "mohabbat"},
 			want:     true,
 		},
 		{
 			name:     "Linux x64 requires glibc 2.27 tag",
-			filename: "litert_lm_api-0.19.0-py3-none-manylinux_2_27_x86_64.whl",
+			filename: "litert_lm_api-0.20.1-py3-none-manylinux_2_27_x86_64.whl",
 			platform: RuntimePlatformInfo{OS: "linux", Arch: "amd64", ExecutionMode: "native"},
 			want:     true,
 		},
 		{
 			name:     "Linux rejects other manylinux baseline",
-			filename: "litert_lm_api-0.19.0-py3-none-manylinux_2_17_x86_64.whl",
+			filename: "litert_lm_api-0.20.1-py3-none-manylinux_2_17_x86_64.whl",
 			platform: RuntimePlatformInfo{OS: "linux", Arch: "amd64", ExecutionMode: "native"},
 		},
 		{
 			name:     "Linux rejects musllinux",
-			filename: "litert_lm_api-0.19.0-py3-none-musllinux_1_2_x86_64.whl",
+			filename: "litert_lm_api-0.20.1-py3-none-musllinux_1_2_x86_64.whl",
 			platform: RuntimePlatformInfo{OS: "linux", Arch: "amd64", ExecutionMode: "native"},
 		},
 		{
 			name:     "Android is unsupported",
-			filename: "litert_lm_api-0.19.0-py3-none-android_23_arm64_v8a.whl",
+			filename: "litert_lm_api-0.20.1-py3-none-android_23_arm64_v8a.whl",
 			platform: RuntimePlatformInfo{OS: "android", Arch: "arm64", ExecutionMode: "native"},
 		},
 	}
@@ -235,7 +235,7 @@ func TestFindCachedWheelRequiresPinnedVersionAndPlatform(t *testing.T) {
 	cacheDir := t.TempDir()
 	for _, filename := range []string{
 		"litert_lm_api-0.18.0-py3-none-win_amd64.whl",
-		"litert_lm_api-0.19.0-py3-none-win_amd64.whl",
+		"litert_lm_api-0.20.1-py3-none-win_amd64.whl",
 		"litert_lm_api-0.20.0-py3-none-win_amd64.whl",
 	} {
 		if err := os.WriteFile(filepath.Join(cacheDir, filename), []byte("wheel"), 0o644); err != nil {
@@ -245,7 +245,7 @@ func TestFindCachedWheelRequiresPinnedVersionAndPlatform(t *testing.T) {
 
 	platform := RuntimePlatformInfo{OS: "windows", Arch: "amd64", ExecutionMode: "native"}
 	got := findCachedWheelForPlatform(cacheDir, "litert_lm", platform)
-	want := filepath.Join(cacheDir, "litert_lm_api-0.19.0-py3-none-win_amd64.whl")
+	want := filepath.Join(cacheDir, "litert_lm_api-0.20.1-py3-none-win_amd64.whl")
 	if got != want {
 		t.Fatalf("findCachedWheelForPlatform() = %q, want %q", got, want)
 	}
@@ -271,7 +271,7 @@ func TestRuntimeDownloadSizeUsesCompatibleCachedWheel(t *testing.T) {
 
 func TestRuntimeCacheRequiresMatchingWheelMetadata(t *testing.T) {
 	cacheDir := t.TempDir()
-	filename := "litert_lm_api-0.19.0-py3-none-win_amd64.whl"
+	filename := "litert_lm_api-0.20.1-py3-none-win_amd64.whl"
 	libDir := runtimeLibDir(cacheDir, filename)
 	if err := os.MkdirAll(filepath.Join(libDir, "litert_lm"), 0o755); err != nil {
 		t.Fatal(err)

@@ -64,7 +64,7 @@ func runtimeLibraryLoadError(libPath, hostOS string, err error) error {
 				"failed to load %s: %w; LiteRT-LM %s Linux wheels require glibc 2.27 or newer and are not compatible with musl",
 				libPath,
 				err,
-				"0.19.0",
+				"0.20.1",
 			)
 		}
 	}
@@ -125,12 +125,14 @@ type LMDriver interface {
 	speculativeDecodingConfigCreate() (uint64, error)
 	speculativeDecodingConfigDelete(config uint64)
 	speculativeDecodingConfigSetMode(config uint64, mode int32) error
+	speculativeDecodingConfigSetLenience(config uint64, lenience float32) error
 	settingsSetSpeculativeDecodingConfig(settings, config uint64) error
 	settingsSetUseRingbuffersLocalAttention(settings uint64, enable bool) error
 	settingsSetGpuDecodeStepsPerSync(settings uint64, steps int32) error
 	settingsSetNumThreads(settings uint64, threads int32) error
 	settingsSetMaxNumTokens(settings uint64, maxTokens int32) error
 	settingsSetLitertDispatchLibDir(settings, libDir uint64) error
+	settingsSetSelectedSignatures(settings uint64, signatures []string) error
 
 	// ── Engine ───────────────────────────────────────────────────────────
 	engineCreate(settings uint64) (uint64, error)
@@ -149,6 +151,9 @@ type LMDriver interface {
 	// ── Conversation ─────────────────────────────────────────────────────
 	convCreate(engine, cfg uint64) (uint64, error)
 	convDelete(conv uint64)
+	convOptArgsCreate() (uint64, error)
+	convOptArgsDelete(optArgs uint64)
+	convOptArgsSetToolChoice(optArgs, toolChoiceJSON uint64) error
 	convSendStream(conv, msg, extraCtx, optArgs, callback, userData uint64) error
 	convCancelProcess(conv uint64) error
 
@@ -480,9 +485,10 @@ func sharedInspectModel(drv LMDriver, libPath, modelPath string) (*ModelInfo, er
 // ── Shared backend structs ─────────────────────────────────────────────────
 
 type drvConversationBackend struct {
-	drv    LMDriver
-	conv   uint64
-	engine *drvEngineBackend
+	drv        LMDriver
+	conv       uint64
+	engine     *drvEngineBackend
+	toolChoice string
 	// closed is set once, by Close or by cancellation, and is never cleared.
 	closed atomic.Bool
 	// deleted guards convDelete so it runs exactly once.
@@ -499,7 +505,7 @@ type drvEngineBackend struct {
 	conversationRefs int
 }
 
-func sharedOpenBackend(drv LMDriver, libPath, modelPath, backend string, maxTokens int) (engineBackend, error) {
+func sharedOpenBackend(drv LMDriver, libPath, modelPath, backend string, opts EngineOptions) (engineBackend, error) {
 	if err := drv.ensureLoaded(libPath); err != nil {
 		return nil, err
 	}
@@ -543,6 +549,11 @@ func sharedOpenBackend(drv LMDriver, libPath, modelPath, backend string, maxToke
 		if err := drv.speculativeDecodingConfigSetMode(specConfig, 1); err != nil {
 			return nil, fmt.Errorf("enable speculative decoding: %w", err)
 		}
+		if opts.SpeculativeLenience != nil {
+			if err := drv.speculativeDecodingConfigSetLenience(specConfig, *opts.SpeculativeLenience); err != nil {
+				return nil, fmt.Errorf("configure speculative decoding lenience: %w", err)
+			}
+		}
 		if err := drv.settingsSetSpeculativeDecodingConfig(settings, specConfig); err != nil {
 			return nil, fmt.Errorf("configure speculative decoding: %w", err)
 		}
@@ -577,9 +588,14 @@ func sharedOpenBackend(drv LMDriver, libPath, modelPath, backend string, maxToke
 			return nil, fmt.Errorf("configure engine thread count: %w", err)
 		}
 	}
-	if maxTokens > 0 {
-		if err := drv.settingsSetMaxNumTokens(settings, int32(maxTokens)); err != nil {
+	if opts.MaxTokens > 0 {
+		if err := drv.settingsSetMaxNumTokens(settings, int32(opts.MaxTokens)); err != nil {
 			return nil, fmt.Errorf("configure maximum token count: %w", err)
+		}
+	}
+	if len(opts.SelectedSignatures) > 0 {
+		if err := drv.settingsSetSelectedSignatures(settings, opts.SelectedSignatures); err != nil {
+			return nil, fmt.Errorf("configure selected model signatures: %w", err)
 		}
 	}
 
@@ -713,7 +729,7 @@ func (b *drvEngineBackend) NewConversation(cfg ConversationConfig) (conversation
 		return nil, fmt.Errorf("conversation creation returned NULL without an error")
 	}
 	retain = false
-	return &drvConversationBackend{drv: b.drv, conv: conv, engine: b}, nil
+	return &drvConversationBackend{drv: b.drv, conv: conv, engine: b, toolChoice: cfg.ToolChoice}, nil
 }
 
 // Close invalidates the conversation. Without a stream in flight it releases
@@ -802,10 +818,42 @@ func (c *drvConversationBackend) SendStream(ctx context.Context, parts []PromptP
 
 	streamID := registerStreamState(st)
 
+	var optArgs uint64
+	toolChoice := ToolChoiceFromContext(ctx)
+	if toolChoice == "" {
+		toolChoice = c.toolChoice
+	}
+	if toolChoice != "" {
+		var optErr error
+		optArgs, optErr = c.drv.convOptArgsCreate()
+		if optErr != nil {
+			unregisterStreamState(streamID)
+			c.active.Store(nil)
+			c.releaseConv()
+			return fmt.Errorf("create conversation optional args: %w", optErr)
+		}
+		defer c.drv.convOptArgsDelete(optArgs)
+		cToolChoice, freeToolChoice, tcErr := c.drv.stringToCPtr(toolChoice)
+		if tcErr != nil {
+			unregisterStreamState(streamID)
+			c.active.Store(nil)
+			c.releaseConv()
+			return fmt.Errorf("marshal tool_choice: %w", tcErr)
+		}
+		setErr := c.drv.convOptArgsSetToolChoice(optArgs, cToolChoice)
+		freeToolChoice()
+		if setErr != nil {
+			unregisterStreamState(streamID)
+			c.active.Store(nil)
+			c.releaseConv()
+			return fmt.Errorf("configure tool_choice: %w", setErr)
+		}
+	}
+
 	if Verbose {
 		fmt.Fprintf(os.Stderr, "[ai] convSendStream: calling\n")
 	}
-	sendErr := c.drv.convSendStream(c.conv, cMsg, 0, 0, callback, streamID)
+	sendErr := c.drv.convSendStream(c.conv, cMsg, 0, optArgs, callback, streamID)
 	if Verbose {
 		fmt.Fprintf(os.Stderr, "[ai] convSendStream: returned err=%v\n", sendErr)
 	}

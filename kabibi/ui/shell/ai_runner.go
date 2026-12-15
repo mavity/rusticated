@@ -339,9 +339,7 @@ func (r *LazyAIRunner) ensureInitialized(ctx context.Context) error {
 				}
 				return false
 			}
-			if hasBackend("npu") {
-				chosenBackend = "npu"
-			} else if hasBackend("gpu") {
+			if hasBackend("gpu") {
 				chosenBackend = "gpu"
 			} else if hasBackend("cpu") {
 				chosenBackend = "cpu"
@@ -391,10 +389,14 @@ func (r *LazyAIRunner) ensureInitialized(ctx context.Context) error {
 			engine.Close()
 			return fmt.Errorf("embedding model path is empty")
 		}
-		resident, residentErr := ai.NewEmbedder(libPath, embedPath, chosenBackend)
+		embedBackend := "auto"
+		if assets.HostOS() == "browser" {
+			embedBackend = "gpu"
+		}
+		resident, residentErr := ai.NewEmbedder(libPath, embedPath, embedBackend)
 		reloadBackend := chosenBackend
 		openEmbedder := func() (*ai.Embedder, error) {
-			return ai.NewEmbedder(libPath, embedPath, reloadBackend)
+			return ai.NewEmbedder(libPath, embedPath, embedBackend)
 		}
 		reopenEngine := func() (*ai.Engine, error) {
 			next, openErr := ai.NewEngine(libPath, modelPath, reloadBackend, maxTokens)

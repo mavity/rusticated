@@ -53,7 +53,7 @@ const webAdapterBootstrapJS = `
         return globalThis.LiteRtLmCore;
       }
       if (!this.corePromise) {
-        const litertLMURL = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.19.0/+esm'
+        const litertLMURL = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.20.1/+esm'
         this.coreSource = litertLMURL;
         this.corePromise = (async () => {
           try {
@@ -254,7 +254,10 @@ const webAdapterBootstrapJS = `
         }
       }
 
-      const conv = await engine.createConversation({ preface });
+      const conv = await engine.createConversation({
+        preface,
+        enableConstrainedDecoding: Boolean(preface.tools)
+      });
       const convId = Number(cfg.convId);
       this.conversations.set(convId, { conv, engine });
       return String(convId);

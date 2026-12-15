@@ -32,10 +32,22 @@ type Engine struct {
 	impl *engineImpl
 }
 
+// EngineOptions configures optional LiteRT-LM engine initialization settings.
+type EngineOptions struct {
+	MaxTokens           int
+	SelectedSignatures  []string
+	SpeculativeLenience *float32
+}
+
 // NewEngine loads the native runtime library and model, selecting a backend
 // (e.g. "gpu", "npu", "cpu", "auto" or ""). If maxTokens > 0, it overrides the default KV cache size.
 func NewEngine(libPath, modelPath, backend string, maxTokens int) (*Engine, error) {
-	impl, err := newEngineImpl(libPath, modelPath, backend, maxTokens)
+	return NewEngineWithOptions(libPath, modelPath, backend, EngineOptions{MaxTokens: maxTokens})
+}
+
+// NewEngineWithOptions loads the native runtime library and model with explicit EngineOptions.
+func NewEngineWithOptions(libPath, modelPath, backend string, opts EngineOptions) (*Engine, error) {
+	impl, err := newEngineImpl(libPath, modelPath, backend, opts)
 	if err != nil {
 		return nil, err
 	}

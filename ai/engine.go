@@ -42,17 +42,18 @@ func resolveLMBackendCandidates(backend string) []string {
 		}
 		return []string{env, "cpu"}
 	}
-	return []string{"npu", "gpu", "cpu"}
+	return []string{"gpu", "cpu"}
 }
 
 func resolveEmbedderBackendCandidates(backend string) []string {
 	if !isBrowserHost() && (backend == "" || backend == "auto") && os.Getenv("LITERTLM_BACKEND") == "" {
-		return []string{"gpu", "npu", "cpu"}
+		return []string{"npu", "gpu", "cpu"}
 	}
 	return resolveLMBackendCandidates(backend)
 }
 
-func newEngineImpl(libPath, modelPath, backend string, maxTokens int) (*engineImpl, error) {
+func newEngineImpl(libPath, modelPath, backend string, opts EngineOptions) (*engineImpl, error) {
+	maxTokens := opts.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 8192
 	}
@@ -70,7 +71,9 @@ func newEngineImpl(libPath, modelPath, backend string, maxTokens int) (*engineIm
 			}
 		}
 		for _, tok := range tokensToTry {
-			b, err := openBackend(libPath, modelPath, cand, tok)
+			tryOpts := opts
+			tryOpts.MaxTokens = tok
+			b, err := openBackend(libPath, modelPath, cand, tryOpts)
 			if err == nil && b != nil {
 				return &engineImpl{
 					backend:     b,

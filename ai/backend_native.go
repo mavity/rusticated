@@ -20,18 +20,23 @@ var (
 
 	lmSettingsCreate         func(modelPath, backend, visionBackend, audioBackend, outSettings uintptr) int32
 	lmSettingsDelete         func(settings uintptr)
-	lmSpecConfigCreate       func(outConfig uintptr) int32
-	lmSpecConfigDelete       func(config uintptr)
-	lmSpecConfigSetMode      func(config uintptr, mode int32) int32
-	lmSettingsSetSpecConfig  func(settings, config uintptr) int32
-	lmSettingsSetDispatchDir func(settings, libDir uintptr) int32
-	lmEngineCreate           func(settings, outEngine uintptr) int32
-	lmEngineDelete           func(engine uintptr)
-	lmCfgCreate              func(outConfig uintptr) int32
-	lmCfgDelete              func(config uintptr)
-	lmConvCreate             func(engine, config, outConversation uintptr) int32
-	lmConvDelete             func(conv uintptr)
-	lmConvSendStream         func(conv, message, extraCtx, optArgs, callback, userData uintptr) int32
+	lmSpecConfigCreate            func(outConfig uintptr) int32
+	lmSpecConfigDelete            func(config uintptr)
+	lmSpecConfigSetMode           func(config uintptr, mode int32) int32
+	lmSpecConfigSetLenience       func(config uintptr, lenience float32) int32
+	lmSettingsSetSpecConfig       func(settings, config uintptr) int32
+	lmSettingsSetDispatchDir      func(settings, libDir uintptr) int32
+	lmSettingsSetSelectedSignatures func(settings, signatures, numSignatures uintptr) int32
+	lmEngineCreate                func(settings, outEngine uintptr) int32
+	lmEngineDelete                func(engine uintptr)
+	lmCfgCreate                   func(outConfig uintptr) int32
+	lmCfgDelete                   func(config uintptr)
+	lmConvCreate                  func(engine, config, outConversation uintptr) int32
+	lmConvDelete                  func(conv uintptr)
+	lmConvOptArgsCreate           func(outOptArgs uintptr) int32
+	lmConvOptArgsDelete           func(optArgs uintptr)
+	lmConvOptArgsSetToolChoice    func(optArgs, toolChoiceJSON uintptr) int32
+	lmConvSendStream              func(conv, message, extraCtx, optArgs, callback, userData uintptr) int32
 	lmConvCancelProcess      func(conv uintptr) int32
 	lmSetLogLevel            func(level int32) int32
 	lmStreamChunkGetText     func(chunk, outText uintptr) int32
@@ -160,6 +165,11 @@ func (d *nativeDriver) speculativeDecodingConfigSetMode(config uint64, mode int3
 		return lmSpecConfigSetMode(uintptr(config), mode)
 	})
 }
+func (d *nativeDriver) speculativeDecodingConfigSetLenience(config uint64, lenience float32) error {
+	return d.callStatus("litert_lm_speculative_decoding_config_set_lenience", func() int32 {
+		return lmSpecConfigSetLenience(uintptr(config), lenience)
+	})
+}
 func (d *nativeDriver) settingsSetSpeculativeDecodingConfig(settings, config uint64) error {
 	return d.callStatus("litert_lm_engine_settings_set_speculative_decoding_config", func() int32 {
 		return lmSettingsSetSpecConfig(uintptr(settings), uintptr(config))
@@ -169,6 +179,34 @@ func (d *nativeDriver) settingsSetLitertDispatchLibDir(settings, libDir uint64) 
 	return d.callStatus("litert_lm_engine_settings_set_litert_dispatch_lib_dir", func() int32 {
 		return lmSettingsSetDispatchDir(uintptr(settings), uintptr(libDir))
 	})
+}
+func (d *nativeDriver) settingsSetSelectedSignatures(settings uint64, signatures []string) error {
+	if len(signatures) == 0 {
+		return nil
+	}
+	ptrs := make([]uintptr, len(signatures))
+	frees := make([]func(), 0, len(signatures))
+	defer func() {
+		for _, free := range frees {
+			free()
+		}
+	}()
+	for i, sig := range signatures {
+		cPtr, free, err := d.stringToCPtr(sig)
+		if err != nil {
+			return fmt.Errorf("marshal signature %q: %w", sig, err)
+		}
+		frees = append(frees, free)
+		ptrs[i] = uintptr(cPtr)
+	}
+	var pinner runtime.Pinner
+	pinner.Pin(&ptrs[0])
+	defer pinner.Unpin()
+	err := d.callStatus("litert_lm_engine_settings_set_selected_signatures", func() int32 {
+		return lmSettingsSetSelectedSignatures(uintptr(settings), uintptr(unsafe.Pointer(&ptrs[0])), uintptr(len(ptrs)))
+	})
+	runtime.KeepAlive(ptrs)
+	return err
 }
 func (d *nativeDriver) settingsSetUseRingbuffersLocalAttention(settings uint64, enable bool) error {
 	return d.callStatus("litert_lm_engine_settings_set_use_ringbuffers_local_attention", func() int32 {
@@ -245,6 +283,18 @@ func (d *nativeDriver) convCreate(engine, cfg uint64) (uint64, error) {
 	return uint64(out), err
 }
 func (d *nativeDriver) convDelete(conv uint64) { lmConvDelete(uintptr(conv)) }
+func (d *nativeDriver) convOptArgsCreate() (uint64, error) {
+	out, err := d.callStatusOut("litert_lm_conversation_optional_args_create", func(out uintptr) int32 {
+		return lmConvOptArgsCreate(out)
+	})
+	return uint64(out), err
+}
+func (d *nativeDriver) convOptArgsDelete(optArgs uint64) { lmConvOptArgsDelete(uintptr(optArgs)) }
+func (d *nativeDriver) convOptArgsSetToolChoice(optArgs, toolChoiceJSON uint64) error {
+	return d.callStatus("litert_lm_conversation_optional_args_set_tool_choice", func() int32 {
+		return lmConvOptArgsSetToolChoice(uintptr(optArgs), uintptr(toolChoiceJSON))
+	})
+}
 func (d *nativeDriver) convSendStream(conv, msg, extraCtx, optArgs, callback, userData uint64) error {
 	return d.callStatus("litert_lm_conversation_send_message_stream", func() int32 {
 		return lmConvSendStream(uintptr(conv), uintptr(msg), uintptr(extraCtx), uintptr(optArgs), uintptr(callback), uintptr(userData))
@@ -610,8 +660,8 @@ func verifyNativeAPIVersion() error {
 	runtime.KeepAlive(&major)
 	runtime.KeepAlive(&minor)
 	runtime.KeepAlive(&patch)
-	if major != 1 || minor < 0 {
-		return fmt.Errorf("unsupported LiteRT-LM C API version %d.%d.%d; require 1.0 or newer within major version 1", major, minor, patch)
+	if major != 1 || minor < 1 {
+		return fmt.Errorf("unsupported LiteRT-LM C API version %d.%d.%d; require 1.1 or newer within major version 1", major, minor, patch)
 	}
 	return nil
 }
@@ -649,8 +699,10 @@ func ensureLMLibLoadedImpl(libPath string) error {
 			{&lmSpecConfigCreate, "litert_lm_speculative_decoding_config_create"},
 			{&lmSpecConfigDelete, "litert_lm_speculative_decoding_config_delete"},
 			{&lmSpecConfigSetMode, "litert_lm_speculative_decoding_config_set_mode"},
+			{&lmSpecConfigSetLenience, "litert_lm_speculative_decoding_config_set_lenience"},
 			{&lmSettingsSetSpecConfig, "litert_lm_engine_settings_set_speculative_decoding_config"},
 			{&lmSettingsSetDispatchDir, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"},
+			{&lmSettingsSetSelectedSignatures, "litert_lm_engine_settings_set_selected_signatures"},
 			{&lmSettingsSetUseRingbuffersLocalAttention, "litert_lm_engine_settings_set_use_ringbuffers_local_attention"},
 			{&lmSettingsSetGpuDecodeStepsPerSync, "litert_lm_engine_settings_set_gpu_decode_steps_per_sync"},
 			{&lmSettingsSetNumThreads, "litert_lm_engine_settings_set_num_threads"},
@@ -667,6 +719,9 @@ func ensureLMLibLoadedImpl(libPath string) error {
 			{&lmCfgSetMessages, "litert_lm_conversation_config_set_messages"},
 			{&lmConvCreate, "litert_lm_conversation_create"},
 			{&lmConvDelete, "litert_lm_conversation_delete"},
+			{&lmConvOptArgsCreate, "litert_lm_conversation_optional_args_create"},
+			{&lmConvOptArgsDelete, "litert_lm_conversation_optional_args_delete"},
+			{&lmConvOptArgsSetToolChoice, "litert_lm_conversation_optional_args_set_tool_choice"},
 			{&lmConvSendStream, "litert_lm_conversation_send_message_stream"},
 			{&lmConvCancelProcess, "litert_lm_conversation_cancel_process"},
 			{&lmStreamChunkGetText, "litert_lm_stream_chunk_get_text"},
@@ -712,8 +767,8 @@ func ensureLMLibLoadedImpl(libPath string) error {
 
 // ── Thin public wrappers ───────────────────────────────────────────────────
 
-func openBackend(libPath, modelPath, backend string, maxTokens int) (engineBackend, error) {
-	return sharedOpenBackend(&nativeDrv, libPath, modelPath, backend, maxTokens)
+func openBackend(libPath, modelPath, backend string, opts EngineOptions) (engineBackend, error) {
+	return sharedOpenBackend(&nativeDrv, libPath, modelPath, backend, opts)
 }
 
 func openEmbedderBackend(libPath, modelPath, backend string) (embedderBackend, error) {
