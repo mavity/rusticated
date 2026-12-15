@@ -9,7 +9,7 @@ const goGitModule = "github.com/go-git/go-git/v5"
 
 // Keep this in sync with the go-git requirement in Kabibi's go.mod; local
 // replacements report "(devel)" in Go build information.
-const goGitPinnedVersion = "v5.19.3"
+const goGitPinnedVersion = "v5.19.4"
 
 func LibraryVersion() (string, error) {
 	info, ok := debug.ReadBuildInfo()
