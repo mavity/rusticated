@@ -322,14 +322,22 @@ pub const VirtualPipe = struct {
         while (i > 0) {
             i -= 1;
             if (self.pending_reads.items[i].owner.ptr == owner_ptr) {
-                _ = self.pending_reads.orderedRemove(i);
+                const removed = self.pending_reads.orderedRemove(i);
+                if (removed.owner.overlappedAt(removed.ov_off, pal_abi.Overlapped)) |ov| {
+                    completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                    removed.owner.wake();
+                }
             }
         }
         i = self.pending_writes.items.len;
         while (i > 0) {
             i -= 1;
             if (self.pending_writes.items[i].owner.ptr == owner_ptr) {
-                _ = self.pending_writes.orderedRemove(i);
+                const removed = self.pending_writes.orderedRemove(i);
+                if (removed.owner.overlappedAt(removed.ov_off, pal_abi.Overlapped)) |ov| {
+                    completeGuestOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                    removed.owner.wake();
+                }
             }
         }
     }
@@ -790,6 +798,40 @@ test "VirtualPipe async read/write, backpressure, and EOF on close" {
     try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, p_ov.flags);
     try std.testing.expectEqual(@as(u64, 0), p_ov.result_ext);
     p_ht.close(p_read, &parent, null);
+}
+
+test "VirtualPty close cancels an outstanding read for its owner" {
+    const alloc = std.testing.allocator;
+    var parent: MockGuest = .{};
+
+    const pty = try VirtualPty.create(alloc, 80, 24);
+    const output = pty.child_to_parent;
+    const input = pty.parent_to_child;
+    output.addWriteRef();
+
+    var handles = try HandleTable.initRoot(alloc);
+    defer handles.deinit(alloc, &parent, null);
+    const pty_handle = try handles.allocEntry(alloc, .{ .pty = pty });
+
+    _ = try output.readAsync(parent.owner(), 0, 256, 16);
+    const ov = parent.owner().overlappedAt(0, pal_abi.Overlapped).?;
+    try std.testing.expectEqual(@as(u32, 0), ov.flags);
+
+    const full = try alloc.alloc(u8, VirtualPipe.cap);
+    defer alloc.free(full);
+    @memset(full, 0);
+    _ = input.writeRing(full);
+    _ = try input.writeAsync(parent.owner(), 32, 512, 16);
+    const write_ov = parent.owner().overlappedAt(32, pal_abi.Overlapped).?;
+    try std.testing.expectEqual(@as(u32, 0), write_ov.flags);
+
+    handles.close(pty_handle, &parent, null);
+    try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov.flags);
+    try std.testing.expectEqual(pal_abi.ERROR_CANCELED, ov.@"error");
+    try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, write_ov.flags);
+    try std.testing.expectEqual(pal_abi.ERROR_CANCELED, write_ov.@"error");
+    try std.testing.expectEqual(@as(usize, 2), parent.wakes);
+    output.releaseWriteRef();
 }
 
 test "VirtualPty resize, packed size, and ChildProc wait/signal" {

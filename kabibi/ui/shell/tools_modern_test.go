@@ -13,7 +13,7 @@ import (
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 )
 
-func TestModernTools_ReadFileHashlineFabricAndEditFile(t *testing.T) {
+func TestMainAgentTools_FileReadHashlineAndWrite(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "service.go")
 	srcContent := strings.Join([]string{
@@ -40,21 +40,17 @@ func TestModernTools_ReadFileHashlineFabricAndEditFile(t *testing.T) {
 	}
 	tools := BuildKabibiTools(es)
 
-	// 1. read_file with search="targetMarker" returns fabric-expanded block with LINE:HASH| format
-	readOut, err := tools["read_file"].Execute(context.Background(), ai.ToolCall{
-		Name:         "read_file",
+	// 1. file_read with search="targetMarker" returns fabric-expanded hashline output.
+	readOut, err := tools["file_read"].Execute(context.Background(), ai.ToolCall{
+		Name:         "file_read",
 		RawArguments: json.RawMessage(`{"path":"service.go","search":"targetMarker"}`),
 	}, nil)
 	if err != nil {
-		t.Fatalf("read_file search failed: %v", err)
+		t.Fatalf("file_read search failed: %v", err)
 	}
-	readMap, ok := readOut.(map[string]any)
+	hashlinesStr, ok := readOut.(string)
 	if !ok {
-		t.Fatalf("read_file result = %T, want map", readOut)
-	}
-	hashlinesStr, ok := readMap["content"].(string)
-	if !ok {
-		t.Fatalf("read_file content = %T, want formatted string: %#v", readMap["content"], readMap)
+		t.Fatalf("file_read result = %T, want formatted string", readOut)
 	}
 	if !strings.Contains(hashlinesStr, "func Beta() string {") {
 		t.Fatalf("expected fabric expansion to include enclosing Beta header:\n%s", hashlinesStr)
@@ -63,10 +59,20 @@ func TestModernTools_ReadFileHashlineFabricAndEditFile(t *testing.T) {
 		t.Fatalf("expected Alpha() to be folded out of search slice:\n%s", hashlinesStr)
 	}
 
-	// 2. edit_file using LINE:HASH anchor replaces line 9 cleanly
+	tagStart := strings.Index(hashlinesStr, "[service.go#")
+	if tagStart < 0 {
+		t.Fatalf("file_read output has no path tag:\n%s", hashlinesStr)
+	}
+	tagStart += len("[service.go#")
+	tagEnd := strings.IndexByte(hashlinesStr[tagStart:], ']')
+	if tagEnd < 0 {
+		t.Fatalf("file_read output has an unterminated path tag:\n%s", hashlinesStr)
+	}
+
+	// 2. file_write using a LINE:HASH anchor replaces line 9 cleanly.
 	line9Hash := hashline.ComputeLineHash("\ttargetMarker := \"initial\"")
-	editArgs, _ := json.Marshal(map[string]any{
-		"path": "service.go#" + readMap["tag"].(string),
+	editArgs, err := json.Marshal(map[string]any{
+		"path": "service.go#" + hashlinesStr[tagStart:tagStart+tagEnd],
 		"edits": []map[string]any{
 			{
 				"op":           "replace",
@@ -75,16 +81,18 @@ func TestModernTools_ReadFileHashlineFabricAndEditFile(t *testing.T) {
 			},
 		},
 	})
-	editOut, err := tools["edit_file"].Execute(context.Background(), ai.ToolCall{
-		Name:         "edit_file",
+	if err != nil {
+		t.Fatal(err)
+	}
+	editOut, err := tools["file_write"].Execute(context.Background(), ai.ToolCall{
+		Name:         "file_write",
 		RawArguments: editArgs,
 	}, nil)
 	if err != nil {
-		t.Fatalf("edit_file failed: %v", err)
+		t.Fatalf("file_write failed: %v", err)
 	}
-	editMap := editOut.(map[string]any)
-	if editMap["applied_hunks"].(int) != 1 {
-		t.Fatalf("expected 1 applied hunk, got %v", editMap)
+	if !strings.Contains(editOut.(string), "1 hunk") {
+		t.Fatalf("expected one applied hunk, got %v", editOut)
 	}
 
 	updatedBytes, err := os.ReadFile(srcPath)
@@ -94,22 +102,9 @@ func TestModernTools_ReadFileHashlineFabricAndEditFile(t *testing.T) {
 	if !strings.Contains(string(updatedBytes), "updated_via_hashline") {
 		t.Fatalf("expected file to contain updated_via_hashline:\n%s", string(updatedBytes))
 	}
-
-	// 3. find_files returns structurally selected paths
-	listOut, err := tools["find_files"].Execute(context.Background(), ai.ToolCall{
-		Name:         "find_files",
-		RawArguments: json.RawMessage(`{"find_paths":"**/*.go"}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("find_files failed: %v", err)
-	}
-	listTable := listOut.(string)
-	if !strings.Contains(listTable, "service.go") {
-		t.Fatalf("expected find_files result to include service.go:\n%s", listTable)
-	}
 }
 
-func TestModernTools_GutterStripeAndExecLifecycle(t *testing.T) {
+func TestMainAgentTools_GutterStripeAndRunLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	sh := New(ShellOptions{
 		WorkingDir: dir,
@@ -118,20 +113,17 @@ func TestModernTools_GutterStripeAndExecLifecycle(t *testing.T) {
 
 	tools := BuildKabibiTools(sh.ExecutionSession())
 
-	// 1. Fast exec finishes within timeout and creates a SourceAITool block with a background-colored space gutter.
-	execOut, err := tools["exec"].Execute(context.Background(), ai.ToolCall{
-		Name:         "exec",
+	// 1. A fast run creates a SourceAITool block with a background-colored space gutter.
+	runOut, err := tools["run"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run",
 		RawArguments: json.RawMessage(`{"command":"echo gutter_test_ok","timeout_sec":5}`),
 	}, nil)
 	if err != nil {
-		t.Fatalf("exec failed: %v", err)
+		t.Fatalf("run failed: %v", err)
 	}
-	execMap := execOut.(map[string]any)
-	if execMap["still_running"].(bool) {
-		t.Fatalf("expected fast command to finish, got still_running=true")
-	}
-	if !strings.Contains(execMap["result"].(string), "[exit: 0 |") {
-		t.Fatalf("expected settled footer in result, got %q", execMap["result"].(string))
+	runOutput, ok := runOut.(string)
+	if !ok || !strings.Contains(runOutput, "gutter_test_ok") {
+		t.Fatalf("expected settled successful run output, got %#v", runOut)
 	}
 
 	// Verify the UI Shell created a SourceAITool block and rendered column 0 as a non-printable colored space.
@@ -154,22 +146,31 @@ func TestModernTools_GutterStripeAndExecLifecycle(t *testing.T) {
 		t.Fatalf("expected col 1 of SourceAITool block to be ' ', got %q", got)
 	}
 
-	// 2. Verify term_read on the completed pid_id works
-	pidID := execMap["pid_id"].(int)
-	readArgs, _ := json.Marshal(map[string]any{
-		"id":       pidID,
+	// 2. run_read retrieves the completed command by its session record id.
+	records := sh.ExecutionSession().Records()
+	if len(records) == 0 {
+		t.Fatal("run did not create an execution record")
+	}
+	if records[len(records)-1].ExitCode != 0 {
+		t.Fatalf("run exit code = %d, want 0", records[len(records)-1].ExitCode)
+	}
+	readArgs, err := json.Marshal(map[string]any{
+		"id":       records[len(records)-1].ID,
 		"wait_ms":  50,
 		"only_new": false,
 	})
-	trOut, err := tools["term_read"].Execute(context.Background(), ai.ToolCall{
-		Name:         "term_read",
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOut, err := tools["run_read"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run_read",
 		RawArguments: readArgs,
 	}, nil)
 	if err != nil {
-		t.Fatalf("term_read failed: %v", err)
+		t.Fatalf("run_read failed: %v", err)
 	}
-	trMap := trOut.(map[string]any)
-	if !trMap["exited"].(bool) {
-		t.Fatalf("expected exited=true from term_read, got %v", trMap)
+	if !strings.Contains(readOut.(string), "gutter_test_ok") ||
+		!strings.Contains(readOut.(string), "Exited 0") {
+		t.Fatalf("run_read output = %#v, want completed command output", readOut)
 	}
 }

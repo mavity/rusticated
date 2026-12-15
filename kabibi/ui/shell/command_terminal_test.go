@@ -142,11 +142,25 @@ func TestShellInvocationStateMergesSessionAndHandlerEnvironment(t *testing.T) {
 	}
 }
 
+func TestShellInvocationStatePreservesFirstEnvironmentValue(t *testing.T) {
+	ctx := withShellInvocationState(context.Background(), interp.HandlerContext{
+		Env: expand.ListEnviron(
+			"KABIBI_OVERLAY=inherited",
+			"KABIBI_OVERLAY=override",
+		),
+	})
+
+	if got := shellInvocationEnvMap(ctx, nil)["KABIBI_OVERLAY"]; got != "override" {
+		t.Fatalf("shell environment override = %q, want %q", got, "override")
+	}
+}
+
 func TestSetViewportSizeResizesBackgroundPTYFrame(t *testing.T) {
 	es, err := NewExecutionSession(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer es.Close()
 	proc := &ManagedPTY{
 		notifyCh: make(chan struct{}),
 		doneCh:   make(chan struct{}),

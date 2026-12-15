@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,7 @@ func (*testManagedPTYHandle) Resize(int, int) error { return nil }
 func (*testManagedPTYHandle) Wait() error           { return nil }
 func (*testManagedPTYHandle) Fd() uintptr           { return 0 }
 
-func TestRegisteredTerminalToolsUseManagedJobID(t *testing.T) {
+func TestRegisteredRunToolsUseManagedJobID(t *testing.T) {
 	es, err := NewExecutionSession(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -48,28 +49,36 @@ func TestRegisteredTerminalToolsUseManagedJobID(t *testing.T) {
 	defer es.Close()
 
 	tools := BuildKabibiTools(es)
-	execResult, err := tools["exec"].Execute(context.Background(), ai.ToolCall{
-		Name:         "exec",
+	runResult, err := tools["run"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run",
 		RawArguments: json.RawMessage(`{"command":"while :; do :; done","timeout_sec":1}`),
 	}, nil)
 	if err != nil {
-		t.Fatalf("registered exec tool: %v", err)
+		t.Fatalf("registered run tool: %v", err)
 	}
-	execMap, ok := execResult.(map[string]any)
+	runOutput, ok := runResult.(string)
 	if !ok {
-		t.Fatalf("registered exec result has type %T, want map[string]any", execResult)
+		t.Fatalf("registered run result has type %T, want string", runResult)
 	}
-	if execMap["still_running"] != true {
-		t.Fatalf("registered exec result = %#v, want a managed running job", execMap)
+	const idPrefix = "`id: "
+	idStart := strings.Index(runOutput, idPrefix)
+	if idStart < 0 {
+		t.Fatalf("registered run result = %q, want a managed running job id", runOutput)
 	}
-	id, ok := execMap["pid_id"].(int)
-	if !ok || id <= 0 {
-		t.Fatalf("registered exec result pid_id = %#v, want positive int", execMap["pid_id"])
+	idStart += len(idPrefix)
+	idEnd := strings.Index(runOutput[idStart:], ",")
+	if idEnd < 0 {
+		t.Fatalf("registered run result = %q, missing running job metadata", runOutput)
+	}
+	idText := strings.Trim(runOutput[idStart:idStart+idEnd], "`")
+	id, err := strconv.Atoi(idText)
+	if err != nil || id <= 0 {
+		t.Fatalf("registered run result id = %q, want positive integer (error %v)", idText, err)
 	}
 
 	job, ok := es.LookupManagedPTY(id)
 	if !ok {
-		t.Fatalf("registered exec job %d was not found", id)
+		t.Fatalf("registered run job %d was not found", id)
 	}
 	handle := &testManagedPTYHandle{}
 	job.mu.Lock()
@@ -85,116 +94,83 @@ func TestRegisteredTerminalToolsUseManagedJobID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readResult, err := tools["term_read"].Execute(context.Background(), ai.ToolCall{
-		Name:         "term_read",
+	readResult, err := tools["run_read"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run_read",
 		RawArguments: readArgs,
 	}, nil)
 	if err != nil {
-		t.Fatalf("registered term_read: %v", err)
+		t.Fatalf("registered run_read: %v", err)
 	}
-	readMap, ok := readResult.(map[string]any)
+	readOutput, ok := readResult.(string)
 	if !ok {
-		t.Fatalf("registered term_read result = %#v", readResult)
+		t.Fatalf("registered run_read result = %#v", readResult)
 	}
-	readOutput, outputOK := readMap["output"].(string)
-	if readMap["id"] != id || readMap["exited"] != false || !outputOK ||
-		!strings.Contains(readOutput, "captured-managed-output") {
-		t.Fatalf("registered term_read result = %#v", readResult)
+	if !strings.Contains(readOutput, "captured-managed-output") || !strings.Contains(readOutput, "Running") {
+		t.Fatalf("registered run_read result = %q", readOutput)
 	}
 
 	inputArgs, err := json.Marshal(map[string]any{
 		"id":      id,
-		"keys":    "answer<enter>",
+		"input":   "answer<enter>",
 		"wait_ms": 1,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputResult, err := tools["term_input"].Execute(context.Background(), ai.ToolCall{
-		Name:         "term_input",
+	inputResult, err := tools["run_send"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run_send",
 		RawArguments: inputArgs,
 	}, nil)
 	if err != nil {
-		t.Fatalf("registered term_input: %v", err)
+		t.Fatalf("registered run_send: %v", err)
 	}
-	inputMap, ok := inputResult.(map[string]any)
-	if !ok || inputMap["id"] != id || inputMap["exited"] != false {
-		t.Fatalf("registered term_input result = %#v", inputResult)
+	inputOutput, ok := inputResult.(string)
+	if !ok || !strings.Contains(inputOutput, "Running") {
+		t.Fatalf("registered run_send result = %#v", inputResult)
 	}
 	handle.mu.Lock()
 	gotInput := string(handle.writes)
 	handle.mu.Unlock()
 	if gotInput != "answer\r" {
-		t.Fatalf("registered term_input wrote %q, want translated input %q", gotInput, "answer\\r")
+		t.Fatalf("registered run_send wrote %q, want translated input %q", gotInput, "answer\\r")
 	}
 
-	unknownArgs, err := json.Marshal(map[string]any{"id": 999999})
+	unknownArgs, err := json.Marshal(map[string]any{"id": 999999, "input": "answer"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tools["term_kill"].Execute(context.Background(), ai.ToolCall{
-		Name:         "term_kill",
+	_, err = tools["run_send"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run_send",
 		RawArguments: unknownArgs,
 	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "managed process id=999999 not found") {
-		t.Fatalf("registered term_kill unknown-id error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "run id=999999 not found") {
+		t.Fatalf("registered run_send unknown-id error = %v", err)
 	}
 
-	invalidSignalArgs, err := json.Marshal(map[string]any{"id": id, "signal": "SIGUSR1"})
+	signalArgs, err := json.Marshal(map[string]any{"id": id, "signal": "SIGTERM"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = tools["term_kill"].Execute(context.Background(), ai.ToolCall{
-		Name:         "term_kill",
-		RawArguments: invalidSignalArgs,
-	}, nil)
-	if err == nil || !strings.Contains(err.Error(), "unsupported signal") {
-		t.Fatalf("registered term_kill invalid-signal error = %v", err)
-	}
-	select {
-	case <-job.doneCh:
-		t.Fatal("invalid term_kill signal canceled the managed job")
-	default:
-	}
-
-	defaultSignalArgs, err := json.Marshal(map[string]any{"id": id})
-	if err != nil {
-		t.Fatal(err)
-	}
-	killResult, err := tools["term_kill"].Execute(context.Background(), ai.ToolCall{
-		Name:         "term_kill",
-		RawArguments: defaultSignalArgs,
+	killResult, err := tools["run_send"].Execute(context.Background(), ai.ToolCall{
+		Name:         "run_send",
+		RawArguments: signalArgs,
 	}, nil)
 	if err != nil {
-		t.Fatalf("registered term_kill with omitted signal (default SIGTERM): %v", err)
+		t.Fatalf("registered run_send SIGTERM: %v", err)
 	}
-	killMap, ok := killResult.(map[string]any)
-	if !ok {
-		t.Fatalf("registered term_kill result has type %T, want map[string]any", killResult)
-	}
-	if got, ok := killMap["id"].(int); !ok || got != id {
-		t.Fatalf("term_kill result id = %#v, want %d", killMap["id"], id)
-	}
-	if killMap["exited"] != true {
-		t.Fatalf("term_kill result = %#v, want exited=true", killMap)
-	}
-	for _, key := range []string{"output", "result", "exit_code"} {
-		if _, ok := killMap[key]; !ok {
-			t.Errorf("term_kill result is missing %q: %#v", key, killMap)
-		}
-	}
-	if result, ok := killMap["result"].(string); !ok || !strings.Contains(result, "[status: EXITED (") {
-		t.Errorf("term_kill result status = %#v, want exited status line", killMap["result"])
+	killOutput, ok := killResult.(string)
+	if !ok || !strings.Contains(killOutput, "Exited") {
+		t.Fatalf("registered run_send SIGTERM result = %#v, want exited status", killResult)
 	}
 	select {
 	case <-job.doneCh:
 	case <-time.After(5 * time.Second):
-		t.Fatal("registered term_kill did not wait for interpreter completion")
+		t.Fatal("registered run_send did not wait for interpreter completion")
 	}
 	handle.mu.Lock()
 	closed := handle.closed
 	handle.mu.Unlock()
 	if !closed {
-		t.Fatal("registered term_kill did not close the managed PTY")
+		t.Fatal("registered run_send did not close the managed PTY")
 	}
 }

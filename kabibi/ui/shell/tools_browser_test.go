@@ -3,7 +3,6 @@ package shell
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,12 +14,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"ai"
 	"github.com/mavity/rusticated/kabibi/tools/browser"
 )
 
@@ -200,118 +196,11 @@ func TestParseWebBuiltinInvocationUsesSharedCommandSpecs(t *testing.T) {
 	}
 }
 
-func TestBrowserToolsAndWebShellBuiltins(t *testing.T) {
+func TestWebShellBuiltins(t *testing.T) {
 	startShellMockCDP(t)
-	dir := t.TempDir()
-
-	sh := New(ShellOptions{
-		WorkingDir: dir,
-	})
+	sh := New(ShellOptions{WorkingDir: t.TempDir()})
 	defer sh.Close()
 
-	tools := BuildKabibiTools(sh.ExecutionSession())
-	ctx := context.Background()
-
-	// Verify all 7 browser tools are registered and executable
-	for _, name := range []string{
-		"browser_navigate",
-		"browser_ax",
-		"browser_click",
-		"browser_type",
-		"browser_screenshot",
-		"browser_eval",
-		"browser_cdp",
-	} {
-		if _, ok := tools[name]; !ok {
-			t.Fatalf("missing expected browser tool %q", name)
-		}
-	}
-
-	// 1. browser_navigate
-	navOut, err := tools["browser_navigate"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_navigate",
-		RawArguments: json.RawMessage(`{"nickname":"main","url":"https://example.com"}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_navigate failed: %v", err)
-	}
-	if !strings.Contains(navOut.(string), `button "Submit"`) {
-		t.Fatalf("expected AX tree in browser_navigate output, got:\n%s", navOut.(string))
-	}
-
-	// 2. browser_ax with search
-	axOut, err := tools["browser_ax"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_ax",
-		RawArguments: json.RawMessage(`{"nickname":"main","search":"Submit"}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_ax failed: %v", err)
-	}
-	if !strings.Contains(axOut.(string), `button "Submit"`) {
-		t.Fatalf("expected matched button in browser_ax output, got:\n%s", axOut.(string))
-	}
-
-	// 3. browser_click
-	clickOut, err := tools["browser_click"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_click",
-		RawArguments: json.RawMessage(`{"nickname":"main","target":"Submit"}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_click failed: %v", err)
-	}
-	if !strings.Contains(clickOut.(string), "[clicked button") {
-		t.Fatalf("unexpected browser_click output:\n%s", clickOut.(string))
-	}
-
-	// 4. browser_type
-	_, err = tools["browser_type"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_type",
-		RawArguments: json.RawMessage(`{"nickname":"main","target":"Submit","text":"Hello!","press_enter":true}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_type failed: %v", err)
-	}
-
-	// 5. browser_eval
-	evalOut, err := tools["browser_eval"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_eval",
-		RawArguments: json.RawMessage(`{"nickname":"main","expression":"1 + 1"}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_eval failed: %v", err)
-	}
-	evalMap := evalOut.(map[string]any)
-	if evalMap["value"] != "eval_result_ok" {
-		t.Fatalf("unexpected browser_eval value: %v", evalMap)
-	}
-
-	// 6. browser_cdp
-	cdpOut, err := tools["browser_cdp"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_cdp",
-		RawArguments: json.RawMessage(`{"nickname":"main","method":"Browser.getVersion"}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_cdp failed: %v", err)
-	}
-	cdpMap := cdpOut.(map[string]any)
-	if cdpMap["product"] != "Chrome/130.0" {
-		t.Fatalf("unexpected browser_cdp output: %v", cdpMap)
-	}
-
-	// 7. browser_screenshot (with adorn_chrome=true)
-	shotOut, err := tools["browser_screenshot"].Execute(ctx, ai.ToolCall{
-		Name:         "browser_screenshot",
-		RawArguments: json.RawMessage(`{"nickname":"main","save_path":"page.png","adorn_chrome":true}`),
-	}, nil)
-	if err != nil {
-		t.Fatalf("browser_screenshot failed: %v", err)
-	}
-	shotMap := shotOut.(map[string]any)
-	if _, err := os.Stat(filepath.Join(dir, "page.png")); err != nil {
-		t.Fatalf("expected page.png on disk: %v (map=%v)", err, shotMap)
-	}
-
-	// 8. Verify `web` and `cdp` shell builtins work directly from Kabibi shell!
 	sh.ExecuteLine(`web --nick main ax Submit`)
 	blocks := sh.Blocks()
 	last := blocks[len(blocks)-1]

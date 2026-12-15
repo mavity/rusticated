@@ -23,7 +23,7 @@ func TestExecutionSessionRejectsReentryWhileRunning(t *testing.T) {
 		t.Fatalf("beginRun on idle session: %v", err)
 	}
 
-	if _, err := es.beginRun("second"); !errors.Is(err, ErrShellBusy) || !strings.Contains(err.Error(), "term_kill with id=3") {
+	if _, err := es.beginRun("second"); !errors.Is(err, ErrShellBusy) || !strings.Contains(err.Error(), "run_send with id=3") {
 		t.Fatalf("second beginRun: got %v, want ErrShellBusy naming job 3", err)
 	}
 	if _, err := es.RunCommand(context.Background(), "echo hi", nil, SourceUserShell, nil); !errors.Is(err, ErrShellBusy) {

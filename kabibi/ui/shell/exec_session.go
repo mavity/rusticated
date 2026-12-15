@@ -35,7 +35,7 @@ const (
 )
 
 // CommandSource distinguishes commands entered directly by the user from
-// commands executed by the AI agent's exec tool or system blocks.
+// commands executed by the AI agent's run tool or system blocks.
 type CommandSource string
 
 const (
@@ -145,10 +145,10 @@ type ExecutionSession struct {
 	activeTerminal   *CommandTerminal
 	terminalAttached bool
 
-	bgMu       sync.Mutex
-	bgProcs    map[int]*ManagedPTY
-	nextProcID int
-	idSeq      atomic.Int64
+	bgMu              sync.Mutex
+	bgProcs           map[int]*ManagedPTY
+	nextProcID        int
+	idSeq             atomic.Int64
 	uiSink            AICommandUISink
 	runHooks          *managedRunHooks
 	directPromptHooks *DirectPromptHooks
@@ -393,7 +393,7 @@ func busyLabel(command string) string {
 }
 
 func execBusyDesc(id int, command string) string {
-	return fmt.Sprintf("exec #%d %s is still running; use term_read, term_input or term_kill with id=%d",
+	return fmt.Sprintf("run #%d %s is still running; use run_read or run_send with id=%d",
 		id, busyLabel(command), id)
 }
 
@@ -1425,7 +1425,7 @@ func (es *ExecutionSession) RegisterManagedPTY(m *ManagedPTY) int {
 	return m.ID
 }
 
-// ExecuteAIToolCommand runs a command for the AI's `exec` tool with `Cols: max(20, termWidth - 2)`,
+// ExecuteAIToolCommand runs a command for the AI's `run` tool with `Cols: max(20, termWidth - 2)`,
 // live UI streaming into a `SourceAITool` CommandBlock, and automatic timeout promotion into `bgProcs`.
 func (es *ExecutionSession) ExecuteAIToolCommand(
 	ctx context.Context,
@@ -1544,7 +1544,7 @@ func (es *ExecutionSession) ExecuteAIToolCommand(
 			}
 			return formatted, procID, false, code, nil
 		}
-		footer := fmt.Sprintf("[status: STILL RUNNING (pid_id: %d) after %.3fs | use term_read, term_input, or term_kill with id=%d]",
+		footer := fmt.Sprintf("[status: STILL RUNNING (id: %d) after %.3fs | use run_read or run_send with id=%d]",
 			procID, elapsed.Seconds(), procID)
 		if outText != "" {
 			formatted = outText + "\n" + footer

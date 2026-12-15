@@ -336,3 +336,110 @@ func TestGitBuiltinDiffLogBranchCheckout(t *testing.T) {
 		t.Fatalf("git branch output expected to contain 'feature-test', got: %q", branchesRecord.Output)
 	}
 }
+
+func TestGitBuiltinStashPushAndPop(t *testing.T) {
+	root := t.TempDir()
+	repo, err := git.PlainInit(root, false)
+	if err != nil {
+		t.Fatalf("initialize repository: %v", err)
+	}
+	cfg, err := repo.Config()
+	if err != nil {
+		t.Fatalf("read repository config: %v", err)
+	}
+	cfg.User.Name = "Kabibi Test"
+	cfg.User.Email = "author@example.test"
+	if err := repo.Storer.SetConfig(cfg); err != nil {
+		t.Fatalf("configure repository identity: %v", err)
+	}
+	path := filepath.Join(root, "tracked.txt")
+	if err := os.WriteFile(path, []byte("committed\n"), 0o644); err != nil {
+		t.Fatalf("write tracked file: %v", err)
+	}
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create execution session: %v", err)
+	}
+	defer session.Close()
+	runGitBuiltinForTest(t, session, "git add tracked.txt")
+	runGitBuiltinForTest(t, session, "git commit -m initial")
+
+	if err := os.WriteFile(path, []byte("dirty\n"), 0o644); err != nil {
+		t.Fatalf("modify worktree: %v", err)
+	}
+	runGitBuiltinForTest(t, session, "git stash push --message 'save changes'")
+	stashed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read stashed worktree file: %v", err)
+	}
+	if string(stashed) != "committed\n" {
+		t.Fatalf("worktree after stash = %q, want committed contents", stashed)
+	}
+
+	runGitBuiltinForTest(t, session, "git stash pop")
+	restored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read popped worktree file: %v", err)
+	}
+	if string(restored) != "dirty\n" {
+		t.Fatalf("worktree after stash pop = %q, want stashed changes", restored)
+	}
+}
+
+func TestGitBuiltinCherryPickAppliesCommit(t *testing.T) {
+	root := t.TempDir()
+	repo, err := git.PlainInit(root, false)
+	if err != nil {
+		t.Fatalf("initialize repository: %v", err)
+	}
+	cfg, err := repo.Config()
+	if err != nil {
+		t.Fatalf("read repository config: %v", err)
+	}
+	cfg.User.Name = "Kabibi Test"
+	cfg.User.Email = "author@example.test"
+	if err := repo.Storer.SetConfig(cfg); err != nil {
+		t.Fatalf("configure repository identity: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write base file: %v", err)
+	}
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create execution session: %v", err)
+	}
+	defer session.Close()
+	runGitBuiltinForTest(t, session, "git add base.txt")
+	runGitBuiltinForTest(t, session, "git commit -m base")
+	baseHead, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read base HEAD: %v", err)
+	}
+
+	runGitBuiltinForTest(t, session, "git branch feature")
+	runGitBuiltinForTest(t, session, "git checkout feature")
+	if err := os.WriteFile(filepath.Join(root, "feature.txt"), []byte("feature\n"), 0o644); err != nil {
+		t.Fatalf("write feature file: %v", err)
+	}
+	runGitBuiltinForTest(t, session, "git add feature.txt")
+	runGitBuiltinForTest(t, session, "git commit -m feature")
+	featureHead, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read feature HEAD: %v", err)
+	}
+
+	runGitBuiltinForTest(t, session, "git checkout "+baseHead.Name().Short())
+	runGitBuiltinForTest(t, session, "git cherry-pick "+featureHead.Hash().String())
+	content, err := os.ReadFile(filepath.Join(root, "feature.txt"))
+	if err != nil || string(content) != "feature\n" {
+		t.Fatalf("cherry-picked file = %q, error = %v", content, err)
+	}
+}
+
+func runGitBuiltinForTest(t *testing.T, session *ExecutionSession, command string) {
+	t.Helper()
+	record, err := session.RunCommand(context.Background(), command, nil, SourceUserShell, nil)
+	if err != nil || record.ExitCode != 0 {
+		t.Fatalf("%s: (exit %d, err %v, output %q)", command, record.ExitCode, err, record.Output)
+	}
+}

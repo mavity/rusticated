@@ -149,7 +149,7 @@ func TestCommandOutputStopsSubmissionAnimationImmediately(t *testing.T) {
 
 	sh := New(ShellOptions{})
 	defer sh.Close()
-	sh.SetInput(`node -e "setTimeout(function(){console.log('ready'); setTimeout(function(){},1500)},100)"`)
+	sh.SetInput(`node -e "setTimeout(function(){console.log('ready'); setTimeout(function(){},10000)},100)"`)
 	if !sh.handleKeyEvent(input.KeyPressEvent{Code: input.KeyEnter}) {
 		t.Fatal("Enter did not submit the test command")
 	}

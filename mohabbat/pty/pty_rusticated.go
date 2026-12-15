@@ -12,9 +12,10 @@ import (
 )
 
 type rusticatedPty struct {
-	file *os.File
-	proc *os.Process
-	fd   int
+	file        *os.File
+	proc        *os.Process
+	childHandle uint64
+	fd          int
 }
 
 func (p *rusticatedPty) Read(b []byte) (int, error) {
@@ -48,6 +49,15 @@ func (p *rusticatedPty) Wait() error {
 
 func (p *rusticatedPty) Close() error {
 	return p.file.Close()
+}
+
+func (p *rusticatedPty) Signal(sig os.Signal) error {
+	signum, ok := sig.(syscall.Signal)
+	if !ok {
+		return fmt.Errorf("unsupported signal %v", sig)
+	}
+	syscall.ProcessSignal(p.childHandle, signum)
+	return nil
 }
 
 // Start executes cmd attached to a newly allocated PTY via the rusticated WASM ABI.
@@ -120,8 +130,9 @@ func Start(cmd *exec.Cmd, opts ...Options) (PTY, error) {
 	cmd.Process, _ = os.FindProcess(int(childHandle))
 
 	return &rusticatedPty{
-		file: f,
-		proc: cmd.Process,
-		fd:   ptyFd,
+		file:        f,
+		proc:        cmd.Process,
+		childHandle: childHandle,
+		fd:          ptyFd,
 	}, nil
 }

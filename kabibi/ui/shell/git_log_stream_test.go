@@ -135,6 +135,8 @@ func TestStreamedGitLogFallsBackForUnbornHead(t *testing.T) {
 }
 
 func TestBufferedGitDiffPagerAndTTYBypass(t *testing.T) {
+	unsetGitPagerEnvironment(t)
+
 	root := t.TempDir()
 	repo := initShellTestRepository(t, root)
 	var err error
@@ -174,6 +176,7 @@ func TestBufferedGitDiffPagerAndTTYBypass(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
 	if _, err := worktree.Commit("initial", &git.CommitOptions{
 		Author: &object.Signature{Name: "Kabibi Test", Email: "author@example.test", When: time.Unix(1_700_000_000, 0)},
 	}); err != nil {
@@ -271,6 +274,29 @@ func TestBufferedGitDiffPagerAndTTYBypass(t *testing.T) {
 	default:
 		t.Fatal("interactive RunCommand git diff did not display a pager prompt")
 	}
+}
+
+func unsetGitPagerEnvironment(t *testing.T) {
+	t.Helper()
+	values := make(map[string]string, 2)
+	present := make(map[string]bool, 2)
+	for _, name := range []string{"GIT_PAGER", "PAGER"} {
+		values[name], present[name] = os.LookupEnv(name)
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("unset %s: %v", name, err)
+		}
+	}
+	t.Cleanup(func() {
+		for name := range values {
+			if present[name] {
+				if err := os.Setenv(name, values[name]); err != nil {
+					t.Errorf("restore %s: %v", name, err)
+				}
+			} else if err := os.Unsetenv(name); err != nil {
+				t.Errorf("restore unset %s: %v", name, err)
+			}
+		}
+	})
 }
 
 func TestStreamedGitLogPagesBeforeWalkingFullHistory(t *testing.T) {

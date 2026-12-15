@@ -110,6 +110,14 @@ func (e Errno) Timeout() bool {
 // It implements the [os.Signal] interface.
 type Signal uint8
 
+//go:wasmimport env process_signal
+func rusticated_process_signal(processHandle uint64, signum uint32)
+
+// ProcessSignal sends a signal to a child process handle returned by process_spawn.
+func ProcessSignal(processHandle uint64, signum Signal) {
+	rusticated_process_signal(processHandle, uint32(signum))
+}
+
 const (
 	SIGNONE Signal = iota
 	SIGHUP

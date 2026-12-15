@@ -938,7 +938,7 @@ func TestFormatShellActivityPromptSuffixAndCompaction(t *testing.T) {
 		"changed from " + filepath.Clean(rootDir),
 		"line-01",
 		"line-20",
-		"... [10 lines omitted] ...",
+		"... [10 lines omitted; use run_read id=1] ...",
 		"line-31",
 		"line-50",
 	} {

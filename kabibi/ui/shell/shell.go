@@ -54,7 +54,9 @@ func withShellInvocationState(ctx context.Context, hc interp.HandlerContext) con
 	}
 	if hc.Env != nil {
 		hc.Env.Each(func(name string, value expand.Variable) bool {
-			state.env[name] = value
+			if _, exists := state.env[name]; !exists {
+				state.env[name] = value
+			}
 			return true
 		})
 	}
@@ -518,10 +520,10 @@ func runResolvedCommand(ctx context.Context, hc interp.HandlerContext, program s
 			go func() {
 				select {
 				case <-ctx.Done():
-					_ = p.Close()
 					if cmd.Process != nil {
-						_ = cmd.Process.Kill()
+						_ = signalPTYProcess(p, cmd.Process, os.Kill)
 					}
+					_ = p.Close()
 				case <-stopDone:
 				}
 			}()

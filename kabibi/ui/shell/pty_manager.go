@@ -15,9 +15,9 @@ import (
 	"pty"
 )
 
-// ManagedPTY tracks a PTY-backed process spawned via the AI's exec tool,
+// ManagedPTY tracks a PTY-backed process spawned via the AI's run tool,
 // supporting timeout promotion into the background registry (`bgProcs`)
-// and subsequent interaction via `term_read`, `term_input`, and `term_kill`.
+// and subsequent interaction via `run_read` and `run_send`.
 type ManagedPTY struct {
 	ID        int
 	Command   string
@@ -315,11 +315,11 @@ func (m *ManagedPTY) Kill(sigName string) error {
 	}
 
 	if cmd != nil && cmd.Process != nil {
+		signal := os.Kill
 		if sig == "SIGINT" && runtime.GOOS != "windows" {
-			_ = cmd.Process.Signal(os.Interrupt)
-		} else {
-			_ = cmd.Process.Kill()
+			signal = os.Interrupt
 		}
+		_ = signalPTYProcess(p, cmd.Process, signal)
 	}
 	if p != nil {
 		_ = p.Close()
@@ -331,6 +331,19 @@ func (m *ManagedPTY) Kill(sigName string) error {
 		return fmt.Errorf("process #%d did not stop after cancellation", m.ID)
 	}
 	return nil
+}
+
+func signalPTYProcess(p pty.PTY, proc *os.Process, sig os.Signal) error {
+	if signaler, ok := p.(interface{ Signal(os.Signal) error }); ok {
+		return signaler.Signal(sig)
+	}
+	if proc == nil {
+		return nil
+	}
+	if sig == os.Interrupt && runtime.GOOS != "windows" {
+		return proc.Signal(sig)
+	}
+	return proc.Kill()
 }
 
 var symbolicKeyMap = []struct {

@@ -8,7 +8,7 @@ The baseline already contains the `tools/hashline`, `tools/fabric`, and `tools/f
 
 > **Tool-surface amendment:** Separate `git_inspect` and `git_mutate` AI tool schemas are retired in favor of invoking Kabibi's in-process `git` shell builtin directly via `run` (as part of converging on the 5-tool main-agent surface: `run`, `run_read`, `run_send`, `file_read`, `file_write`). `kabibi/gitcore` remains the internal pure-Go Git support package where needed.
 
-The initial vertical slice is now implemented: `kabibi/gitcore` discovers repositories from the shell's working directory and reports status, stages paths, commits, and reads history; the in-process `git` command supports `--help`, `--version`, `status`, `add`, and `commit`; and the AI tools expose `git_inspect(status|log)` plus `git_mutate(stage|commit)`. `git --version` reports the pinned go-git library version. Unsupported commands/actions return explicit errors. Diff inspection, broader CLI coverage, and the remaining mutation actions are outstanding.
+The active AI registry exposes five tools: `run`, `run_read`, `run_send`, `file_read`, and `file_write`. Git access goes through `run` and the in-process `git` builtin, backed by `kabibi/gitcore`; the retired `git_inspect` and `git_mutate` tools are not part of the active registry. The design material below describing those separate AI tools is historical.
 
 The custom Rusticated build also exposed dependencies that needed narrow compatibility handling: Mohabbat now avoids enabling platform-specific `x/sys/cpu` files on WASI, patches `filepath-securejoin`'s separator scan for the Rusticated filepath API, and supplies go-git's missing WASI symlink helper. The documented `go run . kabibi -r --help` build/run path passes with these changes.
 
