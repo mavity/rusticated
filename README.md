@@ -90,7 +90,7 @@ In order for Go code to run on rusticated WASM ABI, the standard library needs t
 
 This is what rusticated-go does. Go allows 'overlaying' or swapping system libraries with custom implementations. Our **rusticated-go** was carefully designed to fit with **Go 1.27.1** and makes normal unmodified Go code to run inside that WASM with no changes at all.
 
-The beauty of Go on rusticated is that its *green threads* (goroutines) are perfectly fit to the rusticated WASM async model. That means while one goroutine is waiting for a file or network read, another goroutine can run and do something else. This is a very important feature of Go that makes WASM hosting very efficient and viable.
+The beauty of Go on rusticated is that its *green threads* (goroutines) are a perfect fit to the rusticated WASM async model. That means while one goroutine is waiting for a file or network read, another goroutine can run and do something else. This is a very important feature of Go that makes WASM hosting very efficient and viable.
 
 ### Example projects
 
@@ -102,7 +102,7 @@ The beauty of Go on rusticated is that its *green threads* (goroutines) are perf
 
 ## Rusticated Rust sysroot
 
-For Rust to have the same freedom as Go on rusticated, sacrifices have to be made.
+For Rust to have the same freedom as Go on rusticated, sacrifices had to be made.
 
 Unlike Go, many Rust's system APIs are synchoronous and blocking. The language supports async/await, but it's still not a default for I/O APIs.
 
