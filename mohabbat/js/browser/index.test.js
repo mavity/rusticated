@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import tls from 'node:tls';
 import { Duplex } from 'node:stream';
 
@@ -528,6 +530,73 @@ test('Cooked stdout applies ONLCR across chunks and raw mode passes bytes throug
     Buffer.concat(stdoutChunks.map((chunk) => Buffer.from(chunk)))
   );
   assert.equal(output, 'one\r\ntwo\r\nraw\n');
+});
+
+function makeTtyModeKwemuModule() {
+  return new WebAssembly.Module(new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x0f, 0x03,
+    0x60, 0x02, 0x7e, 0x7f, 0x01, 0x7f,
+    0x60, 0x00, 0x01, 0x7f,
+    0x60, 0x01, 0x7f, 0x00,
+    0x02, 0x27, 0x02,
+    0x03, 0x65, 0x6e, 0x76, 0x0c,
+    0x74, 0x74, 0x79, 0x5f, 0x73, 0x65, 0x74, 0x5f, 0x6d, 0x6f, 0x64, 0x65, 0x00, 0x00,
+    0x03, 0x65, 0x6e, 0x76, 0x0c,
+    0x70, 0x72, 0x6f, 0x63, 0x65, 0x73, 0x73, 0x5f, 0x65, 0x78, 0x69, 0x74, 0x00, 0x02,
+    0x03, 0x02, 0x01, 0x01,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x10, 0x02, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x03, 0x72, 0x75, 0x6e, 0x00, 0x02,
+    0x0a, 0x11, 0x01, 0x0f, 0x00, 0x42, 0x01, 0x41, 0x01, 0x10, 0x00,
+    0x1a, 0x41, 0x00, 0x10, 0x01, 0x41, 0x00, 0x0b
+  ]));
+}
+
+test('tty_set_mode ignores pipe handles and restores inherited child mode on exit', async () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const kwemuModule = makeTtyModeKwemuModule();
+  const host = await washmhost({ test: true, memory, cwd: '/home/user', kwemuModule });
+  const { env, hostState } = host;
+  await host.fs.putEntry({ path: '/home', type: 'dir', mode: 0o755 });
+  await host.fs.putEntry({ path: '/home/user', type: 'dir', mode: 0o755 });
+  const elf = new Uint8Array(20);
+  elf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+  elf[18] = 183;
+  await host.fs.putEntry({ path: '/home/user/tty.elf', type: 'file', mode: 0o755, content: elf, size: elf.length });
+
+  const pipeHandle = hostState.allocHandle({ type: 'pipe_r' });
+  env.tty_set_mode(pipeHandle, 1);
+  assert.equal(hostState.rawTtyMode, 0);
+
+  const spawn = async (stdio) => {
+    const config = new TextEncoder().encode(`/home/user/tty.elf\0\0\0\0${stdio.join('\0')}\0\0`);
+    new Uint8Array(memory.buffer, 512, config.length).set(config);
+    env.process_spawn(64, 512, config.length);
+    const view = new DataView(memory.buffer);
+    for (let i = 0; i < 100; i++) {
+      hostState.drainQueue();
+      if ((view.getUint32(64, true) & FLAG_COMPLETED) !== 0) break;
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    assert.equal(view.getUint32(68, true), 0);
+    const childHandle = view.getBigUint64(80, true) & 0xffffffffn;
+    const child = hostState.getHandle(childHandle);
+    for (let i = 0; i < 100 && !child.exited; i++) {
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    assert.equal(child.exited, true);
+  };
+
+  await spawn(['pty']);
+  assert.equal(hostState.rawTtyMode, 0);
+
+  await spawn(['inherit', 'inherit', 'inherit']);
+  assert.equal(hostState.rawTtyMode, 0);
+
+  env.tty_set_mode(1n, 1);
+  assert.equal(hostState.rawTtyMode, 1);
+  env.tty_set_mode(1n, 0);
 });
 
 test('Overlapped timer_set and cancel mechanics', async () => {
@@ -1400,8 +1469,25 @@ test('process_spawn auto-dispatches ARM64 ELF to kwemu.wasm with pipe and pty st
   const pathMod = await import('node:path');
   const urlMod = await import('node:url');
   const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
-  const kwemuBytes = await fsMod.readFile(pathMod.resolve(here, '../../kwemu/zig-out/bin/kwemu.wasm'));
-  const elfBytes = await fsMod.readFile(pathMod.resolve(here, '../../kwemu/zig-out/bin/hello-a64.elf'));
+  const kwemuDir = pathMod.resolve(here, '../../kwemu');
+  execFileSync('zig', ['build'], { cwd: kwemuDir, stdio: 'inherit' });
+  const kwemuBytes = await fsMod.readFile(pathMod.join(kwemuDir, 'zig-out', 'bin', 'kwemu.wasm'));
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'washmhost-kwemu-'));
+  const elfPath = path.join(fixtureDir, 'hello-a64.elf');
+  let elfBytes;
+  try {
+    execFileSync('zig', [
+      'cc',
+      '-target', 'aarch64-linux-musl',
+      '-O2',
+      '-static',
+      pathMod.join(kwemuDir, 'testdata', 'hello.c'),
+      '-o', elfPath
+    ], { stdio: 'inherit' });
+    elfBytes = await fsMod.readFile(elfPath);
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
 
   const memory = new WebAssembly.Memory({ initial: 1 });
   const host = await washmhost({ test: true, memory, cwd: '/home/user', kwemu: new Uint8Array(kwemuBytes) });

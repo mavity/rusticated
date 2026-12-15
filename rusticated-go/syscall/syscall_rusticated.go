@@ -406,6 +406,9 @@ func Syscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
 			}
 			return 0, 0, 0
 		case TCSETS, TCSETSW, TCSETSF:
+			if !Isatty(a1) {
+				return 0, 0, ENOTTY
+			}
 			// Inspect the requested termios to decide on raw mode.
 			// Bubbletea/x/term turns off ICANON and ECHO for raw mode.
 			t := (*Termios)(unsafe.Pointer(a3))

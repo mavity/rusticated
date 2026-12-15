@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HostState, makeBrainImports, mapErrno, marshalStat, READ_FLAG_POSITIONAL, translatePath, WRITE_FLAG_POSITIONAL } from './index.js';
+import { HostState, createNodeWashmhost, makeBrainImports, mapErrno, marshalStat, READ_FLAG_POSITIONAL, translatePath, WRITE_FLAG_POSITIONAL } from './index.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,6 +43,32 @@ function writeString(memory, ptr, value) {
     new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
     return bytes.length;
 }
+
+test('run restores inherited stdin raw mode during cleanup', async () => {
+    const stdin = new PassThrough();
+    stdin.isTTY = true;
+    stdin.isRaw = true;
+    stdin.setRawMode = (mode) => { stdin.isRaw = mode; };
+    const host = createNodeWashmhost({
+        stdin,
+        stdout: new PassThrough(),
+        stderr: new PassThrough()
+    });
+    const module = new WebAssembly.Module(new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0b, 0x02, 0x60, 0x02, 0x7e, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+        0x02, 0x14, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x0c,
+        0x74, 0x74, 0x79, 0x5f, 0x73, 0x65, 0x74, 0x5f, 0x6d, 0x6f, 0x64, 0x65, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x01,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        0x07, 0x10, 0x02, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+        0x03, 0x72, 0x75, 0x6e, 0x00, 0x01,
+        0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x42, 0x01, 0x41, 0x00, 0x10, 0x00, 0x1a, 0x41, 0x00, 0x0b
+    ]));
+
+    await host.run(module);
+    assert.equal(stdin.isRaw, true);
+});
 
 test('marshalStat encodes the 112-byte Rusticated stat record', () => {
     const stat = marshalStat({

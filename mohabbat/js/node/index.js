@@ -2336,6 +2336,9 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         let ptyHandleObj = null;
         let childTerminalSize = null;
         let childTerminalHandles = null;
+        const inheritedStdinRawMode = stdinStream === hs.stdin && hs.stdin.isTTY
+          ? hs.stdin.isRaw
+          : undefined;
         let childEnv = envObj;
         const ptySpec = stdioSpecs.find(s => s === 'pty' || s.startsWith('pty:'));
         if (ptySpec) {
@@ -2433,10 +2436,18 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           }
         };
         const childHandle = hs.allocHandle({ type: 'child', cp: fakeCp });
+        const restoreInheritedStdinMode = () => {
+          if (typeof inheritedStdinRawMode === 'boolean' &&
+              hs.stdin.isTTY &&
+              typeof hs.stdin.setRawMode === 'function') {
+            hs.stdin.setRawMode(inheritedStdinRawMode);
+          }
+        };
         childHost.run(hs.kwemuWasm).then(
           (code) => {
             exited = true;
             exitCodeVal = Number(code) || 0;
+            restoreInheritedStdinMode();
             if (stdoutStream !== hs.stdout && typeof stdoutStream.end === 'function') stdoutStream.end();
             if (stderrStream !== hs.stderr && stderrStream !== stdoutStream && typeof stderrStream.end === 'function') stderrStream.end();
             for (const fn of exitListeners) fn(exitCodeVal, null);
@@ -2445,6 +2456,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           (err) => {
             exited = true;
             exitCodeVal = 1;
+            restoreInheritedStdinMode();
             const msg = `[washmhost/kwemu] child failed: ${err && err.message ? err.message : err}\n`;
             console.error(msg.trimEnd());
             if (stderrStream && typeof stderrStream.write === 'function' && !stderrStream.destroyed && !stderrStream.writableEnded) {
@@ -4500,6 +4512,7 @@ export function createNodeWashmhost(options = {}) {
 
   const run = (brainWasm) => {
     if (running) throw new Error('Node washmhost instance can only run once');
+    const originalStdinRawMode = hostState.stdin.isTTY ? hostState.stdin.isRaw : undefined;
     running = (async () => {
       try {
         L('[host] instantiating brain wasm...');
@@ -4536,6 +4549,11 @@ export function createNodeWashmhost(options = {}) {
         if (err === hostState.exitSignal) return hostState.forcedExitCode;
         throw err;
       } finally {
+        if (typeof originalStdinRawMode === 'boolean' &&
+            hostState.stdin.isTTY &&
+            typeof hostState.stdin.setRawMode === 'function') {
+          hostState.stdin.setRawMode(originalStdinRawMode);
+        }
         hostState.jitMods.clear();
         hostState.removeSignalListeners();
         hostState.cancelPendingOperations();

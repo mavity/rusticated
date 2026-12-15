@@ -104,6 +104,19 @@ func TestRusticatedABISyscallTtySetSizeReportsSupport(t *testing.T) {
 }
 
 func TestRusticatedABISyscallTtySetModeIoctlVariants(t *testing.T) {
+	termios := syscall.Termios{}
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, 99, syscall.TCSETS, uintptr(unsafe.Pointer(&termios)))
+	if errno != syscall.EBADF {
+		t.Errorf("TCSETS invalid fd errno = %v, want EBADF", errno)
+	}
+
+	if !syscall.Isatty(0) {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, 0, syscall.TCSETS, uintptr(unsafe.Pointer(&termios)))
+		if errno != syscall.ENOTTY {
+			t.Fatalf("TCSETS on non-TTY stdin errno = %v, want ENOTTY", errno)
+		}
+		return
+	}
 	defer setTtyNormalMode(t)
 	tests := []struct {
 		name  string
@@ -132,12 +145,6 @@ func TestRusticatedABISyscallTtySetModeIoctlVariants(t *testing.T) {
 			}
 			setTtyNormalMode(t)
 		})
-	}
-
-	termios := syscall.Termios{}
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, 99, syscall.TCSETS, uintptr(unsafe.Pointer(&termios)))
-	if errno != syscall.EBADF {
-		t.Errorf("TCSETS invalid fd errno = %v, want EBADF", errno)
 	}
 }
 

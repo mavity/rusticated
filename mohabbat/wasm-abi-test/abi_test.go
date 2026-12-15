@@ -5,9 +5,25 @@ package wasmabitest
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestRusticatedABINonTTYRejectsTermiosUpdate(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "not-a-tty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	if syscall.Isatty(file.Fd()) {
+		t.Fatal("regular file unexpectedly reported as a TTY")
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, file.Fd(), syscall.TCSETS, 0); errno != syscall.ENOTTY {
+		t.Fatalf("TCSETS errno = %v, want ENOTTY", errno)
+	}
+}
 
 func TestRusticatedABIFileOperations(t *testing.T) {
 	root := t.TempDir()

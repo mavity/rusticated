@@ -4533,7 +4533,10 @@ function makeBrowserImports(hostState, fs, params = {}) {
     },
 
     tty_set_mode: (handle, mode) => {
-      hostState.setTtyMode(mode);
+      const h = hostState.getHandle(handle);
+      if (h && (h.type === 'stdin' || h.type === 'stdout' || h.type === 'stderr')) {
+        hostState.setTtyMode(mode);
+      }
       return 0;
     },
 
@@ -5478,9 +5481,17 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
   };
   const childHandle = parentHost.allocHandle(procEntry);
 
+  const terminalHost = parentHost.terminalModeHost();
+  const inheritsTerminal = [0n, 1n, 2n].some((handle) => {
+    const type = childHost.getHandle(handle)?.type;
+    return type === 'stdin' || type === 'stdout' || type === 'stderr';
+  });
+  const originalRawTtyMode = terminalHost.rawTtyMode;
+
   runEventLoop(childHost, childRun, (code) => {
     procEntry.exited = true;
     procEntry.exitCode = Number(code) || 0;
+    if (inheritsTerminal) terminalHost.rawTtyMode = originalRawTtyMode;
     jitMods.clear();
     for (const c of closers) {
       try { c(); } catch (_) {}

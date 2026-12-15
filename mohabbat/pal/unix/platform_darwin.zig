@@ -114,6 +114,8 @@ const PalState = struct {
     handles: [MAX_HANDLES]HandleEntry = @splat(.{}),
     ops: [MAX_OPS]PendingOp = @splat(.{}),
     pending_count: usize = 0,
+    saved_termios: sys.Termios = .{},
+    has_saved_termios: bool = false,
     system_info_hash: u64 = 0,
     has_system_info_hash: bool = false,
     system_info_version: u32 = 1,
@@ -386,6 +388,9 @@ fn abiFlushIcache(ptr: [*]const u8, size: usize) callconv(pal_abi.pal_cc) void {
 
 fn abiHostPanic(msg: [*]const u8, len: usize) callconv(pal_abi.pal_cc) noreturn {
     const s = statePtr();
+    if (s.has_saved_termios) {
+        if (s.p_tcsetattr) |ts| _ = ts(0, 0, &s.saved_termios);
+    }
     if (s.p_write) |w| _ = w(2, msg, len);
     if (s.p_exit) |e| e(99);
     while (true) {}
@@ -395,6 +400,9 @@ fn abiRusticatedDebug(_: i32) callconv(pal_abi.pal_cc) void {}
 
 fn abiProcessExit(code: i32) callconv(pal_abi.pal_cc) noreturn {
     const s = statePtr();
+    if (s.has_saved_termios) {
+        if (s.p_tcsetattr) |ts| _ = ts(0, 0, &s.saved_termios);
+    }
     if (s.p_exit) |e| e(code);
     while (true) {}
 }
@@ -1860,6 +1868,10 @@ fn abiTtySetMode(handle: u64, mode: u32) callconv(pal_abi.pal_cc) void {
     };
     var t: sys.Termios = .{};
     if (tg(fd, &t) != 0) return;
+    if (fd == 0 and !s.has_saved_termios) {
+        s.saved_termios = t;
+        s.has_saved_termios = true;
+    }
     if (mode == 1) { // raw
         t.c_iflag &= ~@as(u64, 0x0200 | 0x0100); // ~(IXON | ICRNL)
         t.c_oflag &= ~@as(u64, 0x0001); // ~OPOST
@@ -1867,9 +1879,13 @@ fn abiTtySetMode(handle: u64, mode: u32) callconv(pal_abi.pal_cc) void {
         t.c_cc[16] = 1; // VMIN
         t.c_cc[17] = 0; // VTIME
     } else {
-        t.c_iflag |= 0x0200 | 0x0100;
-        t.c_oflag |= 0x0001;
-        t.c_lflag |= 0x0100 | 0x0008 | 0x0080;
+        if (fd == 0 and s.has_saved_termios) {
+            t = s.saved_termios;
+        } else {
+            t.c_iflag |= 0x0200 | 0x0100;
+            t.c_oflag |= 0x0001;
+            t.c_lflag |= 0x0100 | 0x0008 | 0x0080;
+        }
     }
     _ = ts(fd, 0, &t);
 }

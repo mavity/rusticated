@@ -164,6 +164,7 @@ fn writeHostPanicMessage(s: *PalState, msg: [*]const u8, len: usize) void {
 
 fn abiHostPanic(msg: [*]const u8, len: usize) callconv(win.win_cc) noreturn {
     const s = statePtr();
+    proc_tty.ttySetMode(s, 0, 0);
     writeHostPanicMessage(s, msg, len);
     if (s.p_exit_process) |ep| ep(HOST_PANIC_EXIT_CODE);
     while (true) {}
@@ -3331,4 +3332,3 @@ test "Windows ABI net_lookup and net_open route through worker pool when availab
         mem.freeOp(&state, op);
     }
 }
-
