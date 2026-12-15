@@ -17,7 +17,7 @@ We call such binaries **🍆vegetables** and Mohabbat comes with Rust and Go bui
 - **rusticated** — a narrow set of low-level platform APIs akin to syscalls.
 - **brot** — a small loader that unpacks the WASM runtime and the payload.
 - **PAL** — Platform Abstraction Layer, a minimal OS/CPU-specific layer exposing exact same Rusticated APIs to the runtime above.
-- **washmhost** — a WASM runtime (formerly Wazero, now ZWASM), exposing the rusticated ABI to a guest WASM module, and runs it.
+- **washmhost** — a WASM runtime (formerly Wazero, now ZWASM), exposing the rusticated ABI to a guest WASM module, and running it.
 - **brain** — WASM module compressed and embedded in a 🍆vegetable.
 
 ## What it is and how it works
