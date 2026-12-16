@@ -185,52 +185,7 @@ func renderFilePane(s paneRenderState) CellBuf {
 		return buf
 	}
 
-	bg := colorBlue
-	buf.Fill(Rect{X: 0, Y: 0, W: s.Width, H: s.Height}, makeCell(' ', colorWhite, bg, false))
-
-	if s.Width >= 2 && s.Height >= 2 {
-		for x := 1; x < s.Width-1; x++ {
-			buf.Set(x, 0, makeCell('─', colorGray, bg, false))
-			buf.Set(x, s.Height-1, makeCell('─', colorGray, bg, false))
-		}
-		for y := 1; y < s.Height-1; y++ {
-			buf.Set(0, y, makeCell('│', colorGray, bg, false))
-			buf.Set(s.Width-1, y, makeCell('│', colorGray, bg, false))
-		}
-		buf.Set(0, 0, makeCell('┌', colorGray, bg, false))
-		buf.Set(s.Width-1, 0, makeCell('┐', colorGray, bg, false))
-		buf.Set(0, s.Height-1, makeCell('└', colorGray, bg, false))
-		buf.Set(s.Width-1, s.Height-1, makeCell('┘', colorGray, bg, false))
-	}
-
-	title := strings.TrimSpace(s.Title)
-	if title == "" {
-		title = "."
-	}
-	if runewidth.StringWidth(title) > s.Width-2 {
-		title = truncateStringToWidth(title, s.Width-2)
-	}
-	if s.Width > 2 {
-		label := " " + title + " "
-		if runewidth.StringWidth(label) > s.Width-2 {
-			label = " " + truncateStringToWidth(title, s.Width-4) + " "
-		}
-		start := 1 + (s.Width-2-runewidth.StringWidth(label))/2
-		titleBG := colorBlue
-		titleFG := colorGray
-		if s.Focused {
-			titleBG = colorYellow
-			titleFG = colorDarkGray
-		}
-		colOff := 0
-		for _, rn := range label {
-			if start+colOff >= s.Width-1 {
-				break
-			}
-			buf.Set(start+colOff, 0, makeCell(rn, titleFG, titleBG, true))
-			colOff += runewidth.RuneWidth(rn)
-		}
-	}
+	renderPaneFrame(&buf, s.Width, s.Height, s.Title, s.Focused)
 
 	innerW := s.Width - 2
 	innerH := s.Height - 2
@@ -259,34 +214,15 @@ func renderFilePane(s paneRenderState) CellBuf {
 				if idx >= len(s.Items) {
 					continue
 				}
-				item := s.Items[idx]
-				name := item.name
-				if item.isExec && !item.isDir && name != ".." {
-					name = name + "*"
-				}
-				if item.selected && name != ".." {
-					name = "•" + name
-				}
-				if runewidth.StringWidth(name) > grid.colWidth-2 {
-					if grid.colWidth >= 4 {
-						name = truncateStringToWidth(name, grid.colWidth-3) + "…"
-					} else if grid.colWidth >= 1 {
-						name = truncateStringToWidth(name, grid.colWidth-1)
-					}
-				}
-				if runewidth.StringWidth(name) < grid.colWidth {
-					name += strings.Repeat(" ", grid.colWidth-runewidth.StringWidth(name))
-				}
-				cellY := 1 + r
-				cellX := 1 + c*grid.colWidth
-				colOff := 0
-				for _, rn := range name {
-					if cellX+colOff >= s.Width-1 {
-						break
-					}
-					buf.Set(cellX+colOff, cellY, paneCell(rn, item, idx == selectedIdx && s.Focused, item.selected))
-					colOff += runewidth.RuneWidth(rn)
-				}
+				renderPaneEntry(
+					&buf,
+					1+c*grid.colWidth,
+					1+r,
+					grid.colWidth,
+					s.Width-1,
+					s.Items[idx],
+					idx == selectedIdx && s.Focused,
+				)
 			}
 		}
 	}
@@ -295,11 +231,88 @@ func renderFilePane(s paneRenderState) CellBuf {
 		renderPaneSelectedDetails(&buf, s)
 	}
 	if s.Searching {
-		renderPaneSearch(buf, s)
+		renderPaneSearch(&buf, s.Width, s.Height, s.SearchText, s.SearchPos, s.SearchMatch)
 	} else {
-		renderPaneTotal(&buf, s)
+		renderPaneTotal(&buf, s.Width, s.Height, s.Items, s.StatsDone, s.HasLastTotal, s.LastTotal, s.NumberPrinter)
 	}
 	return buf
+}
+
+func renderPaneFrame(buf *CellBuf, width, height int, title string, focused bool) {
+	bg := colorBlue
+	buf.Fill(Rect{X: 0, Y: 0, W: width, H: height}, makeCell(' ', colorWhite, bg, false))
+
+	if width >= 2 && height >= 2 {
+		for x := 1; x < width-1; x++ {
+			buf.Set(x, 0, makeCell('─', colorGray, bg, false))
+			buf.Set(x, height-1, makeCell('─', colorGray, bg, false))
+		}
+		for y := 1; y < height-1; y++ {
+			buf.Set(0, y, makeCell('│', colorGray, bg, false))
+			buf.Set(width-1, y, makeCell('│', colorGray, bg, false))
+		}
+		buf.Set(0, 0, makeCell('┌', colorGray, bg, false))
+		buf.Set(width-1, 0, makeCell('┐', colorGray, bg, false))
+		buf.Set(0, height-1, makeCell('└', colorGray, bg, false))
+		buf.Set(width-1, height-1, makeCell('┘', colorGray, bg, false))
+	}
+
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "."
+	}
+	if runewidth.StringWidth(title) > width-2 {
+		title = truncateStringToWidth(title, width-2)
+	}
+	if width > 2 {
+		label := " " + title + " "
+		if runewidth.StringWidth(label) > width-2 {
+			label = " " + truncateStringToWidth(title, width-4) + " "
+		}
+		start := 1 + (width-2-runewidth.StringWidth(label))/2
+		titleBG := colorBlue
+		titleFG := colorGray
+		if focused {
+			titleBG = colorYellow
+			titleFG = colorDarkGray
+		}
+		colOff := 0
+		for _, rn := range label {
+			if start+colOff >= width-1 {
+				break
+			}
+			buf.Set(start+colOff, 0, makeCell(rn, titleFG, titleBG, true))
+			colOff += runewidth.RuneWidth(rn)
+		}
+	}
+}
+
+func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSelected bool) {
+	name := item.name
+	if item.isExec && !item.isDir && name != ".." {
+		name = name + "*"
+	}
+	if item.selected && name != ".." {
+		name = "•" + name
+	}
+	if runewidth.StringWidth(name) > colWidth-2 {
+		if colWidth >= 4 {
+			name = truncateStringToWidth(name, colWidth-3) + "…"
+		} else if colWidth >= 1 {
+			name = truncateStringToWidth(name, colWidth-1)
+		}
+	}
+	if runewidth.StringWidth(name) < colWidth {
+		name += strings.Repeat(" ", colWidth-runewidth.StringWidth(name))
+	}
+	colOff := 0
+	for _, rn := range name {
+		if x+colOff >= maxX {
+			break
+		}
+		buf.Set(x+colOff, y, paneCell(rn, item, isSelected, item.selected))
+		colOff += runewidth.RuneWidth(rn)
+	}
 }
 
 func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
@@ -403,19 +416,19 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 	}
 }
 
-func renderPaneTotal(buf *CellBuf, s paneRenderState) {
-	count, total := fileItemsTotals(s.Items)
+func renderPaneTotal(buf *CellBuf, width, height int, items []fileItem, statsDone, hasLastTotal bool, lastTotal uint64, printer *message.Printer) {
+	count, total := fileItemsTotals(items)
 	displayTotal := total
-	fadedTotal := !s.StatsDone
-	if fadedTotal && s.HasLastTotal {
-		displayTotal = s.LastTotal
+	fadedTotal := !statsDone
+	if fadedTotal && hasLastTotal {
+		displayTotal = lastTotal
 	}
-	prefix := fmt.Sprintf("[%s]──", formatNumberWithPrinter(s.NumberPrinter, int64(count)))
-	totalPart := fmt.Sprintf("%sb", formatNumberWithPrinter(s.NumberPrinter, displayTotal))
-	y := s.Height - 1
+	prefix := fmt.Sprintf("[%s]──", formatNumberWithPrinter(printer, int64(count)))
+	totalPart := fmt.Sprintf("%sb", formatNumberWithPrinter(printer, displayTotal))
+	y := height - 1
 	col := 4
 	for _, rn := range prefix {
-		if col >= s.Width-1 {
+		if col >= width-1 {
 			break
 		}
 		fg := colorGray
@@ -426,7 +439,7 @@ func renderPaneTotal(buf *CellBuf, s paneRenderState) {
 		col += runewidth.RuneWidth(rn)
 	}
 	for _, rn := range totalPart {
-		if col >= s.Width-1 {
+		if col >= width-1 {
 			break
 		}
 		fg := colorGray
@@ -440,42 +453,42 @@ func renderPaneTotal(buf *CellBuf, s paneRenderState) {
 	}
 }
 
-func renderPaneSearch(buf CellBuf, s paneRenderState) {
-	if s.Width < 4 || s.Height < 2 {
+func renderPaneSearch(buf *CellBuf, width, height int, searchText []rune, searchPos int, searchMatch bool) {
+	if width < 4 || height < 2 {
 		return
 	}
 	var display strings.Builder
-	for i, rn := range s.SearchText {
-		if i == s.SearchPos {
+	for i, rn := range searchText {
+		if i == searchPos {
 			display.WriteRune('|')
 		}
 		display.WriteRune(rn)
 	}
-	if s.SearchPos == len(s.SearchText) {
+	if searchPos == len(searchText) {
 		display.WriteRune('|')
 	}
 	content := display.String()
-	available := s.Width - 4
+	available := width - 4
 	if runewidth.StringWidth(content) > available {
 		content = truncateStringToWidth(content, available)
 	}
 	color := colorCyan
-	if s.SearchMatch {
+	if searchMatch {
 		color = colorYellow
 	}
 	fieldW := runewidth.StringWidth(content) + 2
-	startX := s.Width - 1 - fieldW
-	y := s.Height - 1
+	startX := width - 1 - fieldW
+	y := height - 1
 	buf.Set(startX, y, makeCell('[', color, colorNavy, true))
 	col := startX + 1
 	for _, rn := range content {
-		if col >= s.Width-2 {
+		if col >= width-2 {
 			break
 		}
 		buf.Set(col, y, makeCell(rn, color, colorNavy, true))
 		col += runewidth.RuneWidth(rn)
 	}
-	buf.Set(s.Width-2, y, makeCell(']', color, colorNavy, true))
+	buf.Set(width-2, y, makeCell(']', color, colorNavy, true))
 }
 
 func paneCell(rn rune, item fileItem, isSelected, marked bool) Cell {

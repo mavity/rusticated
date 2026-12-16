@@ -156,3 +156,255 @@ func TestRenderFilePaneSnapshot_RetainedMetaWhileStatsLoading(t *testing.T) {
 		t.Fatalf("snapshot mismatch:\ngot:\n%s\n\nwant:\n%s", got, want)
 	}
 }
+
+func newTestBuf(width, height int) CellBuf {
+	buf := NewCellBuf(width, height)
+	buf.Fill(Rect{X: 0, Y: 0, W: width, H: height}, makeCell(' ', colorWhite, colorBlue, false))
+	return buf
+}
+
+func TestRenderPaneEntry_StatesAndTruncation(t *testing.T) {
+	tests := []struct {
+		name       string
+		width      int
+		colWidth   int
+		maxX       int
+		item       fileItem
+		isSelected bool
+		want       string
+	}{
+		{
+			name:     "regular_file",
+			width:    14,
+			colWidth: 12,
+			maxX:     13,
+			item:     fileItem{name: "notes.txt"},
+			want:     " notes.txt",
+		},
+		{
+			name:       "selected_directory",
+			width:      12,
+			colWidth:   10,
+			maxX:       11,
+			item:       fileItem{name: "src", isDir: true},
+			isSelected: true,
+			want:       " src",
+		},
+		{
+			name:     "parent_dir_ignores_mark_and_exec",
+			width:    12,
+			colWidth: 10,
+			maxX:     11,
+			item:     fileItem{name: "..", isDir: true, isExec: true, selected: true},
+			want:     " ..",
+		},
+		{
+			name:     "executable_file",
+			width:    12,
+			colWidth: 10,
+			maxX:     11,
+			item:     fileItem{name: "run.sh", isExec: true},
+			want:     " run.sh*",
+		},
+		{
+			name:     "marked_file",
+			width:    14,
+			colWidth: 12,
+			maxX:     13,
+			item:     fileItem{name: "notes.txt", selected: true},
+			want:     " •notes.txt",
+		},
+		{
+			name:     "marked_executable_file",
+			width:    14,
+			colWidth: 12,
+			maxX:     13,
+			item:     fileItem{name: "run.sh", isExec: true, selected: true},
+			want:     " •run.sh*",
+		},
+		{
+			name:     "truncated_with_ellipsis",
+			width:    12,
+			colWidth: 10,
+			maxX:     11,
+			item:     fileItem{name: "very-long-file"},
+			want:     " very-l…",
+		},
+		{
+			name:     "narrow_col_without_ellipsis",
+			width:    6,
+			colWidth: 3,
+			maxX:     5,
+			item:     fileItem{name: "abcdef"},
+			want:     " a",
+		},
+		{
+			name:     "clipped_at_maxX",
+			width:    8,
+			colWidth: 10,
+			maxX:     6,
+			item:     fileItem{name: "abcdefghij"},
+			want:     " abcde",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newTestBuf(tc.width, 1)
+			renderPaneEntry(&buf, 1, 0, tc.colWidth, tc.maxX, tc.item, tc.isSelected)
+			if got := cellBufText(buf); got != tc.want {
+				t.Fatalf("entry mismatch:\ngot:  %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderPaneFrame_TitlesAndBorders(t *testing.T) {
+	tests := []struct {
+		name    string
+		width   int
+		height  int
+		title   string
+		focused bool
+		want    string
+	}{
+		{
+			name:    "blank_title_falls_back_to_dot",
+			width:   12,
+			height:  3,
+			title:   "   ",
+			focused: false,
+			want: strings.Join([]string{
+				"┌─── . ────┐",
+				"│          │",
+				"└──────────┘",
+			}, "\n"),
+		},
+		{
+			name:    "overlong_title_truncated",
+			width:   14,
+			height:  3,
+			title:   "very-long-directory-name",
+			focused: true,
+			want: strings.Join([]string{
+				"┌ very-long ─┐",
+				"│            │",
+				"└────────────┘",
+			}, "\n"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := NewCellBuf(tc.width, tc.height)
+			renderPaneFrame(&buf, tc.width, tc.height, tc.title, tc.focused)
+			if got := cellBufText(buf); got != tc.want {
+				t.Fatalf("frame mismatch:\ngot:\n%s\n\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderPaneTotal_States(t *testing.T) {
+	printer := message.NewPrinter(language.English)
+	items := []fileItem{
+		{name: "..", isDir: true},
+		{name: "dir", isDir: true, size: 999},
+		{name: "a.txt", size: 1000},
+		{name: "b.txt", size: 234},
+	}
+
+	tests := []struct {
+		name         string
+		width        int
+		statsDone    bool
+		hasLastTotal bool
+		lastTotal    uint64
+		want         string
+	}{
+		{
+			name:      "completed_totals",
+			width:     22,
+			statsDone: true,
+			want:      "    [2]──1,234b",
+		},
+		{
+			name:         "loading_uses_retained_total",
+			width:        22,
+			statsDone:    false,
+			hasLastTotal: true,
+			lastTotal:    512,
+			want:         "    [2]──512b",
+		},
+		{
+			name:      "clipped_by_width",
+			width:     12,
+			statsDone: true,
+			want:      "    [2]──1,",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newTestBuf(tc.width, 1)
+			renderPaneTotal(&buf, tc.width, 1, items, tc.statsDone, tc.hasLastTotal, tc.lastTotal, printer)
+			if got := cellBufText(buf); got != tc.want {
+				t.Fatalf("total mismatch:\ngot:  %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderPaneSearch_CaretAndClipping(t *testing.T) {
+	tests := []struct {
+		name        string
+		width       int
+		searchText  string
+		searchPos   int
+		searchMatch bool
+		want        string
+	}{
+		{
+			name:        "caret_at_start",
+			width:       14,
+			searchText:  "abc",
+			searchPos:   0,
+			searchMatch: true,
+			want:        strings.Join([]string{"", "       [|abc]"}, "\n"),
+		},
+		{
+			name:        "caret_in_middle",
+			width:       14,
+			searchText:  "abc",
+			searchPos:   1,
+			searchMatch: false,
+			want:        strings.Join([]string{"", "       [a|bc]"}, "\n"),
+		},
+		{
+			name:        "caret_at_end",
+			width:       14,
+			searchText:  "abc",
+			searchPos:   3,
+			searchMatch: true,
+			want:        strings.Join([]string{"", "       [abc|]"}, "\n"),
+		},
+		{
+			name:        "clipped_long_query",
+			width:       10,
+			searchText:  "abcdefghij",
+			searchPos:   10,
+			searchMatch: true,
+			want:        strings.Join([]string{"", "  [abcde]"}, "\n"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := newTestBuf(tc.width, 2)
+			renderPaneSearch(&buf, tc.width, 2, []rune(tc.searchText), tc.searchPos, tc.searchMatch)
+			if got := cellBufText(buf); got != tc.want {
+				t.Fatalf("search mismatch:\ngot:\n%s\n\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
