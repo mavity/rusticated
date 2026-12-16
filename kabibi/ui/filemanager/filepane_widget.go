@@ -2,7 +2,6 @@ package filemanager
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,13 +10,11 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/x/input"
-	"github.com/mattn/go-runewidth"
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 	"github.com/mavity/rusticated/platform"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
-	"golang.org/x/text/number"
 )
 
 type (
@@ -222,26 +219,12 @@ func numberPrinterFromEnv() *message.Printer {
 }
 
 func (w *FilePaneWidget) formatNumber(value any) string {
-	printer := w.numberPrinter
-	if printer == nil {
-		printer = numberPrinterFromEnv()
+	var printer *message.Printer
+	if w != nil {
+		printer = w.numberPrinter
 	}
-	return printer.Sprintf("%v", number.Decimal(value))
+	return formatNumberWithPrinter(printer, value)
 }
-
-// Color constants matching classic Norton / Far Manager blue panels.
-const (
-	colorBlue       terminal.Color = 0x0000A8
-	colorYellow     terminal.Color = 0xFFD700
-	colorWhite      terminal.Color = 0xE5E5E5
-	colorGray       terminal.Color = 0xB0B0B0
-	colorDarkGray   terminal.Color = 0x3A3A3A
-	colorNavy       terminal.Color = 0x000080
-	colorCyan       terminal.Color = 0x00D9FF
-	colorBrightCyan terminal.Color = 0x55FFFF
-	colorGreen      terminal.Color = 0x00FF87
-	colorFadedMeta  terminal.Color = 0x5664A8
-)
 
 const (
 	statBatchMaxItems    = 32
@@ -295,39 +278,6 @@ type statBatch struct {
 	gen      uint64
 	updates  []statUpdate
 	complete bool
-}
-
-func makeCell(r rune, fg, bg terminal.Color, bold bool) Cell {
-	var attrs terminal.CharAttributes
-	if bold {
-		attrs |= terminal.CharBold
-	}
-	return Cell{
-		Grapheme: string(r),
-		Style:    terminal.NewStyle(fg, bg, attrs),
-	}
-}
-
-func truncateStringToWidth(s string, maxWidth int) string {
-	displayWidth := runewidth.StringWidth(s)
-	if displayWidth <= maxWidth {
-		return s
-	}
-	effectiveWidth := maxWidth - 1
-	if effectiveWidth <= 0 {
-		return ""
-	}
-	width := 0
-	var b strings.Builder
-	for _, r := range s {
-		w := runewidth.RuneWidth(r)
-		if width+w > effectiveWidth {
-			break
-		}
-		b.WriteRune(r)
-		width += w
-	}
-	return strings.TrimRight(b.String(), " ")
 }
 
 // FilePaneWidget is the complete model for a single file-browser pane.
@@ -534,18 +484,7 @@ func (w *FilePaneWidget) fileTotals() (int, uint64) {
 	if w == nil {
 		return 0, 0
 	}
-	count := 0
-	var total uint64
-	for _, item := range w.items {
-		if item.name == ".." || item.isDir {
-			continue
-		}
-		count++
-		if item.size > 0 {
-			total += uint64(item.size)
-		}
-	}
-	return count, total
+	return fileItemsTotals(w.items)
 }
 
 func (w *FilePaneWidget) selectIndex(idx int) {
@@ -566,49 +505,23 @@ func (w *FilePaneWidget) selectIndex(idx int) {
 }
 
 func (w *FilePaneWidget) gridMetrics() (numCols, itemsPerCol int) {
-	numCols = (w.Width - 2) / 18
-	if numCols < 1 {
-		numCols = 1
-	}
-	if w.Height <= 0 {
-		return numCols, 10
-	}
-	innerH := w.Height - 4
-	if innerH < 1 {
-		innerH = 1
-	}
-	return numCols, innerH
+	grid := paneGridMetrics(w.Width, w.Height)
+	return grid.numCols, grid.itemsPerCol
 }
 
 func (w *FilePaneWidget) clampFirstVisibleCol(numCols, itemsPerCol int) {
-	if itemsPerCol < 1 {
-		itemsPerCol = 1
-	}
-	totalCols := (len(w.items) + itemsPerCol - 1) / itemsPerCol
-	maxFirstCol := totalCols - numCols
-	if maxFirstCol < 0 {
-		maxFirstCol = 0
-	}
-	if w.firstVisibleCol < 0 {
-		w.firstVisibleCol = 0
-	} else if w.firstVisibleCol > maxFirstCol {
-		w.firstVisibleCol = maxFirstCol
-	}
+	w.firstVisibleCol = clampFirstVisibleCol(w.firstVisibleCol, len(w.items), numCols, itemsPerCol)
 }
 
 func (w *FilePaneWidget) ensureSelectedColumnVisible() {
-	numCols, itemsPerCol := w.gridMetrics()
-	if itemsPerCol < 1 {
-		itemsPerCol = 1
-	}
-	selectedCol := w.selectedIdx / itemsPerCol
-	w.clampFirstVisibleCol(numCols, itemsPerCol)
-	if selectedCol < w.firstVisibleCol {
-		w.firstVisibleCol = selectedCol
-	} else if selectedCol >= w.firstVisibleCol+numCols {
-		w.firstVisibleCol = selectedCol - numCols + 1
-	}
-	w.clampFirstVisibleCol(numCols, itemsPerCol)
+	grid := paneGridMetrics(w.Width, w.Height)
+	w.firstVisibleCol = ensureSelectedColVisible(
+		w.firstVisibleCol,
+		w.selectedIdx,
+		len(w.items),
+		grid.numCols,
+		grid.itemsPerCol,
+	)
 }
 
 func (w *FilePaneWidget) captureRetainedMeta() {
@@ -623,19 +536,7 @@ func (w *FilePaneWidget) captureRetainedMeta() {
 }
 
 func (w *FilePaneWidget) visibleIndexRange() (int, int) {
-	numCols, itemsPerCol := w.gridMetrics()
-	if itemsPerCol < 1 {
-		itemsPerCol = 1
-	}
-	start := w.firstVisibleCol * itemsPerCol
-	if start < 0 {
-		start = 0
-	}
-	end := start + numCols*itemsPerCol
-	if end > len(w.items) {
-		end = len(w.items)
-	}
-	return start, end
+	return paneVisibleIndexRange(w.firstVisibleCol, len(w.items), w.Width, w.Height)
 }
 
 func (w *FilePaneWidget) ensureStatWorker() {
@@ -1401,336 +1302,26 @@ func (w *FilePaneWidget) RenderBuf() CellBuf {
 
 func (w *FilePaneWidget) renderBuf(focused bool) CellBuf {
 	w.drainPendingResults()
-	buf := NewCellBuf(w.Width, w.Height)
-	if w.Width <= 0 || w.Height <= 0 {
-		return buf
-	}
-
-	bg := colorBlue
-	buf.Fill(Rect{X: 0, Y: 0, W: w.Width, H: w.Height}, makeCell(' ', colorWhite, bg, false))
-
-	if w.Width >= 2 && w.Height >= 2 {
-		for x := 1; x < w.Width-1; x++ {
-			buf.Set(x, 0, makeCell('─', colorGray, bg, false))
-			buf.Set(x, w.Height-1, makeCell('─', colorGray, bg, false))
-		}
-		for y := 1; y < w.Height-1; y++ {
-			buf.Set(0, y, makeCell('│', colorGray, bg, false))
-			buf.Set(w.Width-1, y, makeCell('│', colorGray, bg, false))
-		}
-		buf.Set(0, 0, makeCell('┌', colorGray, bg, false))
-		buf.Set(w.Width-1, 0, makeCell('┐', colorGray, bg, false))
-		buf.Set(0, w.Height-1, makeCell('└', colorGray, bg, false))
-		buf.Set(w.Width-1, w.Height-1, makeCell('┘', colorGray, bg, false))
-	}
-
-	title := strings.TrimSpace(w.Title)
-	if title == "" {
-		title = "."
-	}
-	if runewidth.StringWidth(title) > w.Width-2 {
-		title = truncateStringToWidth(title, w.Width-2)
-	}
-	if w.Width > 2 {
-		label := " " + title + " "
-		if runewidth.StringWidth(label) > w.Width-2 {
-			label = " " + truncateStringToWidth(title, w.Width-4) + " "
-		}
-		start := 1 + (w.Width-2-runewidth.StringWidth(label))/2
-		titleBG := colorBlue
-		titleFG := colorGray
-		if focused {
-			titleBG = colorYellow
-			titleFG = colorDarkGray
-		}
-		colOff := 0
-		for _, rn := range label {
-			if start+colOff >= w.Width-1 {
-				break
-			}
-			buf.Set(start+colOff, 0, makeCell(rn, titleFG, titleBG, true))
-			colOff += runewidth.RuneWidth(rn)
-		}
-	}
-
-	innerW := w.Width - 2
-	innerH := w.Height - 2
-	if innerW <= 0 || innerH <= 0 {
-		return buf
-	}
-
-	listHeight := innerH
-	if innerH >= 2 {
-		listHeight -= 2
-	}
-	if listHeight > 0 {
-		numCols, itemsPerCol := w.gridMetrics()
-		itemsPerCol = listHeight
-		w.ensureSelectedColumnVisible()
-		selectedIdx := w.selectedIdx
-		if selectedIdx < 0 {
-			selectedIdx = 0
-		}
-		startIdx := w.firstVisibleCol * itemsPerCol
-		colWidth := innerW / numCols
-		if colWidth < 1 {
-			colWidth = 1
-		}
-
-		for c := 0; c < numCols; c++ {
-			for r := 0; r < itemsPerCol; r++ {
-				idx := startIdx + c*itemsPerCol + r
-				if idx >= len(w.items) {
-					continue
-				}
-				item := w.items[idx]
-				name := item.name
-				if item.isExec && !item.isDir && name != ".." {
-					name = name + "*"
-				}
-				if item.selected && name != ".." {
-					name = "•" + name
-				}
-				if runewidth.StringWidth(name) > colWidth-2 {
-					if colWidth >= 4 {
-						name = truncateStringToWidth(name, colWidth-3) + "…"
-					} else if colWidth >= 1 {
-						name = truncateStringToWidth(name, colWidth-1)
-					}
-				}
-				if runewidth.StringWidth(name) < colWidth {
-					name += strings.Repeat(" ", colWidth-runewidth.StringWidth(name))
-				}
-				cellY := 1 + r
-				cellX := 1 + c*colWidth
-				colOff := 0
-				for _, rn := range name {
-					if cellX+colOff >= w.Width-1 {
-						break
-					}
-					buf.Set(cellX+colOff, cellY, paneCell(rn, item, idx == selectedIdx && focused, item.selected))
-					colOff += runewidth.RuneWidth(rn)
-				}
-			}
-		}
-	}
-	if innerH >= 2 {
-		w.renderSelectedDetails(&buf)
-	}
-	if w.searching {
-		w.renderSearch(buf)
-	} else {
-		w.renderTotal(&buf)
-	}
-	return buf
-}
-
-func (w *FilePaneWidget) renderSelectedDetails(buf *CellBuf) {
-	separatorY := w.Height - 3
-	detailY := w.Height - 2
-	for x := 1; x < w.Width-1; x++ {
-		buf.Set(x, separatorY, makeCell('─', colorGray, colorBlue, false))
-		buf.Set(x, detailY, makeCell(' ', colorWhite, colorBlue, false))
-	}
-	if w.Width > 1 {
-		buf.Set(0, separatorY, makeCell('├', colorGray, colorBlue, false))
-		buf.Set(w.Width-1, separatorY, makeCell('┤', colorGray, colorBlue, false))
-	}
-	item, ok := w.SelectedItem()
-	if !ok {
-		return
-	}
-	displayName := item.name
-	if item.name == ".." && w.dir != "" {
-		displayName = strings.TrimSpace(dirTitleName(filepath.Dir(w.dir)))
-	}
-
-	faded := !item.metaLoaded
-	metaValid := item.metaLoaded
-	displayMode := item.mode
-	displaySize := item.size
-	displayExec := item.isExec
-	if item.metaLoaded {
-		w.lastMeta = retainedMeta{
-			size:   item.size,
-			mode:   item.mode,
-			isExec: item.isExec,
-			valid:  true,
-		}
-	} else if w.lastMeta.valid {
-		metaValid = true
-		displayMode = w.lastMeta.mode
-		displaySize = w.lastMeta.size
-		displayExec = w.lastMeta.isExec
-	}
-
-	flags := make([]string, 0, 4)
-	if metaValid && displayMode.Perm()&0o222 == 0 {
-		flags = append(flags, "R")
-	}
-	if item.name != ".." && strings.HasPrefix(item.name, ".") {
-		flags = append(flags, "H")
-	}
-	if metaValid && displayExec && !item.isDir {
-		flags = append(flags, "X")
-	}
-	suffix := ""
-	if len(flags) > 0 {
-		suffix = fmt.Sprintf("[%s]", strings.Join(flags, ","))
-	}
-	if metaValid {
-		if suffix != "" {
-			suffix += " "
-		}
-		suffix += displayMode.Perm().String()
-	}
-	sizeStart := -1
-	if !item.isDir && metaValid {
-		if suffix != "" {
-			sizeStart = runewidth.StringWidth(suffix) + 1
-			suffix += " "
-		} else {
-			sizeStart = 0
-		}
-		suffix += w.formatNumber(displaySize) + "b"
-	}
-	availableWidth := w.Width - 2
-	if suffixWidth := runewidth.StringWidth(suffix); suffixWidth > availableWidth {
-		suffix = truncateStringToWidth(suffix, availableWidth)
-	}
-	suffixWidth := runewidth.StringWidth(suffix)
-	suffixX := w.Width - 1 - suffixWidth
-	nameWidth := suffixX - 2
-	if nameWidth < 0 {
-		nameWidth = 0
-	}
-	name := truncateStringToWidth(displayName, nameWidth)
-	col := 1
-	for _, rn := range name {
-		if col >= w.Width-1 {
-			break
-		}
-		buf.Set(col, detailY, makeCell(rn, colorWhite, colorBlue, false))
-		col += runewidth.RuneWidth(rn)
-	}
-	col = suffixX
-	suffixOffset := 0
-	for _, rn := range suffix {
-		if col >= w.Width-1 {
-			break
-		}
-		fg := colorGray
-		if faded {
-			fg = colorFadedMeta
-		} else if sizeStart >= 0 && suffixOffset >= sizeStart && unicode.IsDigit(rn) {
-			fg = colorBrightCyan
-		}
-		buf.Set(col, detailY, makeCell(rn, fg, colorBlue, false))
-		runeWidth := runewidth.RuneWidth(rn)
-		col += runeWidth
-		suffixOffset += runeWidth
-	}
-}
-
-func (w *FilePaneWidget) renderTotal(buf *CellBuf) {
-	count, total := w.fileTotals()
-	displayTotal := total
-	fadedTotal := !w.statsDone
-	if fadedTotal && w.hasLastTotal {
-		displayTotal = w.lastTotal
-	} else if !fadedTotal {
-		w.lastTotal = total
-		w.hasLastTotal = true
-	}
-	prefix := fmt.Sprintf("[%s]──", w.formatNumber(int64(count)))
-	totalPart := fmt.Sprintf("%sb", w.formatNumber(displayTotal))
-	y := w.Height - 1
-	col := 4
-	for _, rn := range prefix {
-		if col >= w.Width-1 {
-			break
-		}
-		fg := colorGray
-		if unicode.IsDigit(rn) {
-			fg = colorBrightCyan
-		}
-		buf.Set(col, y, makeCell(rn, fg, colorBlue, false))
-		col += runewidth.RuneWidth(rn)
-	}
-	for _, rn := range totalPart {
-		if col >= w.Width-1 {
-			break
-		}
-		fg := colorGray
-		if fadedTotal {
-			fg = colorFadedMeta
-		} else if unicode.IsDigit(rn) {
-			fg = colorBrightCyan
-		}
-		buf.Set(col, y, makeCell(rn, fg, colorBlue, false))
-		col += runewidth.RuneWidth(rn)
-	}
-}
-
-func (w *FilePaneWidget) renderSearch(buf CellBuf) {
-	if w.Width < 4 || w.Height < 2 {
-		return
-	}
-	var display strings.Builder
-	for i, rn := range w.searchText {
-		if i == w.searchPos {
-			display.WriteRune('|')
-		}
-		display.WriteRune(rn)
-	}
-	if w.searchPos == len(w.searchText) {
-		display.WriteRune('|')
-	}
-	content := display.String()
-	available := w.Width - 4
-	if runewidth.StringWidth(content) > available {
-		content = truncateStringToWidth(content, available)
-	}
-	color := colorCyan
-	if w.searchMatch {
-		color = colorYellow
-	}
-	fieldW := runewidth.StringWidth(content) + 2
-	startX := w.Width - 1 - fieldW
-	y := w.Height - 1
-	buf.Set(startX, y, makeCell('[', color, colorNavy, true))
-	col := startX + 1
-	for _, rn := range content {
-		if col >= w.Width-2 {
-			break
-		}
-		buf.Set(col, y, makeCell(rn, color, colorNavy, true))
-		col += runewidth.RuneWidth(rn)
-	}
-	buf.Set(w.Width-2, y, makeCell(']', color, colorNavy, true))
-}
-
-func paneCell(rn rune, item fileItem, isSelected, marked bool) Cell {
-	bg := colorBlue
-	if isSelected {
-		if marked {
-			return makeCell(rn, colorNavy, colorYellow, true)
-		}
-		if item.isDir {
-			return makeCell(rn, colorDarkGray, colorYellow, false)
-		}
-		return makeCell(rn, colorNavy, colorYellow, false)
-	}
-	if marked {
-		return makeCell(rn, colorYellow, bg, true)
-	}
-	if item.isDir {
-		return makeCell(rn, colorWhite, bg, false)
-	}
-	if item.isExec {
-		return makeCell(rn, colorGreen, bg, false)
-	}
-	return makeCell(rn, colorCyan, bg, false)
+	w.ensureSelectedColumnVisible()
+	return renderFilePane(paneRenderState{
+		Title:           w.Title,
+		Dir:             w.dir,
+		Width:           w.Width,
+		Height:          w.Height,
+		Focused:         focused,
+		Items:           w.items,
+		SelectedIdx:     w.selectedIdx,
+		FirstVisibleCol: w.firstVisibleCol,
+		LastMeta:        w.lastMeta,
+		LastTotal:       w.lastTotal,
+		HasLastTotal:    w.hasLastTotal,
+		StatsDone:       w.statsDone,
+		Searching:       w.searching,
+		SearchText:      w.searchText,
+		SearchPos:       w.searchPos,
+		SearchMatch:     w.searchMatch,
+		NumberPrinter:   w.numberPrinter,
+	})
 }
 
 func (w *FilePaneWidget) itemsPerCol() int {
