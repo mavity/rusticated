@@ -975,11 +975,11 @@ func TestDualPaneWidget_DividerJunctions(t *testing.T) {
 }
 
 type gatedFSService struct {
-	mu      sync.Mutex
-	byDir   map[string][]FSEntry
-	gate    chan struct{}
-	onStat  func(name string)
-	order   []string
+	mu     sync.Mutex
+	byDir  map[string][]FSEntry
+	gate   chan struct{}
+	onStat func(name string)
+	order  []string
 }
 
 func (g *gatedFSService) ReadDir(path string) ([]FSEntry, error) {
