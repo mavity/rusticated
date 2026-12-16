@@ -237,6 +237,9 @@ func (r *testRun) runNativeGo() {
 			}
 			continue
 		}
+		if len(r.filter) > 0 && !r.matchesModuleOrPackage(module.Path) {
+			continue
+		}
 		packages, err := r.listNativeTestPackages(module)
 		if err != nil {
 			r.fail(module.Path, "discover native Go test packages: "+err.Error())
@@ -295,6 +298,9 @@ func (r *testRun) runX64EmulatedGo() {
 			}
 			continue
 		}
+		if len(r.filter) > 0 && !r.matchesModuleOrPackage(module.Path) {
+			continue
+		}
 		packages, err := r.listTestPackages(module, env)
 		if err != nil {
 			if !supported {
@@ -350,9 +356,13 @@ func (r *testRun) runX64EmulatedGo() {
 func (r *testRun) runWasmGo() {
 	var modules []goModule
 	for _, module := range workspaceGoModules {
-		if module.WasmTest {
-			modules = append(modules, module)
+		if !module.WasmTest {
+			continue
 		}
+		if len(r.filter) > 0 && !r.matchesModuleOrPackage(module.Path) {
+			continue
+		}
+		modules = append(modules, module)
 	}
 	if len(modules) == 0 {
 		return
@@ -548,9 +558,27 @@ func (r *testRun) matchesModuleOrPackage(modulePath string) bool {
 	}
 	for _, filter := range r.filter {
 		filter = strings.Trim(filepath.ToSlash(filter), "/")
+		if modulePath == "." {
+			if !filterOwnedBySubmodule(filter) {
+				return true
+			}
+			continue
+		}
 		if strings.HasPrefix(filter, modulePath+"/") ||
 			strings.Contains(filter, "/"+modulePath+"/") ||
 			strings.HasSuffix(filter, "/"+modulePath) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterOwnedBySubmodule(filter string) bool {
+	for _, m := range workspaceGoModules {
+		if m.Path == "." {
+			continue
+		}
+		if filter == m.Path || strings.HasPrefix(filter, m.Path+"/") {
 			return true
 		}
 	}

@@ -345,6 +345,8 @@ func TestMatchesModuleOrPackage(t *testing.T) {
 		{filter: "u-root", module: "u-root", matches: true},
 		{filter: "u-root/cmds/exp/ed", module: "u-root", matches: true},
 		{filter: "github.com/u-root/u-root/cmds/exp/ed", module: "u-root", matches: true},
+		{filter: "mohabbat/build", module: ".", matches: true},
+		{filter: "kabibi/ui/filemanager", module: ".", matches: false},
 	} {
 		run := &testRun{filter: []string{test.filter}}
 		if got := run.matchesModuleOrPackage(test.module); got != test.matches {
