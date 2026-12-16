@@ -55,8 +55,9 @@ components.
 From the repository root, run the unified test launcher:
 
 ```text
-go run ./mohabbat/test
-go run ./mohabbat/test -p kabibi
+go run . -t
+go run . -t kabibi
+go run . -t kabibi --test-platform native,wasm
 ```
 
 `go run ./release --test-all` delegates to the same launcher before building
@@ -68,18 +69,18 @@ both the payload-free Mohabbat-Next runner (`wasm-mohabbat`) and the Node
 host (`wasm-node`), Rust tests for `wasm32-rusticated-unknown-unknown` using
 the testing-enabled Rusticated sysroot (`rusticated-test`) and the payload-free
 runner, native Zig unit suites via `zig_test_runner.zig`, and Node TAP suites in
-`mohabbat/js/node` and `kabibi/vscode`. `-skip-native`,
-`-skip-x64-emulated`, `-skip-wasm`, `-skip-rust`, `-skip-zig`, and `-skip-node`
-select subsets; `-skip-build` reuses `target/test-host/MohabbatNextTestHost.exe`.
+`mohabbat/js/node` and `kabibi/vscode`. `--test-platform` accepts
+comma-separated or repeated values (`native`, `x64-emulated`, `wasm`,
+`wasm-mohabbat`, `wasm-node`, `rust`, `zig`, `node`) and defaults to all.
+Positional arguments filter by project, package, file, or test name.
 The inactivity timeout defaults to three minutes and the per-suite timeout
-defaults to thirty minutes. Override them with `-stdio-idle-timeout` and
-`-suite-timeout`.
+defaults to thirty minutes. Override them with `--stdio-idle-timeout` and
+`--suite-timeout`.
 
 Each invocation creates `target/test-runs/<run-id>/` with streamed
 `events.jsonl`, a final `summary.json` (including per-runner/target counts),
 `manifest.json` (host, filters, toolchain probes, and aggregate counts), and
-per-suite stdout/stderr logs. Filter by a project path or package suffix with
-`-p`; comma-separated filters are supported. Unavailable runner/target
+per-suite stdout/stderr logs. Unavailable runner/target
 combinations are emitted as `disabled` events with probe and symptom. The
 launcher exits unsuccessfully if the selection executes no test cases or any
 runner fails. Native GOOS support is declared per Go module; for example,

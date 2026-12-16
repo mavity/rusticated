@@ -1,4 +1,4 @@
-package main
+package test
 
 import (
 	"bytes"
@@ -278,7 +278,7 @@ func TestEventSinkPersistsEventsSummaryAndManifest(t *testing.T) {
 }
 
 func TestTestRunDisableHelperEmitsDisabledEvent(t *testing.T) {
-	run, err := newTestRun(t.TempDir(), time.Minute, time.Minute, []string{"demo"})
+	run, err := newTestRun(t.TempDir(), time.Minute, time.Minute, []string{"demo"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestTestRunDisableHelperEmitsDisabledEvent(t *testing.T) {
 }
 
 func TestFinishRejectsRunsWithoutTestCases(t *testing.T) {
-	run, err := newTestRun(t.TempDir(), time.Minute, time.Minute, nil)
+	run, err := newTestRun(t.TempDir(), time.Minute, time.Minute, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestRunStreamingCommandMatchesExpectedExitCode(t *testing.T) {
 	if runtime.GOOS == "wasip1" {
 		t.Skip("external shell execution is only tested on native Go targets")
 	}
-	run, err := newTestRun(t.TempDir(), 5*time.Second, 5*time.Second, nil)
+	run, err := newTestRun(t.TempDir(), 5*time.Second, 5*time.Second, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

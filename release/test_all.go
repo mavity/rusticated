@@ -79,13 +79,13 @@ type goTestEvent struct {
 
 func runTestAll(ws string) error {
 	fmt.Println("🍆  Running unified workspace test suite (mohabbat/test)...")
-	cmd := exec.Command("go", "run", "./mohabbat/test")
+	cmd := exec.Command("go", "run", ".", "-t")
 	cmd.Dir = ws
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("mohabbat/test: %w", err)
+		return fmt.Errorf("mohabbat test: %w", err)
 	}
 	return nil
 }

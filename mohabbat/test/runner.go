@@ -1,4 +1,4 @@
-package main
+package test
 
 import (
 	"bytes"
@@ -41,6 +41,8 @@ type testRun struct {
 	idleTimeout  time.Duration
 	suiteTimeout time.Duration
 	filter       []string
+	testFilter   []string
+	platforms    platformSet
 	toolchains   map[string]toolchainInfo
 	sink         *eventSink
 	firstError   error
@@ -66,7 +68,7 @@ type goJSONEvent struct {
 	Elapsed float64 `json:"Elapsed"`
 }
 
-func newTestRun(root string, idleTimeout, suiteTimeout time.Duration, filter []string) (*testRun, error) {
+func newTestRun(root string, idleTimeout, suiteTimeout time.Duration, filters []string, platforms platformSet) (*testRun, error) {
 	if idleTimeout <= 0 || suiteTimeout <= 0 {
 		return nil, fmt.Errorf("test timeouts must be positive")
 	}
@@ -80,17 +82,68 @@ func newTestRun(root string, idleTimeout, suiteTimeout time.Duration, filter []s
 		return nil, err
 	}
 	toolchains := probeToolchains()
-	sink.setRunMetadata(filter, toolchains)
+	sink.setRunMetadata(filters, toolchains)
+	pathFilters, testFilters := splitFilters(root, filters)
 	return &testRun{
 		root:         root,
 		logDir:       logDir,
 		hostPath:     filepath.Join(root, "target", "test-host", hostExecutableName()),
 		idleTimeout:  idleTimeout,
 		suiteTimeout: suiteTimeout,
-		filter:       filter,
+		filter:       pathFilters,
+		testFilter:   testFilters,
+		platforms:    platforms,
 		toolchains:   toolchains,
 		sink:         sink,
 	}, nil
+}
+
+func splitFilters(root string, filters []string) (pathFilters, testFilters []string) {
+	for _, f := range filters {
+		if isPathFilter(root, f) {
+			pathFilters = append(pathFilters, f)
+		} else {
+			testFilters = append(testFilters, f)
+		}
+	}
+	return pathFilters, testFilters
+}
+
+func isPathFilter(root, f string) bool {
+	if f == "." || strings.ContainsAny(f, "/\\") {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(f))); err == nil {
+		return true
+	}
+	for _, m := range workspaceGoModules {
+		if matchFilterToken(m.Path, f) {
+			return true
+		}
+	}
+	for _, p := range rustWorkspacePackages {
+		if matchFilterToken(p.Name, f) || matchFilterToken(p.Path, f) {
+			return true
+		}
+	}
+	for _, z := range zigTestSources {
+		if matchFilterToken(z.Path, f) {
+			return true
+		}
+	}
+	for _, n := range nodeTestRoots {
+		if matchFilterToken(n, f) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchFilterToken(name, filter string) bool {
+	name = filepath.ToSlash(name)
+	filter = strings.TrimSuffix(filter, "/")
+	return name == filter || strings.HasPrefix(name, filter+"/") ||
+		strings.HasSuffix(name, "/"+filter) || strings.Contains(name, "/"+filter+"/")
 }
 
 func probeToolchains() map[string]toolchainInfo {
@@ -209,6 +262,9 @@ func (r *testRun) runNativeGo() {
 				continue
 			}
 		}
+		if len(r.testFilter) > 0 {
+			args = append(args, "-run", strings.Join(r.testFilter, "|"))
+		}
 		r.runCommand(commandSpec{
 			Runner: "go",
 			Target: target,
@@ -276,6 +332,9 @@ func (r *testRun) runX64EmulatedGo() {
 				continue
 			}
 		}
+		if len(r.testFilter) > 0 {
+			args = append(args, "-run", strings.Join(r.testFilter, "|"))
+		}
 		r.runCommand(commandSpec{
 			Runner: "go",
 			Target: target,
@@ -310,10 +369,12 @@ func (r *testRun) runWasmGo() {
 	if len(selectedPackages) == 0 {
 		return
 	}
+	runMohabbat := r.platforms.has("wasm-mohabbat")
+	runNode := r.platforms.has("wasm-node")
 	hostAvailable := false
-	if runtime.GOOS == "windows" {
+	if runMohabbat && runtime.GOOS == "windows" {
 		if !fileExists(r.hostPath) {
-			r.fail("Rusticated Go WASM", "test host is missing; run without -skip-build")
+			r.fail("Rusticated Go WASM", "test host is missing")
 		} else {
 			hostAvailable = true
 		}
@@ -326,50 +387,70 @@ func (r *testRun) runWasmGo() {
 			r.fail(pkg.ImportPath, "create WASM output directory: "+err.Error())
 			continue
 		}
-		launcherPath, err := os.Executable()
-		if err != nil {
-			r.fail(pkg.ImportPath, "locate test launcher executable: "+err.Error())
-			continue
-		}
-		buildArgs := []string{launcherPath, "--internal-build-go-test-wasm", pkg.Dir, wasmPath}
-		if pkg.Mod != "" {
-			buildArgs = append(buildArgs, pkg.Mod)
-		}
-		if err := r.runCommand(commandSpec{
+		compileSuite := "compile " + pkg.ImportPath
+		_ = r.sink.emit(testEvent{
+			Kind:   "run",
 			Runner: "build",
 			Target: "rusticated-wasm",
-			Suite:  "compile " + pkg.ImportPath,
-			Dir:    r.root,
-			Args:   buildArgs,
-			Parse:  outputEvents("build", "rusticated-wasm"),
-		}); err != nil {
+			Suite:  compileSuite,
+			Name:   compileSuite,
+		})
+		if err := mohabbat.BuildGoTestWasmWithMod(r.root, pkg.Dir, wasmPath, pkg.Mod, false); err != nil {
+			_ = r.sink.emit(testEvent{
+				Kind:   "fail",
+				Runner: "build",
+				Target: "rusticated-wasm",
+				Suite:  compileSuite,
+				Name:   compileSuite,
+				Detail: err.Error(),
+			})
+			r.fail(compileSuite, err.Error())
 			continue
 		}
-		if runtime.GOOS != "windows" {
-			r.disable("go", "wasm-mohabbat", pkg.ImportPath, "runtime.GOOS="+runtime.GOOS, "wasm-mohabbat test host requires Windows")
-		} else if hostAvailable {
-			r.runCommand(commandSpec{
-				Runner: "go",
-				Target: "wasm-mohabbat",
-				Suite:  pkg.ImportPath,
-				Dir:    pkg.Dir,
-				Args:   []string{"go", "tool", "test2json", "-p", pkg.ImportPath, "-t", r.hostPath, wasmPath, "-test.v=test2json"},
-				Parse:  parseGoJSON("go", "wasm-mohabbat", pkg.ImportPath),
-			})
+		_ = r.sink.emit(testEvent{
+			Kind:   "pass",
+			Runner: "build",
+			Target: "rusticated-wasm",
+			Suite:  compileSuite,
+			Name:   compileSuite,
+		})
+		if runMohabbat {
+			if runtime.GOOS != "windows" {
+				r.disable("go", "wasm-mohabbat", pkg.ImportPath, "runtime.GOOS="+runtime.GOOS, "wasm-mohabbat test host requires Windows")
+			} else if hostAvailable {
+				args := []string{"go", "tool", "test2json", "-p", pkg.ImportPath, "-t", r.hostPath, wasmPath, "-test.v=test2json"}
+				if len(r.testFilter) > 0 {
+					args = append(args, "-test.run", strings.Join(r.testFilter, "|"))
+				}
+				r.runCommand(commandSpec{
+					Runner: "go",
+					Target: "wasm-mohabbat",
+					Suite:  pkg.ImportPath,
+					Dir:    pkg.Dir,
+					Args:   args,
+					Parse:  parseGoJSON("go", "wasm-mohabbat", pkg.ImportPath),
+				})
+			}
 		}
-		if !nodeInfo.Available {
-			r.disable("go", "wasm-node", pkg.ImportPath, "node --version", nodeInfo.Error)
-		} else if !fileExists(nodeHost) {
-			r.disable("go", "wasm-node", pkg.ImportPath, "stat mohabbat/js/node/index.js", "missing Node WASM host")
-		} else {
-			r.runCommand(commandSpec{
-				Runner: "go",
-				Target: "wasm-node",
-				Suite:  pkg.ImportPath,
-				Dir:    pkg.Dir,
-				Args:   []string{"go", "tool", "test2json", "-p", pkg.ImportPath, "-t", "node", nodeHost, wasmPath, "-test.v=test2json"},
-				Parse:  parseGoJSON("go", "wasm-node", pkg.ImportPath),
-			})
+		if runNode {
+			if !nodeInfo.Available {
+				r.disable("go", "wasm-node", pkg.ImportPath, "node --version", nodeInfo.Error)
+			} else if !fileExists(nodeHost) {
+				r.disable("go", "wasm-node", pkg.ImportPath, "stat mohabbat/js/node/index.js", "missing Node WASM host")
+			} else {
+				args := []string{"go", "tool", "test2json", "-p", pkg.ImportPath, "-t", "node", nodeHost, wasmPath, "-test.v=test2json"}
+				if len(r.testFilter) > 0 {
+					args = append(args, "-test.run", strings.Join(r.testFilter, "|"))
+				}
+				r.runCommand(commandSpec{
+					Runner: "go",
+					Target: "wasm-node",
+					Suite:  pkg.ImportPath,
+					Dir:    pkg.Dir,
+					Args:   args,
+					Parse:  parseGoJSON("go", "wasm-node", pkg.ImportPath),
+				})
+			}
 		}
 	}
 }
@@ -476,19 +557,6 @@ func (r *testRun) matchesModuleOrPackage(modulePath string) bool {
 	return false
 }
 
-func buildGoTestWasm(packageDir, outputPath, modMode string) int {
-	root, err := findWorkspaceRoot()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	if err := mohabbat.BuildGoTestWasmWithMod(root, packageDir, outputPath, modMode, true); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	return 0
-}
-
 type wasmTestPackage struct {
 	ImportPath string
 	Dir        string
@@ -511,7 +579,7 @@ func (r *testRun) runRustWasm() {
 		return
 	}
 	if !fileExists(r.hostPath) {
-		r.fail("Rusticated Rust WASM", "test host is missing; run without -skip-build")
+		r.fail("Rusticated Rust WASM", "test host is missing")
 		return
 	}
 	testTargetDir, err := os.MkdirTemp("", "mohabbat-rust-wasm-test-*")
@@ -549,7 +617,9 @@ func (r *testRun) runRustWasm() {
 				strconv.Quote(r.hostPath),
 			),
 			"--config", rustdocConfig,
-			"-Z", "unstable-options", "--message-format=json", "--", "--format=pretty")
+			"-Z", "unstable-options", "--message-format=json", "--")
+		args = append(args, r.testFilter...)
+		args = append(args, "--format=pretty")
 		r.runCommand(commandSpec{
 			Runner: "rust",
 			Target: "rusticated-wasm",
@@ -631,7 +701,7 @@ func (r *testRun) runZig() {
 		if source.UsesZwasm {
 			zwasmEntry := filepath.Join(r.root, "mohabbat", ".build", "zig", "zwasm-overlay", "src", "zwasm.zig")
 			if !fileExists(zwasmEntry) {
-				r.disable("zig", target, source.Path, "stat "+zwasmEntry, "zwasm overlay not prepared; run without -skip-build")
+				r.disable("zig", target, source.Path, "stat "+zwasmEntry, "zwasm overlay not prepared")
 				continue
 			}
 		}
@@ -735,12 +805,17 @@ func (r *testRun) runNode() {
 				continue
 			}
 		}
+		nodeArgs := []string{"node", "--test", "--test-reporter=tap"}
+		if len(r.testFilter) > 0 {
+			nodeArgs = append(nodeArgs, "--test-name-pattern", strings.Join(r.testFilter, "|"))
+		}
+		nodeArgs = append(nodeArgs, filepath.FromSlash(relPath))
 		r.runCommand(commandSpec{
 			Runner: "node",
 			Target: target,
 			Suite:  relPath,
 			Dir:    r.root,
-			Args:   []string{"node", "--test", "--test-reporter=tap", filepath.FromSlash(relPath)},
+			Args:   nodeArgs,
 			Parse:  parseNodeTAP("node", target, relPath),
 		})
 	}

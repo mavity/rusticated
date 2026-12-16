@@ -11,6 +11,7 @@ require (
 require (
 	github.com/ebitengine/purego v0.10.2 // indirect
 	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/ulikunitz/xz v0.5.12 // indirect
 	golang.org/x/arch v0.34.0 // indirect
 	golang.org/x/image v0.0.0-20211028202545-6944b10bf410 // indirect

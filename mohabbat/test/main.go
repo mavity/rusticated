@@ -1,7 +1,6 @@
-package main
+package test
 
 import (
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,83 +9,113 @@ import (
 	"time"
 )
 
-func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--internal-build-go-test-wasm" {
-		if len(os.Args) != 4 && len(os.Args) != 5 {
-			fmt.Fprintln(os.Stderr, "internal WASM build requires a package directory, output path, and optional -mod mode")
-			os.Exit(2)
-		}
-		modMode := ""
-		if len(os.Args) == 5 {
-			modMode = os.Args[4]
-		}
-		os.Exit(buildGoTestWasm(os.Args[2], os.Args[3], modMode))
-	}
+// Options configures a Mohabbat test run.
+type Options struct {
+	Filters      []string
+	Platforms    []string
+	IdleTimeout  time.Duration
+	SuiteTimeout time.Duration
+}
 
-	var (
-		projectFilter   string
-		idleTimeout     time.Duration
-		suiteTimeout    time.Duration
-		skipBuild       bool
-		skipNative      bool
-		skipX64Emulated bool
-		skipWasm        bool
-		skipRust        bool
-		skipZig         bool
-		skipNode        bool
-	)
-	flag.StringVar(&projectFilter, "p", "", "Comma-separated project/package filter")
-	flag.DurationVar(&idleTimeout, "stdio-idle-timeout", 3*time.Minute, "Fail a runner after this long without output")
-	flag.DurationVar(&suiteTimeout, "suite-timeout", 30*time.Minute, "Maximum duration of one test suite")
-	flag.BoolVar(&skipBuild, "skip-build", false, "Reuse an existing Mohabbat test host")
-	flag.BoolVar(&skipNative, "skip-native", false, "Skip native Go tests")
-	flag.BoolVar(&skipX64Emulated, "skip-x64-emulated", false, "Skip x64-emulated Windows amd64 Go tests")
-	flag.BoolVar(&skipWasm, "skip-wasm", false, "Skip Rusticated WASM tests")
-	flag.BoolVar(&skipRust, "skip-rust", false, "Skip Rust WASM tests")
-	flag.BoolVar(&skipZig, "skip-zig", false, "Skip Zig tests")
-	flag.BoolVar(&skipNode, "skip-node", false, "Skip Node native tests")
-	flag.Parse()
+type platformSet map[string]bool
+
+func (p platformSet) has(name string) bool {
+	return p[name]
+}
+
+var validPlatforms = map[string][]string{
+	"native":        {"native"},
+	"x64-emulated":  {"x64-emulated"},
+	"wasm":          {"wasm-mohabbat", "wasm-node"},
+	"wasm-mohabbat": {"wasm-mohabbat"},
+	"wasm-node":     {"wasm-node"},
+	"rust":          {"rust"},
+	"zig":           {"zig"},
+	"node":          {"node"},
+}
+
+func resolvePlatforms(raw []string) (platformSet, error) {
+	set := make(platformSet)
+	if len(raw) == 0 {
+		for _, targets := range validPlatforms {
+			for _, t := range targets {
+				set[t] = true
+			}
+		}
+		return set, nil
+	}
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			if name == "" {
+				continue
+			}
+			targets, ok := validPlatforms[name]
+			if !ok {
+				return nil, fmt.Errorf("unknown test platform %q (valid: native, x64-emulated, wasm, wasm-mohabbat, wasm-node, rust, zig, node)", name)
+			}
+			for _, t := range targets {
+				set[t] = true
+			}
+		}
+	}
+	if len(set) == 0 {
+		return nil, fmt.Errorf("no test platforms selected")
+	}
+	return set, nil
+}
+
+// Run executes the Mohabbat test suite with the given options.
+func Run(opts Options) error {
+	idleTimeout := opts.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 3 * time.Minute
+	}
+	suiteTimeout := opts.SuiteTimeout
+	if suiteTimeout <= 0 {
+		suiteTimeout = 30 * time.Minute
+	}
+	platforms, err := resolvePlatforms(opts.Platforms)
+	if err != nil {
+		return err
+	}
 
 	root, err := findWorkspaceRoot()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		return err
 	}
-	filter := parseFilter(projectFilter)
-	run, err := newTestRun(root, idleTimeout, suiteTimeout, filter)
+	run, err := newTestRun(root, idleTimeout, suiteTimeout, parseFilters(opts.Filters), platforms)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return err
 	}
 	fmt.Printf("🧪 Mohabbat test run: %s\n", run.logDir)
 
-	if !skipBuild && runtime.GOOS == "windows" && (!skipWasm || !skipRust) {
+	if runtime.GOOS == "windows" && (platforms.has("wasm-mohabbat") || platforms.has("rust")) {
 		run.buildHost()
 	}
-	if !skipNative {
+	if platforms.has("native") {
 		run.runNativeGo()
 	}
-	if !skipX64Emulated {
+	if platforms.has("x64-emulated") {
 		run.runX64EmulatedGo()
 	}
-	if !skipWasm {
+	if platforms.has("wasm-mohabbat") || platforms.has("wasm-node") {
 		run.runWasmGo()
 	}
-	run.runKabibiVegetableSmoke()
-	if !skipRust {
+	if platforms.has("native") {
+		run.runKabibiVegetableSmoke()
+	}
+	if platforms.has("rust") {
 		run.runRustWasm()
 	}
-	if !skipZig {
+	if platforms.has("zig") {
 		run.runZig()
 	}
-	if !skipNode {
+	if platforms.has("node") {
 		run.runNode()
 	}
 
-	if err := run.finish(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	return run.finish()
 }
 
 func findWorkspaceRoot() (string, error) {
@@ -112,14 +141,13 @@ func fileExists(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func parseFilter(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
+func parseFilters(raw []string) []string {
 	var result []string
-	for _, entry := range strings.Split(raw, ",") {
-		if entry = strings.TrimSpace(entry); entry != "" {
-			result = append(result, filepath.ToSlash(entry))
+	for _, item := range raw {
+		for _, entry := range strings.Split(item, ",") {
+			if entry = strings.TrimSpace(entry); entry != "" {
+				result = append(result, filepath.ToSlash(entry))
+			}
 		}
 	}
 	return result

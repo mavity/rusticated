@@ -1,4 +1,4 @@
-package main
+package test
 
 import (
 	"bytes"
@@ -27,6 +27,9 @@ func (r *testRun) runKabibiVegetableSmoke() {
 		return
 	}
 
+	if len(r.testFilter) > 0 {
+		return
+	}
 	outputPath := filepath.Join(r.logDir, "kabibi-smoke")
 	if runtime.GOOS == "windows" {
 		outputPath += ".bat"
