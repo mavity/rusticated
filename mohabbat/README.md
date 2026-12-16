@@ -25,7 +25,7 @@ launchers extract and run the matching Brot component.
 
 The production host (`Program.cs`) enters the runtime slice with the embedded
 application WASM module and forwards application arguments to the guest. For
-standalone WASM execution (`-r` and `-t`), `go run ./mohabbat-next/build -runner`
+standalone WASM execution (`-r` and `-t`), `go run . -runner`
 assembles a separate payload-free runner (`Runner.cs`) containing only the
 Windows PAL and `zwasm` runtime slices, which accepts `<module.wasm> [args...]`.
 
@@ -34,7 +34,7 @@ Windows PAL and `zwasm` runtime slices, which accepts `<module.wasm> [args...]`.
 From the repository root, provide an application directory as the target:
 
 ```text
-go run ./mohabbat-next/build demo-go
+go run . demo-go
 release/dist/demo-go.exe
 ```
 
@@ -55,8 +55,8 @@ components.
 From the repository root, run the unified test launcher:
 
 ```text
-go run ./mohabbat-next/test
-go run ./mohabbat-next/test -p kabibi
+go run ./mohabbat/test
+go run ./mohabbat/test -p kabibi
 ```
 
 `go run ./release --test-all` delegates to the same launcher before building
@@ -68,7 +68,7 @@ both the payload-free Mohabbat-Next runner (`wasm-mohabbat`) and the Node
 host (`wasm-node`), Rust tests for `wasm32-rusticated-unknown-unknown` using
 the testing-enabled Rusticated sysroot (`rusticated-test`) and the payload-free
 runner, native Zig unit suites via `zig_test_runner.zig`, and Node TAP suites in
-`mohabbat/washmhost/js/node` and `kabibi/vscode`. `-skip-native`,
+`mohabbat/js/node` and `kabibi/vscode`. `-skip-native`,
 `-skip-x64-emulated`, `-skip-wasm`, `-skip-rust`, `-skip-zig`, and `-skip-node`
 select subsets; `-skip-build` reuses `target/test-host/MohabbatNextTestHost.exe`.
 The inactivity timeout defaults to three minutes and the per-suite timeout

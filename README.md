@@ -40,7 +40,7 @@ That custom set of low-level APIs (rusticated platform) can be loosely considere
 Starting from v0.9 building is a Golang script:
 
 ```bash
-go run ./mohabbat/build <project>
+go run . <project>
 ```
 
 This dumps a built 🍆vegetable into the **release/dist**.

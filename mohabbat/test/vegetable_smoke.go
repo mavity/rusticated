@@ -153,7 +153,7 @@ func (r *testRun) runKabibiLinuxPtySmoke() {
 		Target: target,
 		Suite:  "build mohabbat kabibi.exe",
 		Dir:    r.root,
-		Args:   []string{"go", "run", "./mohabbat/build", "-o", kabibiExe, "kabibi"},
+		Args:   []string{"go", "run", ".", "-o", kabibiExe, "kabibi"},
 		Parse:  outputEvents("build", target),
 	}); err != nil {
 		return

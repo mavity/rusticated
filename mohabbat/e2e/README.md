@@ -16,7 +16,7 @@ appear before `-startup-timeout`, the harness fails without sending input.
 From the repository root, build the Mohabbat-Next Kabibi vegetable and run it:
 
 ```powershell
-go run ./mohabbat/build kabibi
+go run . kabibi
 go -C ./mohabbat/e2e run .
 ```
 

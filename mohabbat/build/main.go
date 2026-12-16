@@ -1,4 +1,4 @@
-package main
+package build
 
 import (
 	"crypto/sha256"
@@ -134,7 +134,8 @@ func (s *stepPrinter) done() {
 	}
 }
 
-func main() {
+// Main runs the Mohabbat vegetable builder CLI.
+func Main() {
 	var (
 		verbose    bool
 		runnerMode bool

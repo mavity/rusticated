@@ -166,7 +166,7 @@ func main() {
 		fmt.Println("--------------------------------------------------------------------------------")
 
 		tStep := time.Now()
-		args := []string{"run", "./mohabbat/build", "-o", destPath}
+		args := []string{"run", ".", "-o", destPath}
 		if verbose {
 			args = append(args, "-v")
 		}
