@@ -32,7 +32,7 @@ Research across the existing `kabibi/ui` packages establishes the following patt
 | Area | Current Implementation | What We Reuse / Change |
 |---|---|---|
 | **Widget Contract** (`kabibi/ui/widget.go`) | `Measure(Constraints) Size`, `Render(Rect, RenderContext) (CellBuf, CursorPos)`, `HandleEvent(input.Event) bool`. | Keep unchanged. Shared widgets and `DialogWidget` both follow this contract without depending on each other. |
-| **Single-Line / Wrapped Input** (`kabibi/ui/shell/prompt_input.go`) | `PromptInput` handles `input.PasteEvent`, `Home`/`End`, `Ctrl+A`/`Ctrl+E`, `Left`/`Right`, `Backspace`/`Delete`, and `Up`/`Down` history. | `PromptInput` wraps across lines for shell commands; dialogs need a **single-line horizontal-scrolling `TextInput`** that adds selection/clipboard (`Ctrl+C`/`Ctrl+X`/`Ctrl+V` like `editor.go`), edge overflow indicators (`…`), Tab path completion, and history recall. |
+| **Unified Text Input** (`kabibi/ui/widgets/text_input.go`, `kabibi/ui/shell/prompt_input.go`) | Previously `PromptInput` (wrapping, prompt prefix, syntax styling, async/speculative completion) and `TextInput` (single-line horizontal scrolling, selection, clipboard) were implemented separately. | Converge both into a single `widgets.TextInput` implementation with optional `Prompt`, `StyleInput`, async/speculative `CompletionCandidate` support, `OnSubmit`/`OnInterrupt` callbacks, and full Windows/Linux/macOS editing shortcuts. `TextInput` measures its natural wrapped height; parents control allocated height (e.g., dialog `Grid`s pin input rows to `TrackFixed{Value: 1}` so `Render` uses 1-row horizontal scrolling with `…`, while `Shell` allocates multi-row height). `shell.PromptInput` becomes a thin compatibility wrapper. |
 | **Selection & Clipboard** (`kabibi/ui/editor/editor.go`) | Uses `github.com/atotto/clipboard` with an in-memory fallback string (`clip`), `Shift+Left/Right/Home/End`, `Ctrl+Left/Right` word jumps, `Ctrl+A` select all, `Ctrl+C`/`Ctrl+X`/`Ctrl+V`, plus `input.PasteEvent`. | Extract/share the single-line selection, word-motion, and clipboard fallback mechanics in `TextInput` so pasting paths or editing filenames works identically in dialogs and the editor. |
 | **File Operations & Collisions** (`kabibi/ui/filemanager/fileops.go`) | `RunFileOp` emits `FileOpProgress` (throttled to 40ms) and blocks on `resume <-chan CollisionChoice` when `onCollide(dst)` fires. Supports `ColOverwrite`, `ColSkip`, `ColOverwriteAll`, `ColSkipAll`, `ColCancel`. | Keep `RunFileOp` channel protocol intact! Instead of swapping `w.dialog` to a separate `DialogChoice` and losing progress context, `AppWidget` mutates the existing `DialogProgress` into its expanded collision state and exposes `ColSkipAll` alongside `ColOverwriteAll`. |
 | **Smart File-Op & Editor Builtins** (`kabibi/ui/shell/uroot.go`, `kabibi/ui/app/app_widget.go`) | `/copy`, `/move`, `/rename`, `/delete`, `/remove`, `/mkdir`, and `/edit` were previously handled in `dispatchSlashCommand` separately from shell `cp`, `mv`, `rm`, `mkdir`. | Retire those file-op slash commands (keeping UI/app slash commands such as `/panels`, `/settings`, `/model`, `/mount`, `/download`). Embed direct-prompt TUI triggers and delayed progress/collision escalation inside `cp`, `mv`, `rm`, and `mkdir`, conflate move/rename into `mv` (`MoveDialog`), and expose `edit` as a blocking shell builtin. |
@@ -52,39 +52,56 @@ The package is not a mandate to replace every existing input or UI component at 
 - Focused input fields visibly differ from unfocused fields and expose the terminal cursor when appropriate. Selection and overflow indicators remain legible under configured styles.
 - Buttons provide clear focused/unfocused/disabled appearances; labels and hotkeys are data, not embedded assumptions about a particular dialog.
 
-### 3.2 `TextInput` (Single-Line Horizontally Scrolling Input)
+### 3.2 `TextInput` (Unified Editable Text Input)
 
-A compact single-line editor for paths, filenames, search queries, settings values, and other short text. It is not intrinsically a path field; completion and history are optional caller-provided behaviors.
+A single reusable text editor shared by popup dialogs (paths, filenames, search queries, settings values) and the shell command prompt. It is not intrinsically a path or shell field; prompt prefix, per-rune syntax styling, completion, history, and submit/interrupt actions are optional caller-provided callbacks.
 
-- **State:**
-  - `Label string` (optional caption rendered above the field, or inline when vertical space is tight)
+- **State & Options:**
+  - `Prompt func() string` (optional inline prompt prefix; empty in popups, dynamic path/glyph in shell)
+  - `StyleInput func(value string) []terminal.Style` (optional per-rune syntax styling; nil falls back to `Styles.Text` / `Styles.Focused`)
   - `Value []rune`
   - `Cursor int` (rune index `0..len(Value)`)
   - `Anchor int` + `Selecting bool` (selection span `[min(Cursor,Anchor) : max(Cursor,Anchor))`)
-  - `ScrollCol int` (horizontal scroll offset in visual terminal columns)
-  - `History []string` + `HistoryIdx int` (Up/Down recall of past entries for this field kind)
-  - Optional completion and history providers supplied by the composing feature; filesystem path completion is one use, not a dependency of the widget library.
-- **Horizontal Scrolling & Edge Ellipsis (`…`) Algorithm:**
-  - Given inner field width $W \ge 4$:
-  - Compute total visual width of `Value` and visual column `curCol` of `Cursor` using `runewidth.RuneWidth`.
-  - Maintain `ScrollCol` so `curCol` is always within the visible interior window, accounting for 1-column left/right overflow indicators:
-    - `hasLeftOverflow = ScrollCol > 0` (reserves column `0` for left `…`).
-    - `hasRightOverflow = totalVisWidth - ScrollCol > W - (1 if hasLeftOverflow else 0)` (reserves column `W-1` for right `…`).
-    - When `Cursor` moves left of the visible text slice, decrease `ScrollCol`; when `Cursor` moves right of the visible text slice (including 1 cell for the cursor at `len(Value)`), increase `ScrollCol`.
-  - Render the visible slice into `[0 .. W-1]`, placing `…` at column `0` if `hasLeftOverflow` and `…` at column `W-1` if `hasRightOverflow`.
-- **Keyboard & Clipboard Handling:**
-  - **Movement:** `Left`, `Right`, `Ctrl+Left`, `Ctrl+Right` (word boundaries), `Home`/`Ctrl+A` (start, or select-all on `Ctrl+A`), `End`/`Ctrl+E`.
-  - **Selection:** `Shift+Left`, `Shift+Right`, `Shift+Home`, `Shift+End`, `Ctrl+A` (select all). Typing any character, Backspace, Delete, or pasting replaces the active selection.
+  - `ScrollCol int` (horizontal scroll offset when allocated 1 row) / `ScrollRow int` (vertical scroll offset when allocated >1 row)
+  - `History []string` + `HistoryIdx int` (Up/Down recall of past entries)
+  - `CompleteCandidates func(ctx context.Context, req CompletionRequest) []CompletionCandidate` (pure completion function: receives immutable `CompletionRequest{Value, Cursor, Gen, Speculative}` and a cancellable `ctx`, and returns candidates without mutating widget state; legacy synchronous `Complete` adapter retained for simple callers)
+  - `OnSubmit func(value string)` (`Enter`) and `OnInterrupt func()` (`Ctrl+C` when no selection is active); when nil, those keys return `false` so the parent (`dialogShell` or `Shell`) handles them
+  - `AllowNewlines bool` (preserves `\n` on paste and `InsertNewline()` in shell; flattens `\r`/`\n` to spaces in single-line dialog fields)
+  - `SelectAllOnCtrlA bool` (default `true` in dialogs; `false` in shell where `Ctrl+A` moves to start of line while `Cmd+A` / `Ctrl+Shift+A` select all)
+- **Measuring vs. Parent-Controlled Height:**
+  - `Measure(c Constraints)` computes the natural wrapped height of `<prompt><value>` (plus 1 row if a completion menu is visible), capped by optional `MaxLines` and `MaxScreenRatio` (and `c.MaxH`).
+  - `TextInput` does **not** carry a single-line vs. multi-line layout mode flag. Parents own layout: dialog `Grid`s explicitly set `TrackFixed{Value: 1}` on `TextInput` rows (overriding `Grid`'s default `TrackAuto`) so popup inputs stay 1 row tall, while `Shell` grants multi-row height.
+  - `Render(r Rect, ctx RenderContext)` adapts purely to `r.H`:
+    - **`r.H == 1` (Horizontal Scrolling & Edge Ellipsis `…`):** computes total visual width and `curCol` via `runewidth.RuneWidth`, maintains `ScrollCol` with 1-column left/right `…` indicators (`hasLeftOverflow = ScrollCol > 0`, `hasRightOverflow = totalVisWidth - ScrollCol > W - (1 if hasLeftOverflow else 0)`), and highlights `[selStart, selEnd)` with `Styles.Selected`.
+    - **`r.H > 1` (Multi-Row Wrapped Rendering):** wraps `<prompt><value>` across rows with `CharSoftWrap`, overlays `Styles.Selected` on `[selStart, selEnd)`, maintains vertical `ScrollRow`, and renders the completion menu row when active.
+- **Keyboard & Clipboard Handling (Windows/Linux + macOS):**
+  - Match on `ev.Code` + `ev.Mod` (not fragile modifier-string ordering, since `charmbracelet/x/input`'s `Key.Keystroke()` prints `ctrl+alt+shift+meta+super+`, e.g. `shift+super+left`).
+  - **Character & Word Movement:**
+    - `Left`, `Right` (character)
+    - `Ctrl+Left`, `Ctrl+Right`, `Alt+Left`, `Alt+Right` (macOS `Option+Arrows`), `Alt+B`, `Alt+F` (word boundaries)
+    - `Home`, `End`, `Ctrl+E`, `Super/Meta+Left`, `Super/Meta+Right` (macOS `Cmd+Arrows`); `Ctrl+A` moves to start when `SelectAllOnCtrlA == false`
+  - **Selection:**
+    - `Shift+Left`, `Shift+Right`, `Shift+Home`, `Shift+End`
+    - `Ctrl+Shift+Left`, `Ctrl+Shift+Right`, `Alt+Shift+Left`, `Alt+Shift+Right` (word selection)
+    - `Ctrl+Shift+Home`, `Ctrl+Shift+End`, `Shift+Super/Meta+Left`, `Shift+Super/Meta+Right` (line-edge selection)
+    - `Super/Meta+A`, `Ctrl+Shift+A` (always select all), `Ctrl+A` (select all when `SelectAllOnCtrlA == true`)
+    - Typing any character, Backspace, Delete, word/line deletion, or pasting replaces the active selection.
   - **Initial Selection Convenience:** When a `TextInput` is initialized with a default value (e.g., destination path in `Copy`/`Move` or current filename in `Rename`), its initial content is selected (`Anchor = 0, Cursor = len(Value), Selecting = true`) just like FAR Manager—so typing immediately replaces the default, while pressing `Left`/`Right`/`End` clears selection and edits in-place.
+  - **Deletion:**
+    - `Backspace`, `Delete` (character, or active selection)
+    - `Ctrl+Backspace`, `Ctrl+H` (legacy VT `0x08`), `Ctrl+W`, `Alt+Backspace` (macOS `Option+Backspace`): delete word backward
+    - `Ctrl+Delete`, `Alt+Delete`, `Alt+D`: delete word forward
+    - `Ctrl+U`, `Super/Meta+Backspace` (macOS `Cmd+Backspace`): kill to start of line
+    - `Ctrl+K`: kill to end of line
   - **Copy / Cut / Paste:**
-    - `input.PasteEvent` (bracketed paste from terminal/browser): strips `\r`/`\n` into spaces (or first line) and inserts at cursor/replaces selection.
-    - `Ctrl+V`: reads from `clipboard.ReadAll()` (falling back to shared in-process clipboard string) and inserts.
-    - `Ctrl+C` (when selection is non-empty): copies selection to clipboard without cancelling the dialog.
-    - `Ctrl+X` (when selection is non-empty): cuts selection to clipboard.
-    - `Ctrl+U` / `Ctrl+K`: kill to start / end of line.
+    - `input.PasteEvent` (bracketed paste from terminal/browser, including terminals/browsers that intercept `Cmd+V`): inserts at cursor / replaces selection (flattening `\r`/`\n` to spaces unless `AllowNewlines` is set).
+    - `Ctrl+V`, `Super/Meta+V`: reads from `clipboard.ReadAll()` (falling back to shared in-process clipboard string) and inserts.
+    - `Ctrl+C` (when selection is non-empty), `Super/Meta+C`: copies selection to clipboard without cancelling the dialog or clearing the shell prompt. When no selection is active, `Ctrl+C` invokes `OnInterrupt` if set or returns `false` for the parent.
+    - `Ctrl+X`, `Super/Meta+X`: cuts selection to clipboard.
   - **History & Completion:**
-    - History navigation is enabled only when the caller provides history and assigns keys to it; e.g., recent paths in file dialogs or recent queries in another surface.
-    - Completion is a caller-provided operation. For path fields it may complete filesystem paths relative to the shell working directory; another surface may use it for a different domain or leave it disabled.
+    - History navigation (`Up`/`Down`/`Alt+Up`/`Alt+Down`/`Ctrl+P`/`Ctrl+N`) is active when the caller supplies history.
+    - Explicit (`Tab`/`Ctrl+Space`) and speculative (1s idle debounce) completion share `widgets.CompletionCandidate`, ghost-text preview, `Left`/`Right` cycling, and `Esc` dismissal (in dialogs, `Esc` dismisses an active completion menu before cancelling the dialog).
+    - **Pure Async Completion & Cancellation:** Background completion goroutines never share or mutate `TextInput` state. Each request increments `completionGen`, cancels any previous in-flight `context.Context`, and passes an immutable `CompletionRequest` snapshot to `CompleteCandidates(ctx, req)`. Results return as an immutable `CompletionResult` delivered to the UI coordinator via `RenderContext.Dispatch` (or a buffered fallback channel drained on `Measure`/`Render`/`HandleEvent` when `Dispatch` is nil). The UI goroutine discards stale results whose `Gen`, `Value`, or `Cursor` no longer match.
 
 ### 3.3 `Checkbox`
 

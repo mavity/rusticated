@@ -179,6 +179,7 @@ func (s *dialogShell) Measure(c Constraints) Size {
 	if s == nil || s.Layout == nil {
 		return Size{}
 	}
+	s.pinInputRows()
 	availW := c.MaxW
 	if availW <= 0 {
 		availW = 80
@@ -252,6 +253,7 @@ func (s *dialogShell) RenderBufWithContext(ctx RenderContext) (CellBuf, CursorPo
 	}
 	drawDialogBorder(&buf, width, height, s.Title)
 	s.syncFocus()
+	s.pinInputRows()
 	innerX, innerW := dialogInnerSpan(width)
 	innerY := 1
 	maxInnerH := max(1, height-2)
@@ -304,6 +306,9 @@ func (s *dialogShell) HandleEvent(event input.Event) bool {
 	}
 	key := strings.ToLower(ev.String())
 	if key == "esc" {
+		if ctrl, ok := s.focusedWidget().(*widgets.TextInput); ok && ctrl.HandleEvent(ev) {
+			return true
+		}
 		if s.OnCancel != nil {
 			s.OnCancel()
 		}
@@ -436,6 +441,31 @@ func (s *dialogShell) syncFocus() {
 		return
 	}
 	s.Layout.SetFocusedWidget(s.focusedWidget())
+}
+
+func (s *dialogShell) pinInputRows() {
+	if s.Layout == nil {
+		return
+	}
+	maxRow := len(s.Layout.Rows) - 1
+	for _, ch := range s.Layout.Children {
+		if _, ok := ch.Child.(*widgets.TextInput); ok && ch.Row > maxRow {
+			maxRow = ch.Row
+		}
+	}
+	if maxRow < 0 {
+		return
+	}
+	if len(s.Layout.Rows) <= maxRow {
+		rows := make([]widgets.Track, maxRow+1)
+		copy(rows, s.Layout.Rows)
+		s.Layout.Rows = rows
+	}
+	for _, ch := range s.Layout.Children {
+		if _, ok := ch.Child.(*widgets.TextInput); ok && ch.Row >= 0 {
+			s.Layout.Rows[ch.Row] = widgets.Track{Kind: widgets.TrackFixed, Value: 1}
+		}
+	}
 }
 
 func (s *dialogShell) moveFocus(step int) {

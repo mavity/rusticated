@@ -229,14 +229,33 @@ message passing, matching the existing `Host.processLoop`:
     Command $N$'s `Output` buffer, trigger byte chunk messages, and the widget
     re-renders that block without disturbing the active prompt.
 
-## URL and clipboard interaction
+## URL, line editing, and clipboard interaction
 
 Press Enter on an empty prompt to open the last URL in the latest output block
 with the host's default browser. On browser-hosted terminals this opens a new
 tab; on native hosts it uses the platform URL handler. Typing a response and
-pressing Enter continues to submit that input. Paste events are accepted by
-the prompt and active PTY; browser terminals also expose clipboard actions in a
-right-click menu and support Ctrl+V/Cmd+V when clipboard access is available.
+pressing Enter continues to submit that input.
+
+The shell prompt shares the unified `ui/widgets.TextInput` editor (wrapped by
+`PromptInput` with bash/AI syntax styling and shell completion):
+
+- **Word navigation & deletion:** `Ctrl+Left`/`Ctrl+Right` (and macOS
+  `Option+Left`/`Option+Right`, `Alt+B`/`Alt+F`) jump by word;
+  `Ctrl+Backspace`/`Ctrl+H`/`Ctrl+W`/`Option+Backspace` delete the previous
+  word; `Ctrl+Delete`/`Option+Delete`/`Alt+D` delete the next word; `Ctrl+U` /
+  `Cmd+Backspace` kill to start of line and `Ctrl+K` kills to end of line.
+- **Selection:** `Shift+Left`/`Shift+Right`/`Shift+Home`/`Shift+End`,
+  `Ctrl+Shift+Left`/`Ctrl+Shift+Right`, `Option+Shift+Left`/`Option+Shift+Right`,
+  `Cmd+Shift+Left`/`Cmd+Shift+Right`, and `Cmd+A`/`Ctrl+Shift+A` select text
+  (`Ctrl+A` remains start-of-line in the shell prompt). Typing, deleting, or
+  pasting replaces the active selection.
+- **Clipboard & `Ctrl+C`:** `Ctrl+C` copies the active selection when text is
+  selected, and otherwise clears the idle prompt (or interrupts a running
+  command). `Ctrl+X`/`Cmd+X` cut the selection, `Ctrl+V`/`Cmd+V` paste from the
+  system clipboard (with in-process fallback), and bracketed `PasteEvent`s are
+  accepted by the prompt and active PTY. Browser terminals also expose
+  clipboard actions in a right-click menu and support `Ctrl+V`/`Cmd+V` when
+  clipboard access is available.
 
 ## Rendering strategy: from raw bytes to screen cells
 

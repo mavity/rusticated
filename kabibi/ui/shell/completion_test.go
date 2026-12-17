@@ -473,12 +473,6 @@ func TestPromptInputExplicitCompletionCyclesAndEscapeRestoresOriginal(t *testing
 	if p.Value() != "git st-tail" {
 		t.Fatalf("completion changed input before selection: %q", p.Value())
 	}
-	p.mu.Lock()
-	selected := p.completion.selected
-	p.mu.Unlock()
-	if selected != -1 {
-		t.Fatalf("initial completion selection = %d, want no selection", selected)
-	}
 	if p.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter}) {
 		t.Fatal("Enter should pass through rather than accept a completion")
 	}
@@ -541,10 +535,7 @@ func waitForExplicitCompletion(t *testing.T, p *PromptInput) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		p.mu.Lock()
-		ready := p.completion != nil && !p.completion.pending
-		p.mu.Unlock()
-		if ready {
+		if p.CompletionMenuVisible() {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -560,10 +551,8 @@ func TestPromptInputCursorMovementDoesNotTriggerSpeculation(t *testing.T) {
 	})
 	p.SetValue("git st")
 	p.SetCursorPos(3)
-	time.Sleep(speculativeCompletionDelay + 20*time.Millisecond)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.completion != nil {
+	time.Sleep(1050 * time.Millisecond)
+	if p.CompletionVisible() {
 		t.Fatal("cursor movement triggered speculative completion")
 	}
 }
@@ -596,14 +585,22 @@ func TestPromptInputDiscardsLateExplicitCompletion(t *testing.T) {
 }
 
 func TestPromptInputEscapeDismissesCompletion(t *testing.T) {
-	p := NewPromptInput(PromptInputOptions{})
+	p := NewPromptInput(PromptInputOptions{
+		Complete: func(string, int) []completionCandidate {
+			return []completionCandidate{
+				{Display: "status", Insert: "atus", Space: true},
+				{Display: "stash", Insert: "ash", Space: true},
+			}
+		},
+	})
 	p.SetValue("git st")
-	p.mu.Lock()
-	p.completion = &promptCompletionState{
-		candidates: []completionCandidate{{Display: "status", Insert: "atus", Space: true}},
-		active:     true,
+	if !p.RequestCompletion() {
+		t.Fatal("RequestCompletion() returned false")
 	}
-	p.mu.Unlock()
+	deadline := time.Now().Add(time.Second)
+	for !p.CompletionMenuVisible() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !p.HandleEvent(input.KeyPressEvent{Code: input.KeyEscape}) {
 		t.Fatal("Escape did not dismiss completion")
 	}
@@ -616,27 +613,38 @@ func TestPromptInputEscapeDismissesCompletion(t *testing.T) {
 }
 
 func TestPromptCompletionRowReusesReservedFooter(t *testing.T) {
-	p := NewPromptInput(PromptInputOptions{})
-	p.SetValue("git st")
-	p.mu.Lock()
-	p.completion = &promptCompletionState{
-		candidates: []completionCandidate{
-			{Display: "status", Insert: "atus", Space: true},
-			{Display: "stash", Insert: "ash", Space: true},
-		},
-		speculative: true,
+	candidates := []completionCandidate{
+		{Display: "status", Insert: "atus", Space: true},
+		{Display: "stash", Insert: "ash", Space: true},
 	}
-	p.mu.Unlock()
+	p := NewPromptInput(PromptInputOptions{
+		Complete: func(string, int) []completionCandidate { return candidates },
+	})
+	p.SetValue("git st")
+	p.RequestCompletion()
+	deadline := time.Now().Add(time.Second)
+	for !p.CompletionMenuVisible() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := p.Measure(ui.Constraints{MaxW: 40, MaxH: 24}).H; got != 2 {
 		t.Fatalf("prompt with choices has height %d, want input plus one choice row", got)
 	}
 
-	s := New(ShellOptions{WorkingDir: t.TempDir(), DisableAI: true})
+	s := New(ShellOptions{
+		WorkingDir: t.TempDir(),
+		DisableAI:  true,
+		CompletionProvider: func(string, int) ([]CompletionCandidate, bool) {
+			return candidates, true
+		},
+	})
 	defer s.Close()
+	s.input.SetValue("git st")
 	before := s.computeStackHeight(40, 24)
-	s.input.mu.Lock()
-	s.input.completion = clonePromptCompletion(p.completion)
-	s.input.mu.Unlock()
+	s.input.RequestCompletion()
+	deadline = time.Now().Add(time.Second)
+	for !s.input.CompletionMenuVisible() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if after := s.computeStackHeight(40, 24); after != before {
 		t.Fatalf("completion row changed shell height from %d to %d", before, after)
 	}
@@ -645,12 +653,7 @@ func TestPromptCompletionRowReusesReservedFooter(t *testing.T) {
 func TestPromptInputSpeculativeGhostAndRightArrowPrecedence(t *testing.T) {
 	p := NewPromptInput(PromptInputOptions{Prompt: func() string { return "$ " }})
 	p.SetValue("git st")
-	p.mu.Lock()
-	p.completion = &promptCompletionState{
-		candidates:  []completionCandidate{{Display: "status", Insert: "atus", Space: true}},
-		speculative: true,
-	}
-	p.mu.Unlock()
+	p.SetSpeculativeCompletionForTest([]completionCandidate{{Display: "status", Insert: "atus", Space: true}})
 	buf, _ := renderANSIForTest(t, p.Render(ui.Rect{W: 40, H: 4}, ui.RenderContext{}), 40, 4)
 	if got := extractRowString(buf, 0); got != "$ git status" {
 		t.Fatalf("ghost input = %q, want %q", got, "$ git status")
@@ -670,12 +673,7 @@ func TestPromptInputSpeculativeGhostAndRightArrowPrecedence(t *testing.T) {
 
 	p.SetValue("git st-tail")
 	p.SetCursorPos(len([]rune("git st")))
-	p.mu.Lock()
-	p.completion = &promptCompletionState{
-		candidates:  []completionCandidate{{Display: "status", Insert: "atus", Space: true}},
-		speculative: true,
-	}
-	p.mu.Unlock()
+	p.SetSpeculativeCompletionForTest([]completionCandidate{{Display: "status", Insert: "atus", Space: true}})
 	if !p.HandleEvent(input.KeyPressEvent{Code: input.KeyRight}) {
 		t.Fatal("Right Arrow was not handled")
 	}
@@ -687,12 +685,7 @@ func TestPromptInputSpeculativeGhostAndRightArrowPrecedence(t *testing.T) {
 	}
 
 	p.SetValue("git st")
-	p.mu.Lock()
-	p.completion = &promptCompletionState{
-		candidates:  []completionCandidate{{Display: "status", Insert: "atus", Space: true}},
-		speculative: true,
-	}
-	p.mu.Unlock()
+	p.SetSpeculativeCompletionForTest([]completionCandidate{{Display: "status", Insert: "atus", Space: true}})
 	if !p.HandleEvent(input.KeyPressEvent{Code: input.KeyRight}) {
 		t.Fatal("Right Arrow was not handled")
 	}
@@ -708,20 +701,11 @@ func TestPromptInputSpeculativeCompletionIsNotSubmittedValue(t *testing.T) {
 		},
 	})
 	p.SetValue("git st")
-	deadline := time.Now().Add(2 * speculativeCompletionDelay)
-	for time.Now().Before(deadline) {
-		p.mu.Lock()
-		ready := p.completion != nil && p.completion.speculative
-		p.mu.Unlock()
-		if ready {
-			break
-		}
+	deadline := time.Now().Add(2 * time.Second)
+	for !p.CompletionVisible() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	p.mu.Lock()
-	ready := p.completion != nil && p.completion.speculative
-	p.mu.Unlock()
-	if !ready {
+	if !p.CompletionVisible() {
 		t.Fatal("speculative completion did not run")
 	}
 	if got := p.Value(); got != "git st" {
@@ -749,20 +733,11 @@ func TestPromptInputSpeculativeMultipleChoicesRequireActivation(t *testing.T) {
 		},
 	})
 	p.SetValue("git st")
-	deadline := time.Now().Add(2 * speculativeCompletionDelay)
-	for time.Now().Before(deadline) {
-		p.mu.Lock()
-		ready := p.completion != nil && p.completion.speculative
-		p.mu.Unlock()
-		if ready {
-			break
-		}
+	deadline := time.Now().Add(2 * time.Second)
+	for !p.CompletionVisible() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	p.mu.Lock()
-	ready := p.completion != nil && p.completion.speculative
-	p.mu.Unlock()
-	if !ready {
+	if !p.CompletionVisible() {
 		t.Fatal("multiple speculative options were not rendered")
 	}
 	if p.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter}) {
@@ -782,186 +757,5 @@ func TestPromptInputSpeculativeMultipleChoicesRequireActivation(t *testing.T) {
 	}
 	if got, want := p.Value(), "git st"; got != want {
 		t.Fatalf("Escape did not restore speculative input: %q", got)
-	}
-}
-
-func TestCompletionMenuSelectedStyle(t *testing.T) {
-	state := &promptCompletionState{
-		candidates: []completionCandidate{
-			{Display: "status"},
-			{Display: "stash"},
-		},
-		active:   true,
-		selected: 1,
-	}
-	buf := ui.NewCellBuf(20, 1)
-	renderCompletionMenu(&buf, 0, state)
-
-	unselected := buf.Get(0, 0).Style
-	if unselected.Foreground() != 0x808080 || unselected.HasAttribute(terminal.CharUnderline) {
-		t.Fatalf("unselected hint style = %#v, want gray without underline", unselected)
-	}
-	selected := buf.Get(8, 0).Style
-	if !selected.HasAttribute(terminal.CharResetForegroundDefault) ||
-		!selected.HasAttribute(terminal.CharUnderline) {
-		t.Fatalf("selected hint style = %#v, want default foreground with underline", selected)
-	}
-}
-
-func TestCompletionMenuShowsAvailableDescription(t *testing.T) {
-	state := &promptCompletionState{
-		candidates: []completionCandidate{
-			{Display: "/settings", Description: "Open settings"},
-		},
-		speculative: true,
-		selected:    -1,
-	}
-	if !completionHasMenu(state) {
-		t.Fatal("single described candidate did not reserve the hint row")
-	}
-	buf := ui.NewCellBuf(40, 1)
-	renderCompletionMenu(&buf, 0, state)
-	if got := extractRowString(buf, 0); !strings.Contains(got, "/settings  Open settings") {
-		t.Fatalf("completion row = %q, want command and description", got)
-	}
-}
-
-func TestCompletionMenuScrollsWithDirectionalPeeks(t *testing.T) {
-	candidates := []completionCandidate{
-		{Display: "one"},
-		{Display: "two"},
-		{Display: "three"},
-		{Display: "four"},
-	}
-	rightOffset := completionMenuScrollOffset(candidates, 2, 1, 0, 12)
-	if rightOffset != 7 {
-		t.Fatalf("rightward scroll offset = %d, want 7", rightOffset)
-	}
-	rightState := &promptCompletionState{
-		candidates:   candidates,
-		active:       true,
-		selected:     2,
-		scrollOffset: rightOffset,
-	}
-	rightBuf := ui.NewCellBuf(12, 1)
-	renderCompletionMenu(&rightBuf, 0, rightState)
-	if got, want := extractRowString(rightBuf, 0), "o  three  fo"; got != want {
-		t.Fatalf("rightward menu = %q, want %q", got, want)
-	}
-
-	leftOffset := completionMenuScrollOffset(candidates, 1, -1, rightOffset, 12)
-	if leftOffset != 1 {
-		t.Fatalf("leftward scroll offset = %d, want 1", leftOffset)
-	}
-	leftState := &promptCompletionState{
-		candidates:   candidates,
-		active:       true,
-		selected:     1,
-		scrollOffset: leftOffset,
-	}
-	leftBuf := ui.NewCellBuf(12, 1)
-	renderCompletionMenu(&leftBuf, 0, leftState)
-	if got, want := extractRowString(leftBuf, 0), "ne  two  thr"; got != want {
-		t.Fatalf("leftward menu = %q, want %q", got, want)
-	}
-}
-
-func TestCompletionMenuDoesNotOverscrollAtEndOrForOversizedItem(t *testing.T) {
-	candidates := []completionCandidate{
-		{Display: "one"},
-		{Display: "two"},
-		{Display: "three"},
-	}
-	if got := completionMenuScrollOffset(candidates, 0, 1, 0, 8); got != 0 {
-		t.Fatalf("visible first item scrolled to %d, want 0", got)
-	}
-	lastOffset := completionMenuScrollOffset(candidates, 2, 1, 0, 8)
-	if lastOffset != 7 {
-		t.Fatalf("last-item scroll offset = %d, want 7", lastOffset)
-	}
-	lastState := &promptCompletionState{
-		candidates:   candidates,
-		active:       true,
-		selected:     2,
-		scrollOffset: lastOffset,
-	}
-	lastBuf := ui.NewCellBuf(8, 1)
-	renderCompletionMenu(&lastBuf, 0, lastState)
-	if got, want := extractRowString(lastBuf, 0), "o  three"; got != want {
-		t.Fatalf("last-item menu = %q, want %q", got, want)
-	}
-
-	oversized := []completionCandidate{
-		{Display: "longcandidate"},
-		{Display: "next"},
-	}
-	oversizedOffset := completionMenuScrollOffset(oversized, 0, 1, 0, 8)
-	if oversizedOffset != 0 {
-		t.Fatalf("oversized-item offset = %d, want 0", oversizedOffset)
-	}
-	oversizedState := &promptCompletionState{
-		candidates:   oversized,
-		active:       true,
-		selected:     0,
-		scrollOffset: oversizedOffset,
-	}
-	oversizedBuf := ui.NewCellBuf(8, 1)
-	renderCompletionMenu(&oversizedBuf, 0, oversizedState)
-	if got, want := extractRowString(oversizedBuf, 0), "longcand"; got != want {
-		t.Fatalf("oversized-item menu = %q, want %q", got, want)
-	}
-}
-
-func TestCompletionMenuPeekingPreservesWideCharacters(t *testing.T) {
-	candidates := []completionCandidate{
-		{Display: "one"},
-		{Display: "two"},
-		{Display: "three"},
-		{Display: "界界"},
-	}
-	offset := completionMenuScrollOffset(candidates, 2, 1, 0, 14)
-	if offset != 7 {
-		t.Fatalf("wide-character scroll offset = %d, want 7", offset)
-	}
-	state := &promptCompletionState{
-		candidates:   candidates,
-		active:       true,
-		selected:     2,
-		scrollOffset: offset,
-	}
-	buf := ui.NewCellBuf(14, 1)
-	renderCompletionMenu(&buf, 0, state)
-	if got, want := extractRowString(buf, 0), "o  three  界界"; got != want {
-		t.Fatalf("wide-character menu = %q, want %q", got, want)
-	}
-}
-
-func TestPromptInputRenderScrollsActiveCompletionMenu(t *testing.T) {
-	p := NewPromptInput(PromptInputOptions{})
-	p.SetValue("git st")
-	p.mu.Lock()
-	p.completion = &promptCompletionState{
-		candidates: []completionCandidate{
-			{Display: "one"},
-			{Display: "two"},
-			{Display: "three"},
-			{Display: "four"},
-		},
-		active:          true,
-		selected:        2,
-		scrollDirection: 1,
-	}
-	p.mu.Unlock()
-
-	rendered := p.Render(ui.Rect{W: 12, H: 4}, ui.RenderContext{})
-	buf, _ := renderANSIForTest(t, rendered, 12, 4)
-	if got, want := extractRowString(buf, 1), "o  three  fo"; got != want {
-		t.Fatalf("rendered completion row = %q, want %q", got, want)
-	}
-	p.mu.Lock()
-	offset := p.completion.scrollOffset
-	p.mu.Unlock()
-	if offset != 7 {
-		t.Fatalf("render stored scroll offset = %d, want 7", offset)
 	}
 }

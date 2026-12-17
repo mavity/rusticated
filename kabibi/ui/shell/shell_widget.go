@@ -1857,8 +1857,11 @@ func (s *Shell) handleKeyEvent(ev input.KeyPressEvent) bool {
 		return false
 	}
 
-	// When not running, Ctrl+C clears current input
+	// When not running, Ctrl+C copies active selection or clears current input
 	if keyStr == "ctrl+c" {
+		if s.input.HasSelection() {
+			return s.input.HandleEvent(ev)
+		}
 		if s.input.Value() != "" {
 			s.input.Reset()
 			s.invalidate()

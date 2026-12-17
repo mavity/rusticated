@@ -1186,45 +1186,9 @@ func (w *AppWidget) closeDialog() {
 }
 
 func (w *AppWidget) newPathInput(value string) *widgets.TextInput {
-	var completionMu sync.Mutex
-	var pendingKey, resultKey string
-	var pending, resultReady bool
-	var resultValue string
-	var resultCursor int
-	var resultOK bool
-	complete := func(value string, cursor int) (string, int, bool) {
-		key := fmt.Sprintf("%d:%s", cursor, value)
-		completionMu.Lock()
-		if resultReady && resultKey == key {
-			resultReady = false
-			completed, completedCursor, ok := resultValue, resultCursor, resultOK
-			completionMu.Unlock()
-			return completed, completedCursor, ok
-		}
-		if pending && pendingKey == key {
-			completionMu.Unlock()
-			return value, cursor, true
-		}
-		pending, pendingKey = true, key
-		completionMu.Unlock()
-		go func() {
-			completed, completedCursor, ok := w.completePath(value, cursor)
-			completionMu.Lock()
-			if pendingKey == key {
-				pending = false
-				resultReady = true
-				resultKey = key
-				resultValue = completed
-				resultCursor = completedCursor
-				resultOK = ok
-			}
-			completionMu.Unlock()
-		}()
-		return value, cursor, true
-	}
 	return widgets.NewTextInput(widgets.TextInputOptions{
 		Value: value, History: append([]string(nil), w.pathHistory...),
-		Complete: complete, AllowPaste: true, SelectAll: value != "",
+		Complete: w.completePath, AllowPaste: true, SelectAll: value != "",
 	})
 }
 

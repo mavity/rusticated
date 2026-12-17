@@ -11,6 +11,7 @@ import (
 	gogit "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/mavity/rusticated/kabibi/tools/browser"
+	"github.com/mavity/rusticated/kabibi/ui/widgets"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -23,12 +24,7 @@ const (
 	completionValue
 )
 
-type CompletionCandidate struct {
-	Display     string
-	Insert      string
-	Space       bool
-	Description string
-}
+type CompletionCandidate = widgets.CompletionCandidate
 
 // CompletionProvider may handle app-owned syntax before shell completion.
 // Returning handled=true suppresses the shell's default candidates.
