@@ -85,6 +85,8 @@ type editorModel struct {
 	hexMode       bool
 	hexReadOnly   bool
 	hexCursor     int
+	hexAnchor     int
+	hexSel        bool
 	hexNibble     int
 	hexAsciiFocus bool
 	hexTopRow     int
@@ -314,6 +316,9 @@ func (e *editorModel) lineSelection(y int) (start, end int, has bool) {
 }
 
 func (e *editorModel) selectionText() string {
+	if e.hexMode {
+		return e.hexSelectionText()
+	}
 	if !e.sel {
 		return ""
 	}

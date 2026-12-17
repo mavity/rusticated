@@ -46,10 +46,10 @@ func hexLayoutForBPR(bpr int) hexRowLayout {
 				seps = append(seps, hexSep{x: x + 2, char: "┃"})
 				x += 5 // "  ┃  "
 			case b%16 == 0:
+				x += 3 // "   "
+			case b%8 == 0:
 				seps = append(seps, hexSep{x: x + 1, char: "│"})
 				x += 3 // " │ "
-			case b%8 == 0:
-				x += 3 // "   "
 			case b%4 == 0:
 				x += 2 // "  "
 			default:
@@ -141,12 +141,74 @@ func (e *editorModel) clampHexCursor() {
 	}
 }
 
+func (e *editorModel) startHexSelectIfNeeded(extend bool) {
+	if extend {
+		if !e.hexSel {
+			e.hexSel = true
+			e.hexAnchor = e.hexCursor
+		}
+	} else {
+		e.hexSel = false
+	}
+}
+
+func (e *editorModel) hexSelectionBounds() (start, end int, ok bool) {
+	if !e.hexSel || len(e.rawBytes) == 0 {
+		return 0, 0, false
+	}
+	a, b := e.hexAnchor, e.hexCursor
+	if a > b {
+		a, b = b, a
+	}
+	if a < 0 {
+		a = 0
+	}
+	if b >= len(e.rawBytes) {
+		b = len(e.rawBytes) - 1
+	}
+	return a, b, true
+}
+
+func (e *editorModel) hexSelectionText() string {
+	start, end, ok := e.hexSelectionBounds()
+	if !ok {
+		return ""
+	}
+	slice := e.rawBytes[start : end+1]
+	if e.hexAsciiFocus {
+		return string(slice)
+	}
+	parts := make([]string, len(slice))
+	for i, b := range slice {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return strings.Join(parts, " ")
+}
+
 func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 	hasCtrl := ev.Mod.Contains(input.ModCtrl)
 	hasAlt := ev.Mod.Contains(input.ModAlt)
+	hasShift := ev.Mod.Contains(input.ModShift)
 	isCmd := ev.Mod.Contains(input.ModSuper) || ev.Mod.Contains(input.ModMeta)
+	ch := unicode.ToLower(ev.Code)
 	bpr := hexBytesPerRow(e.width)
 	pageBytes := e.pageRows() * bpr
+
+	if (hasCtrl || isCmd) && !hasAlt && !hasShift {
+		switch ch {
+		case 'a':
+			if len(e.rawBytes) > 0 {
+				e.hexSel = true
+				e.hexAnchor = 0
+				e.hexCursor = len(e.rawBytes) - 1
+				e.hexNibble = 0
+			}
+			return
+		case 'c':
+			e.copySelection()
+			return
+		}
+	}
 
 	switch ev.Code {
 	case input.KeyTab:
@@ -154,7 +216,8 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 		e.hexNibble = 0
 		return
 	case input.KeyLeft:
-		if !e.hexAsciiFocus && e.hexNibble == 1 {
+		e.startHexSelectIfNeeded(hasShift)
+		if !hasShift && !e.hexAsciiFocus && e.hexNibble == 1 {
 			e.hexNibble = 0
 		} else if e.hexCursor > 0 {
 			e.hexCursor--
@@ -162,7 +225,8 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 		}
 		return
 	case input.KeyRight:
-		if !e.hexAsciiFocus && e.hexNibble == 0 && !e.hexReadOnly {
+		e.startHexSelectIfNeeded(hasShift)
+		if !hasShift && !e.hexAsciiFocus && e.hexNibble == 0 && !e.hexReadOnly {
 			e.hexNibble = 1
 		} else if e.hexCursor+1 < len(e.rawBytes) {
 			e.hexCursor++
@@ -170,26 +234,31 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 		}
 		return
 	case input.KeyUp:
+		e.startHexSelectIfNeeded(hasShift)
 		e.hexCursor -= bpr
 		e.hexNibble = 0
 		e.clampHexCursor()
 		return
 	case input.KeyDown:
+		e.startHexSelectIfNeeded(hasShift)
 		e.hexCursor += bpr
 		e.hexNibble = 0
 		e.clampHexCursor()
 		return
 	case input.KeyPgUp:
+		e.startHexSelectIfNeeded(hasShift)
 		e.hexCursor -= pageBytes
 		e.hexNibble = 0
 		e.clampHexCursor()
 		return
 	case input.KeyPgDown:
+		e.startHexSelectIfNeeded(hasShift)
 		e.hexCursor += pageBytes
 		e.hexNibble = 0
 		e.clampHexCursor()
 		return
 	case input.KeyHome:
+		e.startHexSelectIfNeeded(hasShift)
 		if hasCtrl || isCmd {
 			e.hexCursor = 0
 		} else {
@@ -198,6 +267,7 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 		e.hexNibble = 0
 		return
 	case input.KeyEnd:
+		e.startHexSelectIfNeeded(hasShift)
 		if hasCtrl || isCmd {
 			e.hexCursor = len(e.rawBytes) - 1
 		} else {
@@ -211,6 +281,7 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 		e.clampHexCursor()
 		return
 	case input.KeyBackspace:
+		e.hexSel = false
 		if e.hexCursor > 0 {
 			e.hexCursor--
 			e.hexNibble = 0
@@ -314,11 +385,13 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 	sepBrightStyle := terminal.NewStyle(0xFFFFFF, editorBgColor, terminal.CharBold)
 	hexStyle := terminal.NewStyle(editorForeground[sidDefault], editorBgColor, 0)
 	zeroStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
-	asciiStyle := terminal.NewStyle(editorForeground[sidString], editorBgColor, 0)
+	asciiStyle := terminal.NewStyle(editorForeground[sidType], editorBgColor, 0)
 	nonPrintStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
+	selStyle := terminal.NewStyle(editorSelFg, editorSelBg, 0)
 	activeStyle := terminal.NewStyle(colorTitleFg, colorTitleBg, terminal.CharBold)
 	pairedStyle := terminal.NewStyle(colorTitleFg, colorHexPairedBg, 0)
 	scrollStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
+	selStart, selEnd, hasHexSel := e.hexSelectionBounds()
 
 	thumbStart, thumbEnd := scrollbarThumb(totalRows, contentRows, e.hexTopRow)
 	cursor := ui.CursorPos{}
@@ -350,10 +423,14 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 				x := layout.byteX[i]
 				b := e.rawBytes[off]
 				isCur := off == e.hexCursor
+				isSel := hasHexSel && off >= selStart && off <= selEnd
 
 				bStyle := hexStyle
 				if b == 0 {
 					bStyle = zeroStyle
+				}
+				if isSel {
+					bStyle = selStyle
 				}
 				if isCur {
 					if !e.hexAsciiFocus || e.hexReadOnly {
@@ -371,6 +448,9 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 					if b >= 0x20 && b <= 0x7E {
 						ch = string(rune(b))
 						cStyle = asciiStyle
+					}
+					if isSel {
+						cStyle = selStyle
 					}
 					if isCur {
 						if e.hexAsciiFocus && !e.hexReadOnly {

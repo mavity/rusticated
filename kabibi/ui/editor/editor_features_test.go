@@ -565,4 +565,26 @@ func TestEditorHexDynamicWidthSeparatorsAndReadOnlyHighlight(t *testing.T) {
 		t.Fatalf("read-only hex byte not highlighted whole: col0=#%06X col1=#%06X",
 			buf.Get(bx, 1).Style.Background(), buf.Get(bx+1, 1).Style.Background())
 	}
+	// ASCII text is cyan (editorForeground[sidType]), not green
+	if got := buf.Get(layout16.asciiStart+1, 1).Style.Foreground(); got != editorForeground[sidType] {
+		t.Fatalf("hex ASCII fg = #%06X, want cyan #%06X", got, editorForeground[sidType])
+	}
+
+	// Shift+Right selects bytes 0..2 and Ctrl+C copies hex bytes (or ASCII text when Tabbed to ASCII)
+	editorKey(ed, input.KeyRight, input.ModShift, "")
+	editorKey(ed, input.KeyRight, input.ModShift, "")
+	if got, want := ed.selectionText(), "41 42 43"; got != want {
+		t.Fatalf("hex selectionText = %q, want %q", got, want)
+	}
+	restore := ui.SetClipboardHooksForTest(func(string) error { return os.ErrNotExist }, nil)
+	defer restore()
+	editorKey(ed, 'c', input.ModCtrl, "")
+	if got, want := ui.GetClipboard(), "41 42 43"; got != want {
+		t.Fatalf("copied hex clipboard = %q, want %q", got, want)
+	}
+	editorKey(ed, input.KeyTab, 0, "")
+	editorKey(ed, 'c', input.ModCtrl, "")
+	if got, want := ui.GetClipboard(), "ABC"; got != want {
+		t.Fatalf("copied ASCII clipboard = %q, want %q", got, want)
+	}
 }
