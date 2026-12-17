@@ -960,7 +960,7 @@ func (w *TextInput) copySelection() bool {
 	if !ok {
 		return false
 	}
-	setClipboard(string(w.value[start:end]))
+	setClipboard(string(w.value[start:end]), w.ctx.CopyToClipboard)
 	return true
 }
 
@@ -969,7 +969,7 @@ func (w *TextInput) cutSelection() bool {
 	if !ok {
 		return false
 	}
-	setClipboard(string(w.value[start:end]))
+	setClipboard(string(w.value[start:end]), w.ctx.CopyToClipboard)
 	w.value = append(w.value[:start], w.value[end:]...)
 	w.cursor = start
 	w.anchor = start
@@ -980,9 +980,20 @@ func (w *TextInput) cutSelection() bool {
 }
 
 func (w *TextInput) pasteClipboard() {
-	value, err := clipboard.ReadAll()
-	if err != nil {
+	var value string
+	if isClipboardWriteOK() {
+		if v, err := clipboard.ReadAll(); err == nil {
+			value = v
+		} else {
+			value = getClipboard()
+		}
+	} else {
 		value = getClipboard()
+		if value == "" {
+			if v, err := clipboard.ReadAll(); err == nil {
+				value = v
+			}
+		}
 	}
 	if value != "" {
 		w.pasteText(value)
@@ -1213,13 +1224,26 @@ func wordBoundary(value []rune, cursor, direction int) int {
 var (
 	clipboardMu       sync.Mutex
 	clipboardFallback string
+	clipboardWriteOK  = true
 )
 
-func setClipboard(value string) {
+var writeSystemClipboard = clipboard.WriteAll
+
+func setClipboard(value string, copyOSC52 func(string)) {
+	err := writeSystemClipboard(value)
 	clipboardMu.Lock()
 	clipboardFallback = value
+	clipboardWriteOK = err == nil
 	clipboardMu.Unlock()
-	_ = clipboard.WriteAll(value)
+	if err != nil && copyOSC52 != nil {
+		copyOSC52(value)
+	}
+}
+
+func isClipboardWriteOK() bool {
+	clipboardMu.Lock()
+	defer clipboardMu.Unlock()
+	return clipboardWriteOK
 }
 
 func getClipboard() string {

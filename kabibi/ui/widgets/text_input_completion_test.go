@@ -2,6 +2,7 @@ package widgets
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -364,5 +365,38 @@ func TestTextInputRenderScrollsActiveCompletionMenu(t *testing.T) {
 	}
 	if in.completion.scrollOffset != 7 {
 		t.Fatalf("render stored scroll offset = %d, want 7", in.completion.scrollOffset)
+	}
+}
+
+func TestTextInputClipboardFallbackAndOSC52WhenSystemWriteFails(t *testing.T) {
+	origWrite := writeSystemClipboard
+	defer func() {
+		writeSystemClipboard = origWrite
+		clipboardMu.Lock()
+		clipboardFallback = ""
+		clipboardWriteOK = true
+		clipboardMu.Unlock()
+	}()
+	writeSystemClipboard = func(string) error { return errors.New("no system clipboard") }
+
+	var osc52Copied []string
+	in := NewTextInput(TextInputOptions{Value: "hello world", AllowPaste: true})
+	in.Render(ui.Rect{W: 40, H: 1}, ui.RenderContext{
+		CopyToClipboard: func(s string) { osc52Copied = append(osc52Copied, s) },
+	})
+
+	in.HandleEvent(input.KeyPressEvent{Code: input.KeyLeft, Mod: input.ModCtrl | input.ModShift})
+	if !in.HandleEvent(input.KeyPressEvent{Code: 'x', Mod: input.ModCtrl}) {
+		t.Fatal("ctrl+x not handled")
+	}
+	if got, want := in.Value(), "hello "; got != want {
+		t.Fatalf("after ctrl+x Value() = %q, want %q", got, want)
+	}
+	if len(osc52Copied) != 1 || osc52Copied[0] != "world" {
+		t.Fatalf("OSC 52 copied = %#v, want [\"world\"]", osc52Copied)
+	}
+	in.HandleEvent(input.KeyPressEvent{Code: 'v', Mod: input.ModCtrl})
+	if got, want := in.Value(), "hello world"; got != want {
+		t.Fatalf("after ctrl+v Value() = %q, want %q", got, want)
 	}
 }

@@ -61,11 +61,12 @@ func (t Theme) EffectiveBackground() terminal.Color {
 
 // RenderContext is threaded top-down through the widget tree during Render.
 type RenderContext struct {
-	Focused    bool
-	Invalidate InvalidateFunc
-	Dispatch   DispatchFunc
-	OnError    func(error)
-	Theme      Theme
+	Focused         bool
+	Invalidate      InvalidateFunc
+	Dispatch        DispatchFunc
+	CopyToClipboard func(string)
+	OnError         func(error)
+	Theme           Theme
 }
 
 // ForChild returns context for a child whose focus is constrained by its parent.

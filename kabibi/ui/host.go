@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bufio"
+	"encoding/base64"
 	"fmt"
 	"image/color"
 	"io"
@@ -131,6 +132,20 @@ func (h *Host) Dispatch(fn func()) {
 		return
 	}
 	h.sendMsg(hostMsg{kind: hostMsgDispatch, fn: fn})
+}
+
+// CopyToClipboard emits an OSC 52 sequence to push text to the host terminal clipboard.
+func (h *Host) CopyToClipboard(text string) {
+	if h == nil {
+		return
+	}
+	seq := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
+	h.Dispatch(func() {
+		if h.out != nil {
+			_, _ = h.out.WriteString(seq)
+			_ = h.out.Flush()
+		}
+	})
 }
 
 func (h *Host) invalidateCore(
@@ -534,9 +549,10 @@ func (h *Host) renderRootFrame(width, height int) (terminal.CellBuf, terminal.Cu
 	renderedANSI := h.root.Render(
 		terminal.Rect{X: 0, Y: 0, W: width, H: height},
 		RenderContext{
-			Focused:    true,
-			Invalidate: h.Invalidate,
-			Dispatch:   h.Dispatch,
+			Focused:         true,
+			Invalidate:      h.Invalidate,
+			Dispatch:        h.Dispatch,
+			CopyToClipboard: h.CopyToClipboard,
 			OnError: func(err error) {
 				fmt.Fprintf(os.Stderr, "[kabibi] compose child widget: %v\n", err)
 			},

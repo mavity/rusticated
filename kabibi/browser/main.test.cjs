@@ -140,6 +140,13 @@ class FakeTerminal {
     this.resizeListeners = [];
     this.loadedAddons = [];
     this.disposed = false;
+    this.oscHandlers = new Map();
+    this.parser = {
+      registerOscHandler: (ident, callback) => {
+        this.oscHandlers.set(ident, callback);
+        return { dispose: () => this.oscHandlers.delete(ident) };
+      }
+    };
     this.writes = [];
     this.inputs = [];
     this.selection = 'selected text';
@@ -561,6 +568,37 @@ test('browser terminal supports right-click clipboard menu and Ctrl/Cmd+V', asyn
 
   mounted.dispose();
   assert.equal(document.body.children.length, 0);
+});
+
+test('browser terminal handles OSC 52 clipboard write sequences', async () => {
+  const { document, window, api } = createHarness();
+  const copied = [];
+  window.navigator = {
+    clipboard: {
+      async writeText(text) { copied.push(text); }
+    }
+  };
+
+  const mounted = await api.mount({
+    document,
+    window,
+    Terminal: FakeTerminal,
+    FitAddon: FakeFitAddon,
+    host: {
+      getFS() { return createMemoryFilesystem(); },
+      pushStdin() {},
+      triggerSignal() {}
+    }
+  });
+
+  const osc52 = mounted.term.oscHandlers.get(52);
+  assert.equal(typeof osc52, 'function');
+  assert.equal(osc52('c;' + Buffer.from('hello 界', 'utf8').toString('base64')), true);
+  assert.equal(osc52('c;?'), false);
+  await new Promise(setImmediate);
+  assert.deepEqual(copied, ['hello 界']);
+
+  mounted.dispose();
 });
 
 test('Ctrl/Cmd+M selects a directory and notifies the guest to open its TUI path dialog', async () => {

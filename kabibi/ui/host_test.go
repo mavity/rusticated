@@ -776,3 +776,26 @@ func TestHost_DispatchExecutesOnCoordinatorAndTriggersRedraw(t *testing.T) {
 		t.Fatal("timed out waiting for dispatched message")
 	}
 }
+
+func TestHost_CopyToClipboardEmitsOSC52(t *testing.T) {
+	var out bytes.Buffer
+	widget := &recordingWidget{}
+	h := NewHost(widget, false)
+	h.out = bufio.NewWriter(&out)
+	sizeFn := func(uintptr) (int, int, error) { return 10, 5, nil }
+
+	h.CopyToClipboard("hello 界")
+
+	select {
+	case msg := <-h.msgCh:
+		needsRender := false
+		h.handleHostMsg(msg, &needsRender, sizeFn)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for CopyToClipboard dispatch")
+	}
+
+	const want = "\x1b]52;c;aGVsbG8g55WM\x07"
+	if got := out.String(); got != want {
+		t.Fatalf("OSC 52 output = %q, want %q", got, want)
+	}
+}
