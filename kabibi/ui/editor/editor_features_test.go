@@ -1,0 +1,398 @@
+package editor
+
+import (
+	"bytes"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/charmbracelet/x/input"
+	"github.com/mavity/rusticated/kabibi/ui"
+	"github.com/mavity/rusticated/kabibi/ui/terminal"
+)
+
+func renderEditorToBuf(t *testing.T, ed *editorModel, w, h int) (terminal.CellBuf, ui.CursorPos) {
+	t.Helper()
+	ansiOut := ed.Render(terminal.Rect{W: w, H: h}, ui.RenderContext{Focused: true})
+	frame, cursor, extent, err := terminal.NewTerminal(w, h).RenderANSIForComposition(ansiOut, w, h)
+	if err != nil {
+		t.Fatalf("RenderANSIForComposition: %v", err)
+	}
+	buf := terminal.NewCellBuf(w, extent)
+	copy(buf.Cells(), frame.Cells()[:extent*w])
+	return buf, cursor
+}
+
+func rowText(buf terminal.CellBuf, y int) string {
+	var b strings.Builder
+	for x := 0; x < buf.Width; x++ {
+		g := buf.Get(x, y).Grapheme
+		if g == "" {
+			continue
+		}
+		b.WriteString(g)
+	}
+	return b.String()
+}
+
+func TestEditorNaturalAndMacOSShortcuts(t *testing.T) {
+	ed := &editorModel{lines: []string{"alpha beta gamma", "second line"}, encoding: defaultUTF8Encoding()}
+	ed.width, ed.height = 40, 10
+	ed.cx = len([]rune(ed.lines[0]))
+
+	// Ctrl+Shift+Left selects "gamma"
+	editorKey(ed, input.KeyLeft, input.ModCtrl|input.ModShift, "")
+	if got, want := ed.selectionText(), "gamma"; got != want {
+		t.Fatalf("Ctrl+Shift+Left selection = %q, want %q", got, want)
+	}
+	// Ctrl+Backspace deletes selection, then deletes previous word "beta "
+	editorKey(ed, input.KeyBackspace, input.ModCtrl, "")
+	if got, want := ed.lines[0], "alpha beta "; got != want {
+		t.Fatalf("after 1st Ctrl+Backspace = %q, want %q", got, want)
+	}
+	editorKey(ed, input.KeyBackspace, input.ModCtrl, "")
+	if got, want := ed.lines[0], "alpha "; got != want {
+		t.Fatalf("after 2nd Ctrl+Backspace = %q, want %q", got, want)
+	}
+
+	// Option+Left (macOS) jumps to start of "alpha" and Ctrl+Delete deletes it
+	editorKey(ed, input.KeyLeft, input.ModAlt, "")
+	if ed.cx != 0 {
+		t.Fatalf("Alt+Left cx = %d, want 0", ed.cx)
+	}
+	editorKey(ed, input.KeyDelete, input.ModCtrl, "")
+	if got, want := ed.lines[0], " "; got != want {
+		t.Fatalf("after Ctrl+Delete = %q, want %q", got, want)
+	}
+
+	// Shift+PgDown selects to bottom line
+	ed.lines = []string{"line1", "line2", "line3", "line4"}
+	ed.cy, ed.cx, ed.sel = 0, 0, false
+	editorKey(ed, input.KeyPgDown, input.ModShift, "")
+	if !ed.sel || ed.cy != 3 {
+		t.Fatalf("Shift+PgDown sel=%v cy=%d, want sel=true cy=3", ed.sel, ed.cy)
+	}
+
+	// Cmd+Right / Cmd+Backspace (macOS)
+	ed.lines = []string{"hello world"}
+	ed.cy, ed.cx, ed.sel = 0, 0, false
+	editorKey(ed, input.KeyRight, input.ModSuper, "")
+	if ed.cx != len([]rune("hello world")) {
+		t.Fatalf("Cmd+Right cx = %d, want end", ed.cx)
+	}
+	editorKey(ed, input.KeyBackspace, input.ModSuper, "")
+	if ed.lines[0] != "" {
+		t.Fatalf("Cmd+Backspace line = %q, want empty", ed.lines[0])
+	}
+}
+
+func TestEditorGraphemeClusterMovementAndDeletion(t *testing.T) {
+	// Combining mark "e\u0301" (2 runes, 1 grapheme) + ZWJ family emoji (7 runes, 1 grapheme)
+	family := "👨‍👩‍👧‍👦"
+	combining := "e\u0301"
+	line := "a" + combining + family + "z"
+	ed := &editorModel{lines: []string{line}, encoding: defaultUTF8Encoding()}
+
+	editorKey(ed, input.KeyRight, 0, "") // past 'a'
+	editorKey(ed, input.KeyRight, 0, "") // past 'e\u0301'
+	wantAfterCombining := len([]rune("a" + combining))
+	if ed.cx != wantAfterCombining {
+		t.Fatalf("after moving right past combining mark cx = %d, want %d", ed.cx, wantAfterCombining)
+	}
+	editorKey(ed, input.KeyRight, 0, "") // past family ZWJ
+	wantAfterFamily := len([]rune("a" + combining + family))
+	if ed.cx != wantAfterFamily {
+		t.Fatalf("after moving right past ZWJ emoji cx = %d, want %d", ed.cx, wantAfterFamily)
+	}
+	// Backspace deletes the entire ZWJ emoji cluster in one keypress
+	editorKey(ed, input.KeyBackspace, 0, "")
+	if got, want := ed.lines[0], "a"+combining+"z"; got != want {
+		t.Fatalf("after Backspace on ZWJ emoji = %q, want %q", got, want)
+	}
+	// visualLine stores combining cluster in one cell
+	cells := ed.visualLine(0)
+	if len(cells) != 3 || cells[1].grapheme != combining {
+		t.Fatalf("visualLine cells = %+v, want 3 cells with combining cluster at index 1", cells)
+	}
+}
+
+func TestEditorWrapModeToggleAndVisualNavigation(t *testing.T) {
+	ed := &editorModel{
+		lines:    []string{"abcdefghij1234567890", "second"},
+		encoding: defaultUTF8Encoding(),
+		width:    16,
+		height:   8,
+	}
+	// Toggle wrap mode with Alt+Z
+	editorKey(ed, 'z', input.ModAlt, "")
+	if !ed.wrapMode {
+		t.Fatal("Alt+Z did not enable wrapMode")
+	}
+	_, textW, _, _ := ed.prepareView()
+	rows, _, _, _ := ed.buildWrappedRows(textW)
+	if len(rows) < 3 {
+		t.Fatalf("expected wrapped rows >= 3 for narrow width, got %d", len(rows))
+	}
+	// Down moves to second sub-row of line 0 rather than jumping to line 1
+	editorKey(ed, input.KeyDown, 0, "")
+	if ed.cy != 0 || ed.cx == 0 {
+		t.Fatalf("Down in wrapMode moved to cy=%d cx=%d, want cy=0 cx>0", ed.cy, ed.cx)
+	}
+	buf, _ := renderEditorToBuf(t, ed, 16, 8)
+	if !strings.Contains(rowText(buf, 1), "abcd") {
+		t.Fatalf("wrapped row 1 = %q, want prefix of line 0", rowText(buf, 1))
+	}
+}
+
+func TestEditorHexModeReadOnlyAndOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.bin")
+	orig := []byte{0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x00, 0x01, 0x02}
+	if err := os.WriteFile(path, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := NewEditor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed.hexMode || !ed.hexReadOnly {
+		t.Fatalf("binary file opened with hexMode=%v hexReadOnly=%v, want true/true", ed.hexMode, ed.hexReadOnly)
+	}
+
+	// Editing while read-only is blocked
+	editorKey(ed, '4', 0, "4")
+	if ed.rawBytes[0] != 0x48 || ed.dirty {
+		t.Fatalf("read-only hex mode mutated byte to 0x%02X (dirty=%v)", ed.rawBytes[0], ed.dirty)
+	}
+
+	// Enable overwrite with Alt+R, overwrite byte 0 ('H' 0x48 -> 0x41 'A')
+	editorKey(ed, 'r', input.ModAlt, "")
+	if ed.hexReadOnly {
+		t.Fatal("Alt+R did not enable hex overwrite mode")
+	}
+	editorKey(ed, '4', 0, "4")
+	editorKey(ed, '1', 0, "1")
+	if ed.rawBytes[0] != 0x41 || len(ed.rawBytes) != len(orig) {
+		t.Fatalf("hex overwrite produced byte=0x%02X len=%d, want 0x41 len=%d", ed.rawBytes[0], len(ed.rawBytes), len(orig))
+	}
+	if ed.hexCursor != 1 {
+		t.Fatalf("hexCursor = %d, want 1 after two nibbles", ed.hexCursor)
+	}
+
+	// Tab to ASCII pane and overwrite byte 1 ('e' -> 'Z')
+	editorKey(ed, input.KeyTab, 0, "")
+	editorKey(ed, 'Z', 0, "Z")
+	if ed.rawBytes[1] != 'Z' {
+		t.Fatalf("ASCII overwrite byte 1 = 0x%02X, want 'Z'", ed.rawBytes[1])
+	}
+
+	// Save writes exact raw bytes
+	if err := ed.save(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved[0] != 'A' || saved[1] != 'Z' || len(saved) != len(orig) {
+		t.Fatalf("saved hex bytes = %x, want prefix 415a len %d", saved, len(orig))
+	}
+
+	buf, _ := renderEditorToBuf(t, ed, 80, 10)
+	if !strings.Contains(rowText(buf, 1), "00000000:") {
+		t.Fatalf("hex render row 1 = %q, want address prefix", rowText(buf, 1))
+	}
+}
+
+func TestEditorFindReplaceAndJumpTargets(t *testing.T) {
+	ed := &editorModel{
+		lines:    []string{"foo bar foo", "hello world", "foo_bar baz"},
+		eol:      "\n",
+		encoding: defaultUTF8Encoding(),
+		width:    60,
+		height:   12,
+	}
+
+	// Find with whole word
+	ed.search = searchState{query: "foo", wholeWord: true}
+	if !ed.findNext(1) {
+		t.Fatal("findNext did not find whole-word match")
+	}
+	if len(ed.search.matches) != 2 {
+		t.Fatalf("whole-word matches = %d, want 2 (excluding foo_bar)", len(ed.search.matches))
+	}
+
+	// Replace all
+	ed.search.replace = "qux"
+	if n := ed.replaceAll(); n != 2 {
+		t.Fatalf("replaceAll = %d, want 2", n)
+	}
+	if ed.lines[0] != "qux bar qux" || ed.lines[2] != "foo_bar baz" {
+		t.Fatalf("lines after replaceAll = %#v", ed.lines)
+	}
+
+	// Jump to line:col
+	if err := ed.jumpTo("2:7"); err != nil {
+		t.Fatalf("jumpTo(2:7): %v", err)
+	}
+	if ed.cy != 1 || ed.cx != 6 {
+		t.Fatalf("jumpTo(2:7) -> (%d,%d), want (1,6)", ed.cy, ed.cx)
+	}
+
+	// Jump to linear character offset (@12 -> start of line 2 "hello world")
+	if err := ed.jumpTo("@12"); err != nil {
+		t.Fatalf("jumpTo(@12): %v", err)
+	}
+	if ed.cy != 1 || ed.cx != 0 {
+		t.Fatalf("jumpTo(@12) -> (%d,%d), want (1,0)", ed.cy, ed.cx)
+	}
+
+	// Jump to linear byte offset (0x0C == 12)
+	if err := ed.jumpTo("0x0C"); err != nil {
+		t.Fatalf("jumpTo(0x0C): %v", err)
+	}
+	if ed.cy != 1 || ed.cx != 0 {
+		t.Fatalf("jumpTo(0x0C) -> (%d,%d), want (1,0)", ed.cy, ed.cx)
+	}
+}
+
+func TestEditorEncodingAutoDetectReopenAndBadge(t *testing.T) {
+	// UTF-16LE with BOM
+	utf16Spec, _ := findEncodingByID("utf-16le")
+	utf16Bytes, err := encodeText("héllo\nworld", utf16Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prepend UTF-16LE BOM
+	withBOM := append([]byte{0xFF, 0xFE}, utf16Bytes...)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "u16.txt")
+	if err := os.WriteFile(path, withBOM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := NewEditor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ed.encoding.ID != "utf-16le" {
+		t.Fatalf("detected encoding = %q, want utf-16le", ed.encoding.ID)
+	}
+	if ed.lines[0] != "héllo" {
+		t.Fatalf("decoded line 0 = %q, want %q", ed.lines[0], "héllo")
+	}
+
+	// Prominent non-UTF-8 badge appears in title bar & status bar
+	buf, _ := renderEditorToBuf(t, ed, 80, 10)
+	if !strings.Contains(rowText(buf, 0), "UTF-16LE") {
+		t.Fatalf("title bar %q missing prominent UTF-16LE badge", rowText(buf, 0))
+	}
+	if !strings.Contains(rowText(buf, 9), "UTF-16LE") {
+		t.Fatalf("status bar %q missing UTF-16LE indicator", rowText(buf, 9))
+	}
+
+	// CP437 reopen
+	cp437Spec, _ := findEncodingByID("cp437")
+	cpBytes, err := encodeText("╔══╗", cp437Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed2 := &editorModel{rawBytes: cpBytes, lines: []string{""}, encoding: defaultUTF8Encoding()}
+	ed2.reopenWithEncoding(cp437Spec)
+	if ed2.lines[0] != "╔══╗" {
+		t.Fatalf("reopenWithEncoding(cp437) = %q, want %q", ed2.lines[0], "╔══╗")
+	}
+	if bytes.Equal(cpBytes, []byte("╔══╗")) {
+		t.Fatal("expected CP437 bytes to differ from UTF-8")
+	}
+}
+
+func TestEditorCloseShortcutsAndSavePopupModal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code rune
+		mod  input.KeyMod
+	}{
+		{name: "ctrl+w", code: 'w', mod: input.ModCtrl},
+		{name: "ctrl+q", code: 'q', mod: input.ModCtrl},
+		{name: "f10", code: input.KeyF10},
+		{name: "alt+x", code: 'x', mod: input.ModAlt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed := false
+			ed := &editorModel{lines: []string{"clean"}, encoding: defaultUTF8Encoding(), OnCloseFunc: func() { closed = true }}
+			editorKey(ed, tc.code, tc.mod, "")
+			if !closed {
+				t.Fatalf("%s did not close clean editor", tc.name)
+			}
+		})
+	}
+
+	// Dirty editor opens a centered popup modal instead of a status-bar prompt
+	ed := &editorModel{lines: []string{"unsaved"}, dirty: true, encoding: defaultUTF8Encoding()}
+	editorKey(ed, 'w', input.ModCtrl, "")
+	if ed.modal == nil || !ed.confirmQuit {
+		t.Fatal("Ctrl+W on dirty editor did not open save confirmation modal")
+	}
+	buf, _ := renderEditorToBuf(t, ed, 70, 14)
+	var all strings.Builder
+	for y := 0; y < buf.Height; y++ {
+		all.WriteString(rowText(buf, y))
+		all.WriteByte('\n')
+	}
+	if !strings.Contains(all.String(), "Unsaved Changes") {
+		t.Fatalf("rendered modal missing title:\n%s", all.String())
+	}
+}
+
+func TestEditorPaletteWCAGContrast(t *testing.T) {
+	contrast := func(fg, bg terminal.Color) float64 {
+		lum := func(c terminal.Color) float64 {
+			ch := func(shift uint) float64 {
+				v := float64((uint32(c)>>shift)&0xFF) / 255.0
+				if v <= 0.04045 {
+					return v / 12.92
+				}
+				return math.Pow((v+0.055)/1.055, 2.4)
+			}
+			return 0.2126*ch(16) + 0.7152*ch(8) + 0.0722*ch(0)
+		}
+		l1, l2 := lum(fg), lum(bg)
+		if l1 < l2 {
+			l1, l2 = l2, l1
+		}
+		return (l1 + 0.05) / (l2 + 0.05)
+	}
+
+	pairs := []struct {
+		name string
+		fg   terminal.Color
+		bg   terminal.Color
+	}{
+		{"title", colorTitleFg, colorTitleBg},
+		{"status", colorStatusFg, colorStatusBg},
+		{"status-hint", colorStatusHint, colorStatusBg},
+		{"gutter", colorGutterFg, editorBgColor},
+		{"comment", editorForeground[sidComment], editorBgColor},
+		{"default", editorForeground[sidDefault], editorBgColor},
+		{"keyword", editorForeground[sidKeyword], editorBgColor},
+		{"string", editorForeground[sidString], editorBgColor},
+		{"number", editorForeground[sidNumber], editorBgColor},
+		{"func", editorForeground[sidFunc], editorBgColor},
+		{"type", editorForeground[sidType], editorBgColor},
+		{"operator", editorForeground[sidOperator], editorBgColor},
+		{"selection", editorSelFg, editorSelBg},
+		{"match", colorMatchFg, colorMatchBg},
+		{"active-match", colorMatchFg, colorActiveMatBg},
+		{"warn-badge", colorBadgeWarnFg, colorBadgeWarnBg},
+		{"info-badge", colorBadgeInfoFg, colorBadgeInfoBg},
+		{"modal", colorModalText, colorModalBg},
+	}
+
+	for _, p := range pairs {
+		if r := contrast(p.fg, p.bg); r < 4.5 {
+			t.Errorf("%s contrast ratio = %.2f (fg=#%06X bg=#%06X), want >= 4.5", p.name, r, uint32(p.fg), uint32(p.bg))
+		}
+	}
+}

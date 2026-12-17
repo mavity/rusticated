@@ -1,0 +1,383 @@
+package editor
+
+import (
+	"path/filepath"
+	"unicode"
+
+	"github.com/charmbracelet/x/input"
+	"github.com/mavity/rusticated/kabibi/ui"
+)
+
+func (e *editorModel) requestClose() {
+	if e.dirty {
+		if e.SaveOnExit {
+			if err := e.save(); err != nil {
+				e.status = "save failed: " + err.Error()
+				return
+			}
+			e.triggerClose()
+			return
+		}
+		e.openSaveConfirmModal()
+		return
+	}
+	e.triggerClose()
+}
+
+func (e *editorModel) handleKeyEvent(ev input.KeyPressEvent) {
+	if e == nil {
+		return
+	}
+
+	// Backward compatibility: if a test sets confirmQuit=true directly without opening the modal,
+	// ensure the Save-on-Close popup modal is open and handles the key.
+	if e.confirmQuit && e.modal == nil {
+		e.openSaveConfirmModal()
+	}
+	if e.modal != nil {
+		e.modal.handleEvent(ev)
+		return
+	}
+
+	hasCtrl := ev.Mod.Contains(input.ModCtrl)
+	hasAlt := ev.Mod.Contains(input.ModAlt)
+	hasShift := ev.Mod.Contains(input.ModShift)
+	isCmd := ev.Mod.Contains(input.ModSuper) || ev.Mod.Contains(input.ModMeta)
+	ch := unicode.ToLower(ev.Code)
+
+	// Global editor shortcuts (work in both Text and Hex modes).
+	switch {
+	case ev.Code == input.KeyEscape && !hasCtrl && !hasAlt && !isCmd:
+		e.requestClose()
+		return
+	case ev.Code == input.KeyF10 && !hasCtrl && !hasAlt && !isCmd:
+		e.requestClose()
+		return
+	case (hasCtrl || isCmd) && !hasAlt && !hasShift && (ch == 'w' || ch == 'q'):
+		e.requestClose()
+		return
+	case hasAlt && !hasCtrl && !isCmd && ch == 'x':
+		e.requestClose()
+		return
+	case (ev.Code == input.KeyF2 && !hasCtrl && !hasAlt && !isCmd) || ((hasCtrl || isCmd) && !hasAlt && !hasShift && ch == 's'):
+		if err := e.save(); err != nil {
+			e.status = "save failed: " + err.Error()
+		} else {
+			e.status = "Saved " + filepath.Base(e.path)
+		}
+		return
+	case (ev.Code == input.KeyF4 && !hasCtrl && !hasAlt && !isCmd) || (hasAlt && !hasCtrl && !isCmd && ch == 'h'):
+		e.toggleHexMode()
+		return
+	case ev.Code == input.KeyF8 || (hasAlt && !hasCtrl && !isCmd && ch == 'e'):
+		e.openEncodingModal()
+		return
+	case (hasCtrl || isCmd) && !hasAlt && !hasShift && ch == 'g':
+		e.openGotoModal()
+		return
+	case (hasCtrl || isCmd) && !hasAlt && !hasShift && ch == 'f' || (ev.Code == input.KeyF7 && !hasCtrl && !hasAlt):
+		e.openFindModal(false)
+		return
+	case (hasCtrl && !hasAlt && !isCmd && ch == 'h') || (isCmd && hasAlt && ch == 'f') || (ev.Code == input.KeyF7 && hasCtrl):
+		if !e.hexMode {
+			e.openFindModal(true)
+		}
+		return
+	case ev.Code == input.KeyF3 && !hasCtrl && !hasAlt && !isCmd:
+		if hasShift {
+			e.findNext(-1)
+		} else {
+			e.findNext(1)
+		}
+		return
+	case hasAlt && !hasCtrl && !isCmd && ch == 'z':
+		e.wrapMode = !e.wrapMode
+		e.left = 0
+		if e.wrapMode {
+			e.status = "Word wrap: ON"
+		} else {
+			e.status = "Word wrap: OFF"
+		}
+		return
+	case e.hexMode && hasAlt && !hasCtrl && !isCmd && ch == 'r':
+		e.toggleHexReadOnly()
+		return
+	}
+
+	if e.hexMode {
+		e.handleHexKey(ev)
+		return
+	}
+
+	// Text mode editing & navigation shortcuts.
+	switch ev.Code {
+	case input.KeyEnter:
+		e.deleteSelectionIfAny()
+		e.newline()
+		return
+	case input.KeyTab:
+		if !hasCtrl && !hasAlt && !isCmd {
+			e.deleteSelectionIfAny()
+			e.insertRune('\t')
+		}
+		return
+	case input.KeyBackspace:
+		if isCmd {
+			e.killToLineStart()
+		} else if hasCtrl || hasAlt {
+			e.deleteWordBackward()
+		} else if !e.deleteSelectionIfAny() {
+			e.backspace()
+		}
+		return
+	case input.KeyDelete:
+		if hasCtrl || hasAlt {
+			e.deleteWordForward()
+		} else if !e.deleteSelectionIfAny() {
+			e.deleteForward()
+		}
+		return
+	case input.KeyLeft:
+		if isCmd {
+			e.moveHome(hasShift)
+		} else if hasCtrl || hasAlt {
+			e.moveWord(-1, hasShift)
+		} else {
+			e.moveLeft(hasShift)
+		}
+		e.clampCursor()
+		return
+	case input.KeyRight:
+		if isCmd {
+			e.moveEnd(hasShift)
+		} else if hasCtrl || hasAlt {
+			e.moveWord(1, hasShift)
+		} else {
+			e.moveRight(hasShift)
+		}
+		e.clampCursor()
+		return
+	case input.KeyUp:
+		e.moveVertical(-1, hasShift)
+		e.clampCursor()
+		return
+	case input.KeyDown:
+		e.moveVertical(1, hasShift)
+		e.clampCursor()
+		return
+	case input.KeyHome:
+		if hasCtrl || isCmd {
+			e.moveDocStart(hasShift)
+		} else {
+			e.moveHome(hasShift)
+		}
+		e.clampCursor()
+		return
+	case input.KeyEnd:
+		if hasCtrl || isCmd {
+			e.moveDocEnd(hasShift)
+		} else {
+			e.moveEnd(hasShift)
+		}
+		e.clampCursor()
+		return
+	case input.KeyPgUp:
+		e.moveVertical(-(e.pageRows()), hasShift)
+		e.clampCursor()
+		return
+	case input.KeyPgDown:
+		e.moveVertical(e.pageRows(), hasShift)
+		e.clampCursor()
+		return
+	case input.KeySpace:
+		if !hasCtrl && !hasAlt && !isCmd {
+			e.deleteSelectionIfAny()
+			e.insertRune(' ')
+		}
+		return
+	}
+
+	if isCmd && !hasCtrl && !hasAlt {
+		switch ch {
+		case 'a':
+			e.selectAll()
+			return
+		case 'c':
+			e.copySelection()
+			return
+		case 'x':
+			e.cutSelection()
+			return
+		case 'v':
+			e.pasteClipboard()
+			return
+		}
+	}
+
+	if hasCtrl && !hasAlt && !isCmd {
+		switch ch {
+		case 'a':
+			e.selectAll()
+			return
+		case 'c':
+			e.copySelection()
+			return
+		case 'x':
+			e.cutSelection()
+			return
+		case 'v':
+			e.pasteClipboard()
+			return
+		case 'u':
+			e.killToLineStart()
+			return
+		case 'k':
+			e.killToLineEnd()
+			return
+		case 'e':
+			e.moveEnd(hasShift)
+			e.clampCursor()
+			return
+		}
+		return
+	}
+
+	if hasAlt && !hasCtrl && !isCmd {
+		switch ch {
+		case 'b':
+			e.moveWord(-1, hasShift)
+			e.clampCursor()
+			return
+		case 'f':
+			e.moveWord(1, hasShift)
+			e.clampCursor()
+			return
+		case 'd':
+			e.deleteWordForward()
+			return
+		}
+		return
+	}
+
+	if !hasCtrl && !hasAlt && !isCmd {
+		var text string
+		if ev.Text != "" {
+			text = ev.Text
+		} else if ev.Code >= 32 && ev.Code < 127 {
+			text = string(ev.Code)
+		}
+		if text != "" {
+			e.deleteSelectionIfAny()
+			for _, r := range text {
+				e.insertRune(r)
+			}
+			e.clampCursor()
+		}
+	}
+}
+
+func (e *editorModel) copySelection() {
+	if txt := e.selectionText(); txt != "" {
+		ui.SetClipboard(txt, e.ctx.CopyToClipboard)
+		e.status = "Copied"
+	}
+}
+
+func (e *editorModel) cutSelection() {
+	if txt := e.selectionText(); txt != "" {
+		ui.SetClipboard(txt, e.ctx.CopyToClipboard)
+		e.deleteSelection()
+		e.status = "Cut"
+	}
+}
+
+func (e *editorModel) pasteClipboard() {
+	if txt := ui.GetClipboard(); txt != "" {
+		e.deleteSelectionIfAny()
+		e.insertText(txt)
+		e.clampCursor()
+	}
+}
+
+func (e *editorModel) moveDocStart(extend bool) {
+	e.startSelectIfNeeded(extend)
+	e.cy, e.cx, e.prefCol = 0, 0, 0
+}
+
+func (e *editorModel) moveDocEnd(extend bool) {
+	e.startSelectIfNeeded(extend)
+	e.cy = len(e.lines) - 1
+	e.cx = len(e.curRunes())
+	e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
+}
+
+func (e *editorModel) deleteWordBackward() {
+	if e.deleteSelectionIfAny() {
+		return
+	}
+	if e.cx == 0 {
+		e.backspace()
+		return
+	}
+	runes := e.curRunes()
+	end := e.cx
+	start := end
+	for start > 0 && !isWordRune(runes[start-1]) {
+		start--
+	}
+	for start > 0 && isWordRune(runes[start-1]) {
+		start--
+	}
+	start = snapRuneIndexToGrapheme(e.lines[e.cy], start)
+	e.lines[e.cy] = string(runes[:start]) + string(runes[end:])
+	e.cx = start
+	e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
+	e.invalidate()
+}
+
+func (e *editorModel) deleteWordForward() {
+	if e.deleteSelectionIfAny() {
+		return
+	}
+	runes := e.curRunes()
+	if e.cx >= len(runes) {
+		e.deleteForward()
+		return
+	}
+	start := e.cx
+	end := start
+	for end < len(runes) && !isWordRune(runes[end]) {
+		end++
+	}
+	for end < len(runes) && isWordRune(runes[end]) {
+		end++
+	}
+	e.lines[e.cy] = string(runes[:start]) + string(runes[end:])
+	e.invalidate()
+}
+
+func (e *editorModel) killToLineStart() {
+	if e.deleteSelectionIfAny() {
+		return
+	}
+	if e.cx == 0 {
+		return
+	}
+	runes := e.curRunes()
+	e.lines[e.cy] = string(runes[e.cx:])
+	e.cx = 0
+	e.prefCol = 0
+	e.invalidate()
+}
+
+func (e *editorModel) killToLineEnd() {
+	if e.deleteSelectionIfAny() {
+		return
+	}
+	runes := e.curRunes()
+	if e.cx >= len(runes) {
+		return
+	}
+	e.lines[e.cy] = string(runes[:e.cx])
+	e.invalidate()
+}
