@@ -713,9 +713,13 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 
 	type DosData struct {
 		BootstrapOffset int64
+		BootstrapLength int64
 	}
 	var renderedDos bytes.Buffer
-	if err := bootTmplDos.Execute(&renderedDos, DosData{BootstrapOffset: bootstrapOffset + 1}); err != nil {
+	if err := bootTmplDos.Execute(&renderedDos, DosData{
+		BootstrapOffset: bootstrapOffset + 1,
+		BootstrapLength: int64(len(normBoot)),
+	}); err != nil {
 		return fmt.Errorf("execute dos stub template: %w", err)
 	}
 

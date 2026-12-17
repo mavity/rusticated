@@ -1493,7 +1493,7 @@ fn abiNetAccept(ov: *pal_abi.Overlapped, listener: u64) callconv(pal_abi.pal_cc)
         completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
-    const res = sys.sys3(sys.NR.accept, @intCast(he.fd), 0, 0);
+    const res = sys.sys4(sys.NR.accept4, @intCast(he.fd), 0, 0, sys.O_NONBLOCK | 0o2000000);
     if (sys.isErr(res)) |e| {
         if (e == 11) { // EAGAIN
             const op = allocOp(s) orelse {
@@ -1509,10 +1509,6 @@ fn abiNetAccept(ov: *pal_abi.Overlapped, listener: u64) callconv(pal_abi.pal_cc)
         return;
     }
     const cli_fd: i32 = @intCast(res);
-    const fl = sys.sys3(sys.NR.fcntl, @intCast(cli_fd), 3, 0);
-    if (sys.isErr(fl) == null) {
-        _ = sys.sys3(sys.NR.fcntl, @intCast(cli_fd), 4, fl | sys.O_NONBLOCK);
-    }
     const cli_he = allocHandle(s) orelse {
         _ = sys.sys1(sys.NR.close, @intCast(cli_fd));
         completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -2669,16 +2665,12 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                 if (!op.used) continue;
                 const gov = op.guest_ov.?;
                 if (op.kind == .accept) {
-                    const ares = sys.sys3(sys.NR.accept, @intCast(op.fd), 0, 0);
+                    const ares = sys.sys4(sys.NR.accept4, @intCast(op.fd), 0, 0, sys.O_NONBLOCK | 0o2000000);
                     freeOp(s, op);
                     if (sys.isErr(ares)) |e| {
                         completeInline(gov, sys.mapLinuxErrno(e), 0, 0);
                     } else {
                         const cli_fd: i32 = @intCast(ares);
-                        const fl = sys.sys3(sys.NR.fcntl, @intCast(cli_fd), 3, 0);
-                        if (sys.isErr(fl) == null) {
-                            _ = sys.sys3(sys.NR.fcntl, @intCast(cli_fd), 4, fl | sys.O_NONBLOCK);
-                        }
                         if (allocHandle(s)) |cli_he| {
                             cli_he.fd = cli_fd;
                             cli_he.is_socket = true;

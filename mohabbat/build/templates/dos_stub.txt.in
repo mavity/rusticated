@@ -1,1 +1,1 @@
-MZ=1;eval "$(tail -c +{{.BootstrapOffset}} "$0")";exit
+MZ=1;eval "$(tail -c +{{.BootstrapOffset}} "$0"|head -c {{.BootstrapLength}})";exit

@@ -86,9 +86,10 @@ func TestDosStubAndBootstrapTemplates(t *testing.T) {
 
 	type DosData struct {
 		BootstrapOffset int64
+		BootstrapLength int64
 	}
 	var buf bytes.Buffer
-	if err := dosTmpl.Execute(&buf, DosData{BootstrapOffset: 1075420}); err != nil {
+	if err := dosTmpl.Execute(&buf, DosData{BootstrapOffset: 14973575, BootstrapLength: 4755}); err != nil {
 		t.Fatalf("execute dos_stub.txt.in: %v", err)
 	}
 	rendered := bytes.ReplaceAll(buf.Bytes(), []byte("\r\n"), []byte("\n"))
