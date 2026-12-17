@@ -150,17 +150,20 @@ func TestRusticatedABITimerProgress(t *testing.T) {
 	}
 }
 
-func TestRusticatedABIRepeatedIdleWithActiveLongTimer(t *testing.T) {
+func TestRusticatedABIRepeatedIdleWithPendingLongTimer(t *testing.T) {
+	dir := t.TempDir()
 	longTimer := time.NewTimer(10 * time.Second)
 	defer longTimer.Stop()
 
-	for i := 0; i < 320; i++ {
-		time.Sleep(time.Millisecond)
+	for i := 0; i < 300; i++ {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("stat with pending 10s timer (iter %d): %v", i, err)
+		}
 	}
 
 	select {
 	case <-longTimer.C:
-		t.Fatal("10s timer fired early during repeated short sleeps")
+		t.Fatal("10s timer fired early during repeated idle cycles")
 	default:
 	}
 }

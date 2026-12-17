@@ -6,7 +6,11 @@ pub const DEFAULT_T_IDLE_NS: u64 = 5_000_000_000; // 5 s linear retirement step
 pub const MAX_POOL_WORKERS: usize = 64;
 pub const WORKER_STACK_BYTES: usize = 256 * 1024;
 pub const GUARD_PAGE_BYTES: usize = 4096;
-pub const QUEUE_CAP: usize = 256;
+
+pub const WorkNode = struct {
+    next: ?*WorkNode = null,
+    op: *anyopaque = undefined,
+};
 
 /// Implements the Spec §7 / 10.9 Thread-Spawn Pacing Law and Linear Time-Based Retirement.
 pub const PacedScalingPolicy = struct {
@@ -99,7 +103,7 @@ pub const WorkerSlot = struct {
     slot_idx: u16 = 0,
 };
 
-pub const ExecWorkFn = *const fn (*anyopaque, u16) void;
+pub const ExecWorkFn = *const fn (*anyopaque, *anyopaque) void;
 
 pub const LinuxWorkerPool = struct {
     policy: PacedScalingPolicy = .{},
@@ -109,9 +113,8 @@ pub const LinuxWorkerPool = struct {
     event_fd: i32 = -1,
     exec_fn: ExecWorkFn,
     ctx: *anyopaque,
-    queue: [QUEUE_CAP]u16 = @splat(0),
-    q_head: usize = 0,
-    q_tail: usize = 0,
+    q_head: ?*WorkNode = null,
+    q_tail: ?*WorkNode = null,
     slots: [MAX_POOL_WORKERS]WorkerSlot = @splat(.{}),
 
     pub fn init(event_fd: i32, ctx: *anyopaque, exec_fn: ExecWorkFn) LinuxWorkerPool {
@@ -143,15 +146,18 @@ pub const LinuxWorkerPool = struct {
         self.mutex.unlock();
     }
 
-    pub fn submit(self: *LinuxWorkerPool, op_idx: u16) bool {
+    pub fn submit(self: *LinuxWorkerPool, node: *WorkNode, op: *anyopaque) bool {
         self.reclaimRetired();
+        node.next = null;
+        node.op = op;
         self.mutex.lock();
-        if (self.policy.queued_items >= QUEUE_CAP) {
-            self.mutex.unlock();
-            return false;
+        if (self.q_tail) |tail| {
+            tail.next = node;
+            self.q_tail = node;
+        } else {
+            self.q_head = node;
+            self.q_tail = node;
         }
-        self.queue[self.q_tail] = op_idx;
-        self.q_tail = (self.q_tail + 1) % QUEUE_CAP;
         self.policy.queued_items += 1;
 
         const now_ns = monotonicNs();
@@ -234,14 +240,16 @@ pub const LinuxWorkerPool = struct {
 
         while (@atomicLoad(u32, &self.stopping, .acquire) == 0) {
             self.mutex.lock();
-            if (self.policy.queued_items > 0) {
-                const op_idx = self.queue[self.q_head];
-                self.q_head = (self.q_head + 1) % QUEUE_CAP;
-                self.policy.queued_items -= 1;
+            if (self.q_head) |node| {
+                self.q_head = node.next;
+                if (self.q_head == null) self.q_tail = null;
+                node.next = null;
+                const op = node.op;
+                if (self.policy.queued_items > 0) self.policy.queued_items -= 1;
                 self.policy.busy_workers += 1;
                 self.mutex.unlock();
 
-                self.exec_fn(self.ctx, op_idx);
+                self.exec_fn(self.ctx, op);
                 if (self.event_fd >= 0) {
                     var inc: u64 = 1;
                     _ = sys.sys3(sys.NR.write, @intCast(self.event_fd), @intFromPtr(&inc), @sizeOf(u64));

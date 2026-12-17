@@ -22,7 +22,6 @@ const UnixPlatformHost = extern struct {
 };
 
 const MAX_HANDLES = 64;
-const MAX_OPS = 80;
 
 const HandleEntry = struct {
     used: bool = false,
@@ -76,6 +75,9 @@ const WorkOpKind = enum(u8) {
 
 const PendingOp = struct {
     used: bool = false,
+    prev: ?*PendingOp = null,
+    next: ?*PendingOp = null,
+    work_node: pool_mod.WorkNode = .{},
     kind: OpKind = .none,
     work_kind: WorkOpKind = .none,
     guest_ov: ?*pal_abi.Overlapped = null,
@@ -112,7 +114,8 @@ const PalState = struct {
     handles_mu: [64]u8 align(8) = @splat(0),
     next_token: u64 = 3,
     handles: [MAX_HANDLES]HandleEntry = @splat(.{}),
-    ops: [MAX_OPS]PendingOp = @splat(.{}),
+    active_ops_head: ?*PendingOp = null,
+    free_ops_head: ?*PendingOp = null,
     pending_count: usize = 0,
     saved_termios: sys.Termios = .{},
     has_saved_termios: bool = false,
@@ -201,8 +204,14 @@ inline fn hostPtr() *const UnixPlatformHost {
     return @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET));
 }
 
+var test_state: ?*PalState = null;
+
 inline fn statePtr() *PalState {
-    return @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_GLOBALS_OFFSET));
+    if (builtin.is_test) {
+        return test_state orelse unreachable;
+    } else {
+        return @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_GLOBALS_OFFSET));
+    }
 }
 
 fn sym(s: *PalState, name: [*:0]const u8) ?*anyopaque {
@@ -257,23 +266,50 @@ fn allocHandle(s: *PalState) ?*HandleEntry {
     return null;
 }
 
-fn allocOp(s: *PalState) ?*PendingOp {
-    for (&s.ops) |*op| {
-        if (!op.used) {
-            op.* = .{ .used = true };
-            s.pending_count += 1;
-            return op;
-        }
+fn allocOpSlab(s: *PalState) bool {
+    const slab_bytes = darwinPageAlign(4096);
+    const raw_ptr: [*]u8 = if (s.p_mmap) |mm| blk: {
+        // PROT_READ | PROT_WRITE (3), MAP_PRIVATE | MAP_ANON (0x1002)
+        const p = mm(null, slab_bytes, 3, 0x1002, -1, 0);
+        if (p == null or @intFromPtr(p) == std.math.maxInt(usize)) return false;
+        break :blk @ptrCast(p.?);
+    } else if (builtin.is_test) blk: {
+        const slice = std.heap.page_allocator.alloc(u8, slab_bytes) catch return false;
+        break :blk slice.ptr;
+    } else return false;
+
+    const count = slab_bytes / @sizeOf(PendingOp);
+    if (count == 0) return false;
+    const slots: [*]PendingOp = @ptrCast(@alignCast(raw_ptr));
+    var i: usize = count;
+    while (i > 0) {
+        i -= 1;
+        slots[i] = .{ .next = s.free_ops_head };
+        s.free_ops_head = &slots[i];
     }
-    return null;
+    return true;
+}
+
+fn allocOp(s: *PalState) ?*PendingOp {
+    if (s.free_ops_head == null) {
+        if (!allocOpSlab(s)) return null;
+    }
+    const op = s.free_ops_head orelse return null;
+    s.free_ops_head = op.next;
+    op.* = .{ .used = true, .next = s.active_ops_head };
+    if (s.active_ops_head) |head| head.prev = op;
+    s.active_ops_head = op;
+    s.pending_count += 1;
+    return op;
 }
 
 fn freeOp(s: *PalState, op: *PendingOp) void {
     if (op.used) {
-        op.used = false;
-        op.kind = .none;
-        op.work_kind = .none;
+        if (op.prev) |p| p.next = op.next else s.active_ops_head = op.next;
+        if (op.next) |n| n.prev = op.prev;
         if (s.pending_count > 0) s.pending_count -= 1;
+        op.* = .{ .next = s.free_ops_head };
+        s.free_ops_head = op;
     }
 }
 
@@ -320,10 +356,6 @@ fn isRegularFile(s: *PalState, fd: i32) bool {
     var st: sys.Stat = .{};
     if (fs(fd, &st) != 0) return false;
     return (st.st_mode & 0o170000) == 0o100000;
-}
-
-fn opIndex(s: *PalState, op: *PendingOp) u16 {
-    return @intCast((@intFromPtr(op) - @intFromPtr(&s.ops[0])) / @sizeOf(PendingOp));
 }
 
 // ─── PalAbiTable Implementations ─────────────────────────────────────────────
@@ -533,7 +565,9 @@ fn abiTimerSet(ov: *pal_abi.Overlapped, delay_ms: u32) callconv(pal_abi.pal_cc) 
 
 fn abiCancel(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
     const s = statePtr();
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.guest_ov == ov) {
             @atomicStore(bool, &op.canceled, true, .release);
             if (op.kind == .worker_op) {
@@ -555,14 +589,15 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
             completeInline(ov, pal_abi.ERROR_CANCELED, 0, 0);
             return;
         }
+        cur = nxt;
     }
 }
 
 fn submitOrRunInline(s: *PalState, op: *PendingOp) void {
     if (s.pool_ptr) |pool| {
-        if (pool.submit(opIndex(s, op))) return;
+        if (pool.submit(&op.work_node, op)) return;
     }
-    executeWorkItem(s, opIndex(s, op));
+    executeWorkItem(s, op);
     finishWorkerOp(s, op);
 }
 
@@ -1039,9 +1074,9 @@ fn execNetCertVerify(s: *PalState, op: *PendingOp) void {
     op.res_ext = 0;
 }
 
-fn executeWorkItem(ctx: *anyopaque, op_idx: u16) void {
+fn executeWorkItem(ctx: *anyopaque, op_ptr: *anyopaque) void {
     const s: *PalState = @ptrCast(@alignCast(ctx));
-    const op = &s.ops[op_idx];
+    const op: *PendingOp = @ptrCast(@alignCast(op_ptr));
     op.res_err = 0;
     op.res_cont = 0;
     op.res_ext = 0;
@@ -2154,8 +2189,9 @@ pub fn unixPlatformMain() callconv(.c) i32 {
 
         if (s.pool_ptr) |pool| {
             var drained = false;
-            while (pool.popDone()) |done_idx| {
-                finishWorkerOp(s, &s.ops[done_idx]);
+            while (pool.popDone()) |done_ptr| {
+                const done_op: *PendingOp = @ptrCast(@alignCast(done_ptr));
+                finishWorkerOp(s, done_op);
                 drained = true;
             }
             if (drained) continue;
@@ -2165,7 +2201,10 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         var min_ms: c_int = -1;
         var fired = false;
 
-        for (&s.ops) |*op| {
+        var cur_op = s.active_ops_head;
+        while (cur_op) |op| {
+            const nxt_op = op.next;
+            defer cur_op = nxt_op;
             if (!op.used) continue;
             if (op.kind == .timer or op.kind == .system_info_wait) {
                 if (op.deadline_ms <= now) {
@@ -2213,8 +2252,9 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                     var drain_buf: [64]u8 = undefined;
                     if (s.p_read) |r| _ = r(s.wake_rd_fd, &drain_buf, drain_buf.len);
                     if (s.pool_ptr) |pool| {
-                        while (pool.popDone()) |done_idx| {
-                            finishWorkerOp(s, &s.ops[done_idx]);
+                        while (pool.popDone()) |done_ptr| {
+                            const done_op: *PendingOp = @ptrCast(@alignCast(done_ptr));
+                            finishWorkerOp(s, done_op);
                         }
                     }
                     continue;
@@ -2425,4 +2465,24 @@ test "Darwin errno mapping, stat projection, DER guard, and IPv4 parsing" {
     const ip = parseIpv4("127.0.0.1") orelse return error.TestExpectedEqual;
     try std.testing.expectEqualSlices(u8, &[_]u8{ 127, 0, 0, 1 }, &ip);
     try std.testing.expect(parseIpv4("999.0.0.1") == null);
+}
+
+test "Darwin PAL allocOp and timer_set scale beyond 80 concurrent ops" {
+    var state: PalState = .{};
+    test_state = &state;
+    defer test_state = null;
+
+    var ovs: [512]pal_abi.Overlapped = @splat(.{});
+    for (&ovs, 0..) |*ov, i| {
+        abiTimerSet(ov, @intCast(1000 + i));
+        try std.testing.expectEqual(@as(u32, 0), ov.flags);
+    }
+    try std.testing.expectEqual(@as(usize, 512), state.pending_count);
+
+    for (&ovs) |*ov| {
+        abiCancel(ov);
+        try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov.flags);
+        try std.testing.expectEqual(pal_abi.ERROR_CANCELED, ov.@"error");
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.pending_count);
 }

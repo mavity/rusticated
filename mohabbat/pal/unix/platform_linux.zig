@@ -19,7 +19,7 @@ const UnixPlatformHost = extern struct {
 };
 
 const MAX_HANDLES = 256;
-const MAX_OPS = 256;
+const STACK_POLL_CAP = 256;
 
 const HandleEntry = struct {
     used: bool = false,
@@ -72,6 +72,9 @@ const WorkOpKind = enum(u8) {
 
 const PendingOp = struct {
     used: bool = false,
+    prev: ?*PendingOp = null,
+    next: ?*PendingOp = null,
+    work_node: worker_pool.WorkNode = .{},
     kind: OpKind = .none,
     work_kind: WorkOpKind = .none,
     guest_ov: ?*pal_abi.Overlapped = null,
@@ -102,8 +105,13 @@ const PalState = struct {
     host: UnixPlatformHost = undefined,
     next_token: u64 = 3,
     handles: [MAX_HANDLES]HandleEntry = @splat(.{}),
-    ops: [MAX_OPS]PendingOp = @splat(.{}),
+    active_ops_head: ?*PendingOp = null,
+    free_ops_head: ?*PendingOp = null,
     pending_count: usize = 0,
+    poll_pfds: ?[*]sys.PollFd = null,
+    poll_ops: ?[*]?*PendingOp = null,
+    poll_cap: usize = 0,
+    poll_buf_bytes: usize = 0,
     saved_termios: sys.Termios = .{},
     has_saved_termios: bool = false,
     signal_fd: i32 = -1,
@@ -175,23 +183,70 @@ fn allocHandle(s: *PalState) ?*HandleEntry {
     return null;
 }
 
-fn allocOp(s: *PalState) ?*PendingOp {
-    for (&s.ops) |*op| {
-        if (!op.used) {
-            op.* = .{ .used = true };
-            s.pending_count += 1;
-            return op;
-        }
+fn allocOpSlab(s: *PalState) bool {
+    const slab_bytes: usize = 4096;
+    const raw_addr: usize = if (builtin.is_test) blk: {
+        const slice = std.heap.page_allocator.alloc(u8, slab_bytes) catch return false;
+        break :blk @intFromPtr(slice.ptr);
+    } else blk: {
+        const res = sys.sys6(sys.NR.mmap, 0, slab_bytes, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+        if (sys.isErr(res) != null) return false;
+        break :blk res;
+    };
+    const count = slab_bytes / @sizeOf(PendingOp);
+    if (count == 0) return false;
+    const slots: [*]PendingOp = @ptrFromInt(raw_addr);
+    var i: usize = count;
+    while (i > 0) {
+        i -= 1;
+        slots[i] = .{ .next = s.free_ops_head };
+        s.free_ops_head = &slots[i];
     }
-    return null;
+    return true;
+}
+
+fn allocOp(s: *PalState) ?*PendingOp {
+    if (s.free_ops_head == null) {
+        if (!allocOpSlab(s)) return null;
+    }
+    const op = s.free_ops_head orelse return null;
+    s.free_ops_head = op.next;
+    op.* = .{ .used = true, .next = s.active_ops_head };
+    if (s.active_ops_head) |head| head.prev = op;
+    s.active_ops_head = op;
+    s.pending_count += 1;
+    return op;
 }
 
 fn freeOp(s: *PalState, op: *PendingOp) void {
     if (op.used) {
-        op.used = false;
-        op.kind = .none;
+        if (op.prev) |p| p.next = op.next else s.active_ops_head = op.next;
+        if (op.next) |n| n.prev = op.prev;
         if (s.pending_count > 0) s.pending_count -= 1;
+        op.* = .{ .next = s.free_ops_head };
+        s.free_ops_head = op;
     }
+}
+
+fn ensurePollBuf(s: *PalState, needed: usize) bool {
+    if (s.poll_cap >= needed and s.poll_pfds != null and s.poll_ops != null) return true;
+    var new_cap: usize = if (s.poll_cap > 0) s.poll_cap else STACK_POLL_CAP;
+    while (new_cap < needed) new_cap *= 2;
+    const pfds_bytes = new_cap * @sizeOf(sys.PollFd);
+    const ops_offset = (pfds_bytes + @alignOf(?*PendingOp) - 1) & ~(@as(usize, @alignOf(?*PendingOp) - 1));
+    const total_bytes = pageAlign(ops_offset + new_cap * @sizeOf(?*PendingOp));
+    const res = sys.sys6(sys.NR.mmap, 0, total_bytes, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    if (sys.isErr(res) != null) return false;
+    if (s.poll_pfds) |old_ptr| {
+        if (s.poll_buf_bytes > 0) {
+            _ = sys.sys2(sys.NR.munmap, @intFromPtr(old_ptr), s.poll_buf_bytes);
+        }
+    }
+    s.poll_pfds = @ptrFromInt(res);
+    s.poll_ops = @ptrFromInt(res + ops_offset);
+    s.poll_cap = new_cap;
+    s.poll_buf_bytes = total_bytes;
+    return true;
 }
 
 fn toCPath(ptr: [*]const u8, len: usize, buf: *[4096]u8) ?[*:0]const u8 {
@@ -543,7 +598,9 @@ fn abiTimerSet(ov: *pal_abi.Overlapped, delay_ms: u32) callconv(pal_abi.pal_cc) 
 
 fn abiCancel(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
     const s = statePtr();
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.guest_ov == ov) {
             if (op.kind == .worker_op) {
                 @atomicStore(bool, &op.canceled, true, .release);
@@ -557,6 +614,7 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
             completeInline(ov, pal_abi.ERROR_CANCELED, 0, 0);
             return;
         }
+        cur = nxt;
     }
 }
 
@@ -921,9 +979,9 @@ fn execPathStat(op: *PendingOp) void {
     op.res_err = 0;
 }
 
-fn executeWorkItem(ctx: *anyopaque, op_idx: u16) void {
+fn executeWorkItem(ctx: *anyopaque, op_ptr: *anyopaque) void {
     const s: *PalState = @ptrCast(@alignCast(ctx));
-    const op = &s.ops[op_idx];
+    const op: *PendingOp = @ptrCast(@alignCast(op_ptr));
     switch (op.work_kind) {
         .path_open => execPathOpen(op),
         .dir_read => execDirRead(op),
@@ -1077,15 +1135,11 @@ fn executeWorkItem(ctx: *anyopaque, op_idx: u16) void {
     @atomicStore(u32, &op.worker_done, 1, .release);
 }
 
-fn opIndex(s: *PalState, op: *PendingOp) u16 {
-    return @intCast((@intFromPtr(op) - @intFromPtr(&s.ops[0])) / @sizeOf(PendingOp));
-}
-
 fn submitOrRunInline(s: *PalState, op: *PendingOp) void {
     if (s.pool_ptr) |pool| {
-        if (pool.submit(opIndex(s, op))) return;
+        if (pool.submit(&op.work_node, op)) return;
     }
-    executeWorkItem(s, opIndex(s, op));
+    executeWorkItem(s, op);
     finishWorkerOp(s, op);
 }
 
@@ -2523,12 +2577,15 @@ fn ensureSignalFd(s: *PalState, signum: u32) bool {
 }
 
 fn dispatchSignal(s: *PalState, signum: u32) void {
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.kind == .signal_wait and op.signum == signum) {
             const gov = op.guest_ov.?;
             freeOp(s, op);
             completeInline(gov, 0, 0, 0);
         }
+        cur = nxt;
     }
 }
 
@@ -2544,13 +2601,16 @@ fn abiSignalWait(ov: *pal_abi.Overlapped, signum: u32) callconv(pal_abi.pal_cc) 
             return;
         }
     }
-    for (&s.ops) |*op| {
+    var cur = s.active_ops_head;
+    while (cur) |op| {
+        const nxt = op.next;
         if (op.used and op.kind == .signal_wait and op.signum == signum) {
             const prev_ov = op.guest_ov.?;
             freeOp(s, op);
             completeInline(prev_ov, pal_abi.ERROR_CANCELED, 0, 0);
             break;
         }
+        cur = nxt;
     }
     const op = allocOp(s) orelse {
         completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -2629,7 +2689,8 @@ const SYSTEM_INFO_POLL_NS: u64 = 250 * 1_000_000;
 
 fn armSystemInfoWait(s: *PalState, ov: *pal_abi.Overlapped) void {
     var has_waiter = false;
-    for (&s.ops) |*existing| {
+    var cur = s.active_ops_head;
+    while (cur) |existing| : (cur = existing.next) {
         if (existing.used and existing.kind == .system_info_wait) {
             has_waiter = true;
             break;
@@ -2650,7 +2711,8 @@ fn armSystemInfoWait(s: *PalState, ov: *pal_abi.Overlapped) void {
 
 fn processSystemInfoTimers(s: *PalState, now: u64) bool {
     var due = false;
-    for (&s.ops) |*op| {
+    var scan = s.active_ops_head;
+    while (scan) |op| : (scan = op.next) {
         if (op.used and op.kind == .system_info_wait and op.deadline_ns <= now) {
             due = true;
             break;
@@ -2658,16 +2720,20 @@ fn processSystemInfoTimers(s: *PalState, now: u64) bool {
     }
     if (!due) return false;
     if (pollSystemContextChanged(s)) {
-        for (&s.ops) |*op| {
+        var cur = s.active_ops_head;
+        while (cur) |op| {
+            const nxt = op.next;
             if (op.used and op.kind == .system_info_wait) {
                 const gov = op.guest_ov.?;
                 freeOp(s, op);
                 completeInline(gov, 0, 0, 0);
             }
+            cur = nxt;
         }
         return true;
     }
-    for (&s.ops) |*op| {
+    var upd = s.active_ops_head;
+    while (upd) |op| : (upd = op.next) {
         if (op.used and op.kind == .system_info_wait and op.deadline_ns <= now) {
             op.deadline_ns = now + SYSTEM_INFO_POLL_NS;
         }
@@ -2812,8 +2878,15 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         entry();
         if (s.pending_count == 0) break;
 
-        var pfds: [MAX_OPS + 2]sys.PollFd = undefined;
-        var op_idx: [MAX_OPS + 2]usize = undefined;
+        var stack_pfds: [STACK_POLL_CAP]sys.PollFd = undefined;
+        var stack_ops: [STACK_POLL_CAP]?*PendingOp = undefined;
+        const needed_pfds = s.pending_count + 2;
+        var pfds: []sys.PollFd = stack_pfds[0..];
+        var pfd_ops: []?*PendingOp = stack_ops[0..];
+        if (needed_pfds > STACK_POLL_CAP and ensurePollBuf(s, needed_pfds)) {
+            pfds = s.poll_pfds.?[0..s.poll_cap];
+            pfd_ops = s.poll_ops.?[0..s.poll_cap];
+        }
         var pfd_count: usize = 0;
 
         const now = monotonicNs();
@@ -2823,16 +2896,20 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         var event_pfd_idx: ?usize = null;
 
         // Harvest any worker_op items already completed before sleeping.
-        for (&s.ops) |*op| {
+        var harvest = s.active_ops_head;
+        while (harvest) |op| {
+            const nxt = op.next;
             if (op.used and op.kind == .worker_op and @atomicLoad(u32, &op.worker_done, .acquire) != 0) {
                 finishWorkerOp(s, op);
                 fired = true;
             }
+            harvest = nxt;
         }
 
         if (s.event_fd >= 0 and pfd_count < pfds.len) {
             var has_worker = false;
-            for (&s.ops) |*op| {
+            var cur_w = s.active_ops_head;
+            while (cur_w) |op| : (cur_w = op.next) {
                 if (op.used and op.kind == .worker_op) {
                     has_worker = true;
                     break;
@@ -2841,14 +2918,15 @@ pub fn unixPlatformMain() callconv(.c) i32 {
             if (has_worker) {
                 event_pfd_idx = pfd_count;
                 pfds[pfd_count] = .{ .fd = s.event_fd, .events = sys.POLLIN, .revents = 0 };
-                op_idx[pfd_count] = 0;
+                pfd_ops[pfd_count] = null;
                 pfd_count += 1;
             }
         }
 
         if (s.signal_fd >= 0 and pfd_count < pfds.len) {
             var has_sig_waiter = false;
-            for (&s.ops) |*op| {
+            var cur_s = s.active_ops_head;
+            while (cur_s) |op| : (cur_s = op.next) {
                 if (op.used and op.kind == .signal_wait) {
                     has_sig_waiter = true;
                     break;
@@ -2857,12 +2935,15 @@ pub fn unixPlatformMain() callconv(.c) i32 {
             if (has_sig_waiter) {
                 signal_pfd_idx = pfd_count;
                 pfds[pfd_count] = .{ .fd = s.signal_fd, .events = sys.POLLIN, .revents = 0 };
-                op_idx[pfd_count] = 0;
+                pfd_ops[pfd_count] = null;
                 pfd_count += 1;
             }
         }
 
-        for (&s.ops, 0..) |*op, idx| {
+        var cur_op = s.active_ops_head;
+        while (cur_op) |op| {
+            const nxt_op = op.next;
+            defer cur_op = nxt_op;
             if (!op.used) continue;
             if (op.kind == .timer or op.kind == .system_info_wait) {
                 if (op.kind == .timer and op.deadline_ns <= now) {
@@ -2889,7 +2970,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                             if (min_wait_ns == null or rem < min_wait_ns.?) min_wait_ns = rem;
                             if (pfd_count < pfds.len) {
                                 pfds[pfd_count] = .{ .fd = op.fd, .events = sys.POLLIN, .revents = 0 };
-                                op_idx[pfd_count] = idx;
+                                pfd_ops[pfd_count] = op;
                                 pfd_count += 1;
                             }
                             continue;
@@ -2904,17 +2985,17 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                     if (min_wait_ns == null or rem < min_wait_ns.?) min_wait_ns = rem;
                     if (pfd_count < pfds.len) {
                         pfds[pfd_count] = .{ .fd = op.fd, .events = sys.POLLIN, .revents = 0 };
-                        op_idx[pfd_count] = idx;
+                        pfd_ops[pfd_count] = op;
                         pfd_count += 1;
                     }
                 }
             } else if ((op.kind == .read_fd or op.kind == .accept or op.kind == .udp_read) and pfd_count < pfds.len) {
                 pfds[pfd_count] = .{ .fd = op.fd, .events = sys.POLLIN, .revents = 0 };
-                op_idx[pfd_count] = idx;
+                pfd_ops[pfd_count] = op;
                 pfd_count += 1;
             } else if ((op.kind == .write_fd or op.kind == .net_connect) and pfd_count < pfds.len) {
                 pfds[pfd_count] = .{ .fd = op.fd, .events = sys.POLLOUT, .revents = 0 };
-                op_idx[pfd_count] = idx;
+                pfd_ops[pfd_count] = op;
                 pfd_count += 1;
             } else if (op.kind == .wait_proc) {
                 var status: i32 = 0;
@@ -2946,17 +3027,20 @@ pub fn unixPlatformMain() callconv(.c) i32 {
             break :blk @intFromPtr(&ts);
         } else 0;
 
-        _ = sys.sys4(sys.NR.ppoll, @intFromPtr(&pfds), pfd_count, ts_ptr, 0);
+        _ = sys.sys4(sys.NR.ppoll, @intFromPtr(pfds.ptr), pfd_count, ts_ptr, 0);
 
         for (0..pfd_count) |i| {
             if (pfds[i].revents != 0) {
                 if (event_pfd_idx != null and i == event_pfd_idx.?) {
                     var cnt: u64 = 0;
                     _ = sys.sys3(sys.NR.read, @intCast(s.event_fd), @intFromPtr(&cnt), @sizeOf(u64));
-                    for (&s.ops) |*wop| {
+                    var cur_done = s.active_ops_head;
+                    while (cur_done) |wop| {
+                        const nxt_done = wop.next;
                         if (wop.used and wop.kind == .worker_op and @atomicLoad(u32, &wop.worker_done, .acquire) != 0) {
                             finishWorkerOp(s, wop);
                         }
+                        cur_done = nxt_done;
                     }
                     continue;
                 }
@@ -2969,7 +3053,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                     }
                     continue;
                 }
-                const op = &s.ops[op_idx[i]];
+                const op = pfd_ops[i] orelse continue;
                 if (!op.used) continue;
                 const gov = op.guest_ov.?;
                 if (op.kind == .accept) {
@@ -3341,4 +3425,24 @@ test "linux PAL DNS response parser handles multi-record A responses" {
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, out[4..8], .little));
     try std.testing.expectEqualSlices(u8, &.{ 4, 4 }, out[8..10]);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, out[10..18]);
+}
+
+test "linux PAL allocOp and timer_set scale beyond 256 concurrent ops" {
+    var state: PalState = .{};
+    test_state = &state;
+    defer test_state = null;
+
+    var ovs: [512]pal_abi.Overlapped = @splat(.{});
+    for (&ovs, 0..) |*ov, i| {
+        abiTimerSet(ov, @intCast(1000 + i));
+        try std.testing.expectEqual(@as(u32, 0), ov.flags);
+    }
+    try std.testing.expectEqual(@as(usize, 512), state.pending_count);
+
+    for (&ovs) |*ov| {
+        abiCancel(ov);
+        try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov.flags);
+        try std.testing.expectEqual(pal_abi.ERROR_CANCELED, ov.@"error");
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.pending_count);
 }

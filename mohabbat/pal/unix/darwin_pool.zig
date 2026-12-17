@@ -4,7 +4,11 @@ pub const DEFAULT_T_READY_NS: u64 = 50_000;
 pub const DEFAULT_T_IDLE_NS: u64 = 5_000_000_000;
 pub const MAX_POOL_WORKERS: usize = 64;
 pub const WORKER_STACK_BYTES: usize = 64 * 1024;
-pub const QUEUE_CAP: usize = 256;
+
+pub const WorkNode = struct {
+    next: ?*WorkNode = null,
+    op: *anyopaque = undefined,
+};
 
 /// Implements the Spec §7 / 10.9 Thread-Spawn Pacing Law and Linear Time-Based Retirement.
 pub const PacedScalingPolicy = struct {
@@ -76,7 +80,7 @@ pub const WorkerSlot = struct {
     slot_idx: u16 = 0,
 };
 
-pub const ExecWorkFn = *const fn (*anyopaque, u16) void;
+pub const ExecWorkFn = *const fn (*anyopaque, *anyopaque) void;
 
 pub const DarwinWorkerPool = struct {
     policy: PacedScalingPolicy = .{},
@@ -101,13 +105,10 @@ pub const DarwinWorkerPool = struct {
     p_write: ?*const fn (i32, [*]const u8, usize) callconv(.c) isize = null,
     p_clock_gettime: ?*const fn (c_int, *Timespec) callconv(.c) c_int = null,
 
-    queue: [QUEUE_CAP]u16 = @splat(0),
-    q_head: usize = 0,
-    q_tail: usize = 0,
-    done_queue: [QUEUE_CAP]u16 = @splat(0),
-    done_head: usize = 0,
-    done_tail: usize = 0,
-    done_count: usize = 0,
+    q_head: ?*WorkNode = null,
+    q_tail: ?*WorkNode = null,
+    done_head: ?*WorkNode = null,
+    done_tail: ?*WorkNode = null,
     slots: [MAX_POOL_WORKERS]WorkerSlot = @splat(.{}),
 
     pub fn initSync(self: *DarwinWorkerPool) bool {
@@ -127,16 +128,19 @@ pub const DarwinWorkerPool = struct {
         return 0;
     }
 
-    pub fn submit(self: *DarwinWorkerPool, op_idx: u16) bool {
+    pub fn submit(self: *DarwinWorkerPool, node: *WorkNode, op: *anyopaque) bool {
         const lock = self.p_mutex_lock orelse return false;
         const unlock = self.p_mutex_unlock orelse return false;
+        node.next = null;
+        node.op = op;
         _ = lock(&self.mutex);
-        if (self.policy.queued_items >= QUEUE_CAP) {
-            _ = unlock(&self.mutex);
-            return false;
+        if (self.q_tail) |tail| {
+            tail.next = node;
+            self.q_tail = node;
+        } else {
+            self.q_head = node;
+            self.q_tail = node;
         }
-        self.queue[self.q_tail] = op_idx;
-        self.q_tail = (self.q_tail + 1) % QUEUE_CAP;
         self.policy.queued_items += 1;
 
         const now = self.nowNs();
@@ -154,26 +158,29 @@ pub const DarwinWorkerPool = struct {
         return true;
     }
 
-    pub fn popDone(self: *DarwinWorkerPool) ?u16 {
+    pub fn popDone(self: *DarwinWorkerPool) ?*anyopaque {
         const lock = self.p_mutex_lock orelse return null;
         const unlock = self.p_mutex_unlock orelse return null;
         _ = lock(&self.mutex);
         defer _ = unlock(&self.mutex);
-        if (self.done_count == 0) return null;
-        const idx = self.done_queue[self.done_head];
-        self.done_head = (self.done_head + 1) % QUEUE_CAP;
-        self.done_count -= 1;
-        return idx;
+        const node = self.done_head orelse return null;
+        self.done_head = node.next;
+        if (self.done_head == null) self.done_tail = null;
+        node.next = null;
+        return node.op;
     }
 
-    fn pushDoneAndWake(self: *DarwinWorkerPool, op_idx: u16) void {
+    fn pushDoneAndWake(self: *DarwinWorkerPool, node: *WorkNode) void {
         const lock = self.p_mutex_lock orelse return;
         const unlock = self.p_mutex_unlock orelse return;
+        node.next = null;
         _ = lock(&self.mutex);
-        if (self.done_count < QUEUE_CAP) {
-            self.done_queue[self.done_tail] = op_idx;
-            self.done_tail = (self.done_tail + 1) % QUEUE_CAP;
-            self.done_count += 1;
+        if (self.done_tail) |tail| {
+            tail.next = node;
+            self.done_tail = node;
+        } else {
+            self.done_head = node;
+            self.done_tail = node;
         }
         _ = unlock(&self.mutex);
 
@@ -256,15 +263,16 @@ pub const DarwinWorkerPool = struct {
 
         while (@atomicLoad(u32, &self.stopping, .acquire) == 0) {
             _ = lock(&self.mutex);
-            if (self.policy.queued_items > 0) {
-                const op_idx = self.queue[self.q_head];
-                self.q_head = (self.q_head + 1) % QUEUE_CAP;
-                self.policy.queued_items -= 1;
+            if (self.q_head) |node| {
+                self.q_head = node.next;
+                if (self.q_head == null) self.q_tail = null;
+                node.next = null;
+                if (self.policy.queued_items > 0) self.policy.queued_items -= 1;
                 self.policy.busy_workers += 1;
                 _ = unlock(&self.mutex);
 
-                if (self.exec_fn) |ef| ef(self.ctx.?, op_idx);
-                self.pushDoneAndWake(op_idx);
+                if (self.exec_fn) |ef| ef(self.ctx.?, node.op);
+                self.pushDoneAndWake(node);
 
                 _ = lock(&self.mutex);
                 if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
