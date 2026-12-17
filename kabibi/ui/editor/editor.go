@@ -1,7 +1,6 @@
 package editor
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
+	"golang.org/x/text/message"
 )
 
 const editorTabWidth = 4
@@ -99,9 +99,10 @@ type editorModel struct {
 
 	ctx ui.RenderContext
 
-	lexer   chroma.Lexer
-	hl      [][]styledSpan
-	hlValid bool
+	lexer         chroma.Lexer
+	hl            [][]styledSpan
+	hlValid       bool
+	numberPrinter *message.Printer
 
 	OnCloseFunc func()
 
@@ -146,15 +147,16 @@ func newEditor(path string) (*editorModel, error) {
 	lx = chroma.Coalesce(lx)
 
 	ed := &editorModel{
-		path:        path,
-		eol:         eol,
-		lines:       lines,
-		rawBytes:    append([]byte(nil), b...),
-		encoding:    spec,
-		lexer:       lx,
-		readOnly:    fileReadOnly,
-		isBinary:    isBinary,
-		hexReadOnly: true,
+		path:          path,
+		eol:           eol,
+		lines:         lines,
+		rawBytes:      append([]byte(nil), b...),
+		encoding:      spec,
+		lexer:         lx,
+		readOnly:      fileReadOnly,
+		isBinary:      isBinary,
+		hexReadOnly:   true,
+		numberPrinter: numberPrinterFromEnv(),
 	}
 	if isBinary {
 		ed.hexMode = true
@@ -676,7 +678,7 @@ func (e *editorModel) Render(r terminal.Rect, ctx ui.RenderContext) string {
 				out.Fill(terminal.Rect{X: 0, Y: row + 1, W: gutterW, H: 1}, terminal.Cell{Grapheme: " ", Style: gutterBgStyle})
 				lineIndex := e.top + row
 				if lineIndex < len(e.lines) {
-					lineNumber := fmt.Sprint(lineIndex + 1)
+					lineNumber := e.formatNumber(lineIndex + 1)
 					lnStyle := gutterBgStyle
 					if lineIndex == e.cy {
 						lnStyle = gutterCurStyle

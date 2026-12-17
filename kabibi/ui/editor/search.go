@@ -157,7 +157,7 @@ func (e *editorModel) findNext(dir int) bool {
 	e.ay, e.ax = m.line, m.startRune
 	e.cy, e.cx = m.line, m.endRune
 	e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
-	e.status = fmt.Sprintf("Match %d/%d", idx+1, len(e.search.matches))
+	e.status = fmt.Sprintf("Match %s/%s", e.formatNumber(idx+1), e.formatNumber(len(e.search.matches)))
 	return true
 }
 
@@ -264,7 +264,7 @@ func (e *editorModel) replaceAll() int {
 	e.clampCursor()
 	e.invalidate()
 	e.recomputeMatches()
-	e.status = fmt.Sprintf("Replaced %d occurrence(s)", count)
+	e.status = fmt.Sprintf("Replaced %s occurrence(s)", e.formatNumber(count))
 	return count
 }
 
@@ -333,7 +333,7 @@ func (e *editorModel) updateInstantSearch() {
 			e.ay, e.ax = m.line, m.startRune
 			e.cy, e.cx = m.line, m.endRune
 			e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
-			e.status = fmt.Sprintf("(%d/%d)", 1, len(e.search.matches))
+			e.status = fmt.Sprintf("(%s/%s)", e.formatNumber(1), e.formatNumber(len(e.search.matches)))
 			return
 		}
 		e.sel = false
@@ -492,7 +492,7 @@ func (e *editorModel) jumpTo(raw string) error {
 		}
 		e.hexNibble = 0
 		e.clampHexCursor()
-		e.status = fmt.Sprintf("Jumped to 0x%X (%d)", e.hexCursor, e.hexCursor)
+		e.status = fmt.Sprintf("Jumped to 0x%X (%s)", e.hexCursor, e.formatNumber(e.hexCursor))
 		return nil
 	}
 
@@ -510,7 +510,7 @@ func (e *editorModel) jumpTo(raw string) error {
 		e.cx = runeIndexForGraphemeCol(e.lines[y], target.col-1)
 		e.clampCursor()
 		e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
-		e.status = fmt.Sprintf("Line %d, Col %d", e.cy+1, graphemeColumnCount(e.lines[e.cy], e.cx)+1)
+		e.status = fmt.Sprintf("Line %s, Col %s", e.formatNumber(e.cy+1), e.formatNumber(graphemeColumnCount(e.lines[e.cy], e.cx)+1))
 		return nil
 
 	case jumpCharOffset:
@@ -522,7 +522,7 @@ func (e *editorModel) jumpTo(raw string) error {
 				e.cx = runeIndexForGraphemeCol(line, rem)
 				e.clampCursor()
 				e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
-				e.status = fmt.Sprintf("Char offset %d (Ln %d, Col %d)", target.offset, e.cy+1, graphemeColumnCount(e.lines[e.cy], e.cx)+1)
+				e.status = fmt.Sprintf("Char offset %s (Ln %s, Col %s)", e.formatNumber(target.offset), e.formatNumber(e.cy+1), e.formatNumber(graphemeColumnCount(e.lines[e.cy], e.cx)+1))
 				return nil
 			}
 			rem -= len(spans) + 1 // +1 for newline
@@ -550,7 +550,7 @@ func (e *editorModel) jumpTo(raw string) error {
 				e.cx = snapRuneIndexToGrapheme(line, utf8.RuneCountInString(prefix))
 				e.clampCursor()
 				e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
-				e.status = fmt.Sprintf("Byte 0x%X (Ln %d, Col %d)", target.offset, e.cy+1, graphemeColumnCount(e.lines[e.cy], e.cx)+1)
+				e.status = fmt.Sprintf("Byte 0x%X (Ln %s, Col %s)", target.offset, e.formatNumber(e.cy+1), e.formatNumber(graphemeColumnCount(e.lines[e.cy], e.cx)+1))
 				return nil
 			}
 			rem -= len(lineBytes) + eolLen

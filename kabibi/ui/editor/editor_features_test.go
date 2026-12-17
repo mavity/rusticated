@@ -11,6 +11,8 @@ import (
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
 )
 
 func renderEditorToBuf(t *testing.T, ed *editorModel, w, h int) (terminal.CellBuf, ui.CursorPos) {
@@ -586,5 +588,101 @@ func TestEditorHexDynamicWidthSeparatorsAndReadOnlyHighlight(t *testing.T) {
 	editorKey(ed, 'c', input.ModCtrl, "")
 	if got, want := ui.GetClipboard(), "ABC"; got != want {
 		t.Fatalf("copied ASCII clipboard = %q, want %q", got, want)
+	}
+}
+
+func TestEditorTitleBarNoBoldNoHexNoOVR(t *testing.T) {
+	nonUTF8 := supportedEncodings[2]
+	cases := []struct {
+		name   string
+		ed     *editorModel
+		wantRO bool
+	}{
+		{
+			name: "hex read-only",
+			ed: &editorModel{
+				path:        "/home/user/trivial",
+				rawBytes:    []byte{0x7f, 'E', 'L', 'F'},
+				hexMode:     true,
+				hexReadOnly: true,
+				encoding:    nonUTF8,
+			},
+			wantRO: true,
+		},
+		{
+			name: "hex writable",
+			ed: &editorModel{
+				path:        "/home/user/trivial",
+				rawBytes:    []byte{0x7f, 'E', 'L', 'F'},
+				hexMode:     true,
+				hexReadOnly: false,
+				encoding:    defaultUTF8Encoding(),
+			},
+			wantRO: false,
+		},
+		{
+			name: "text read-only",
+			ed: &editorModel{
+				path:     "/home/user/notes.txt",
+				lines:    []string{"hello"},
+				readOnly: true,
+				encoding: defaultUTF8Encoding(),
+			},
+			wantRO: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf, _ := renderEditorToBuf(t, tc.ed, 80, 6)
+			title := rowText(buf, 0)
+			if strings.Contains(title, "HEX") || strings.Contains(title, "OVR") {
+				t.Fatalf("title bar %q must not contain HEX or OVR", title)
+			}
+			hasRO := strings.Contains(title, " RO ")
+			if hasRO != tc.wantRO {
+				t.Fatalf("title bar %q RO present = %v, want %v", title, hasRO, tc.wantRO)
+			}
+			for x := 0; x < buf.Width; x++ {
+				if buf.Get(x, 0).Style.HasAttribute(terminal.CharBold) {
+					t.Fatalf("title bar col %d (%q) unexpectedly has CharBold", x, buf.Get(x, 0).Grapheme)
+				}
+			}
+		})
+	}
+}
+
+func TestEditorCulturallyAwareNumberFormatting(t *testing.T) {
+	lines := make([]string, 1222)
+	for i := range lines {
+		lines[i] = "a"
+	}
+	ed := &editorModel{
+		path:          "/tmp/large.txt",
+		eol:           "\n",
+		lines:         lines,
+		encoding:      defaultUTF8Encoding(),
+		cy:            1221,
+		numberPrinter: message.NewPrinter(language.BritishEnglish),
+	}
+	buf, _ := renderEditorToBuf(t, ed, 80, 6)
+
+	status := rowText(buf, 5)
+	if !strings.Contains(status, "1,222:1") {
+		t.Fatalf("status bar %q missing formatted cursor line 1,222:1", status)
+	}
+	if !strings.Contains(status, "2,443B/2,443c") {
+		t.Fatalf("status bar %q missing formatted buffer size 2,443B/2,443c", status)
+	}
+
+	foundGutter := false
+	for y := 1; y < 5; y++ {
+		if strings.Contains(rowText(buf, y), "1,222") {
+			foundGutter = true
+			break
+		}
+	}
+	if !foundGutter {
+		t.Fatalf("expected formatted gutter line number 1,222 in visible rows")
 	}
 }

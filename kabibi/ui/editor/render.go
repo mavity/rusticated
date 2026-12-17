@@ -2,10 +2,13 @@ package editor
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
 )
 
 const (
@@ -82,19 +85,16 @@ func (e *editorModel) renderTitleBar(out *terminal.CellBuf) {
 		style terminal.Style
 	}
 	var rightBadges []badge
-	if e.hexMode {
-		lbl := " HEX RO "
-		st := terminal.NewStyle(colorBadgeInfoFg, colorBadgeInfoBg, terminal.CharBold)
-		if !e.hexReadOnly {
-			lbl = " HEX OVR "
-			st = terminal.NewStyle(colorBadgeWarnFg, colorBadgeWarnBg, terminal.CharBold)
-		}
-		rightBadges = append(rightBadges, badge{text: lbl, style: st})
+	if e.isReadOnly() {
+		rightBadges = append(rightBadges, badge{
+			text:  " RO ",
+			style: terminal.NewStyle(colorBadgeWarnFg, colorBadgeWarnBg, 0),
+		})
 	}
 	if !e.encoding.IsPlainUTF8() {
 		rightBadges = append(rightBadges, badge{
 			text:  " " + e.encoding.ShortName + " ",
-			style: terminal.NewStyle(colorBadgeWarnFg, colorBadgeWarnBg, terminal.CharBold),
+			style: terminal.NewStyle(colorBadgeWarnFg, colorBadgeWarnBg, 0),
 		})
 	}
 	if !e.hexMode && e.lexer != nil {
@@ -201,9 +201,45 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
+func numberPrinterFromEnv() *message.Printer {
+	for _, key := range []string{"LC_ALL", "LC_NUMERIC", "LANG"} {
+		locale := strings.TrimSpace(os.Getenv(key))
+		if locale == "" {
+			continue
+		}
+		locale = strings.SplitN(locale, "@", 2)[0]
+		locale = strings.SplitN(locale, ".", 2)[0]
+		if strings.EqualFold(locale, "C") || strings.EqualFold(locale, "POSIX") {
+			continue
+		}
+		locale = strings.ReplaceAll(locale, "_", "-")
+		tag, err := language.Parse(locale)
+		if err == nil && tag != language.Und {
+			return message.NewPrinter(tag)
+		}
+	}
+	return message.NewPrinter(language.English)
+}
+
+func (e *editorModel) formatNumber(value any) string {
+	if e != nil && e.numberPrinter != nil {
+		return e.numberPrinter.Sprint(value)
+	}
+	if e != nil {
+		e.numberPrinter = numberPrinterFromEnv()
+		return e.numberPrinter.Sprint(value)
+	}
+	return message.NewPrinter(language.English).Sprint(value)
+}
+
 func (e *editorModel) statusLeftPos() string {
 	line, col, charOff, byteOff := e.cursorOffsets()
-	return fmt.Sprintf(" %d:%d - %d[%d]", line, col, charOff, byteOff)
+	return fmt.Sprintf(" %s:%s - %s[%s]",
+		e.formatNumber(line),
+		e.formatNumber(col),
+		e.formatNumber(charOff),
+		e.formatNumber(byteOff),
+	)
 }
 
 func (e *editorModel) roPromptFullText() string {
@@ -272,7 +308,7 @@ func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 		encName = "UTF-8"
 	}
 	totalBytes, totalChars := e.bufferSizes()
-	sizeText := fmt.Sprintf("%dB/%dc", totalBytes, totalChars)
+	sizeText := fmt.Sprintf("%sB/%sc", e.formatNumber(totalBytes), e.formatNumber(totalChars))
 	lang := ""
 	if !e.hexMode && e.lexer != nil {
 		lang = e.lexer.Config().Name
@@ -371,10 +407,10 @@ func (e *editorModel) statusText(w int) string {
 		enc = "UTF-8"
 	}
 	totalBytes, totalChars := e.bufferSizes()
-	right := fmt.Sprintf(" %s · %dB/%dc ", enc, totalBytes, totalChars)
+	right := fmt.Sprintf(" %s · %sB/%sc ", enc, e.formatNumber(totalBytes), e.formatNumber(totalChars))
 	if !e.hexMode && e.lexer != nil {
 		if lang := e.lexer.Config().Name; lang != "" {
-			right = fmt.Sprintf(" %s · %dB/%dc · %s ", enc, totalBytes, totalChars, lang)
+			right = fmt.Sprintf(" %s · %sB/%sc · %s ", enc, e.formatNumber(totalBytes), e.formatNumber(totalChars), lang)
 		}
 	}
 	left := pos
@@ -398,7 +434,7 @@ func (e *editorModel) prepareView() (gutterW, textW, contentRows, curVis int) {
 	if contentRows < 0 {
 		contentRows = 0
 	}
-	gutterW = len(fmt.Sprint(len(e.lines))) + 1
+	gutterW = stringDisplayWidth(e.formatNumber(len(e.lines))) + 1
 	if gutterW < 4 {
 		gutterW = 4
 	}
@@ -539,7 +575,7 @@ func (e *editorModel) renderWrappedText(out *terminal.CellBuf, gutterW, textW, c
 		if vrIdx < len(rows) {
 			vr := rows[vrIdx]
 			if vr.subRow == 0 {
-				lineNumber := fmt.Sprint(vr.lineIdx + 1)
+				lineNumber := e.formatNumber(vr.lineIdx + 1)
 				lnStyle := gutterBgStyle
 				if vr.lineIdx == e.cy {
 					lnStyle = gutterCurStyle
