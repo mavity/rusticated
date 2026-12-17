@@ -3,11 +3,9 @@ package widgets
 import (
 	"context"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
-	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
@@ -960,7 +958,7 @@ func (w *TextInput) copySelection() bool {
 	if !ok {
 		return false
 	}
-	setClipboard(string(w.value[start:end]), w.ctx.CopyToClipboard)
+	ui.SetClipboard(string(w.value[start:end]), w.ctx.CopyToClipboard)
 	return true
 }
 
@@ -969,7 +967,7 @@ func (w *TextInput) cutSelection() bool {
 	if !ok {
 		return false
 	}
-	setClipboard(string(w.value[start:end]), w.ctx.CopyToClipboard)
+	ui.SetClipboard(string(w.value[start:end]), w.ctx.CopyToClipboard)
 	w.value = append(w.value[:start], w.value[end:]...)
 	w.cursor = start
 	w.anchor = start
@@ -980,22 +978,7 @@ func (w *TextInput) cutSelection() bool {
 }
 
 func (w *TextInput) pasteClipboard() {
-	var value string
-	if isClipboardWriteOK() {
-		if v, err := clipboard.ReadAll(); err == nil {
-			value = v
-		} else {
-			value = getClipboard()
-		}
-	} else {
-		value = getClipboard()
-		if value == "" {
-			if v, err := clipboard.ReadAll(); err == nil {
-				value = v
-			}
-		}
-	}
-	if value != "" {
+	if value := ui.GetClipboard(); value != "" {
 		w.pasteText(value)
 	}
 }
@@ -1219,35 +1202,4 @@ func wordBoundary(value []rune, cursor, direction int) int {
 		cursor++
 	}
 	return cursor
-}
-
-var (
-	clipboardMu       sync.Mutex
-	clipboardFallback string
-	clipboardWriteOK  = true
-)
-
-var writeSystemClipboard = clipboard.WriteAll
-
-func setClipboard(value string, copyOSC52 func(string)) {
-	err := writeSystemClipboard(value)
-	clipboardMu.Lock()
-	clipboardFallback = value
-	clipboardWriteOK = err == nil
-	clipboardMu.Unlock()
-	if err != nil && copyOSC52 != nil {
-		copyOSC52(value)
-	}
-}
-
-func isClipboardWriteOK() bool {
-	clipboardMu.Lock()
-	defer clipboardMu.Unlock()
-	return clipboardWriteOK
-}
-
-func getClipboard() string {
-	clipboardMu.Lock()
-	defer clipboardMu.Unlock()
-	return clipboardFallback
 }

@@ -8,7 +8,6 @@ import (
 
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/lexers"
-	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/input"
 	"github.com/mattn/go-runewidth"
 	"github.com/mavity/rusticated/kabibi/ui"
@@ -116,7 +115,7 @@ type editorModel struct {
 	sel    bool
 	ax, ay int // selection anchor
 
-	clip string // in-app clipboard fallback
+	ctx ui.RenderContext
 
 	lexer   chroma.Lexer
 	hl      [][]styledSpan
@@ -641,25 +640,19 @@ func (e *editorModel) handleKeyName(key string, runes []rune) {
 		return
 	case "ctrl+c":
 		if txt := e.selectionText(); txt != "" {
-			e.clip = txt
-			_ = clipboard.WriteAll(txt)
+			ui.SetClipboard(txt, e.ctx.CopyToClipboard)
 			e.status = "Copied"
 		}
 		return
 	case "ctrl+x":
 		if txt := e.selectionText(); txt != "" {
-			e.clip = txt
-			_ = clipboard.WriteAll(txt)
+			ui.SetClipboard(txt, e.ctx.CopyToClipboard)
 			e.deleteSelection()
 			e.status = "Cut"
 		}
 		return
 	case "ctrl+v":
-		txt, err := clipboard.ReadAll()
-		if err != nil || txt == "" {
-			txt = e.clip
-		}
-		if txt != "" {
+		if txt := ui.GetClipboard(); txt != "" {
 			e.deleteSelectionIfAny()
 			e.insertText(txt)
 		}
@@ -761,6 +754,7 @@ func (e *editorModel) Measure(c ui.Constraints) ui.Size {
 
 // Render implements ui.Widget by rendering the editor view as ANSI text.
 func (e *editorModel) Render(r terminal.Rect, ctx ui.RenderContext) string {
+	e.ctx = ctx
 	if r.W > 0 {
 		e.width = r.W
 	}

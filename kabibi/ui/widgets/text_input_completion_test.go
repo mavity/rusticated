@@ -369,15 +369,8 @@ func TestTextInputRenderScrollsActiveCompletionMenu(t *testing.T) {
 }
 
 func TestTextInputClipboardFallbackAndOSC52WhenSystemWriteFails(t *testing.T) {
-	origWrite := writeSystemClipboard
-	defer func() {
-		writeSystemClipboard = origWrite
-		clipboardMu.Lock()
-		clipboardFallback = ""
-		clipboardWriteOK = true
-		clipboardMu.Unlock()
-	}()
-	writeSystemClipboard = func(string) error { return errors.New("no system clipboard") }
+	restore := ui.SetClipboardHooksForTest(func(string) error { return errors.New("no system clipboard") }, nil)
+	defer restore()
 
 	var osc52Copied []string
 	in := NewTextInput(TextInputOptions{Value: "hello world", AllowPaste: true})

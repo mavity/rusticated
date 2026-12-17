@@ -11,6 +11,8 @@ import (
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/input"
+	"github.com/mavity/rusticated/kabibi/ui"
+	"github.com/mavity/rusticated/kabibi/ui/terminal"
 )
 
 func editorKey(e *editorModel, code rune, mod input.KeyMod, text string) {
@@ -314,11 +316,10 @@ func TestEditorKeyCommands(t *testing.T) {
 	}
 
 	ed = &editorModel{lines: []string{"abc"}, cy: 0, cx: 0, dirty: false}
-	ed.clip = "clip"
-	if err := clipboard.WriteAll(""); err != nil {
-		t.Skipf("clipboard unavailable in this environment: %v", err)
-	}
+	restore := ui.SetClipboardHooksForTest(func(string) error { return nil }, func() (string, error) { return "", nil })
+	ui.SetClipboard("clip", nil)
 	editorKey(ed, 'v', input.ModCtrl, "")
+	restore()
 	if got := strings.Join(ed.lines, "\n"); got != "clipabc" {
 		t.Fatalf("ctrl+v fallback result = %q, want %q", got, "clipabc")
 	}
@@ -672,10 +673,15 @@ func TestEditorUpdateKeyCoverage(t *testing.T) {
 	if got := strings.Join(ed.lines, "\n"); got != "" {
 		t.Fatalf("ctrl+x result = %q, want %q", got, "")
 	}
-	if err := clipboard.WriteAll(""); err != nil {
-		t.Skipf("clipboard unavailable in this environment: %v", err)
+	restore2 := ui.SetClipboardHooksForTest(func(string) error { return os.ErrNotExist }, func() (string, error) { return "stale", nil })
+	defer restore2()
+	var osc52 []string
+	ed = &editorModel{path: path, lines: []string{"XYZabc"}, cy: 0, cx: 3, sel: true, ay: 0, ax: 0}
+	ed.Render(terminal.Rect{W: 40, H: 10}, ui.RenderContext{CopyToClipboard: func(s string) { osc52 = append(osc52, s) }})
+	editorKey(ed, 'x', input.ModCtrl, "")
+	if len(osc52) != 1 || osc52[0] != "XYZ" {
+		t.Fatalf("editor ctrl+x OSC 52 = %#v, want [\"XYZ\"]", osc52)
 	}
-	ed = &editorModel{path: path, lines: []string{"abc"}, cy: 0, cx: 0, clip: "XYZ"}
 	editorKey(ed, 'v', input.ModCtrl, "")
 	if got := strings.Join(ed.lines, "\n"); got != "XYZabc" {
 		t.Fatalf("ctrl+v fallback result = %q, want %q", got, "XYZabc")
