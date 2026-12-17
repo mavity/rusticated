@@ -85,6 +85,9 @@ pub const FUTEX_PRIVATE_FLAG: usize = 128;
 
 pub const SOL_SOCKET: usize = 1;
 pub const SO_ERROR: usize = 4;
+pub const AF_INET: usize = 2;
+pub const AF_INET6: usize = 10;
+pub const MSG_NOSIGNAL: usize = 0x4000;
 
 pub const CLONE_VM: usize = 0x00000100;
 pub const CLONE_FS: usize = 0x00000200;
@@ -160,6 +163,14 @@ pub const SockAddrIn = extern struct {
     port_be: u16 = 0,
     addr: [4]u8 = @splat(0),
     zero: [8]u8 = @splat(0),
+};
+
+pub const SockAddrIn6 = extern struct {
+    family: u16 = 10,
+    port_be: u16 = 0,
+    flowinfo: u32 = 0,
+    addr: [16]u8 = @splat(0),
+    scope_id: u32 = 0,
 };
 
 pub const LinuxStat = switch (builtin.cpu.arch) {

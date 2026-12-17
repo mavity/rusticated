@@ -88,6 +88,7 @@ const PendingOp = struct {
     arg_i64_b: i64 = 0,
     arg_u32_b: u32 = 0,
     is_dir: bool = false,
+    is_socket: bool = false,
     is_udp: bool = false,
     canceled: bool = false,
     worker_done: u32 = 0,
@@ -112,8 +113,9 @@ const PalState = struct {
     system_info_hash: u64 = 0,
     has_system_info_hash: bool = false,
     system_info_version: u32 = 1,
-    resolv_ns: [4]u8 = .{ 1, 1, 1, 1 },
-    has_resolv_ns: bool = false,
+    resolv_ns: [4][4]u8 = .{ .{ 1, 1, 1, 1 }, .{ 8, 8, 8, 8 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } },
+    resolv_ns_count: usize = 0,
+    resolv_ns_loaded_ns: u64 = 0,
 };
 
 var test_state: ?*PalState = null;
@@ -702,8 +704,8 @@ fn abiWrite(ov: *pal_abi.Overlapped, handle: u64, buf: [*]const u8, len: usize) 
                 completeInline(ov, 0, 0, res);
                 return;
             }
-            if (he.is_udp) {
-                const res = sys.sys6(sys.NR.sendto, @intCast(he.fd), @intFromPtr(buf), len, 0, 0, 0);
+            if (he.is_socket) {
+                const res = sys.sys6(sys.NR.sendto, @intCast(he.fd), @intFromPtr(buf), len, sys.MSG_NOSIGNAL, 0, 0);
                 if (sys.isErr(res)) |e| {
                     if (e == 11) {
                         const op = allocOp(s) orelse {
@@ -713,7 +715,8 @@ fn abiWrite(ov: *pal_abi.Overlapped, handle: u64, buf: [*]const u8, len: usize) 
                         op.kind = .write_fd;
                         op.guest_ov = ov;
                         op.fd = he.fd;
-                        op.is_udp = true;
+                        op.is_socket = true;
+                        op.is_udp = he.is_udp;
                         op.buf = @constCast(buf);
                         op.len = len;
                         return;
@@ -1385,35 +1388,114 @@ fn parseIpv4(addr: []const u8) ?[4]u8 {
     return out;
 }
 
+fn parseIpv6(raw: []const u8) ?[16]u8 {
+    var addr = raw;
+    if (addr.len >= 2 and addr[0] == '[' and addr[addr.len - 1] == ']') {
+        addr = addr[1 .. addr.len - 1];
+    }
+    if (addr.len == 0) return null;
+
+    var double_pos: ?usize = null;
+    if (std.mem.indexOf(u8, addr, "::")) |pos| {
+        if (std.mem.indexOf(u8, addr[pos + 2 ..], "::") != null) return null;
+        double_pos = pos;
+    }
+
+    var head: [8]u16 = @splat(0);
+    var head_len: usize = 0;
+    var tail: [8]u16 = @splat(0);
+    var tail_len: usize = 0;
+
+    const parseGroups = struct {
+        fn parse(slice: []const u8, out: *[8]u16) ?usize {
+            if (slice.len == 0) return 0;
+            var count: usize = 0;
+            var it = std.mem.splitScalar(u8, slice, ':');
+            while (it.next()) |grp| {
+                if (grp.len == 0 or grp.len > 4 or count >= 8) return null;
+                var val: u16 = 0;
+                for (grp) |ch| {
+                    const nib: u16 = switch (ch) {
+                        '0'...'9' => ch - '0',
+                        'a'...'f' => ch - 'a' + 10,
+                        'A'...'F' => ch - 'A' + 10,
+                        else => return null,
+                    };
+                    val = (val << 4) | nib;
+                }
+                out[count] = val;
+                count += 1;
+            }
+            return count;
+        }
+    }.parse;
+
+    if (double_pos) |dpos| {
+        head_len = parseGroups(addr[0..dpos], &head) orelse return null;
+        tail_len = parseGroups(addr[dpos + 2 ..], &tail) orelse return null;
+        if (head_len + tail_len >= 8) return null;
+    } else {
+        head_len = parseGroups(addr, &head) orelse return null;
+        if (head_len != 8) return null;
+    }
+
+    var out: [16]u8 = @splat(0);
+    for (0..head_len) |i| {
+        std.mem.writeInt(u16, out[i * 2 ..][0..2], head[i], .big);
+    }
+    const tail_start = 8 - tail_len;
+    for (0..tail_len) |i| {
+        std.mem.writeInt(u16, out[(tail_start + i) * 2 ..][0..2], tail[i], .big);
+    }
+    return out;
+}
+
 fn abiNetOpen(ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, addr_len: usize, port: u32, flags: u32) callconv(pal_abi.pal_cc) void {
     const s = statePtr();
     const is_udp = (flags & (1 << 2)) != 0;
+    const addr_slice = addr_ptr[0..addr_len];
+
+    var is_v6 = false;
+    var sa4: sys.SockAddrIn = .{
+        .family = @intCast(sys.AF_INET),
+        .port_be = std.mem.nativeToBig(u16, @intCast(port & 0xffff)),
+        .addr = .{ 0, 0, 0, 0 },
+    };
+    var sa6: sys.SockAddrIn6 = .{
+        .family = @intCast(sys.AF_INET6),
+        .port_be = std.mem.nativeToBig(u16, @intCast(port & 0xffff)),
+    };
+    if (addr_len > 0) {
+        if (parseIpv4(addr_slice)) |ip4| {
+            sa4.addr = ip4;
+        } else if (parseIpv6(addr_slice)) |ip6| {
+            is_v6 = true;
+            sa6.addr = ip6;
+        } else {
+            completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+            return;
+        }
+    }
+
+    const af: usize = if (is_v6) sys.AF_INET6 else sys.AF_INET;
+    const sa_ptr: usize = if (is_v6) @intFromPtr(&sa6) else @intFromPtr(&sa4);
+    const sa_len: usize = if (is_v6) @sizeOf(sys.SockAddrIn6) else @sizeOf(sys.SockAddrIn);
+
     const sock_res = if (is_udp)
-        sys.sys3(sys.NR.socket, 2, 2 | 0o2000000, 17) // AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP
+        sys.sys3(sys.NR.socket, af, 2 | 0o2000000, 17) // SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_UDP
     else
-        sys.sys3(sys.NR.socket, 2, 1 | 0o2000000, 6); // AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP
+        sys.sys3(sys.NR.socket, af, 1 | 0o2000000, 6); // SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP
     if (sys.isErr(sock_res)) |e| {
         completeInline(ov, sys.mapLinuxErrno(e), 0, 0);
         return;
     }
     const fd: i32 = @intCast(sock_res);
 
-    const ip = if (addr_len == 0) [4]u8{ 0, 0, 0, 0 } else (parseIpv4(addr_ptr[0..addr_len]) orelse {
-        _ = sys.sys1(sys.NR.close, @intCast(fd));
-        completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
-        return;
-    });
-    var sa: sys.SockAddrIn = .{
-        .family = 2,
-        .port_be = std.mem.nativeToBig(u16, @intCast(port & 0xffff)),
-        .addr = ip,
-    };
-
     const listen_mode = (flags & 1) == 0;
     if (listen_mode) {
         const one: i32 = 1;
         _ = sys.sys6(sys.NR.setsockopt, @intCast(fd), 1, 2, @intFromPtr(&one), @sizeOf(i32), 0); // SOL_SOCKET=1, SO_REUSEADDR=2
-        const bind_res = sys.sys3(sys.NR.bind, @intCast(fd), @intFromPtr(&sa), @sizeOf(sys.SockAddrIn));
+        const bind_res = sys.sys3(sys.NR.bind, @intCast(fd), sa_ptr, sa_len);
         if (sys.isErr(bind_res)) |e| {
             _ = sys.sys1(sys.NR.close, @intCast(fd));
             completeInline(ov, sys.mapLinuxErrno(e), 0, 0);
@@ -1428,9 +1510,9 @@ fn abiNetOpen(ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, addr_len: usize, p
             }
         }
         var eff_port: u64 = port;
-        var slen: u32 = @sizeOf(sys.SockAddrIn);
-        if (sys.isErr(sys.sys3(sys.NR.getsockname, @intCast(fd), @intFromPtr(&sa), @intFromPtr(&slen))) == null) {
-            eff_port = std.mem.bigToNative(u16, sa.port_be);
+        var slen: u32 = @intCast(sa_len);
+        if (sys.isErr(sys.sys3(sys.NR.getsockname, @intCast(fd), sa_ptr, @intFromPtr(&slen))) == null) {
+            eff_port = std.mem.bigToNative(u16, if (is_v6) sa6.port_be else sa4.port_be);
         }
         // Set O_NONBLOCK for accept polling
         const fl = sys.sys3(sys.NR.fcntl, @intCast(fd), 3, 0);
@@ -1453,7 +1535,7 @@ fn abiNetOpen(ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, addr_len: usize, p
     if (sys.isErr(fl) == null) {
         _ = sys.sys3(sys.NR.fcntl, @intCast(fd), 4, fl | sys.O_NONBLOCK);
     }
-    const conn_res = sys.sys3(sys.NR.connect, @intCast(fd), @intFromPtr(&sa), @sizeOf(sys.SockAddrIn));
+    const conn_res = sys.sys3(sys.NR.connect, @intCast(fd), sa_ptr, sa_len);
     if (sys.isErr(conn_res)) |e| {
         if (e == 115) { // EINPROGRESS
             const op = allocOp(s) orelse {
@@ -1560,16 +1642,35 @@ fn skipDnsName(pkt: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn parseNameserverFromText(text: []const u8) ?[4]u8 {
+fn appendUniqueNs(out: *[4][4]u8, count: *usize, ip: [4]u8) void {
+    for (out[0..count.*]) |existing| {
+        if (std.mem.eql(u8, &existing, &ip)) return;
+    }
+    if (count.* < out.len) {
+        out[count.*] = ip;
+        count.* += 1;
+    }
+}
+
+fn parseNameserversFromText(text: []const u8, out: *[4][4]u8, count: *usize) void {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
+        const no_comment = if (std.mem.indexOfAny(u8, raw_line, "#;")) |idx| raw_line[0..idx] else raw_line;
+        const line = std.mem.trim(u8, no_comment, " \t\r");
         if (std.mem.startsWith(u8, line, "nameserver")) {
-            const rest = std.mem.trim(u8, line["nameserver".len..], " \t");
-            if (parseIpv4(rest)) |ip| return ip;
+            const after = line["nameserver".len..];
+            if (after.len == 0 or (after[0] != ' ' and after[0] != '\t')) continue;
+            const rest = std.mem.trim(u8, after, " \t");
+            if (parseIpv4(rest)) |ip| appendUniqueNs(out, count, ip);
         }
     }
-    return null;
+}
+
+fn parseNameserverFromText(text: []const u8) ?[4]u8 {
+    var out: [4][4]u8 = undefined;
+    var count: usize = 0;
+    parseNameserversFromText(text, &out, &count);
+    return if (count > 0) out[0] else null;
 }
 
 fn fmtZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
@@ -1579,24 +1680,94 @@ fn fmtZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
     return buf[0..s.len :0];
 }
 
-fn readResolvNameserver() [4]u8 {
-    const s = statePtr();
-    if (s.has_resolv_ns) return s.resolv_ns;
+fn readResolvNameservers(s: *PalState, force_refresh: bool) []const [4]u8 {
+    const now = monotonicNs();
+    if (!force_refresh and s.resolv_ns_loaded_ns != 0 and now -| s.resolv_ns_loaded_ns < 30_000_000_000) {
+        return s.resolv_ns[0..s.resolv_ns_count];
+    }
     var buf: [2048]u8 = undefined;
-    var found: [4]u8 = .{ 1, 1, 1, 1 };
+    var out: [4][4]u8 = undefined;
+    var count: usize = 0;
     if (readSmallFile("/etc/resolv.conf", &buf)) |text| {
-        if (parseNameserverFromText(text)) |ip| found = ip;
-    } else if (envLookup(s, "PREFIX")) |prefix| {
-        var path_buf: [512]u8 = undefined;
-        if (fmtZ(&path_buf, "{s}/etc/resolv.conf", .{prefix})) |pz| {
-            if (readSmallFile(pz, &buf)) |text| {
-                if (parseNameserverFromText(text)) |ip| found = ip;
+        parseNameserversFromText(text, &out, &count);
+    }
+    if (count < out.len) {
+        if (envLookup(s, "PREFIX")) |prefix| {
+            var path_buf: [512]u8 = undefined;
+            if (fmtZ(&path_buf, "{s}/etc/resolv.conf", .{prefix})) |pz| {
+                if (readSmallFile(pz, &buf)) |text| {
+                    parseNameserversFromText(text, &out, &count);
+                }
             }
         }
     }
-    s.resolv_ns = found;
-    s.has_resolv_ns = true;
-    return found;
+    appendUniqueNs(&out, &count, .{ 1, 1, 1, 1 });
+    appendUniqueNs(&out, &count, .{ 8, 8, 8, 8 });
+    s.resolv_ns = out;
+    s.resolv_ns_count = count;
+    s.resolv_ns_loaded_ns = now;
+    return s.resolv_ns[0..s.resolv_ns_count];
+}
+
+fn lookupHostsText(text: []const u8, name: []const u8, out: [*]u8, cap: usize) ?u32 {
+    var families: [16]u8 = undefined;
+    var addr_bytes: [16 * 16]u8 = undefined;
+    var count: usize = 0;
+    var addr_off: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const no_comment = if (std.mem.indexOfScalar(u8, raw_line, '#')) |idx| raw_line[0..idx] else raw_line;
+        const line = std.mem.trim(u8, no_comment, " \t\r");
+        if (line.len == 0) continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const ip_tok = toks.next() orelse continue;
+        var matched = false;
+        while (toks.next()) |host_tok| {
+            if (std.ascii.eqlIgnoreCase(host_tok, name)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+        if (parseIpv4(ip_tok)) |ip4| {
+            if (count < families.len and addr_off + 4 <= addr_bytes.len) {
+                families[count] = 4;
+                @memcpy(addr_bytes[addr_off..][0..4], &ip4);
+                count += 1;
+                addr_off += 4;
+            }
+        } else if (parseIpv6(ip_tok)) |ip6| {
+            if (count < families.len and addr_off + 16 <= addr_bytes.len) {
+                families[count] = 6;
+                @memcpy(addr_bytes[addr_off..][0..16], &ip6);
+                count += 1;
+                addr_off += 16;
+            }
+        }
+    }
+    if (count == 0) return null;
+    const total = writeNetLookupResult(out, cap, families[0..count], addr_bytes[0..addr_off]);
+    return if (total > 0) total else null;
+}
+
+fn lookupHostsFile(s: *PalState, name: []const u8, out: [*]u8, cap: usize) ?u32 {
+    var buf: [4096]u8 = undefined;
+    if (readSmallFile("/etc/hosts", &buf)) |text| {
+        if (lookupHostsText(text, name, out, cap)) |total| return total;
+    }
+    if (readSmallFile("/system/etc/hosts", &buf)) |text| {
+        if (lookupHostsText(text, name, out, cap)) |total| return total;
+    }
+    if (envLookup(s, "PREFIX")) |prefix| {
+        var path_buf: [512]u8 = undefined;
+        if (fmtZ(&path_buf, "{s}/etc/hosts", .{prefix})) |pz| {
+            if (readSmallFile(pz, &buf)) |text| {
+                if (lookupHostsText(text, name, out, cap)) |total| return total;
+            }
+        }
+    }
+    return null;
 }
 
 fn writeNetLookupResult(out: [*]u8, cap: usize, families: []const u8, addrs_data: []const u8) u32 {
@@ -1650,11 +1821,59 @@ fn parseDnsResponse(r: []const u8, out: [*]u8, cap: usize) struct { err: u32, to
     return .{ .err = 0, .total = total };
 }
 
+fn nextDnsTxid() u16 {
+    var txid: u16 = 0;
+    const r = sys.sys3(sys.NR.getrandom, @intFromPtr(&txid), 2, 0);
+    if (sys.isErr(r) == null and r == 2 and txid != 0) return txid;
+    const t: u16 = @truncate(monotonicNs() >> 8);
+    return if (t != 0) t else 0x1234;
+}
+
+fn startDnsQuery(s: *PalState, name: []const u8, start_ns_idx: usize, is_aaaa: bool, force_refresh: bool) ?struct { fd: i32, txid: u16, ns_idx: usize } {
+    const nameservers = readResolvNameservers(s, force_refresh);
+    if (start_ns_idx >= nameservers.len) return null;
+
+    var pkt: [512]u8 = @splat(0);
+    const txid = nextDnsTxid();
+    std.mem.writeInt(u16, pkt[0..2], txid, .big);
+    pkt[2] = 0x01; // RD=1
+    pkt[5] = 0x01; // QDCOUNT=1
+    const qend = writeDnsQname(pkt[12..], name) orelse return null;
+    const qoff = 12 + qend;
+    if (qoff + 4 > pkt.len) return null;
+    pkt[qoff] = 0;
+    pkt[qoff + 1] = if (is_aaaa) 28 else 1; // QTYPE = AAAA or A
+    pkt[qoff + 2] = 0;
+    pkt[qoff + 3] = 1; // QCLASS = IN
+    const pkt_len = qoff + 4;
+
+    var idx = start_ns_idx;
+    while (idx < nameservers.len) : (idx += 1) {
+        const sock_res = sys.sys3(sys.NR.socket, sys.AF_INET, 2 | sys.O_NONBLOCK | 0o2000000, 17);
+        if (sys.isErr(sock_res) != null) continue;
+        const fd: i32 = @intCast(sock_res);
+        var sa: sys.SockAddrIn = .{
+            .family = @intCast(sys.AF_INET),
+            .port_be = std.mem.nativeToBig(u16, 53),
+            .addr = nameservers[idx],
+        };
+        if (sys.isErr(sys.sys3(sys.NR.connect, @intCast(fd), @intFromPtr(&sa), @sizeOf(sys.SockAddrIn))) != null or
+            sys.isErr(sys.sys3(sys.NR.write, @intCast(fd), @intFromPtr(&pkt), pkt_len)) != null)
+        {
+            _ = sys.sys1(sys.NR.close, @intCast(fd));
+            continue;
+        }
+        return .{ .fd = fd, .txid = txid, .ns_idx = idx };
+    }
+    return null;
+}
+
 fn abiNetLookup(ov: *pal_abi.Overlapped, name_ptr: [*]const u8, name_len: usize, out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) void {
     if (name_len == 0 or name_len > 255) {
         completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
         return;
     }
+    const s = statePtr();
     const name = name_ptr[0..name_len];
     if (std.mem.eql(u8, name, "localhost")) {
         const fam = [_]u8{4};
@@ -1677,60 +1896,81 @@ fn abiNetLookup(ov: *pal_abi.Overlapped, name_ptr: [*]const u8, name_len: usize,
         completeInline(ov, 0, 0, total);
         return;
     }
-
-    var pkt: [512]u8 = @splat(0);
-    pkt[0] = 0x12;
-    pkt[1] = 0x34;
-    pkt[2] = 0x01; // RD=1
-    pkt[5] = 0x01; // QDCOUNT=1
-    const qend = writeDnsQname(pkt[12..], name) orelse {
-        completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
-        return;
-    };
-    const qoff = 12 + qend;
-    if (qoff + 4 > pkt.len) {
-        completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+    if (parseIpv6(name)) |ip6| {
+        const fam = [_]u8{6};
+        const total = writeNetLookupResult(out, cap, &fam, &ip6);
+        if (total == 0) {
+            completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+            return;
+        }
+        completeInline(ov, 0, 0, total);
         return;
     }
-    pkt[qoff] = 0;
-    pkt[qoff + 1] = 1; // QTYPE = A
-    pkt[qoff + 2] = 0;
-    pkt[qoff + 3] = 1; // QCLASS = IN
-    const pkt_len = qoff + 4;
+    if (lookupHostsFile(s, name, out, cap)) |total| {
+        completeInline(ov, 0, 0, total);
+        return;
+    }
 
-    const sock_res = sys.sys3(sys.NR.socket, 2, 2 | sys.O_NONBLOCK | 0o2000000, 17); // AF_INET, SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC, IPPROTO_UDP
-    if (sys.isErr(sock_res) != null) {
+    const q = startDnsQuery(s, name, 0, false, false) orelse {
         completeInline(ov, pal_abi.ERROR_NOENT, 0, 0);
         return;
-    }
-    const fd: i32 = @intCast(sock_res);
-
-    var sa: sys.SockAddrIn = .{
-        .family = 2,
-        .port_be = std.mem.nativeToBig(u16, 53),
-        .addr = readResolvNameserver(),
     };
-    if (sys.isErr(sys.sys3(sys.NR.connect, @intCast(fd), @intFromPtr(&sa), @sizeOf(sys.SockAddrIn))) != null or
-        sys.isErr(sys.sys3(sys.NR.write, @intCast(fd), @intFromPtr(&pkt), pkt_len)) != null)
-    {
-        _ = sys.sys1(sys.NR.close, @intCast(fd));
-        completeInline(ov, pal_abi.ERROR_NOENT, 0, 0);
-        return;
-    }
 
-    const s = statePtr();
     const op = allocOp(s) orelse {
-        _ = sys.sys1(sys.NR.close, @intCast(fd));
+        _ = sys.sys1(sys.NR.close, @intCast(q.fd));
         completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
         return;
     };
     op.kind = .dns_lookup;
     op.guest_ov = ov;
-    op.fd = fd;
+    op.fd = q.fd;
     op.buf = out;
     op.len = cap;
-    op.deadline_ns = monotonicNs() + 2_000_000_000;
+    op.buf2 = name_ptr;
+    op.len2 = name_len;
+    op.arg_u32_a = q.txid;
+    op.arg_u32_b = @intCast(q.ns_idx);
+    op.flags = 0; // 0 = QTYPE A, 1 = QTYPE AAAA
+    op.deadline_ns = monotonicNs() + 1_500_000_000;
 }
+fn readSystemCaDir(dir_z: [*:0]const u8, out_buf: []u8) ?[]const u8 {
+    const dfd_res = sys.sys4(sys.NR.openat, @bitCast(@as(isize, sys.AT_FDCWD)), @intFromPtr(dir_z), sys.O_RDONLY | sys.O_DIRECTORY, 0);
+    if (sys.isErr(dfd_res) != null) return null;
+    const dfd: usize = dfd_res;
+    defer _ = sys.sys1(sys.NR.close, dfd);
+
+    var total: usize = 0;
+    var raw: [4096]u8 = undefined;
+    while (total < out_buf.len) {
+        const n_res = sys.sys3(sys.NR.getdents64, dfd, @intFromPtr(&raw), raw.len);
+        if (sys.isErr(n_res) != null or n_res == 0) break;
+        var pos: usize = 0;
+        while (pos + 19 <= n_res and total < out_buf.len) {
+            const reclen = std.mem.readInt(u16, raw[pos + 16 ..][0..2], .little);
+            if (reclen < 19 or pos + reclen > n_res) break;
+            const name_ptr: [*:0]const u8 = @ptrCast(&raw[pos + 19]);
+            const name = std.mem.sliceTo(name_ptr, 0);
+            pos += reclen;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+
+            const cfd_res = sys.sys4(sys.NR.openat, dfd, @intFromPtr(name_ptr), sys.O_RDONLY, 0);
+            if (sys.isErr(cfd_res) != null) continue;
+            const cfd: usize = cfd_res;
+            while (total < out_buf.len) {
+                const r_res = sys.sys3(sys.NR.read, cfd, @intFromPtr(out_buf.ptr + total), out_buf.len - total);
+                if (sys.isErr(r_res) != null or r_res == 0) break;
+                total += r_res;
+            }
+            _ = sys.sys1(sys.NR.close, cfd);
+            if (total < out_buf.len and total > 0 and out_buf[total - 1] != '\n') {
+                out_buf[total] = '\n';
+                total += 1;
+            }
+        }
+    }
+    return if (total > 0) out_buf[0..total] else null;
+}
+
 fn openSystemCaBundle(s: *PalState, out_buf: []u8) ?[]const u8 {
     if (readSystemCaFile("/etc/ssl/certs/ca-certificates.crt", out_buf)) |data| return data;
     if (readSystemCaFile("/etc/pki/tls/certs/ca-bundle.crt", out_buf)) |data| return data;
@@ -1741,6 +1981,8 @@ fn openSystemCaBundle(s: *PalState, out_buf: []u8) ?[]const u8 {
             if (readSystemCaFile(pz, out_buf)) |data| return data;
         }
     }
+    if (readSystemCaDir("/apex/com.android.conscrypt/cacerts", out_buf)) |data| return data;
+    if (readSystemCaDir("/system/etc/security/cacerts", out_buf)) |data| return data;
     return null;
 }
 
@@ -2522,8 +2764,8 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         entry();
         if (s.pending_count == 0) break;
 
-        var pfds: [32]sys.PollFd = undefined;
-        var op_idx: [32]usize = undefined;
+        var pfds: [MAX_OPS + 2]sys.PollFd = undefined;
+        var op_idx: [MAX_OPS + 2]usize = undefined;
         var pfd_count: usize = 0;
 
         const now = monotonicNs();
@@ -2586,8 +2828,26 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                 }
             } else if (op.kind == .dns_lookup) {
                 if (op.deadline_ns <= now) {
-                    const gov = op.guest_ov.?;
                     if (op.fd >= 0) _ = sys.sys1(sys.NR.close, @intCast(op.fd));
+                    const is_aaaa = op.flags != 0;
+                    const next_ns = @as(usize, op.arg_u32_b) + 1;
+                    if (op.buf2) |nptr| {
+                        if (startDnsQuery(s, nptr[0..op.len2], next_ns, is_aaaa, next_ns == 1)) |q| {
+                            op.fd = q.fd;
+                            op.arg_u32_a = q.txid;
+                            op.arg_u32_b = @intCast(q.ns_idx);
+                            op.deadline_ns = now + 1_500_000_000;
+                            const rem = op.deadline_ns - now;
+                            if (min_wait_ns == null or rem < min_wait_ns.?) min_wait_ns = rem;
+                            if (pfd_count < pfds.len) {
+                                pfds[pfd_count] = .{ .fd = op.fd, .events = sys.POLLIN, .revents = 0 };
+                                op_idx[pfd_count] = idx;
+                                pfd_count += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    const gov = op.guest_ov.?;
                     freeOp(s, op);
                     completeInline(gov, pal_abi.ERROR_TIMEDOUT, 0, 0);
                     fired = true;
@@ -2681,8 +2941,8 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                         }
                     }
                 } else if (op.kind == .write_fd) {
-                    const res = if (op.is_udp)
-                        sys.sys6(sys.NR.sendto, @intCast(op.fd), @intFromPtr(op.buf.?), op.len, 0, 0, 0)
+                    const res = if (op.is_socket or op.is_udp)
+                        sys.sys6(sys.NR.sendto, @intCast(op.fd), @intFromPtr(op.buf.?), op.len, sys.MSG_NOSIGNAL, 0, 0)
                     else
                         sys.sys3(sys.NR.write, @intCast(op.fd), @intFromPtr(op.buf.?), op.len);
                     freeOp(s, op);
@@ -2718,14 +2978,36 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                     var resp: [512]u8 = undefined;
                     const rlen_res = sys.sys3(sys.NR.read, @intCast(op.fd), @intFromPtr(&resp), resp.len);
                     _ = sys.sys1(sys.NR.close, @intCast(op.fd));
+                    op.fd = -1;
                     const out_ptr = op.buf.?;
                     const out_cap = op.len;
-                    freeOp(s, op);
-                    if (sys.isErr(rlen_res) != null) {
+                    const expected_txid: u16 = @truncate(op.arg_u32_a);
+                    const was_aaaa = op.flags != 0;
+                    if (sys.isErr(rlen_res) != null or rlen_res < 12 or
+                        std.mem.readInt(u16, resp[0..2], .big) != expected_txid)
+                    {
+                        freeOp(s, op);
                         completeInline(gov, pal_abi.ERROR_NOENT, 0, 0);
                     } else {
                         const parsed = parseDnsResponse(resp[0..rlen_res], out_ptr, out_cap);
-                        completeInline(gov, parsed.err, 0, parsed.total);
+                        if (parsed.err == 0) {
+                            freeOp(s, op);
+                            completeInline(gov, 0, 0, parsed.total);
+                        } else if (!was_aaaa and op.buf2 != null) {
+                            if (startDnsQuery(s, op.buf2.?[0..op.len2], 0, true, false)) |q| {
+                                op.fd = q.fd;
+                                op.arg_u32_a = q.txid;
+                                op.arg_u32_b = @intCast(q.ns_idx);
+                                op.flags = 1;
+                                op.deadline_ns = monotonicNs() + 1_500_000_000;
+                            } else {
+                                freeOp(s, op);
+                                completeInline(gov, parsed.err, 0, 0);
+                            }
+                        } else {
+                            freeOp(s, op);
+                            completeInline(gov, parsed.err, 0, 0);
+                        }
                     }
                 } else if (op.kind == .udp_read) {
                     var sa: sys.SockAddrIn = undefined;
@@ -2936,10 +3218,51 @@ test "linux PAL net_cert_verify rejects malformed DER and empty hostnames" {
     try std.testing.expectEqual(pal_abi.ERROR_INVALID, verifyCertChainBytes(&state, "example.com", &.{ 1, 0, 0, 0, 4, 0, 0, 0, 0x01, 0x02, 0x03, 0x04 }));
 }
 
-test "linux PAL resolv.conf parser extracts IPv4 nameservers" {
-    const conf = "# comment\nsearch local\nnameserver 10.0.0.2\nnameserver 1.1.1.1\n";
-    const ip = parseNameserverFromText(conf).?;
-    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 2 }, &ip);
+test "linux PAL resolv.conf parser extracts IPv4 nameservers and strips comments" {
+    const conf = "# comment\nsearch local\nnameserver 10.0.0.2 # inline comment\nnameserver 1.1.1.1\nnameserver 10.0.0.2\n";
+    var out: [4][4]u8 = undefined;
+    var count: usize = 0;
+    parseNameserversFromText(conf, &out, &count);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 2 }, &out[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, &out[1]);
+}
+
+test "linux PAL hosts parser matches IPv4 and IPv6 hostnames" {
+    const hosts = "# hosts\n127.0.0.1 localhost mybox\n::1 ip6-localhost mybox\n";
+    var out: [64]u8 = @splat(0);
+    const total = lookupHostsText(hosts, "MYBOX", &out, out.len).?;
+    try std.testing.expectEqual(@as(u32, 30), total);
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, out[4..8], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 4, 6 }, out[8..10]);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, out[10..14]);
+}
+
+test "linux PAL parseIpv6 handles compressed, full, and bracketed IPv6 literals" {
+    const loop = parseIpv6("::1").?;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, &loop);
+
+    const br = parseIpv6("[2001:db8::1]").?;
+    try std.testing.expectEqualSlices(u8, &.{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, &br);
+
+    try std.testing.expect(parseIpv6("2001::db8::1") == null);
+    try std.testing.expect(parseIpv6("1.2.3.4") == null);
+}
+
+test "linux PAL DNS response parser handles AAAA records" {
+    const pkt = [_]u8{
+        0xab, 0xcd, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x01, 'a',  0x01, 'b',  0x00, 0x00, 0x1c, 0x00, 0x01, 0xc0, 0x0c, 0x00,
+        0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x10,
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    var out: [64]u8 = @splat(0);
+    const parsed = parseDnsResponse(&pkt, &out, out.len);
+    try std.testing.expectEqual(@as(u32, 0), parsed.err);
+    try std.testing.expectEqual(@as(u32, 25), parsed.total);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, out[4..8], .little));
+    try std.testing.expectEqual(@as(u8, 6), out[8]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, out[9..25]);
 }
 
 test "linux PAL net_lookup encodes [totalSize][count][families][ips] wire format" {
