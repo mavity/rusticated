@@ -66,9 +66,21 @@ type editorModel struct {
 
 	width, height int
 	dirty         bool
+	readOnly      bool
+	isBinary      bool
 	status        string
 	confirmQuit   bool
 	wrapMode      bool
+
+	roPromptActive bool
+	roPromptInput  string
+	roPromptMsg    string
+
+	instantSearch  bool
+	instantQuery   string
+	instantOrigY   int
+	instantOrigX   int
+	instantOrigHex int
 
 	hexMode       bool
 	hexReadOnly   bool
@@ -107,6 +119,12 @@ func newEditor(path string) (*editorModel, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
+	fileReadOnly := false
+	if err == nil {
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode()&0o222 == 0 {
+			fileReadOnly = true
+		}
+	}
 	spec, isBinary := detectEncoding(b)
 	content := decodeBytes(b, spec)
 	eol := "\n"
@@ -132,11 +150,13 @@ func newEditor(path string) (*editorModel, error) {
 		rawBytes:    append([]byte(nil), b...),
 		encoding:    spec,
 		lexer:       lx,
+		readOnly:    fileReadOnly,
+		isBinary:    isBinary,
 		hexReadOnly: true,
 	}
 	if isBinary {
 		ed.hexMode = true
-		ed.status = "Binary file · Hex mode (read-only)"
+		ed.readOnly = true
 	}
 	return ed, nil
 }
@@ -643,20 +663,27 @@ func (e *editorModel) Render(r terminal.Rect, ctx ui.RenderContext) string {
 		if e.wrapMode {
 			cursor = e.renderWrappedText(&out, gutterW, textW, contentRows, docFocused)
 		} else {
-			gutterStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
+			gutterBgStyle := terminal.NewStyle(colorGutterFg, colorGutterBg, 0)
+			gutterCurStyle := terminal.NewStyle(colorGutterCurFg, colorGutterBg, terminal.CharBold)
+			scrollStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
 			thumbStart, thumbEnd := scrollbarThumb(len(e.lines), contentRows, e.top)
 			for row := 0; row < contentRows && row+1 < e.height-1; row++ {
+				out.Fill(terminal.Rect{X: 0, Y: row + 1, W: gutterW, H: 1}, terminal.Cell{Grapheme: " ", Style: gutterBgStyle})
 				lineIndex := e.top + row
 				if lineIndex < len(e.lines) {
 					lineNumber := fmt.Sprint(lineIndex + 1)
-					drawEditorText(&out, gutterW-stringDisplayWidth(lineNumber)-1, row+1, lineNumber, gutterW, gutterStyle)
+					lnStyle := gutterBgStyle
+					if lineIndex == e.cy {
+						lnStyle = gutterCurStyle
+					}
+					drawEditorText(&out, gutterW-stringDisplayWidth(lineNumber)-1, row+1, lineNumber, gutterW, lnStyle)
 					e.drawDocumentRow(&out, row+1, lineIndex, textW, curVis)
 				}
 				scroll := "│"
 				if row >= thumbStart && row < thumbEnd {
 					scroll = "█"
 				}
-				drawEditorText(&out, e.width-1, row+1, scroll, 1, gutterStyle)
+				drawEditorText(&out, e.width-1, row+1, scroll, 1, scrollStyle)
 			}
 			cursorY := e.cy - e.top + 1
 			cursorX := gutterW + curVis - e.left
@@ -667,6 +694,9 @@ func (e *editorModel) Render(r terminal.Rect, ctx ui.RenderContext) string {
 	}
 
 	e.renderStatusBar(&out)
+	if sbCur, ok := e.statusBarCursorPos(); ok && docFocused {
+		cursor = sbCur
+	}
 
 	if e.confirmQuit && e.modal == nil {
 		e.openSaveConfirmModal()
@@ -699,6 +729,9 @@ func (e *editorModel) HandleEvent(ev input.Event) bool {
 	case input.PasteEvent:
 		if e.modal != nil {
 			return e.modal.handleEvent(k)
+		}
+		if !e.ensureWritable() {
+			return true
 		}
 		if e.hexMode {
 			return true

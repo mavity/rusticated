@@ -315,6 +315,7 @@ func (e *editorModel) openFindModal(withReplace bool) {
 	caseCB := &widgets.Checkbox{Label: "Case sensitive", Checked: e.search.caseSensitive}
 	wordCB := &widgets.Checkbox{Label: "Whole word", Checked: e.search.wholeWord}
 	regexCB := &widgets.Checkbox{Label: "Regex", Checked: e.search.useRegex}
+	var replaceCB *widgets.Checkbox
 
 	syncSearch := func() {
 		e.search.query = findInput.Value()
@@ -346,71 +347,156 @@ func (e *editorModel) openFindModal(withReplace bool) {
 	}
 	cancelAction := func() { e.closeModal() }
 
-	var btns []widgets.Button
-	if withReplace {
-		btns = []widgets.Button{
-			{Label: "Find", Hotkey: "f", OnPress: findNextAction},
-			{Label: "Replace", Hotkey: "r", OnPress: replaceOneAction},
-			{Label: "Replace All", Hotkey: "a", OnPress: replaceAllAction},
-			{Label: "Close", OnPress: cancelAction},
-		}
-	} else {
-		btns = []widgets.Button{
-			{Label: "Find Next", Hotkey: "n", OnPress: findNextAction},
-			{Label: "Prev", Hotkey: "p", OnPress: findPrevAction},
-			{Label: "Close", OnPress: cancelAction},
-		}
+	var rebuild func(expanded bool, focusReplaceCB bool)
+	replaceCB = &widgets.Checkbox{
+		Label:   "Replace",
+		Checked: withReplace,
+		OnToggled: func(v bool) {
+			rebuild(v, true)
+		},
 	}
-	buttonRow := widgets.NewButtonRow(btns)
 
-	var children []widgets.GridChild
-	var rows []widgets.Track
-	var focusOrder []ui.Widget
-	row := 0
-	children = append(children, widgets.GridChild{Row: row, Child: &widgets.Label{Text: "Find:"}})
-	rows = append(rows, widgets.Track{Kind: widgets.TrackAuto})
-	row++
-	children = append(children, widgets.GridChild{Row: row, Child: findInput})
-	rows = append(rows, widgets.Track{Kind: widgets.TrackFixed, Value: 1})
-	focusOrder = append(focusOrder, findInput)
-	row++
+	rebuild = func(expanded bool, focusReplaceCB bool) {
+		var btns []widgets.Button
+		if expanded {
+			btns = []widgets.Button{
+				{Label: "Find", Hotkey: "f", OnPress: findNextAction},
+				{Label: "Replace", Hotkey: "r", OnPress: replaceOneAction},
+				{Label: "Replace All", Hotkey: "a", OnPress: replaceAllAction},
+				{Label: "Close", OnPress: cancelAction},
+			}
+		} else {
+			btns = []widgets.Button{
+				{Label: "Find Next", Hotkey: "n", OnPress: findNextAction},
+				{Label: "Prev", Hotkey: "p", OnPress: findPrevAction},
+				{Label: "Close", OnPress: cancelAction},
+			}
+		}
+		buttonRow := widgets.NewButtonRow(btns)
 
-	if withReplace {
-		children = append(children, widgets.GridChild{Row: row, Child: &widgets.Label{Text: "Replace with:"}})
+		var children []widgets.GridChild
+		var rows []widgets.Track
+		var focusOrder []ui.Widget
+		row := 0
+		children = append(children, widgets.GridChild{Row: row, Child: &widgets.Label{Text: "Find (F7 / Ctrl+F for instant search):"}})
 		rows = append(rows, widgets.Track{Kind: widgets.TrackAuto})
 		row++
-		children = append(children, widgets.GridChild{Row: row, Child: replaceInput})
+		children = append(children, widgets.GridChild{Row: row, Child: findInput})
 		rows = append(rows, widgets.Track{Kind: widgets.TrackFixed, Value: 1})
-		focusOrder = append(focusOrder, replaceInput)
+		focusOrder = append(focusOrder, findInput)
 		row++
+
+		if !e.hexMode {
+			children = append(children, widgets.GridChild{Row: row, Child: replaceCB})
+			rows = append(rows, widgets.Track{Kind: widgets.TrackAuto})
+			focusOrder = append(focusOrder, replaceCB)
+			row++
+		}
+
+		if expanded && !e.hexMode {
+			children = append(children, widgets.GridChild{Row: row, Child: &widgets.Label{Text: "Replace with:"}})
+			rows = append(rows, widgets.Track{Kind: widgets.TrackAuto})
+			row++
+			children = append(children, widgets.GridChild{Row: row, Child: replaceInput})
+			rows = append(rows, widgets.Track{Kind: widgets.TrackFixed, Value: 1})
+			focusOrder = append(focusOrder, replaceInput)
+			row++
+		}
+
+		children = append(children,
+			widgets.GridChild{Row: row, Child: caseCB},
+			widgets.GridChild{Row: row + 1, Child: wordCB},
+			widgets.GridChild{Row: row + 2, Child: regexCB},
+			widgets.GridChild{Row: row + 3, Child: buttonRow},
+		)
+		rows = append(rows,
+			widgets.Track{Kind: widgets.TrackAuto},
+			widgets.Track{Kind: widgets.TrackAuto},
+			widgets.Track{Kind: widgets.TrackAuto},
+			widgets.Track{Kind: widgets.TrackAuto},
+		)
+		focusOrder = append(focusOrder, caseCB, wordCB, regexCB, buttonRow)
+
+		title := "Find"
+		if expanded && !e.hexMode {
+			title = "Find & Replace"
+		}
+		focusIdx := 0
+		if focusReplaceCB {
+			for i, w := range focusOrder {
+				if w == replaceCB {
+					focusIdx = i
+					break
+				}
+			}
+		}
+		e.modal = &editorModal{
+			title:      title,
+			minW:       50,
+			maxW:       68,
+			layout:     &widgets.Grid{Columns: []widgets.Track{{Kind: widgets.TrackFraction, Value: 1}}, Rows: rows, Children: children},
+			focusOrder: focusOrder,
+			focusIdx:   focusIdx,
+			onSubmit:   findNextAction,
+			onCancel:   cancelAction,
+			onKey: func(ev input.KeyPressEvent) bool {
+				isCmd := ev.Mod.Contains(input.ModSuper) || ev.Mod.Contains(input.ModMeta)
+				hasCtrl := ev.Mod.Contains(input.ModCtrl)
+				hasAlt := ev.Mod.Contains(input.ModAlt)
+				hasShift := ev.Mod.Contains(input.ModShift)
+				if (ev.Code == input.KeyF7 && !hasCtrl && !hasAlt && !hasShift && !isCmd) ||
+					((hasCtrl || isCmd) && !hasAlt && !hasShift && (ev.Code == 'f' || ev.Code == 'F')) {
+					syncSearch()
+					e.closeModal()
+					e.beginInstantSearch()
+					return true
+				}
+				return false
+			},
+		}
+		e.modal.syncFocus()
 	}
 
+	rebuild(withReplace && !e.hexMode, false)
+}
+
+func (e *editorModel) openHelpModal() {
+	lines := []string{
+		"Navigation:   Arrows, Ctrl/Alt+Arrows (word), Home/End, PgUp/PgDn, Ctrl+G (Go To)",
+		"Selection:    Shift+Arrows/Home/End/PgUp/PgDn, Ctrl+A (All)",
+		"Clipboard:    Ctrl+C (Copy), Ctrl+X (Cut), Ctrl+V (Paste)",
+		"Search:       F7 / Ctrl+F (Find), Shift+F7 / Ctrl+R (Replace), F3 / Shift+F3 (Next/Prev)",
+		"Instant Find: Lonely Alt or F7/Ctrl+F inside Find popup (type in status bar)",
+		"Modes:        F4 / Ctrl+H (Hex/Text), Alt+Z (Word Wrap), F8 / Alt+E (Encoding)",
+		"File:         F2 / Ctrl+S (Save), Esc / Ctrl+W / Ctrl+Q / F10 / Alt+X (Close)",
+	}
+	closeAction := func() { e.closeModal() }
+	buttons := widgets.NewButtonRow([]widgets.Button{
+		{Label: "Close", OnPress: closeAction},
+	})
+	children := make([]widgets.GridChild, 0, len(lines)+2)
+	for i, ln := range lines {
+		children = append(children, widgets.GridChild{Row: i, Child: &widgets.Label{Text: ln}})
+	}
 	children = append(children,
-		widgets.GridChild{Row: row, Child: caseCB},
-		widgets.GridChild{Row: row + 1, Child: wordCB},
-		widgets.GridChild{Row: row + 2, Child: regexCB},
-		widgets.GridChild{Row: row + 3, Child: buttonRow},
+		widgets.GridChild{Row: len(lines), Child: &widgets.Label{Text: ""}},
+		widgets.GridChild{Row: len(lines) + 1, Child: buttons},
 	)
-	rows = append(rows,
-		widgets.Track{Kind: widgets.TrackAuto},
-		widgets.Track{Kind: widgets.TrackAuto},
-		widgets.Track{Kind: widgets.TrackAuto},
-		widgets.Track{Kind: widgets.TrackAuto},
-	)
-	focusOrder = append(focusOrder, caseCB, wordCB, regexCB, buttonRow)
-
-	title := "Find"
-	if withReplace {
-		title = "Find & Replace"
-	}
 	e.modal = &editorModal{
-		title:      title,
-		minW:       48,
-		maxW:       68,
-		layout:     &widgets.Grid{Columns: []widgets.Track{{Kind: widgets.TrackFraction, Value: 1}}, Rows: rows, Children: children},
-		focusOrder: focusOrder,
-		onSubmit:   findNextAction,
-		onCancel:   cancelAction,
+		title:      "Keyboard Shortcuts (F1)",
+		minW:       64,
+		maxW:       88,
+		layout:     &widgets.Grid{Columns: []widgets.Track{{Kind: widgets.TrackFraction, Value: 1}}, Children: children},
+		focusOrder: []ui.Widget{buttons},
+		onSubmit:   closeAction,
+		onCancel:   closeAction,
+		onKey: func(ev input.KeyPressEvent) bool {
+			if ev.Code == input.KeyF1 {
+				closeAction()
+				return true
+			}
+			return false
+		},
 	}
 	e.modal.syncFocus()
 }

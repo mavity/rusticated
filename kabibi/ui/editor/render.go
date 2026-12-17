@@ -9,22 +9,27 @@ import (
 )
 
 const (
-	colorTitleBg     terminal.Color = 0xFFD700
-	colorTitleFg     terminal.Color = 0x000080
-	colorStatusBg    terminal.Color = 0x3A3A3A
-	colorStatusFg    terminal.Color = 0xE5E5E5
-	colorStatusHint  terminal.Color = 0xE5E5E5
-	colorGutterFg    terminal.Color = 0x8A9BB8
-	colorHexSepFg    terminal.Color = 0x64748B
-	colorHexPairedBg terminal.Color = 0x38BDF8
-	colorBadgeWarnBg terminal.Color = 0xB91C1C
-	colorBadgeWarnFg terminal.Color = 0xFFFFFF
-	colorBadgeInfoBg terminal.Color = 0x38BDF8
-	colorBadgeInfoFg terminal.Color = 0x000080
-	colorMatchBg     terminal.Color = 0xFBBF24
-	colorActiveMatBg terminal.Color = 0xFB923C
-	colorMatchFg     terminal.Color = 0x111827
-	colorWhite       terminal.Color = 0xE5E5E5
+	colorTitleBg       terminal.Color = 0xFFD700
+	colorTitleFg       terminal.Color = 0x000080
+	colorStatusBg      terminal.Color = 0x3A3A3A
+	colorStatusFg      terminal.Color = 0xE5E5E5
+	colorStatusHint    terminal.Color = 0xE5E5E5
+	colorStatusGold    terminal.Color = 0xFFD700
+	colorFirebrickBg   terminal.Color = 0x8B1A1A
+	colorFirebrickFg   terminal.Color = 0xFFFFFF
+	colorGutterBg      terminal.Color = 0x00004E
+	colorGutterFg      terminal.Color = 0x94A3B8
+	colorGutterCurFg   terminal.Color = 0xFFD700
+	colorHexSepFg      terminal.Color = 0x64748B
+	colorHexPairedBg   terminal.Color = 0x38BDF8
+	colorBadgeWarnBg   terminal.Color = 0xB91C1C
+	colorBadgeWarnFg   terminal.Color = 0xFFFFFF
+	colorBadgeInfoBg   terminal.Color = 0x38BDF8
+	colorBadgeInfoFg   terminal.Color = 0x000080
+	colorMatchBg       terminal.Color = 0xFBBF24
+	colorActiveMatBg   terminal.Color = 0xFB923C
+	colorMatchFg       terminal.Color = 0x111827
+	colorWhite         terminal.Color = 0xE5E5E5
 )
 
 var (
@@ -126,14 +131,205 @@ func (e *editorModel) renderTitleBar(out *terminal.CellBuf) {
 	}
 }
 
+func (e *editorModel) cursorOffsets() (line, col, charOff, byteOff int) {
+	if e.hexMode {
+		bpr := hexBytesPerRow(e.width)
+		line = e.hexCursor/bpr + 1
+		col = e.hexCursor%bpr + 1
+		return line, col, e.hexCursor, e.hexCursor
+	}
+	if len(e.lines) == 0 {
+		return 1, 1, 0, 0
+	}
+	cy := clampInt(e.cy, 0, len(e.lines)-1)
+	line = cy + 1
+	col = graphemeColumnCount(e.lines[cy], e.cx) + 1
+	eolLen := len(e.eol)
+	if eolLen == 0 {
+		eolLen = 1
+	}
+	for y := 0; y < cy; y++ {
+		charOff += len(splitGraphemeSpans(e.lines[y])) + 1
+		if encoded, err := encodeText(e.lines[y], e.encoding); err == nil {
+			byteOff += len(encoded) + eolLen
+		} else {
+			byteOff += len(e.lines[y]) + eolLen
+		}
+	}
+	charOff += graphemeColumnCount(e.lines[cy], e.cx)
+	runes := []rune(e.lines[cy])
+	cx := clampInt(e.cx, 0, len(runes))
+	prefix := string(runes[:cx])
+	if encoded, err := encodeText(prefix, e.encoding); err == nil {
+		byteOff += len(encoded)
+	} else {
+		byteOff += len(prefix)
+	}
+	return line, col, charOff, byteOff
+}
+
+func (e *editorModel) bufferSizes() (totalBytes, totalChars int) {
+	if e.hexMode {
+		return len(e.rawBytes), len(e.rawBytes)
+	}
+	eolLen := len(e.eol)
+	if eolLen == 0 {
+		eolLen = 1
+	}
+	for y, ln := range e.lines {
+		if y > 0 {
+			totalChars++
+			totalBytes += eolLen
+		}
+		totalChars += len(splitGraphemeSpans(ln))
+		if encoded, err := encodeText(ln, e.encoding); err == nil {
+			totalBytes += len(encoded)
+		} else {
+			totalBytes += len(ln)
+		}
+	}
+	return totalBytes, totalChars
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func (e *editorModel) statusLeftPos() string {
+	line, col, charOff, byteOff := e.cursorOffsets()
+	return fmt.Sprintf(" %d:%d - %d[%d]", line, col, charOff, byteOff)
+}
+
+func (e *editorModel) statusBarCursorPos() (ui.CursorPos, bool) {
+	if e.height <= 1 || e.width <= 0 {
+		return ui.CursorPos{}, false
+	}
+	y := e.height - 1
+	if e.roPromptActive {
+		rightText := ": " + e.roPromptInput + " "
+		rw := stringDisplayWidth(rightText)
+		if rw > e.width {
+			rw = e.width
+		}
+		rx := e.width - rw
+		cx := rx + stringDisplayWidth(": "+e.roPromptInput)
+		if cx >= e.width {
+			cx = e.width - 1
+		}
+		return ui.CursorPos{X: cx, Y: y, Visible: true}, true
+	}
+	if e.instantSearch {
+		pos := e.statusLeftPos()
+		prefix := pos + "  Find: " + e.instantQuery
+		cx := stringDisplayWidth(prefix)
+		if cx >= e.width {
+			cx = e.width - 1
+		}
+		return ui.CursorPos{X: cx, Y: y, Visible: true}, true
+	}
+	return ui.CursorPos{}, false
+}
+
 func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 	if e.height <= 1 {
 		return
 	}
 	y := e.height - 1
+
+	if e.roPromptActive {
+		roStyle := terminal.NewStyle(colorFirebrickFg, colorFirebrickBg, terminal.CharBold)
+		out.Fill(terminal.Rect{X: 0, Y: y, W: e.width, H: 1}, terminal.Cell{Grapheme: " ", Style: roStyle})
+		rightText := ": " + e.roPromptInput + " "
+		rw := stringDisplayWidth(rightText)
+		leftMsg := e.statusLeftPos() + "  " + e.roPromptMsg + " "
+		leftAvail := max(0, e.width-rw)
+		if leftAvail > 0 {
+			drawEditorText(out, 0, y, truncateStringToWidth(leftMsg, leftAvail), leftAvail, roStyle)
+		}
+		if rw > 0 {
+			rx := max(0, e.width-rw)
+			drawEditorText(out, rx, y, truncateStringToWidth(rightText, e.width-rx), e.width-rx, roStyle)
+		}
+		return
+	}
+
 	statusStyle := terminal.NewStyle(colorStatusFg, colorStatusBg, 0)
 	out.Fill(terminal.Rect{X: 0, Y: y, W: e.width, H: 1}, terminal.Cell{Grapheme: " ", Style: statusStyle})
-	drawEditorText(out, 0, y, e.statusText(e.width), e.width, statusStyle)
+
+	pos := e.statusLeftPos()
+	encName := e.encoding.ShortName
+	if encName == "" {
+		encName = "UTF-8"
+	}
+	totalBytes, totalChars := e.bufferSizes()
+	sizeText := fmt.Sprintf("%dB/%dc", totalBytes, totalChars)
+	lang := ""
+	if !e.hexMode && e.lexer != nil {
+		lang = e.lexer.Config().Name
+	}
+
+	// Build right segments: encoding (bright gold if non-UTF8), size, syntax language.
+	type seg struct {
+		text  string
+		style terminal.Style
+	}
+	encStyle := statusStyle
+	if !e.encoding.IsPlainUTF8() {
+		encStyle = terminal.NewStyle(colorStatusGold, colorStatusBg, terminal.CharBold)
+	}
+	var rightSegs []seg
+	rightSegs = append(rightSegs, seg{text: encName, style: encStyle})
+	rightSegs = append(rightSegs, seg{text: " · " + sizeText, style: statusStyle})
+	if lang != "" {
+		rightSegs = append(rightSegs, seg{text: " · " + lang, style: statusStyle})
+	}
+	rightSegs = append(rightSegs, seg{text: " ", style: statusStyle})
+
+	rightW := 0
+	for _, s := range rightSegs {
+		rightW += stringDisplayWidth(s.text)
+	}
+	if rightW > e.width/2 && lang != "" {
+		// Compact if terminal is narrow: drop language first.
+		rightSegs = []seg{
+			{text: encName, style: encStyle},
+			{text: " · " + sizeText + " ", style: statusStyle},
+		}
+		rightW = 0
+		for _, s := range rightSegs {
+			rightW += stringDisplayWidth(s.text)
+		}
+	}
+
+	leftText := pos
+	if e.instantSearch {
+		leftText = pos + "  Find: " + e.instantQuery
+		if e.status != "" {
+			leftText += "  " + e.status
+		}
+	} else if e.status != "" {
+		leftText = pos + "  " + e.status
+	}
+	leftText += " "
+
+	leftAvail := max(0, e.width-rightW)
+	if leftAvail > 0 {
+		drawEditorText(out, 0, y, truncateStringToWidth(leftText, leftAvail), leftAvail, statusStyle)
+	}
+	if rightW > 0 && rightW <= e.width {
+		rx := e.width - rightW
+		for _, s := range rightSegs {
+			sw := stringDisplayWidth(s.text)
+			drawEditorText(out, rx, y, s.text, sw, s.style)
+			rx += sw
+		}
+	}
 }
 
 func (e *editorModel) titleBar(w int) string {
@@ -165,36 +361,32 @@ func (e *editorModel) statusBar(w int) string {
 }
 
 func (e *editorModel) statusText(w int) string {
-	var pos string
-	var hint string
-	if e.hexMode {
-		pos = fmt.Sprintf(" 0x%08X (%d/%d B) ", e.hexCursor, e.hexCursor, len(e.rawBytes))
-		hint = "Alt+R edit  F4 text  Esc quit "
-	} else {
-		col := 1
-		if e.cy >= 0 && e.cy < len(e.lines) {
-			col = graphemeColumnCount(e.lines[e.cy], e.cx) + 1
-		}
-		pos = fmt.Sprintf(" Ln %d, Col %d ", e.cy+1, col)
-		hint = "F2 save  Ctrl+C/X/V clip  Esc quit "
+	pos := e.statusLeftPos()
+	enc := e.encoding.ShortName
+	if enc == "" {
+		enc = "UTF-8"
 	}
-	if !e.encoding.IsPlainUTF8() {
-		hint = e.encoding.ShortName + "  " + hint
+	totalBytes, totalChars := e.bufferSizes()
+	right := fmt.Sprintf(" %s · %dB/%dc ", enc, totalBytes, totalChars)
+	if !e.hexMode && e.lexer != nil {
+		if lang := e.lexer.Config().Name; lang != "" {
+			right = fmt.Sprintf(" %s · %dB/%dc · %s ", enc, totalBytes, totalChars, lang)
+		}
 	}
 	left := pos
 	if e.status != "" {
-		left += "· " + e.status + " "
+		left += "  " + e.status + " "
 	}
-	if stringDisplayWidth(hint) >= w {
-		return truncateStringToWidth(hint, w)
+	if stringDisplayWidth(right) >= w {
+		return truncateStringToWidth(right, w)
 	}
-	leftW := w - stringDisplayWidth(hint)
+	leftW := w - stringDisplayWidth(right)
 	left = truncateStringToWidth(left, leftW)
 	pad := leftW - stringDisplayWidth(left)
 	if pad < 0 {
 		pad = 0
 	}
-	return left + strings.Repeat(" ", pad) + hint
+	return left + strings.Repeat(" ", pad) + right
 }
 
 func (e *editorModel) prepareView() (gutterW, textW, contentRows, curVis int) {
@@ -333,15 +525,22 @@ func (e *editorModel) renderWrappedText(out *terminal.CellBuf, gutterW, textW, c
 		e.top = 0
 	}
 
-	gutterStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
+	gutterBgStyle := terminal.NewStyle(colorGutterFg, colorGutterBg, 0)
+	gutterCurStyle := terminal.NewStyle(colorGutterCurFg, colorGutterBg, terminal.CharBold)
+	scrollStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
 	thumbStart, thumbEnd := scrollbarThumb(len(rows), contentRows, e.top)
 	for row := 0; row < contentRows && row+1 < e.height-1; row++ {
+		out.Fill(terminal.Rect{X: 0, Y: row + 1, W: gutterW, H: 1}, terminal.Cell{Grapheme: " ", Style: gutterBgStyle})
 		vrIdx := e.top + row
 		if vrIdx < len(rows) {
 			vr := rows[vrIdx]
 			if vr.subRow == 0 {
 				lineNumber := fmt.Sprint(vr.lineIdx + 1)
-				drawEditorText(out, gutterW-stringDisplayWidth(lineNumber)-1, row+1, lineNumber, gutterW, gutterStyle)
+				lnStyle := gutterBgStyle
+				if vr.lineIdx == e.cy {
+					lnStyle = gutterCurStyle
+				}
+				drawEditorText(out, gutterW-stringDisplayWidth(lineNumber)-1, row+1, lineNumber, gutterW, lnStyle)
 			}
 			cells := lineCells[vr.lineIdx]
 			for col := 0; col < textW; col++ {
@@ -365,7 +564,7 @@ func (e *editorModel) renderWrappedText(out *terminal.CellBuf, gutterW, textW, c
 		if row >= thumbStart && row < thumbEnd {
 			scroll = "█"
 		}
-		drawEditorText(out, e.width-1, row+1, scroll, 1, gutterStyle)
+		drawEditorText(out, e.width-1, row+1, scroll, 1, scrollStyle)
 	}
 
 	cursorY := curRow - e.top + 1

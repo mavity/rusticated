@@ -161,16 +161,40 @@ func TestEditorHexModeReadOnlyAndOverwrite(t *testing.T) {
 		t.Fatalf("binary file opened with hexMode=%v hexReadOnly=%v, want true/true", ed.hexMode, ed.hexReadOnly)
 	}
 
-	// Editing while read-only is blocked
+	// Editing while read-only triggers firebrick red prompt; typing wrong text + Enter keeps R/O
 	editorKey(ed, '4', 0, "4")
-	if ed.rawBytes[0] != 0x48 || ed.dirty {
-		t.Fatalf("read-only hex mode mutated byte to 0x%02X (dirty=%v)", ed.rawBytes[0], ed.dirty)
+	if ed.rawBytes[0] != 0x48 || ed.dirty || !ed.roPromptActive {
+		t.Fatalf("read-only hex mode state: byte=0x%02X dirty=%v roPromptActive=%v", ed.rawBytes[0], ed.dirty, ed.roPromptActive)
+	}
+	roBuf, roCur := renderEditorToBuf(t, ed, 80, 10)
+	if roBuf.Get(0, 9).Style.Background() != colorFirebrickBg {
+		t.Fatalf("read-only prompt status bar bg = #%06X, want #%06X", roBuf.Get(0, 9).Style.Background(), colorFirebrickBg)
+	}
+	if !roCur.Visible || roCur.Y != 9 {
+		t.Fatalf("read-only prompt cursor = %+v, want visible on status row 9", roCur)
+	}
+	editorKey(ed, 'n', 0, "n")
+	editorKey(ed, 'o', 0, "o")
+	editorKey(ed, input.KeyEnter, 0, "")
+	if !ed.hexReadOnly || ed.roPromptActive {
+		t.Fatalf("wrong unlock text changed hexReadOnly=%v roPromptActive=%v", ed.hexReadOnly, ed.roPromptActive)
 	}
 
-	// Enable overwrite with Alt+R, overwrite byte 0 ('H' 0x48 -> 0x41 'A')
-	editorKey(ed, 'r', input.ModAlt, "")
+	// Trigger prompt again and type "edit" + Enter to unlock overwrite mode
+	editorKey(ed, '4', 0, "4")
+	for _, r := range "edit" {
+		editorKey(ed, r, 0, string(r))
+	}
+	roBuf2, roCur2 := renderEditorToBuf(t, ed, 80, 10)
+	if !strings.HasSuffix(strings.TrimRight(rowText(roBuf2, 9), " "), ": edit") {
+		t.Fatalf("status bar while typing edit = %q, want suffix ': edit'", rowText(roBuf2, 9))
+	}
+	if !roCur2.Visible || roCur2.Y != 9 {
+		t.Fatalf("cursor while typing edit = %+v, want visible on status row 9", roCur2)
+	}
+	editorKey(ed, input.KeyEnter, 0, "")
 	if ed.hexReadOnly {
-		t.Fatal("Alt+R did not enable hex overwrite mode")
+		t.Fatal("typing 'edit' + Enter did not unlock hex overwrite mode")
 	}
 	editorKey(ed, '4', 0, "4")
 	editorKey(ed, '1', 0, "1")
@@ -373,7 +397,10 @@ func TestEditorPaletteWCAGContrast(t *testing.T) {
 		{"title", colorTitleFg, colorTitleBg},
 		{"status", colorStatusFg, colorStatusBg},
 		{"status-hint", colorStatusHint, colorStatusBg},
-		{"gutter", colorGutterFg, editorBgColor},
+		{"status-gold", colorStatusGold, colorStatusBg},
+		{"firebrick-ro", colorFirebrickFg, colorFirebrickBg},
+		{"gutter", colorGutterFg, colorGutterBg},
+		{"gutter-current", colorGutterCurFg, colorGutterBg},
 		{"comment", editorForeground[sidComment], editorBgColor},
 		{"default", editorForeground[sidDefault], editorBgColor},
 		{"keyword", editorForeground[sidKeyword], editorBgColor},
@@ -394,5 +421,97 @@ func TestEditorPaletteWCAGContrast(t *testing.T) {
 		if r := contrast(p.fg, p.bg); r < 4.5 {
 			t.Errorf("%s contrast ratio = %.2f (fg=#%06X bg=#%06X), want >= 4.5", p.name, r, uint32(p.fg), uint32(p.bg))
 		}
+	}
+}
+
+func TestEditorStatusBarLayoutGutterF1AndInstantSearch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(path, []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ed, err := NewEditor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed.cy = 1
+	ed.cx = 5
+
+	buf, _ := renderEditorToBuf(t, ed, 80, 10)
+	// Gutter has darker navy background and current line (row 2 -> line 2) is bright yellow
+	if buf.Get(0, 1).Style.Background() != colorGutterBg {
+		t.Fatalf("gutter bg = #%06X, want #%06X", buf.Get(0, 1).Style.Background(), colorGutterBg)
+	}
+	if buf.Get(2, 2).Style.Foreground() != colorGutterCurFg {
+		t.Fatalf("current line number fg = #%06X, want bright yellow #%06X", buf.Get(2, 2).Style.Foreground(), colorGutterCurFg)
+	}
+
+	// Status bar left has "<line>:<col> - <char>[<byte>]", right has encoding, size, syntax, no keyboard help
+	statusLine := rowText(buf, 9)
+	if !strings.HasPrefix(statusLine, " 2:6 - 18[18]") {
+		t.Fatalf("status bar left = %q, want prefix ' 2:6 - 18[18]'", statusLine)
+	}
+	if !strings.Contains(statusLine, "UTF-8") || !strings.Contains(statusLine, "28B/28c") || !strings.Contains(statusLine, "Go") {
+		t.Fatalf("status bar right = %q, want UTF-8, 28B/28c, Go", statusLine)
+	}
+	if strings.Contains(statusLine, "F2 save") {
+		t.Fatalf("status bar still contains keyboard help: %q", statusLine)
+	}
+
+	// F1 opens help modal
+	editorKey(ed, input.KeyF1, 0, "")
+	if ed.modal == nil || ed.modal.title != "Keyboard Shortcuts (F1)" {
+		t.Fatalf("F1 did not open help modal: %+v", ed.modal)
+	}
+	editorKey(ed, input.KeyEscape, 0, "")
+	if ed.modal != nil {
+		t.Fatal("Escape did not close help modal")
+	}
+
+	// Ctrl+R opens Find & Replace modal directly; Ctrl+F opens Find then F7 switches to instant search
+	editorKey(ed, 'r', input.ModCtrl, "")
+	if ed.modal == nil || ed.modal.title != "Find & Replace" {
+		t.Fatalf("Ctrl+R modal = %+v, want Find & Replace", ed.modal)
+	}
+	editorKey(ed, input.KeyEscape, 0, "")
+	editorKey(ed, input.KeyF7, 0, "")
+	if ed.modal == nil || ed.modal.title != "Find" {
+		t.Fatalf("F7 modal = %+v, want Find", ed.modal)
+	}
+	// Pressing F7 while Find modal is visible switches to status-bar instant search
+	editorKey(ed, input.KeyF7, 0, "")
+	if ed.modal != nil || !ed.instantSearch {
+		t.Fatalf("second F7 modal=%v instantSearch=%v, want nil/true", ed.modal, ed.instantSearch)
+	}
+	for _, r := range "func" {
+		editorKey(ed, r, 0, string(r))
+	}
+	isBuf, isCur := renderEditorToBuf(t, ed, 80, 10)
+	if !strings.Contains(rowText(isBuf, 9), "Find: func") {
+		t.Fatalf("instant search status bar = %q, want 'Find: func'", rowText(isBuf, 9))
+	}
+	if !isCur.Visible || isCur.Y != 9 {
+		t.Fatalf("instant search cursor = %+v, want visible on status row 9", isCur)
+	}
+	editorKey(ed, input.KeyEnter, 0, "")
+	if ed.instantSearch || ed.cy != 1 {
+		t.Fatalf("after Enter instantSearch=%v cy=%d, want false/1", ed.instantSearch, ed.cy)
+	}
+
+	// Lonely Alt also triggers instant search
+	editorKey(ed, input.KeyLeftAlt, 0, "")
+	if !ed.instantSearch {
+		t.Fatal("lonely KeyLeftAlt did not activate instant search")
+	}
+	editorKey(ed, input.KeyEscape, 0, "")
+
+	// Ctrl+H toggles Hex mode
+	editorKey(ed, 'h', input.ModCtrl, "")
+	if !ed.hexMode {
+		t.Fatal("Ctrl+H did not toggle hex mode on")
+	}
+	editorKey(ed, 'h', input.ModCtrl, "")
+	if ed.hexMode {
+		t.Fatal("Ctrl+H did not toggle hex mode off")
 	}
 }

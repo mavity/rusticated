@@ -55,7 +55,6 @@ func (e *editorModel) toggleHexMode() {
 			e.rawDirty = false
 		}
 		e.hexMode = false
-		e.status = "Text mode"
 		return
 	}
 	if e.dirty || len(e.rawBytes) == 0 && (len(e.lines) > 1 || (len(e.lines) == 1 && e.lines[0] != "")) {
@@ -65,17 +64,6 @@ func (e *editorModel) toggleHexMode() {
 	e.hexReadOnly = true
 	e.hexNibble = 0
 	e.clampHexCursor()
-	e.status = "Hex mode (read-only · Alt+R to edit)"
-}
-
-func (e *editorModel) toggleHexReadOnly() {
-	e.hexReadOnly = !e.hexReadOnly
-	e.hexNibble = 0
-	if e.hexReadOnly {
-		e.status = "Hex mode: read-only"
-	} else {
-		e.status = "Hex mode: overwrite enabled"
-	}
 }
 
 func (e *editorModel) clampHexCursor() {
@@ -177,10 +165,6 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 	if len(e.rawBytes) == 0 {
 		return
 	}
-	if e.hexReadOnly {
-		e.status = "Hex mode is read-only (press Alt+R to overwrite)"
-		return
-	}
 
 	var r rune
 	if ev.Text != "" {
@@ -197,6 +181,9 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 
 	if e.hexAsciiFocus {
 		if r >= 0x20 && r <= 0x7E {
+			if !e.ensureWritable() {
+				return
+			}
 			e.rawBytes[e.hexCursor] = byte(r)
 			e.rawDirty = true
 			e.dirty = true
@@ -210,6 +197,9 @@ func (e *editorModel) handleHexKey(ev input.KeyPressEvent) {
 
 	nibble, ok := hexNibbleValue(r)
 	if !ok {
+		return
+	}
+	if !e.ensureWritable() {
 		return
 	}
 	cur := e.rawBytes[e.hexCursor]

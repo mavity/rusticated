@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/x/input"
 )
 
 type searchMatch struct {
@@ -273,6 +275,127 @@ func (e *editorModel) lineMatchRange(y, runeIdx int) (matched, active bool) {
 		}
 	}
 	return false, false
+}
+
+// ---- Instant Search in Status Bar ----
+
+func (e *editorModel) beginInstantSearch() {
+	e.instantSearch = true
+	e.instantQuery = ""
+	e.instantOrigY = e.cy
+	e.instantOrigX = e.cx
+	e.instantOrigHex = e.hexCursor
+	e.status = ""
+}
+
+func (e *editorModel) closeInstantSearch(keepPosition bool) {
+	if !keepPosition {
+		e.cy = e.instantOrigY
+		e.cx = e.instantOrigX
+		e.hexCursor = e.instantOrigHex
+		e.sel = false
+		e.clampCursor()
+		e.clampHexCursor()
+	}
+	e.instantSearch = false
+	e.status = ""
+}
+
+func (e *editorModel) updateInstantSearch() {
+	e.search.query = e.instantQuery
+	if e.instantQuery == "" {
+		e.search.matches = nil
+		e.search.active = -1
+		e.sel = false
+		e.cy = e.instantOrigY
+		e.cx = e.instantOrigX
+		e.hexCursor = e.instantOrigHex
+		e.status = ""
+		return
+	}
+	if e.hexMode {
+		e.hexCursor = max(0, e.instantOrigHex-1)
+		e.findNextHex(1)
+		return
+	}
+	// Search from the original cursor position so typing incrementally extends the same match.
+	e.cy = e.instantOrigY
+	e.cx = max(0, e.instantOrigX-1)
+	if e.instantOrigX == 0 && e.instantOrigY > 0 {
+		e.cy = e.instantOrigY - 1
+		e.cx = len([]rune(e.lines[e.cy]))
+	} else if e.instantOrigX == 0 && e.instantOrigY == 0 {
+		e.recomputeMatches()
+		if len(e.search.matches) > 0 {
+			m := e.search.matches[0]
+			e.search.active = 0
+			e.sel = true
+			e.ay, e.ax = m.line, m.startRune
+			e.cy, e.cx = m.line, m.endRune
+			e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
+			e.status = fmt.Sprintf("(%d/%d)", 1, len(e.search.matches))
+			return
+		}
+		e.sel = false
+		e.status = "(no match)"
+		return
+	}
+	if !e.findNext(1) {
+		e.sel = false
+		e.status = "(no match)"
+	}
+}
+
+func (e *editorModel) handleInstantSearchKey(ev input.KeyPressEvent) {
+	hasCtrl := ev.Mod.Contains(input.ModCtrl)
+	hasAlt := ev.Mod.Contains(input.ModAlt)
+	hasShift := ev.Mod.Contains(input.ModShift)
+	isCmd := ev.Mod.Contains(input.ModSuper) || ev.Mod.Contains(input.ModMeta)
+
+	switch ev.Code {
+	case input.KeyEscape:
+		e.closeInstantSearch(false)
+		return
+	case input.KeyEnter:
+		e.closeInstantSearch(true)
+		return
+	case input.KeyF3, input.KeyDown:
+		if hasShift || ev.Code == input.KeyUp {
+			e.findNext(-1)
+		} else {
+			e.findNext(1)
+		}
+		return
+	case input.KeyUp:
+		e.findNext(-1)
+		return
+	case input.KeyBackspace:
+		runes := []rune(e.instantQuery)
+		if len(runes) > 0 {
+			e.instantQuery = string(runes[:len(runes)-1])
+			e.updateInstantSearch()
+		}
+		return
+	case input.KeySpace:
+		if !hasCtrl && !hasAlt && !isCmd {
+			e.instantQuery += " "
+			e.updateInstantSearch()
+		}
+		return
+	}
+
+	if !hasCtrl && !hasAlt && !isCmd {
+		var text string
+		if ev.Text != "" {
+			text = ev.Text
+		} else if ev.Code >= 32 && ev.Code < 127 {
+			text = string(ev.Code)
+		}
+		if text != "" {
+			e.instantQuery += text
+			e.updateInstantSearch()
+		}
+	}
 }
 
 // ---- Go-To (line, line:col, linear char offset, linear byte offset) ----
