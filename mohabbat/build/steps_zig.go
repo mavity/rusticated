@@ -91,6 +91,21 @@ func finalizeZigFlatComponent(zigOutDir, outDir string, cfg ZigFlatConfig) (stri
 			_ = binary.Write(&buf, binary.LittleEndian, off)
 		}
 		finalBytes = append(finalBytes, buf.Bytes()...)
+	} else if strings.HasPrefix(cfg.Name, "platform-linux-") {
+		preElfPath := filepath.Join(zigOutDir, "components", ".pre-"+cfg.OutFileName+".elf")
+		offsets, err := extractPayloadAbs64Relocs(preElfPath)
+		if err != nil {
+			return "", fmt.Errorf("append payload relocs for %s: %w", cfg.Name, err)
+		}
+		if len(offsets) > 0 {
+			var buf bytes.Buffer
+			_ = binary.Write(&buf, binary.LittleEndian, uint32(0x52454C4F))
+			_ = binary.Write(&buf, binary.LittleEndian, uint32(len(offsets)))
+			for _, off := range offsets {
+				_ = binary.Write(&buf, binary.LittleEndian, off)
+			}
+			finalBytes = append(finalBytes, buf.Bytes()...)
+		}
 	}
 
 	if err := writeFileIfChanged(binPath, finalBytes, 0o644); err != nil {

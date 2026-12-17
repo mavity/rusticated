@@ -138,6 +138,60 @@ func extractRuntimeRwInitAndRelocs(elfPath string) ([]byte, []int32, error) {
 	return rwInitBytes, offsets, nil
 }
 
+func extractPayloadAbs64Relocs(elfPath string) ([]uint32, error) {
+	f, err := elf.Open(elfPath)
+	if err != nil {
+		return nil, fmt.Errorf("open ELF %s: %w", elfPath, err)
+	}
+	defer f.Close()
+
+	var offsets []uint32
+	for _, sec := range f.Sections {
+		if sec.Type != elf.SHT_RELA && sec.Type != elf.SHT_REL {
+			continue
+		}
+		if sec.Name != ".rela.payload" && sec.Name != ".rel.payload" {
+			continue
+		}
+		data, err := sec.Data()
+		if err != nil {
+			return nil, fmt.Errorf("read %s from %s: %w", sec.Name, elfPath, err)
+		}
+		r := bytes.NewReader(data)
+		for {
+			var uoff, info uint64
+			if sec.Type == elf.SHT_RELA {
+				var entry elf.Rela64
+				if err := binary.Read(r, f.ByteOrder, &entry); err != nil {
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					return nil, fmt.Errorf("parse %s in %s: %w", sec.Name, elfPath, err)
+				}
+				uoff, info = entry.Off, entry.Info
+			} else {
+				var entry elf.Rel64
+				if err := binary.Read(r, f.ByteOrder, &entry); err != nil {
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					return nil, fmt.Errorf("parse %s in %s: %w", sec.Name, elfPath, err)
+				}
+				uoff, info = entry.Off, entry.Info
+			}
+
+			rtype := elf.R_TYPE64(info)
+			isAbs64 := (f.Machine == elf.EM_X86_64 && elf.R_X86_64(rtype) == elf.R_X86_64_64) ||
+				(f.Machine == elf.EM_AARCH64 && elf.R_AARCH64(rtype) == elf.R_AARCH64_ABS64)
+			if !isAbs64 {
+				continue
+			}
+			offsets = append(offsets, uint32(uoff))
+		}
+	}
+	return offsets, nil
+}
+
 func validateBrotRunnerELF(elfPath, name string) error {
 	f, err := elf.Open(elfPath)
 	if err != nil {

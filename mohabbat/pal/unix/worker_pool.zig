@@ -4,7 +4,7 @@ const sys = @import("linux_sys.zig");
 pub const DEFAULT_T_READY_NS: u64 = 50_000; // 50 us initial estimate
 pub const DEFAULT_T_IDLE_NS: u64 = 5_000_000_000; // 5 s linear retirement step
 pub const MAX_POOL_WORKERS: usize = 64;
-pub const WORKER_STACK_BYTES: usize = 64 * 1024;
+pub const WORKER_STACK_BYTES: usize = 256 * 1024;
 pub const GUARD_PAGE_BYTES: usize = 4096;
 pub const QUEUE_CAP: usize = 256;
 

@@ -78,7 +78,7 @@ fn addFlatComponent(
     b.getInstallStep().dependOn(&install_elf.step);
 
     var pre_elf: ?std.Build.LazyPath = null;
-    if (spec.is_runtime) {
+    if (spec.is_runtime or std.mem.startsWith(u8, spec.name, "platform-linux-")) {
         const pre_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-T" });
         pre_cmd.addFileArg(b.path(spec.linker_script));
         pre_cmd.addArgs(&.{ "--build-id=none", "--gc-sections", "--no-undefined", "--emit-relocs", "-o" });

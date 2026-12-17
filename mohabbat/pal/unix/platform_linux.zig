@@ -1027,7 +1027,17 @@ fn executeWorkItem(ctx: *anyopaque, op_idx: u16) void {
             }
         },
         .net_cert_verify => {
-            op.res_err = verifyCertChainBytes(s, op.buf.?[0..op.len], op.buf2.?[0..op.len2]);
+            const rc = verifyCertChainBytes(s, op.buf.?[0..op.len], op.buf2.?[0..op.len2]);
+            if (rc == 0) {
+                op.res_err = 0;
+                op.res_ext = 1;
+            } else if (rc == pal_abi.ERROR_ACCES) {
+                op.res_err = 0;
+                op.res_ext = 0;
+            } else {
+                op.res_err = rc;
+                op.res_ext = 0;
+            }
         },
         .file_read => {
             const res = if (op.flags != 0)
@@ -2671,7 +2681,45 @@ fn abiSystemInfoWait(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
 
 // ─── PAL Entry & poll(2) Event Loop ──────────────────────────────────────────
 
+inline fn linkerSymAddr(comptime name: []const u8) usize {
+    return switch (builtin.cpu.arch) {
+        .aarch64 => asm ("adrp %[out], " ++ name ++ "\nadd %[out], %[out], :lo12:" ++ name
+            : [out] "=r" (-> usize),
+        ),
+        .x86_64 => asm ("leaq " ++ name ++ "(%%rip), %[out]"
+            : [out] "=r" (-> usize),
+        ),
+        else => @compileError("Unsupported arch"),
+    };
+}
+
+fn applySelfRelocs() void {
+    const payload_end = linkerSymAddr("__payload_end");
+    const end_ptr: [*]const u32 = @ptrFromInt(payload_end);
+    if (end_ptr[0] != 0x52454C4F) return; // "OLER" / RELO magic
+    const count = end_ptr[1];
+    if (count == 0) return;
+
+    const base = linkerSymAddr("__payload_start");
+    const relro_start = linkerSymAddr("__relro_start");
+    const relro_end = linkerSymAddr("__relro_end");
+    if (relro_end > relro_start) {
+        _ = sys.sys3(sys.NR.mprotect, relro_start, relro_end - relro_start, sys.PROT_READ | sys.PROT_WRITE);
+    }
+
+    const offsets: [*]const u32 = end_ptr + 2;
+    for (0..count) |i| {
+        const slot: *usize = @ptrFromInt(base + @as(usize, offsets[i]));
+        slot.* += base;
+    }
+
+    if (relro_end > relro_start) {
+        _ = sys.sys3(sys.NR.mprotect, relro_start, relro_end - relro_start, sys.PROT_READ);
+    }
+}
+
 pub fn unixPlatformMain() callconv(.c) i32 {
+    applySelfRelocs();
     const s = statePtr();
     s.* = .{};
     s.host = hostPtr().*;

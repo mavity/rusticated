@@ -131,12 +131,9 @@ pub fn cloneThread(stack_top: usize, entry_fn: *const fn (usize) callconv(.c) vo
             : .{ .rcx = true, .rsi = true, .rdx = true, .r8 = true, .r10 = true, .r11 = true, .memory = true }
         ),
         .aarch64 => asm volatile (
-            \\stp %[fn_ptr], %[arg_val], [%[stk], #-16]!
-            \\mov x0, %[flags]
-            \\mov x1, %[stk]
-            \\mov x2, %[tid]
+            \\stp %[fn_ptr], %[arg_val], [x1, #-16]!
             \\mov x3, #0
-            \\mov x4, %[tid]
+            \\mov x4, x2
             \\mov x8, #220
             \\svc #0
             \\cbnz x0, 1f
@@ -147,12 +144,12 @@ pub fn cloneThread(stack_top: usize, entry_fn: *const fn (usize) callconv(.c) vo
             \\svc #0
             \\1:
             : [ret] "={x0}" (-> isize),
-            : [flags] "r" (flags),
-              [stk] "r" (stack_top),
+            : [flags] "{x0}" (flags),
+              [stk] "{x1}" (stack_top),
+              [tid] "{x2}" (tid_addr),
               [fn_ptr] "r" (@intFromPtr(entry_fn)),
               [arg_val] "r" (arg),
-              [tid] "r" (tid_addr),
-            : .{ .x1 = true, .x2 = true, .x3 = true, .x4 = true, .x8 = true, .memory = true }
+            : .{ .x3 = true, .x4 = true, .x8 = true, .memory = true }
         ),
         else => @compileError("Unsupported arch"),
     };
