@@ -149,3 +149,33 @@ func TestRusticatedABITimerProgress(t *testing.T) {
 		t.Fatal("timer fired before its requested deadline")
 	}
 }
+
+func TestRusticatedABIRepeatedIdleWithActiveLongTimer(t *testing.T) {
+	longTimer := time.NewTimer(10 * time.Second)
+	defer longTimer.Stop()
+
+	for i := 0; i < 320; i++ {
+		time.Sleep(time.Millisecond)
+	}
+
+	select {
+	case <-longTimer.C:
+		t.Fatal("10s timer fired early during repeated short sleeps")
+	default:
+	}
+}
+
+func TestRusticatedABITimerCancelWhenIdleWithoutTimers(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 300; i++ {
+		timer := time.NewTimer(10 * time.Second)
+		if _, err := os.Stat(dir); err != nil {
+			timer.Stop()
+			t.Fatalf("stat with active timer (iter %d): %v", i, err)
+		}
+		timer.Stop()
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("stat after stopping timer (iter %d): %v", i, err)
+		}
+	}
+}

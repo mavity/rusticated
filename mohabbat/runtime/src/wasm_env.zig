@@ -486,7 +486,9 @@ fn envTimerSet(caller: *zwasm.Caller, ov_ptr: i32, delay_ms: i32) void {
     const ctx = caller.data(GuestContext);
     const ov = guestOverlapped(caller, ov_ptr);
     pal_bridge.abi().timer_set(ov, @bitCast(delay_ms));
-    if ((@atomicLoad(u32, &ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+    if ((@atomicLoad(u32, &ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0 and
+        @atomicLoad(u32, &ov.@"error", .acquire) == 0)
+    {
         ctx.owner().wake();
     }
 }

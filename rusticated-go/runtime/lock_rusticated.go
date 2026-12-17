@@ -96,15 +96,24 @@ func notetsleepg(n *note, ns int64) bool {
 //go:yeswritebarrierrec
 func beforeIdle(now, pollUntil int64) (gp *g, otherReady bool) {
 	if pollUntil != 0 {
-		delay := (pollUntil - now - 1) / (1e6 + 1) // ns -> ms rounded up
-		if delay < 1 {
-			delay = 1
-		}
-		if delay > 1e9 {
-			delay = 1e9
+		if pollUntil > now && netpollTimerActive && (netpollTimerOv.flags&1) == 0 && netpollTimerDeadline == pollUntil {
+			go handleAsyncEvent()
+			return nil, true
 		}
 
-		setNetpollTimer(uint32(delay))
+		var delay int64
+		if pollUntil <= now {
+			delay = 1
+		} else {
+			delay = (pollUntil-now-1)/1e6 + 1 // ns -> ms rounded up
+			if delay > 1e9 {
+				delay = 1e9
+			}
+		}
+
+		setNetpollTimer(pollUntil, uint32(delay))
+	} else {
+		cancelNetpollTimer()
 	}
 
 	go handleAsyncEvent()

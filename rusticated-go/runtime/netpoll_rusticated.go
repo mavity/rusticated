@@ -28,6 +28,7 @@ func netpollBreak() {}
 // fire its internal timers (context deadlines, time.After, etc.)
 var netpollTimerOv overlapped
 var netpollTimerActive bool
+var netpollTimerDeadline int64
 
 func netpoll(delay int64) (gList, int32) {
 	// Timer regfistration and yielding is handled by beforeIdle and handleAsyncEvent, so we just return here.

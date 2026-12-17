@@ -238,10 +238,27 @@ func handleAsyncEvent() {
 	pause(sys.GetCallerSP() - 16)
 }
 
-func setNetpollTimer(delayMs uint32) {
-	netpollTimerOv.flags = 0
+func setNetpollTimer(pollUntil int64, delayMs uint32) {
+	if netpollTimerActive && (netpollTimerOv.flags&1) == 0 {
+		rusticated_cancel(unsafe.Pointer(&netpollTimerOv))
+	}
+	netpollTimerOv = overlapped{}
 	rusticated_timer_set(unsafe.Pointer(&netpollTimerOv), delayMs)
+	if (netpollTimerOv.flags&1) != 0 && netpollTimerOv.hostError != 0 {
+		netpollTimerActive = false
+		netpollTimerDeadline = 0
+		return
+	}
 	netpollTimerActive = true
+	netpollTimerDeadline = pollUntil
+}
+
+func cancelNetpollTimer() {
+	if netpollTimerActive && (netpollTimerOv.flags&1) == 0 {
+		rusticated_cancel(unsafe.Pointer(&netpollTimerOv))
+	}
+	netpollTimerActive = false
+	netpollTimerDeadline = 0
 }
 
 // ── Signal delivery bridge ─────────────────────────────────────────────────
