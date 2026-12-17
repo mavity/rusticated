@@ -66,7 +66,7 @@ type wrappedRowRef struct {
 }
 
 func (e *editorModel) renderTitleBar(out *terminal.CellBuf) {
-	titleStyle := terminal.NewStyle(colorTitleFg, colorTitleBg, terminal.CharBold)
+	titleStyle := terminal.NewStyle(colorTitleFg, colorTitleBg, 0)
 	out.Fill(terminal.Rect{X: 0, Y: 0, W: e.width, H: 1}, terminal.Cell{Grapheme: " ", Style: titleStyle})
 
 	name := e.path
