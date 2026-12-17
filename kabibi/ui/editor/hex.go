@@ -10,9 +10,69 @@ import (
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 )
 
+type hexSep struct {
+	x      int
+	char   string
+	bright bool
+}
+
+type hexRowLayout struct {
+	bpr        int
+	byteX      []int
+	seps       []hexSep
+	asciiStart int
+	totalWidth int
+}
+
+var hexWidthSteps = []int{256, 192, 128, 96, 64, 48, 32, 24, 16, 8}
+
+func hexLayoutForBPR(bpr int) hexRowLayout {
+	byteX := make([]int, bpr)
+	var seps []hexSep
+	x := 10 // "%08X: "
+	for i := 0; i < bpr; i++ {
+		byteX[i] = x
+		x += 2
+		if i+1 < bpr {
+			b := i + 1
+			switch {
+			case b%128 == 0:
+				seps = append(seps, hexSep{x: x + 2, char: "█", bright: true})
+				x += 5 // "  █  "
+			case b%64 == 0:
+				seps = append(seps, hexSep{x: x + 2, char: "┃", bright: true})
+				x += 5 // "  ┃  "
+			case b%32 == 0:
+				seps = append(seps, hexSep{x: x + 2, char: "┃"})
+				x += 5 // "  ┃  "
+			case b%16 == 0:
+				seps = append(seps, hexSep{x: x + 1, char: "│"})
+				x += 3 // " │ "
+			case b%8 == 0:
+				x += 3 // "   "
+			case b%4 == 0:
+				x += 2 // "  "
+			default:
+				x += 1 // " "
+			}
+		}
+	}
+	asciiStart := x + 2
+	totalWidth := asciiStart + bpr + 1 // +1 for scrollbar column
+	return hexRowLayout{
+		bpr:        bpr,
+		byteX:      byteX,
+		seps:       seps,
+		asciiStart: asciiStart,
+		totalWidth: totalWidth,
+	}
+}
+
 func hexBytesPerRow(width int) int {
-	if width >= 76 {
-		return 16
+	for _, bpr := range hexWidthSteps {
+		if hexLayoutForBPR(bpr).totalWidth <= width {
+			return bpr
+		}
 	}
 	return 8
 }
@@ -232,7 +292,8 @@ func hexNibbleValue(r rune) (byte, bool) {
 
 func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused bool) ui.CursorPos {
 	e.clampHexCursor()
-	bpr := hexBytesPerRow(e.width)
+	layout := hexLayoutForBPR(hexBytesPerRow(e.width))
+	bpr := layout.bpr
 	totalRows := (len(e.rawBytes) + bpr - 1) / bpr
 	if totalRows < 1 {
 		totalRows = 1
@@ -248,43 +309,45 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 		e.hexTopRow = 0
 	}
 
-	addrStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
+	addrStyle := terminal.NewStyle(colorGutterFg, colorGutterBg, 0)
 	sepStyle := terminal.NewStyle(colorHexSepFg, editorBgColor, 0)
+	sepBrightStyle := terminal.NewStyle(0xFFFFFF, editorBgColor, terminal.CharBold)
 	hexStyle := terminal.NewStyle(editorForeground[sidDefault], editorBgColor, 0)
 	zeroStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
 	asciiStyle := terminal.NewStyle(editorForeground[sidString], editorBgColor, 0)
 	nonPrintStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
 	activeStyle := terminal.NewStyle(colorTitleFg, colorTitleBg, terminal.CharBold)
 	pairedStyle := terminal.NewStyle(colorTitleFg, colorHexPairedBg, 0)
+	scrollStyle := terminal.NewStyle(colorGutterFg, editorBgColor, 0)
 
 	thumbStart, thumbEnd := scrollbarThumb(totalRows, contentRows, e.hexTopRow)
 	cursor := ui.CursorPos{}
 
-	hexStartX := 11 // "00000000: " + leading space
-	midGroup := bpr / 2
-	// Each byte takes 3 cols ("XX "), plus 2 extra cols for "│ " after midGroup.
-	asciiStartX := hexStartX + bpr*3 + 3
-
 	for row := 0; row < contentRows && row+1 < e.height-1; row++ {
 		y := row + 1
+		out.Fill(terminal.Rect{X: 0, Y: y, W: 9, H: 1}, terminal.Cell{Grapheme: " ", Style: addrStyle})
 		dataRow := e.hexTopRow + row
 		rowOffset := dataRow * bpr
 		if rowOffset < len(e.rawBytes) || (len(e.rawBytes) == 0 && dataRow == 0) {
-			addr := fmt.Sprintf(" %08X:", rowOffset)
-			drawEditorText(out, 0, y, addr, 10, addrStyle)
+			addr := fmt.Sprintf("%08X:", rowOffset)
+			drawEditorText(out, 0, y, addr, 9, addrStyle)
+
+			for _, sep := range layout.seps {
+				if sep.x < e.width-1 {
+					st := sepStyle
+					if sep.bright {
+						st = sepBrightStyle
+					}
+					drawEditorText(out, sep.x, y, sep.char, 1, st)
+				}
+			}
 
 			for i := 0; i < bpr; i++ {
 				off := rowOffset + i
-				x := hexStartX + i*3
-				if i >= midGroup {
-					x += 2
-				}
-				if i == midGroup {
-					drawEditorText(out, hexStartX+midGroup*3, y, "│", 1, sepStyle)
-				}
 				if off >= len(e.rawBytes) {
 					continue
 				}
+				x := layout.byteX[i]
 				b := e.rawBytes[off]
 				isCur := off == e.hexCursor
 
@@ -293,7 +356,7 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 					bStyle = zeroStyle
 				}
 				if isCur {
-					if !e.hexAsciiFocus {
+					if !e.hexAsciiFocus || e.hexReadOnly {
 						bStyle = activeStyle
 					} else {
 						bStyle = pairedStyle
@@ -301,7 +364,7 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 				}
 				drawEditorText(out, x, y, fmt.Sprintf("%02X", b), 2, bStyle)
 
-				ax := asciiStartX + i
+				ax := layout.asciiStart + i
 				if ax < e.width-1 {
 					ch := "."
 					cStyle := nonPrintStyle
@@ -310,7 +373,7 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 						cStyle = asciiStyle
 					}
 					if isCur {
-						if e.hexAsciiFocus {
+						if e.hexAsciiFocus && !e.hexReadOnly {
 							cStyle = activeStyle
 						} else {
 							cStyle = pairedStyle
@@ -319,9 +382,9 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 					drawEditorText(out, ax, y, ch, 1, cStyle)
 				}
 
-				if isCur && focused {
-					if e.hexAsciiFocus && asciiStartX+i < e.width-1 {
-						cursor = ui.CursorPos{X: asciiStartX + i, Y: y, Visible: true}
+				if isCur && focused && !e.hexReadOnly {
+					if e.hexAsciiFocus && layout.asciiStart+i < e.width-1 {
+						cursor = ui.CursorPos{X: layout.asciiStart + i, Y: y, Visible: true}
 					} else if x+e.hexNibble < e.width-1 {
 						cursor = ui.CursorPos{X: x + e.hexNibble, Y: y, Visible: true}
 					}
@@ -333,7 +396,7 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 		if row >= thumbStart && row < thumbEnd {
 			scroll = "█"
 		}
-		drawEditorText(out, e.width-1, y, scroll, 1, addrStyle)
+		drawEditorText(out, e.width-1, y, scroll, 1, scrollStyle)
 	}
 	return cursor
 }

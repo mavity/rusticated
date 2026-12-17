@@ -136,10 +136,10 @@ func (e *editorModel) cursorOffsets() (line, col, charOff, byteOff int) {
 		bpr := hexBytesPerRow(e.width)
 		line = e.hexCursor/bpr + 1
 		col = e.hexCursor%bpr + 1
-		return line, col, e.hexCursor, e.hexCursor
+		return line, col, e.hexCursor + 1, e.hexCursor
 	}
 	if len(e.lines) == 0 {
-		return 1, 1, 0, 0
+		return 1, 1, 1, 0
 	}
 	cy := clampInt(e.cy, 0, len(e.lines)-1)
 	line = cy + 1
@@ -165,7 +165,7 @@ func (e *editorModel) cursorOffsets() (line, col, charOff, byteOff int) {
 	} else {
 		byteOff += len(prefix)
 	}
-	return line, col, charOff, byteOff
+	return line, col, charOff + 1, byteOff
 }
 
 func (e *editorModel) bufferSizes() (totalBytes, totalChars int) {
@@ -206,19 +206,23 @@ func (e *editorModel) statusLeftPos() string {
 	return fmt.Sprintf(" %d:%d - %d[%d]", line, col, charOff, byteOff)
 }
 
+func (e *editorModel) roPromptFullText() string {
+	return e.roPromptMsg + ": " + e.roPromptInput + " "
+}
+
 func (e *editorModel) statusBarCursorPos() (ui.CursorPos, bool) {
 	if e.height <= 1 || e.width <= 0 {
 		return ui.CursorPos{}, false
 	}
 	y := e.height - 1
 	if e.roPromptActive {
-		rightText := ": " + e.roPromptInput + " "
-		rw := stringDisplayWidth(rightText)
+		full := e.roPromptFullText()
+		rw := stringDisplayWidth(full)
 		if rw > e.width {
 			rw = e.width
 		}
 		rx := e.width - rw
-		cx := rx + stringDisplayWidth(": "+e.roPromptInput)
+		cx := rx + stringDisplayWidth(e.roPromptMsg+": "+e.roPromptInput)
 		if cx >= e.width {
 			cx = e.width - 1
 		}
@@ -245,17 +249,17 @@ func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 	if e.roPromptActive {
 		roStyle := terminal.NewStyle(colorFirebrickFg, colorFirebrickBg, terminal.CharBold)
 		out.Fill(terminal.Rect{X: 0, Y: y, W: e.width, H: 1}, terminal.Cell{Grapheme: " ", Style: roStyle})
-		rightText := ": " + e.roPromptInput + " "
+		rightText := e.roPromptFullText()
 		rw := stringDisplayWidth(rightText)
-		leftMsg := e.statusLeftPos() + "  " + e.roPromptMsg + " "
-		leftAvail := max(0, e.width-rw)
-		if leftAvail > 0 {
-			drawEditorText(out, 0, y, truncateStringToWidth(leftMsg, leftAvail), leftAvail, roStyle)
+		if rw > e.width {
+			rw = e.width
 		}
-		if rw > 0 {
-			rx := max(0, e.width-rw)
-			drawEditorText(out, rx, y, truncateStringToWidth(rightText, e.width-rx), e.width-rx, roStyle)
+		rx := e.width - rw
+		pos := e.statusLeftPos()
+		if rx > 1 {
+			drawEditorText(out, 0, y, truncateStringToWidth(pos, rx-1), rx-1, roStyle)
 		}
+		drawEditorText(out, rx, y, truncateStringToWidth(rightText, e.width-rx), e.width-rx, roStyle)
 		return
 	}
 
@@ -550,7 +554,7 @@ func (e *editorModel) renderWrappedText(out *terminal.CellBuf, gutterW, textW, c
 					cell = cells[cellIdx]
 				}
 				isCur := vrIdx == curRow && col == curCol
-				style := editorCellStyle(cell, isCur)
+				style := editorCellStyle(cell, isCur && !focused)
 				g := cell.grapheme
 				if cell.cont {
 					g = ""
@@ -584,7 +588,8 @@ func (e *editorModel) drawDocumentRow(buf *terminal.CellBuf, y, lineIndex, textW
 			cell = cells[index]
 		}
 		isCur := lineIndex == e.cy && index == curVis
-		style := editorCellStyle(cell, isCur)
+		style := editorCellStyle(cell, false)
+		_ = isCur
 		g := cell.grapheme
 		if cell.cont {
 			g = ""

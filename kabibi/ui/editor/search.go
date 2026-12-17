@@ -357,7 +357,11 @@ func (e *editorModel) handleInstantSearchKey(ev input.KeyPressEvent) {
 		e.closeInstantSearch(false)
 		return
 	case input.KeyEnter:
-		e.closeInstantSearch(true)
+		if e.instantQuery == "" {
+			e.closeInstantSearch(true)
+			return
+		}
+		e.findNext(1)
 		return
 	case input.KeyF3, input.KeyDown:
 		if hasShift || ev.Code == input.KeyUp {

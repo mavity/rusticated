@@ -170,6 +170,9 @@ func TestEditorHexModeReadOnlyAndOverwrite(t *testing.T) {
 	if roBuf.Get(0, 9).Style.Background() != colorFirebrickBg {
 		t.Fatalf("read-only prompt status bar bg = #%06X, want #%06X", roBuf.Get(0, 9).Style.Background(), colorFirebrickBg)
 	}
+	if !strings.Contains(rowText(roBuf, 9), "type 'edit' + Enter to unlock:") {
+		t.Fatalf("read-only prompt = %q, want \"type 'edit' + Enter to unlock:\"", rowText(roBuf, 9))
+	}
 	if !roCur.Visible || roCur.Y != 9 {
 		t.Fatalf("read-only prompt cursor = %+v, want visible on status row 9", roCur)
 	}
@@ -186,8 +189,8 @@ func TestEditorHexModeReadOnlyAndOverwrite(t *testing.T) {
 		editorKey(ed, r, 0, string(r))
 	}
 	roBuf2, roCur2 := renderEditorToBuf(t, ed, 80, 10)
-	if !strings.HasSuffix(strings.TrimRight(rowText(roBuf2, 9), " "), ": edit") {
-		t.Fatalf("status bar while typing edit = %q, want suffix ': edit'", rowText(roBuf2, 9))
+	if !strings.HasSuffix(strings.TrimRight(rowText(roBuf2, 9), " "), "type 'edit' + Enter to unlock: edit") {
+		t.Fatalf("status bar while typing edit = %q, want right-aligned unlock prompt", rowText(roBuf2, 9))
 	}
 	if !roCur2.Visible || roCur2.Y != 9 {
 		t.Fatalf("cursor while typing edit = %+v, want visible on status row 9", roCur2)
@@ -446,10 +449,10 @@ func TestEditorStatusBarLayoutGutterF1AndInstantSearch(t *testing.T) {
 		t.Fatalf("current line number fg = #%06X, want bright yellow #%06X", buf.Get(2, 2).Style.Foreground(), colorGutterCurFg)
 	}
 
-	// Status bar left has "<line>:<col> - <char>[<byte>]", right has encoding, size, syntax, no keyboard help
+	// Status bar left has "<line>:<col> - <char>[<byte>]" (1-based char, 0-based byte)
 	statusLine := rowText(buf, 9)
-	if !strings.HasPrefix(statusLine, " 2:6 - 18[18]") {
-		t.Fatalf("status bar left = %q, want prefix ' 2:6 - 18[18]'", statusLine)
+	if !strings.HasPrefix(statusLine, " 2:6 - 19[18]") {
+		t.Fatalf("status bar left = %q, want prefix ' 2:6 - 19[18]'", statusLine)
 	}
 	if !strings.Contains(statusLine, "UTF-8") || !strings.Contains(statusLine, "28B/28c") || !strings.Contains(statusLine, "Go") {
 		t.Fatalf("status bar right = %q, want UTF-8, 28B/28c, Go", statusLine)
@@ -493,9 +496,14 @@ func TestEditorStatusBarLayoutGutterF1AndInstantSearch(t *testing.T) {
 	if !isCur.Visible || isCur.Y != 9 {
 		t.Fatalf("instant search cursor = %+v, want visible on status row 9", isCur)
 	}
+	// Enter in instant search moves to next match; Esc closes instant search
 	editorKey(ed, input.KeyEnter, 0, "")
-	if ed.instantSearch || ed.cy != 1 {
-		t.Fatalf("after Enter instantSearch=%v cy=%d, want false/1", ed.instantSearch, ed.cy)
+	if !ed.instantSearch {
+		t.Fatal("Enter in instant search should stay in instant search and move to next match")
+	}
+	editorKey(ed, input.KeyEscape, 0, "")
+	if ed.instantSearch {
+		t.Fatal("Escape did not close instant search")
 	}
 
 	// Lonely Alt also triggers instant search
@@ -513,5 +521,48 @@ func TestEditorStatusBarLayoutGutterF1AndInstantSearch(t *testing.T) {
 	editorKey(ed, 'h', input.ModCtrl, "")
 	if ed.hexMode {
 		t.Fatal("Ctrl+H did not toggle hex mode off")
+	}
+}
+
+func TestEditorHexDynamicWidthSeparatorsAndReadOnlyHighlight(t *testing.T) {
+	if got := hexBytesPerRow(80); got != 16 {
+		t.Fatalf("hexBytesPerRow(80) = %d, want 16", got)
+	}
+	if got := hexBytesPerRow(120); got != 24 {
+		t.Fatalf("hexBytesPerRow(120) = %d, want 24", got)
+	}
+	if got := hexBytesPerRow(160); got != 32 {
+		t.Fatalf("hexBytesPerRow(160) = %d, want 32", got)
+	}
+
+	layout16 := hexLayoutForBPR(16)
+	// Between byte 4 (idx 3) and 5 (idx 4): 2 spaces -> byteX[4] - (byteX[3]+2) == 2
+	if gap := layout16.byteX[4] - (layout16.byteX[3] + 2); gap != 2 {
+		t.Fatalf("gap between byte 4 and 5 = %d, want 2", gap)
+	}
+	// Between byte 12 (idx 11) and 13 (idx 12): 2 spaces
+	if gap := layout16.byteX[12] - (layout16.byteX[11] + 2); gap != 2 {
+		t.Fatalf("gap between byte 12 and 13 = %d, want 2", gap)
+	}
+
+	// Read-only hex highlights whole byte (both hex chars) with no nibble cursor
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(0x41 + i)
+	}
+	ed := &editorModel{
+		rawBytes:    raw,
+		hexMode:     true,
+		hexReadOnly: true,
+		encoding:    defaultUTF8Encoding(),
+	}
+	buf, cur := renderEditorToBuf(t, ed, 80, 6)
+	if cur.Visible {
+		t.Fatalf("read-only hex cursor Visible=%v, want false (whole-byte highlight)", cur.Visible)
+	}
+	bx := layout16.byteX[0]
+	if buf.Get(bx, 1).Style.Background() != colorTitleBg || buf.Get(bx+1, 1).Style.Background() != colorTitleBg {
+		t.Fatalf("read-only hex byte not highlighted whole: col0=#%06X col1=#%06X",
+			buf.Get(bx, 1).Style.Background(), buf.Get(bx+1, 1).Style.Background())
 	}
 }

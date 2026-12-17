@@ -39,9 +39,9 @@ func (e *editorModel) ensureWritable() bool {
 	e.roPromptActive = true
 	e.roPromptInput = ""
 	if e.isBinary || e.hexMode {
-		e.roPromptMsg = "Binary/hex file is read-only — type 'edit' + Enter"
+		e.roPromptMsg = "Binary file is read-only — type 'edit' + Enter to unlock"
 	} else {
-		e.roPromptMsg = "File is read-only — type 'edit' + Enter"
+		e.roPromptMsg = "File is read-only — type 'edit' + Enter to unlock"
 	}
 	return false
 }
