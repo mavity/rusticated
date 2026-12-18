@@ -220,7 +220,7 @@ func (h *Host) runCore(
 		if kittyKeyboardPushed {
 			h.out.WriteString(ansi.PopKittyKeyboard(1))
 		}
-		h.out.WriteString("\x1b[?1006l\x1b[?1000l")
+		h.out.WriteString("\x1b[?2004l\x1b[?1006l\x1b[?1000l")
 		h.out.Flush()
 		if restoreFunc != nil && state != nil {
 			_ = restoreFunc(os.Stdin.Fd(), state)
@@ -250,7 +250,7 @@ func (h *Host) runCore(
 	}
 	h.prevTermState = state
 	h.queryThemeColors = true
-	h.out.WriteString("\x1b[?1006l\x1b[?1000l")
+	h.out.WriteString("\x1b[?1006l\x1b[?1000l\x1b[?2004h")
 	h.out.Flush()
 	if _, err = h.out.WriteString(ansi.PushKittyKeyboard(kittyKeyboardFlags)); err != nil {
 		return fmt.Errorf("enable Kitty keyboard protocol: %w", err)

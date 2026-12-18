@@ -903,6 +903,48 @@
     }
   }
 
+  function decodeBase64UTF8(b64) {
+    const clean = String(b64 || '').replace(/\s+/g, '');
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const bytes = [];
+    for (let i = 0; i < clean.length; i += 4) {
+      const c0 = alphabet.indexOf(clean[i]);
+      const c1 = alphabet.indexOf(clean[i + 1]);
+      if (c0 < 0 || c1 < 0) break;
+      const c2 = clean[i + 2] === '=' ? -1 : alphabet.indexOf(clean[i + 2]);
+      const c3 = clean[i + 3] === '=' ? -1 : alphabet.indexOf(clean[i + 3]);
+      bytes.push((c0 << 2) | (c1 >> 4));
+      if (c2 >= 0) bytes.push(((c1 & 15) << 4) | (c2 >> 2));
+      if (c3 >= 0) bytes.push(((c2 & 3) << 6) | c3);
+    }
+    const Decoder = (typeof TextDecoder === 'function' && TextDecoder) ||
+      (typeof globalThis !== 'undefined' && typeof globalThis.TextDecoder === 'function' && globalThis.TextDecoder);
+    if (Decoder) {
+      return new Decoder().decode(new Uint8Array(bytes));
+    }
+    let out = '';
+    for (let i = 0; i < bytes.length;) {
+      const b0 = bytes[i++];
+      if (b0 < 0x80) {
+        out += String.fromCharCode(b0);
+      } else if (b0 < 0xe0) {
+        const b1 = bytes[i++] & 0x3f;
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
+      } else if (b0 < 0xf0) {
+        const b1 = bytes[i++] & 0x3f;
+        const b2 = bytes[i++] & 0x3f;
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+      } else {
+        const b1 = bytes[i++] & 0x3f;
+        const b2 = bytes[i++] & 0x3f;
+        const b3 = bytes[i++] & 0x3f;
+        const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      }
+    }
+    return out;
+  }
+
   function showMountError(document, error) {
     const message = error && error.message ? error.message : String(error);
     if (global.console && typeof global.console.error === 'function') {
@@ -1064,8 +1106,32 @@
       });
     }
 
+    let osc52Disposable = null;
+    if (term && term.parser && typeof term.parser.registerOscHandler === 'function') {
+      osc52Disposable = term.parser.registerOscHandler(52, (data) => {
+        if (typeof data !== 'string') return false;
+        const semi = data.indexOf(';');
+        if (semi < 0) return false;
+        const payload = data.slice(semi + 1).trim();
+        if (!payload || payload === '?') return false;
+        const clipboard = clipboardFor(window);
+        if (!clipboard || typeof clipboard.writeText !== 'function') return true;
+        try {
+          const text = decodeBase64UTF8(payload);
+          Promise.resolve(clipboard.writeText(text))
+            .catch((error) => reportClipboardError('copy', error));
+        } catch (error) {
+          reportClipboardError('copy', error);
+        }
+        return true;
+      });
+    }
+
     return () => {
       closeMenu();
+      if (osc52Disposable && typeof osc52Disposable.dispose === 'function') {
+        osc52Disposable.dispose();
+      }
       container.removeEventListener('contextmenu', onContextMenu);
       if (typeof document.removeEventListener === 'function') {
         document.removeEventListener('pointerdown', onOutsidePointerDown, true);
