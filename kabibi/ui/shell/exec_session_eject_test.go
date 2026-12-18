@@ -391,7 +391,7 @@ func TestExecuteAIToolCommandEjectsIntoIndependentShell(t *testing.T) {
 	}
 	resultCh := make(chan execResult, 1)
 	go func() {
-		formatted, id, running, code, err := es.ExecuteAIToolCommand(context.Background(), command, 2, false)
+		formatted, id, running, code, err := es.executeAIToolCommand(context.Background(), command, 250*time.Millisecond, false)
 		resultCh <- execResult{formatted: formatted, id: id, running: running, code: code, err: err}
 	}()
 
@@ -530,7 +530,7 @@ func TestExecuteAIToolCommandDefersEjectFromConcurrentPipeline(t *testing.T) {
 	}
 	resultCh := make(chan execResult, 1)
 	go func() {
-		_, id, running, _, err := es.ExecuteAIToolCommand(context.Background(), command, 1, false)
+		_, id, running, _, err := es.executeAIToolCommand(context.Background(), command, 250*time.Millisecond, false)
 		resultCh <- execResult{id: id, running: running, err: err}
 	}()
 	deadline := time.After(15 * time.Second)
@@ -621,7 +621,7 @@ func TestExecuteAIToolCommandEjectsFromSynchronousSubshell(t *testing.T) {
 		err     error
 	}, 1)
 	go func() {
-		_, id, running, _, err := es.ExecuteAIToolCommand(context.Background(), command, 1, false)
+		_, id, running, _, err := es.executeAIToolCommand(context.Background(), command, 250*time.Millisecond, false)
 		resultCh <- struct {
 			id      int
 			running bool
@@ -716,7 +716,7 @@ func TestExecuteAIToolCommandEjectsFromCommandSubstitution(t *testing.T) {
 		err     error
 	}, 1)
 	go func() {
-		_, id, running, _, err := es.ExecuteAIToolCommand(context.Background(), command, 1, false)
+		_, id, running, _, err := es.executeAIToolCommand(context.Background(), command, 250*time.Millisecond, false)
 		resultCh <- struct {
 			id      int
 			running bool
@@ -786,7 +786,7 @@ func TestManagedPTYKillCancelsInterpreterRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer es.Close()
-	formatted, id, stillRunning, _, err := es.ExecuteAIToolCommand(context.Background(), "while :; do :; done", 1, false)
+	formatted, id, stillRunning, _, err := es.executeAIToolCommand(context.Background(), "while :; do :; done", 100*time.Millisecond, false)
 	if err != nil {
 		t.Fatalf("start loop: %v", err)
 	}
@@ -835,7 +835,7 @@ func TestDirectPTYAdmissionRemainsUntilEjectOrExit(t *testing.T) {
 		err     error
 	}, 1)
 	go func() {
-		_, id, running, _, err := es.ExecuteAIToolCommand(context.Background(), command, 1, false)
+		_, id, running, _, err := es.executeAIToolCommand(context.Background(), command, 250*time.Millisecond, false)
 		resultCh <- struct {
 			id      int
 			running bool
@@ -921,7 +921,7 @@ func TestTimeoutWaitsForFinalStatusAfterRunAdmissionEnds(t *testing.T) {
 	}
 	resultCh := make(chan result, 1)
 	go func() {
-		formatted, _, running, code, err := es.ExecuteAIToolCommand(context.Background(), "echo completed", 1, false)
+		formatted, _, running, code, err := es.executeAIToolCommand(context.Background(), "echo completed", 100*time.Millisecond, false)
 		resultCh <- result{formatted: formatted, running: running, code: code, err: err}
 	}()
 
@@ -994,10 +994,10 @@ func TestCompletionWinsAfterTimeoutSelectsBeforeEject(t *testing.T) {
 	}
 	resultCh := make(chan result, 1)
 	go func() {
-		formatted, _, running, code, err := es.ExecuteAIToolCommand(
+		formatted, _, running, code, err := es.executeAIToolCommand(
 			context.Background(),
 			strconv.Quote(exe)+" -test.run=^TestManagedEjectHelperProcess$",
-			1,
+			100*time.Millisecond,
 			false,
 		)
 		resultCh <- result{formatted: formatted, running: running, code: code, err: err}

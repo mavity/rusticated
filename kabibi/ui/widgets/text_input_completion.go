@@ -9,7 +9,17 @@ import (
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 )
 
-const speculativeCompletionDelay = time.Second
+var speculativeCompletionDelay = time.Second
+
+// SetSpeculativeCompletionDelayForTest overrides the speculative completion debounce
+// duration and returns a restore function.
+func SetSpeculativeCompletionDelayForTest(d time.Duration) func() {
+	prev := speculativeCompletionDelay
+	speculativeCompletionDelay = d
+	return func() {
+		speculativeCompletionDelay = prev
+	}
+}
 
 // CompletionCandidate describes one completion suggestion for TextInput.
 type CompletionCandidate struct {

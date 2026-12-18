@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
+	"github.com/mavity/rusticated/kabibi/ui/widgets"
 	"github.com/spf13/pflag"
 )
 
@@ -544,6 +545,9 @@ func waitForExplicitCompletion(t *testing.T, p *PromptInput) {
 }
 
 func TestPromptInputCursorMovementDoesNotTriggerSpeculation(t *testing.T) {
+	restore := widgets.SetSpeculativeCompletionDelayForTest(25 * time.Millisecond)
+	defer restore()
+
 	p := NewPromptInput(PromptInputOptions{
 		Complete: func(string, int) []completionCandidate {
 			return []completionCandidate{{Display: "status", Insert: "atus", Space: true}}
@@ -551,7 +555,7 @@ func TestPromptInputCursorMovementDoesNotTriggerSpeculation(t *testing.T) {
 	})
 	p.SetValue("git st")
 	p.SetCursorPos(3)
-	time.Sleep(1050 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	if p.CompletionVisible() {
 		t.Fatal("cursor movement triggered speculative completion")
 	}
@@ -695,13 +699,16 @@ func TestPromptInputSpeculativeGhostAndRightArrowPrecedence(t *testing.T) {
 }
 
 func TestPromptInputSpeculativeCompletionIsNotSubmittedValue(t *testing.T) {
+	restore := widgets.SetSpeculativeCompletionDelayForTest(25 * time.Millisecond)
+	defer restore()
+
 	p := NewPromptInput(PromptInputOptions{
 		Complete: func(string, int) []completionCandidate {
 			return []completionCandidate{{Display: "status", Insert: "atus", Space: true}}
 		},
 	})
 	p.SetValue("git st")
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(500 * time.Millisecond)
 	for !p.CompletionVisible() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -724,6 +731,9 @@ func TestPromptInputSpeculativeCompletionIsNotSubmittedValue(t *testing.T) {
 }
 
 func TestPromptInputSpeculativeMultipleChoicesRequireActivation(t *testing.T) {
+	restore := widgets.SetSpeculativeCompletionDelayForTest(25 * time.Millisecond)
+	defer restore()
+
 	p := NewPromptInput(PromptInputOptions{
 		Complete: func(string, int) []completionCandidate {
 			return []completionCandidate{
@@ -733,7 +743,7 @@ func TestPromptInputSpeculativeMultipleChoicesRequireActivation(t *testing.T) {
 		},
 	})
 	p.SetValue("git st")
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(500 * time.Millisecond)
 	for !p.CompletionVisible() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}

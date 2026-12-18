@@ -1436,6 +1436,18 @@ func (es *ExecutionSession) ExecuteAIToolCommand(
 	if timeoutSec <= 0 {
 		timeoutSec = 15
 	}
+	return es.executeAIToolCommand(ctx, command, time.Duration(timeoutSec)*time.Second, keepANSI)
+}
+
+func (es *ExecutionSession) executeAIToolCommand(
+	ctx context.Context,
+	command string,
+	timeoutDur time.Duration,
+	keepANSI bool,
+) (formatted string, procID int, stillRunning bool, exitCode int, err error) {
+	if timeoutDur <= 0 {
+		timeoutDur = 15 * time.Second
+	}
 	parsed, parseErr := syntax.NewParser().Parse(strings.NewReader(command), "")
 	ptyCols, ptyRows := es.AIExecPTYSize()
 
@@ -1490,7 +1502,6 @@ func (es *ExecutionSession) ExecuteAIToolCommand(
 
 	go es.runManagedExecution(m, st, parsed, parseErr, ptyCols, ptyRows)
 
-	timeoutDur := time.Duration(timeoutSec) * time.Second
 	timer := time.NewTimer(timeoutDur)
 	defer timer.Stop()
 
