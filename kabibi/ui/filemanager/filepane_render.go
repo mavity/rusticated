@@ -32,6 +32,9 @@ const (
 const (
 	glyphExec   rune = '▸' // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE
 	glyphMarked rune = '✓' // U+2713 CHECK MARK
+
+	baseDesiredColWidth = 18
+	maxDesiredColWidth  = 32 // 1.8 * baseDesiredColWidth (32.4 floored)
 )
 
 type paneGrid struct {
@@ -40,8 +43,40 @@ type paneGrid struct {
 	colWidth    int
 }
 
-func paneGridMetrics(width, height int) paneGrid {
-	numCols := (width - 2) / 18
+func entryIndicators(item fileItem) []rune {
+	if item.name == ".." {
+		return nil
+	}
+	var indicators []rune
+	if item.isExec && !item.isDir {
+		indicators = append(indicators, glyphExec)
+	}
+	if item.selected {
+		indicators = append(indicators, ' ', glyphMarked)
+	}
+	return indicators
+}
+
+func desiredColWidthForItems(items []fileItem) int {
+	desired := baseDesiredColWidth
+	for _, item := range items {
+		needed := runewidth.StringWidth(item.name) + 1
+		for _, rn := range entryIndicators(item) {
+			needed += runewidth.RuneWidth(rn)
+		}
+		if needed > desired {
+			desired = needed
+			if desired >= maxDesiredColWidth {
+				return maxDesiredColWidth
+			}
+		}
+	}
+	return desired
+}
+
+func paneGridMetrics(width, height int, items []fileItem) paneGrid {
+	desiredColWidth := desiredColWidthForItems(items)
+	numCols := (width - 2) / desiredColWidth
 	if numCols < 1 {
 		numCols = 1
 	}
@@ -99,15 +134,15 @@ func ensureSelectedColVisible(firstVisibleCol, selectedIdx, itemCount, numCols, 
 	return clampFirstVisibleCol(firstVisibleCol, itemCount, numCols, itemsPerCol)
 }
 
-func paneVisibleIndexRange(firstVisibleCol, itemCount, width, height int) (int, int) {
-	grid := paneGridMetrics(width, height)
+func paneVisibleIndexRange(firstVisibleCol, width, height int, items []fileItem) (int, int) {
+	grid := paneGridMetrics(width, height, items)
 	start := firstVisibleCol * grid.itemsPerCol
 	if start < 0 {
 		start = 0
 	}
 	end := start + grid.numCols*grid.itemsPerCol
-	if end > itemCount {
-		end = itemCount
+	if end > len(items) {
+		end = len(items)
 	}
 	return start, end
 }
@@ -201,7 +236,7 @@ func renderFilePane(s paneRenderState) CellBuf {
 		return buf
 	}
 
-	grid := paneGridMetrics(s.Width, s.Height)
+	grid := paneGridMetrics(s.Width, s.Height, s.Items)
 	selectedIdx := s.SelectedIdx
 	if selectedIdx < 0 {
 		selectedIdx = 0
@@ -297,15 +332,7 @@ func renderPaneFrame(buf *CellBuf, width, height int, title string, focused bool
 
 func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSelected bool) {
 	name := item.name
-	var indicators []rune
-	if name != ".." {
-		if item.isExec && !item.isDir {
-			indicators = append(indicators, glyphExec)
-		}
-		if item.selected {
-			indicators = append(indicators, ' ', glyphMarked)
-		}
-	}
+	indicators := entryIndicators(item)
 
 	indWidth := 0
 	for _, rn := range indicators {

@@ -505,7 +505,7 @@ func (w *FilePaneWidget) selectIndex(idx int) {
 }
 
 func (w *FilePaneWidget) gridMetrics() (numCols, itemsPerCol int) {
-	grid := paneGridMetrics(w.Width, w.Height)
+	grid := paneGridMetrics(w.Width, w.Height, w.items)
 	return grid.numCols, grid.itemsPerCol
 }
 
@@ -514,7 +514,7 @@ func (w *FilePaneWidget) clampFirstVisibleCol(numCols, itemsPerCol int) {
 }
 
 func (w *FilePaneWidget) ensureSelectedColumnVisible() {
-	grid := paneGridMetrics(w.Width, w.Height)
+	grid := paneGridMetrics(w.Width, w.Height, w.items)
 	w.firstVisibleCol = ensureSelectedColVisible(
 		w.firstVisibleCol,
 		w.selectedIdx,
@@ -536,7 +536,7 @@ func (w *FilePaneWidget) captureRetainedMeta() {
 }
 
 func (w *FilePaneWidget) visibleIndexRange() (int, int) {
-	return paneVisibleIndexRange(w.firstVisibleCol, len(w.items), w.Width, w.Height)
+	return paneVisibleIndexRange(w.firstVisibleCol, w.Width, w.Height, w.items)
 }
 
 func (w *FilePaneWidget) ensureStatWorker() {

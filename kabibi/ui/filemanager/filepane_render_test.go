@@ -81,8 +81,8 @@ func TestRenderFilePaneSnapshot_MultiColumnScrollAndClip(t *testing.T) {
 
 	want := strings.Join([]string{
 		"┌──────────────── wide ────────────────┐",
-		"│d                  g                  │",
-		"│very-long-file-na…                    │",
+		"│d                                     │",
+		"│very-long-file-name-here              │",
 		"│f                                     │",
 		"├──────────────────────────────────────┤",
 		"│very-long-file-name-he  -rw-r--r-- 10b│",
@@ -434,6 +434,70 @@ func TestRenderPaneSearch_CaretAndClipping(t *testing.T) {
 			renderPaneSearch(&buf, tc.width, 2, []rune(tc.searchText), tc.searchPos, tc.searchMatch)
 			if got := cellBufText(buf); got != tc.want {
 				t.Fatalf("search mismatch:\ngot:\n%s\n\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPaneGridMetrics_DynamicColumnWidth(t *testing.T) {
+	tests := []struct {
+		name        string
+		width       int
+		items       []fileItem
+		wantDesired int
+		wantCols    int
+		wantColW    int
+	}{
+		{
+			name:        "short_entries_use_base_width",
+			width:       56, // innerW = 54 -> 54 / 18 = 3
+			items:       []fileItem{{name: "short.txt"}, {name: "a"}},
+			wantDesired: baseDesiredColWidth,
+			wantCols:    3,
+			wantColW:    18,
+		},
+		{
+			name:        "medium_entry_raises_desired_width",
+			width:       56, // innerW = 54 -> needed 24 + 1 = 25 -> 54 / 25 = 2 -> colW 27
+			items:       []fileItem{{name: "very-long-file-name-here"}},
+			wantDesired: 25,
+			wantCols:    2,
+			wantColW:    27,
+		},
+		{
+			name:        "very_long_entry_caps_at_max",
+			width:       66, // innerW = 64 -> capped at 32 -> 64 / 32 = 2 -> colW 32
+			items:       []fileItem{{name: strings.Repeat("x", 50)}},
+			wantDesired: maxDesiredColWidth,
+			wantCols:    2,
+			wantColW:    32,
+		},
+		{
+			name:        "indicators_count_toward_desired_width",
+			width:       44, // innerW = 42 -> 18 + 3 ('▸', ' ', '✓') + 1 = 22 -> 42 / 22 = 1
+			items:       []fileItem{{name: strings.Repeat("a", 18), isExec: true, selected: true}},
+			wantDesired: 22,
+			wantCols:    1,
+			wantColW:    42,
+		},
+		{
+			name:        "parent_dir_ignores_indicator_width",
+			width:       38, // innerW = 36 -> 36 / 18 = 2
+			items:       []fileItem{{name: "..", isDir: true, isExec: true, selected: true}},
+			wantDesired: baseDesiredColWidth,
+			wantCols:    2,
+			wantColW:    18,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := desiredColWidthForItems(tc.items); got != tc.wantDesired {
+				t.Fatalf("desiredColWidthForItems = %d, want %d", got, tc.wantDesired)
+			}
+			grid := paneGridMetrics(tc.width, 10, tc.items)
+			if grid.numCols != tc.wantCols || grid.colWidth != tc.wantColW {
+				t.Fatalf("paneGridMetrics = %+v, want numCols=%d colWidth=%d", grid, tc.wantCols, tc.wantColW)
 			}
 		})
 	}
