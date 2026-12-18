@@ -568,6 +568,85 @@ func (d *MkdirDialog) Render(r Rect, ctx RenderContext) string { return d.shell.
 func (d *MkdirDialog) RenderBuf() CellBuf                      { return d.shell.RenderBuf() }
 func (d *MkdirDialog) HandleEvent(event input.Event) bool      { return d.shell.HandleEvent(event) }
 
+// SelectMaskDialog prompts for a filename glob used to mark or unmark pane entries.
+type SelectMaskDialog struct {
+	Prompt  *widgets.Label
+	Mask    *widgets.TextInput
+	Confirm *widgets.Button
+	Cancel  *widgets.Button
+	Buttons *widgets.ButtonRow
+	Layout  *widgets.Grid
+
+	OnSubmit func(mask string)
+	OnCancel func()
+
+	shell dialogShell
+}
+
+func NewSelectMaskDialog(selectMode bool, mask *widgets.TextInput, onSubmit func(string), onCancel func()) *SelectMaskDialog {
+	title := "Deselect"
+	prompt := "Deselect files matching glob:"
+	label := "Deselect"
+	hotkey := "d"
+	if selectMode {
+		title = "Select"
+		prompt = "Select files matching glob:"
+		label = "Select"
+		hotkey = "s"
+	}
+	d := &SelectMaskDialog{
+		Prompt:   &widgets.Label{Text: prompt},
+		Mask:     ensureInput(mask, "*"),
+		OnSubmit: onSubmit,
+		OnCancel: onCancel,
+	}
+	d.Confirm = &widgets.Button{Label: label, Hotkey: hotkey, OnClick: d.submit}
+	d.Cancel = &widgets.Button{Label: "Cancel", OnClick: d.cancel}
+	d.Buttons = widgets.NewButtonPtrRow(d.Confirm, d.Cancel)
+	d.Layout = &widgets.Grid{
+		Columns: []widgets.Track{{Kind: widgets.TrackFraction, Value: 1}},
+		Children: []widgets.GridChild{
+			{Row: 0, Child: d.Prompt},
+			{Row: 1, Child: d.Mask},
+			{Row: 2, Child: d.Buttons},
+		},
+	}
+	d.shell = dialogShell{
+		Title:      title,
+		MinWidth:   36,
+		MaxWidth:   60,
+		Layout:     d.Layout,
+		FocusOrder: []ui.Widget{d.Mask, d.Buttons},
+		OnSubmit:   d.submit,
+		OnCancel:   d.cancel,
+	}
+	d.shell.syncFocus()
+	return d
+}
+
+func (d *SelectMaskDialog) submit() {
+	val := strings.TrimSpace(d.Mask.Value())
+	if val == "" {
+		d.shell.FocusIndex = 0
+		d.shell.syncFocus()
+		return
+	}
+	if d.OnSubmit != nil {
+		d.OnSubmit(val)
+	}
+}
+
+func (d *SelectMaskDialog) cancel() {
+	if d.OnCancel != nil {
+		d.OnCancel()
+	}
+}
+
+func (d *SelectMaskDialog) Measure(c Constraints) Size              { return d.shell.Measure(c) }
+func (d *SelectMaskDialog) Render(r Rect, ctx RenderContext) string { return d.shell.Render(r, ctx) }
+func (d *SelectMaskDialog) RenderBuf() CellBuf                      { return d.shell.RenderBuf() }
+func (d *SelectMaskDialog) HandleEvent(event input.Event) bool      { return d.shell.HandleEvent(event) }
+
 // ── 2. RenameDialog ───────────────────────────────────────────────────────────
 
 type RenameDialog struct {

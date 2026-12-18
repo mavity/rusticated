@@ -1011,6 +1011,16 @@ func (w *AppWidget) HandleEvent(e input.Event) bool {
 				}
 				w.openDeleteDialog()
 				return true
+			case "+":
+				if !hasInput {
+					w.openSelectMaskDialog(true)
+					return true
+				}
+			case "-":
+				if !hasInput {
+					w.openSelectMaskDialog(false)
+					return true
+				}
 			}
 		}
 
@@ -1371,6 +1381,30 @@ func (w *AppWidget) openListFilesDialog() {
 			w.closeDialog()
 			w.sh.SetInput(command)
 			w.sh.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
+		},
+		w.closeDialog,
+	)
+	w.setDialog(dlg)
+}
+
+func (w *AppWidget) openSelectMaskDialog(selectMode bool) {
+	dlg := dialog.NewSelectMaskDialog(
+		selectMode,
+		nil,
+		func(mask string) {
+			w.closeDialog()
+			if w.panels == nil {
+				return
+			}
+			active := w.panels.ActivePane()
+			if active == nil {
+				return
+			}
+			if _, err := active.ApplyMaskChecked(mask, selectMode); err != nil {
+				w.showSlashError(err)
+				return
+			}
+			w.invalidate()
 		},
 		w.closeDialog,
 	)

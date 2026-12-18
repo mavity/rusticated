@@ -222,6 +222,21 @@ func fileItemsTotals(items []fileItem) (int, uint64) {
 	return count, total
 }
 
+func selectedFileItemsTotals(items []fileItem) (int, uint64) {
+	count := 0
+	var total uint64
+	for _, item := range items {
+		if item.name == ".." || item.isDir || !item.selected {
+			continue
+		}
+		count++
+		if item.size > 0 {
+			total += uint64(item.size)
+		}
+	}
+	return count, total
+}
+
 func renderFilePane(s paneRenderState) CellBuf {
 	buf := NewCellBuf(s.Width, s.Height)
 	if s.Width <= 0 || s.Height <= 0 {
@@ -391,6 +406,7 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 		buf.Set(0, separatorY, makeCell('├', colorGray, colorBlue, false))
 		buf.Set(s.Width-1, separatorY, makeCell('┤', colorGray, colorBlue, false))
 	}
+	renderPaneSelectedTotals(buf, s.Width, separatorY, s.Items, s.StatsDone, s.HasLastTotal, s.LastTotal, s.NumberPrinter)
 	if s.SelectedIdx < 0 || s.SelectedIdx >= len(s.Items) {
 		return
 	}
@@ -478,6 +494,62 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 		runeWidth := runewidth.RuneWidth(rn)
 		col += runeWidth
 		suffixOffset += runeWidth
+	}
+}
+
+func renderPaneSelectedTotals(buf *CellBuf, width, y int, items []fileItem, statsDone, hasLastTotal bool, lastTotal uint64, printer *message.Printer) {
+	selCount, selTotal := selectedFileItemsTotals(items)
+	if selCount == 0 || width < 6 {
+		return
+	}
+	totalCount, totalSize := fileItemsTotals(items)
+	displayTotal := totalSize
+	if !statsDone && hasLastTotal {
+		displayTotal = lastTotal
+	}
+	totalCountStr := formatNumberWithPrinter(printer, int64(totalCount))
+	totalSizeStr := formatNumberWithPrinter(printer, displayTotal) + "b"
+	tcW := runewidth.StringWidth(totalCountStr)
+	tsW := runewidth.StringWidth(totalSizeStr)
+
+	selCountStr := formatNumberWithPrinter(printer, int64(selCount))
+	selSizeStr := formatNumberWithPrinter(printer, selTotal) + "b"
+	scW := runewidth.StringWidth(selCountStr)
+	ssW := runewidth.StringWidth(selSizeStr)
+
+	selCountEnd := 5 + tcW
+	selCountStart := selCountEnd - scW
+	selSizeEnd := 8 + tcW + tsW
+	selSizeStart := selSizeEnd - ssW
+
+	setIfInside := func(col int, rn rune, fg terminal.Color) {
+		if col >= 1 && col < width-1 {
+			buf.Set(col, y, makeCell(rn, fg, colorBlue, false))
+		}
+	}
+
+	setIfInside(selCountStart-3, glyphMarked, colorYellow)
+	setIfInside(selCountStart-2, '─', colorGray)
+	setIfInside(selCountStart-1, '[', colorGray)
+	col := selCountStart
+	for _, rn := range selCountStr {
+		fg := colorGray
+		if unicode.IsDigit(rn) {
+			fg = colorYellow
+		}
+		setIfInside(col, rn, fg)
+		col += runewidth.RuneWidth(rn)
+	}
+	setIfInside(selCountEnd, ']', colorGray)
+
+	col = selSizeStart
+	for _, rn := range selSizeStr {
+		fg := colorGray
+		if unicode.IsDigit(rn) {
+			fg = colorYellow
+		}
+		setIfInside(col, rn, fg)
+		col += runewidth.RuneWidth(rn)
 	}
 }
 

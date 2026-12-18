@@ -2,6 +2,7 @@ package filemanager
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1229,10 +1230,31 @@ func (w *FilePaneWidget) MarkedNames() []string {
 	return names
 }
 
-// ApplyMask marks or unmarks all items whose name matches the glob pattern.
-func (w *FilePaneWidget) ApplyMask(mask string, want bool) int {
+// ValidateSelectionMask rejects empty masks, directory/subdirectory components
+// (path separators or "**"), and invalid glob syntax.
+func ValidateSelectionMask(mask string) error {
+	if mask == "" {
+		return fmt.Errorf("selection glob cannot be empty")
+	}
+	if strings.ContainsAny(mask, `/\`) {
+		return fmt.Errorf("directory separators are not allowed in selection glob %q", mask)
+	}
+	if strings.Contains(mask, "**") {
+		return fmt.Errorf("recursive globstar (**) is not allowed in selection glob %q", mask)
+	}
+	if _, err := filepath.Match(mask, ""); err != nil {
+		return fmt.Errorf("invalid selection glob %q: %w", mask, err)
+	}
+	return nil
+}
+
+// ApplyMaskChecked validates mask and marks or unmarks all non-".." items matching it.
+func (w *FilePaneWidget) ApplyMaskChecked(mask string, want bool) (int, error) {
 	if w == nil {
-		return 0
+		return 0, nil
+	}
+	if err := ValidateSelectionMask(mask); err != nil {
+		return 0, err
 	}
 	count := 0
 	for i, fi := range w.items {
@@ -1245,6 +1267,15 @@ func (w *FilePaneWidget) ApplyMask(mask string, want bool) int {
 				count++
 			}
 		}
+	}
+	return count, nil
+}
+
+// ApplyMask marks or unmarks all items whose name matches the glob pattern.
+func (w *FilePaneWidget) ApplyMask(mask string, want bool) int {
+	count, err := w.ApplyMaskChecked(mask, want)
+	if err != nil {
+		return 0
 	}
 	return count
 }

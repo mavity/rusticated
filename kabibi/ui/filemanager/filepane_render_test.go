@@ -49,7 +49,7 @@ func TestRenderFilePaneSnapshot_SingleColumnDetailsAndTotal(t *testing.T) {
 		"│run.sh▸                       │",
 		"│notes.txt ✓                   │",
 		"│                              │",
-		"├──────────────────────────────┤",
+		"├─✓─[1]──1,234b────────────────┤",
 		"│run.sh   [X] -rwxr-xr-x 2,048b│",
 		"└───[2]──3,282b────────────────┘",
 	}, "\n")
@@ -500,5 +500,52 @@ func TestPaneGridMetrics_DynamicColumnWidth(t *testing.T) {
 				t.Fatalf("paneGridMetrics = %+v, want numCols=%d colWidth=%d", grid, tc.wantCols, tc.wantColW)
 			}
 		})
+	}
+}
+
+func TestRenderPaneSelectedTotals_AlignmentAndColors(t *testing.T) {
+	printer := message.NewPrinter(language.English)
+	items := make([]fileItem, 0, 181)
+	items = append(items, fileItem{name: "..", isDir: true, selected: true})
+	items = append(items, fileItem{name: "dir", isDir: true, selected: true, size: 999999})
+	items = append(items, fileItem{name: "a.bin", selected: true, size: 60000})
+	items = append(items, fileItem{name: "b.bin", selected: true, size: 8025})
+	// 179 remaining files summing to 725,140,000 -> total 725,208,025 across 181 files.
+	for i := 0; i < 178; i++ {
+		items = append(items, fileItem{name: "f", size: 4000000})
+	}
+	items = append(items, fileItem{name: "last", size: 13140000})
+
+	buf := renderFilePane(paneRenderState{
+		Title:         "sel",
+		Width:         28,
+		Height:        6,
+		Focused:       true,
+		Items:         items,
+		SelectedIdx:   0,
+		StatsDone:     true,
+		NumberPrinter: printer,
+	})
+
+	lines := strings.Split(cellBufText(buf), "\n")
+	wantSep := "├───✓─[2]───────68,025b────┤"
+	wantBot := "└───[181]──725,208,025b────┘"
+	if lines[3] != wantSep {
+		t.Fatalf("separator mismatch:\ngot:  %q\nwant: %q", lines[3], wantSep)
+	}
+	if lines[5] != wantBot {
+		t.Fatalf("bottom mismatch:\ngot:  %q\nwant: %q", lines[5], wantBot)
+	}
+	// '✓' at col 4, count digit '2' at col 7, size digits '68,025' at cols 16..21 (skip comma at 18) should be gold yellow.
+	for _, col := range []int{4, 7, 16, 17, 19, 20, 21} {
+		if got := buf.Get(col, 3).Style.Foreground(); got != colorYellow {
+			t.Fatalf("separator col %d (%q) fg = 0x%06X, want colorYellow 0x%06X", col, buf.Get(col, 3).Grapheme, got, colorYellow)
+		}
+	}
+	// Brackets, comma, and unit suffix 'b' remain gray.
+	for _, col := range []int{5, 6, 8, 18, 22} {
+		if got := buf.Get(col, 3).Style.Foreground(); got != colorGray {
+			t.Fatalf("separator col %d (%q) fg = 0x%06X, want colorGray 0x%06X", col, buf.Get(col, 3).Grapheme, got, colorGray)
+		}
 	}
 }

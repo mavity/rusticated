@@ -1211,3 +1211,32 @@ func TestFilePaneWidget_GenerationCancellationDiscardsStaleResults(t *testing.T)
 		t.Fatalf("dirB selected item = %#v, want shared.txt with size 222", item)
 	}
 }
+
+func TestValidateSelectionMaskAndApplyMaskChecked(t *testing.T) {
+	pane := NewFilePaneWidget("mask")
+	pane.SetItems([]fileItem{
+		{name: "..", isDir: true},
+		{name: "alpha.go"},
+		{name: "beta.go"},
+		{name: "notes.txt"},
+	})
+
+	if changed, err := pane.ApplyMaskChecked("*.go", true); err != nil || changed != 2 {
+		t.Fatalf("ApplyMaskChecked(*.go, true) = (%d, %v), want (2, nil)", changed, err)
+	}
+	if changed, err := pane.ApplyMaskChecked("*", true); err != nil || changed != 1 {
+		t.Fatalf("ApplyMaskChecked(*, true) = (%d, %v), want (1, nil)", changed, err)
+	}
+	if len(pane.MarkedNames()) != 3 {
+		t.Fatalf("MarkedNames = %v, want 3 non-.. items", pane.MarkedNames())
+	}
+	if changed, err := pane.ApplyMaskChecked("*", false); err != nil || changed != 3 {
+		t.Fatalf("ApplyMaskChecked(*, false) = (%d, %v), want (3, nil)", changed, err)
+	}
+
+	for _, bad := range []string{"", "sub/*.go", `sub\*.go`, "**/*.go", "[unclosed"} {
+		if _, err := pane.ApplyMaskChecked(bad, true); err == nil {
+			t.Fatalf("ApplyMaskChecked(%q) succeeded, want error", bad)
+		}
+	}
+}
