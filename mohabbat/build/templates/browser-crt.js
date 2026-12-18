@@ -677,7 +677,8 @@
             event.ctrlKey || event.metaKey || event.altKey || event.isComposing) {
           return true;
         }
-        const sequence = controlSequenceForPhysicalKey(event.key);
+        const kittyActive = typeof options.isKittyKeyboardActive === 'function' && options.isKittyKeyboardActive();
+        const sequence = controlSequenceForPhysicalKey(event.key, kittyActive);
         if (sequence === null) return true;
         event.preventDefault();
         if (typeof event.stopPropagation === 'function') event.stopPropagation();
@@ -743,8 +744,13 @@
     return controlSequenceForPhysicalKey(key.label);
   }
 
-  function controlSequenceForPhysicalKey(key) {
+  function controlSequenceForPhysicalKey(key, kittyActive = false) {
     if (key === ' ') return '\x00';
+    if (kittyActive) {
+      if (key === 'Enter') return '\x1b[13;5u';
+      if (key === '[') return '\x1b[91;5u';
+      if (key === ']') return '\x1b[93;5u';
+    }
     if (typeof key !== 'string' || key.length !== 1) {
       const specialKeys = {
         Backspace: '\x7f',

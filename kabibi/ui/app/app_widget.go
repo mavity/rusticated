@@ -427,7 +427,29 @@ func (w *AppWidget) insertSelectedFileIntoPrompt(absolutePath bool) {
 		name = fullPath
 	}
 
-	inserted := []rune(shellQuoteFilename(name))
+	w.insertPromptText(shellQuoteFilename(name))
+}
+
+func (w *AppWidget) insertPaneDirIntoPrompt(left bool) {
+	if w.panels == nil {
+		return
+	}
+	pane := w.panels.Right
+	if left {
+		pane = w.panels.Left
+	}
+	if pane == nil || pane.Dir() == "" {
+		return
+	}
+	dir := pane.Dir()
+	if absDir, err := filepath.Abs(dir); err == nil {
+		dir = absDir
+	}
+	w.insertPromptText(shellQuoteFilename(dir))
+}
+
+func (w *AppWidget) insertPromptText(text string) {
+	inserted := []rune(text)
 	promptInput := w.sh.Input()
 	value := []rune(promptInput.Value())
 	cursor := promptInput.CursorPos()
@@ -942,6 +964,16 @@ func (w *AppWidget) HandleEvent(e input.Event) bool {
 					}
 				}
 				return w.sh.HandleEvent(keyEv)
+
+			case "ctrl+[":
+				w.insertPaneDirIntoPrompt(true)
+				w.invalidate()
+				return true
+
+			case "ctrl+]":
+				w.insertPaneDirIntoPrompt(false)
+				w.invalidate()
+				return true
 
 			case "ctrl+enter":
 				w.insertSelectedFileIntoPrompt(false)

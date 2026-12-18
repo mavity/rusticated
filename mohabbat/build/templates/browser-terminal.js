@@ -11,6 +11,19 @@
   const DEFAULT_FONT_FAMILY = 'Consolas, "Cascadia Mono", "Fira Code", Menlo, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", monospace';
   const installedMountFilesystems = new WeakMap();
 
+  function kittySequenceForKeyEvent(event) {
+    if (!event || event.type !== 'keydown' || !event.ctrlKey || event.altKey || event.metaKey || event.isComposing) {
+      return null;
+    }
+    if (event.key === 'Enter') {
+      return event.shiftKey ? '\x1b[13;6u' : '\x1b[13;5u';
+    }
+    if (event.shiftKey) return null;
+    if (event.key === '[' || event.code === 'BracketLeft') return '\x1b[91;5u';
+    if (event.key === ']' || event.code === 'BracketRight') return '\x1b[93;5u';
+    return null;
+  }
+
   function mountFSError(code, message) {
     return Object.assign(new Error(message), { code });
   }
@@ -983,7 +996,7 @@
     return error;
   }
 
-  function installTerminalContextMenu(term, container, document, window, superDemo, onMountShortcut) {
+  function installTerminalContextMenu(term, container, document, window, superDemo, onMountShortcut, isKittyKeyboardActive) {
     let menu = null;
     const closeMenu = () => {
       if (menu) menu.remove();
@@ -1087,6 +1100,17 @@
         if (superDemo && typeof superDemo.handleKeyEvent === 'function' &&
             !superDemo.handleKeyEvent(event)) {
           return false;
+        }
+        if (typeof isKittyKeyboardActive === 'function' && isKittyKeyboardActive()) {
+          const kittySeq = kittySequenceForKeyEvent(event);
+          if (kittySeq !== null) {
+            event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            if (typeof term.input === 'function') {
+              term.input(kittySeq, true);
+            }
+            return false;
+          }
         }
         if (event.type !== 'keydown' || !(event.ctrlKey || event.metaKey) || event.altKey ||
             String(event.key || '').toLowerCase() !== 'v') {
@@ -1207,6 +1231,20 @@
       throw error;
     }
 
+    let kittyKeyboardDepth = 0;
+    if (term.parser && typeof term.parser.registerCsiHandler === 'function') {
+      term.parser.registerCsiHandler({ prefix: '>', final: 'u' }, () => {
+        kittyKeyboardDepth += 1;
+        return true;
+      });
+      term.parser.registerCsiHandler({ prefix: '<', final: 'u' }, (params) => {
+        const count = (params && Number.isFinite(params[0]) && params[0] > 0) ? params[0] : 1;
+        kittyKeyboardDepth = Math.max(0, kittyKeyboardDepth - count);
+        return true;
+      });
+    }
+    const isKittyKeyboardActive = () => kittyKeyboardDepth > 0;
+
     const mode = options.mode === 'super-demo' ? 'super-demo' : 'default';
     let superDemo = null;
     if (mode === 'super-demo') {
@@ -1223,6 +1261,7 @@
           fitAddon,
           root,
           terminalContainer,
+          isKittyKeyboardActive,
           dependencies: options.superDemoDependencies || global.KabibiSuperDemoDependencies || {}
         });
       } catch (error) {
@@ -1308,7 +1347,8 @@
       document,
       window,
       superDemo,
-      onMountShortcut
+      onMountShortcut,
+      isKittyKeyboardActive
     );
     const pendingInput = [];
     let disposed = false;

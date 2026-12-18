@@ -35,10 +35,10 @@ Use the existing Rusticated Go server project to serve the repository (in a sepa
 go run . demo-go/server -r . --addr 127.0.0.1:8080
 ```
 
-Then open `http://127.0.0.1:8080/index.html`. Pass `?artifact=<url>` to load another raw WASM or vegetable artifact; `?wasm=<url>` remains accepted as an alias. No Node-based HTTP server is needed. Kabibi's browser UI and directory-mount implementation live in `kabibi/browser/main.js` and are embedded in the Go package with `//go:embed`; directory mounting does not require a separate deployment script. Browser behavior tests run with:
+Then open `http://127.0.0.1:8080/index.html`. Pass `?artifact=<url>` to load another raw WASM or vegetable artifact; `?wasm=<url>` remains accepted as an alias. No Node-based HTTP server is needed. Kabibi's browser terminal, CRT, and directory-mount implementation live in `mohabbat/build/templates/browser-terminal.js` and `mohabbat/build/templates/browser-crt.js` (bundled by the Mohabbat HTML loader). Browser behavior tests run with:
 
 ```powershell
-node --test .\kabibi\browser\main.test.cjs .\mohabbat\washmhost\js\browser\index.test.js .\kabibi\vscode\test\vfs.test.js
+node --test .\mohabbat\build\templates\browser-loader.test.cjs .\mohabbat\js\browser\index.test.js .\kabibi\vscode\test\vfs.test.js
 ```
 
 In browser terminals, right-click opens Kabibi's Copy/Paste/Select all menu.

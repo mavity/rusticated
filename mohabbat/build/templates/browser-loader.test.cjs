@@ -382,3 +382,139 @@ test('bootstrapMounts falls back to GitHub API + raw when git smart-HTTP is bloc
   assert.ok(script);
   assert.equal(script.mode, 0o755);
 });
+
+test('MohabbatBrowser emits Kitty CSI u for Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+[, and Ctrl+]', async () => {
+  class FakeNode {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.style = {};
+      this.dataset = {};
+      this.attributes = {};
+      this.listeners = new Map();
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    addEventListener(name, fn) { this.listeners.set(name, fn); }
+    removeEventListener(name) { this.listeners.delete(name); }
+    contains(target) { return target === this || this.children.some((c) => c.contains(target)); }
+    getBoundingClientRect() { return { width: 800, height: 600, left: 0, top: 0 }; }
+  }
+
+  const fakeDoc = {
+    body: new FakeNode('body'),
+    title: '',
+    createElement: (tag) => new FakeNode(tag),
+    getElementById: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  const fakeWin = {
+    document: fakeDoc,
+    navigator: {},
+    location: { href: 'http://localhost/' },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+
+  let customKeyHandler = null;
+  const csiHandlers = [];
+  const inputs = [];
+  class FakeTerminal {
+    constructor() {
+      this.element = new FakeNode('div');
+      this.parser = {
+        registerCsiHandler: (spec, cb) => {
+          csiHandlers.push({ spec, cb });
+          return { dispose() {} };
+        }
+      };
+    }
+    loadAddon() {}
+    open(container) { container.appendChild(this.element); }
+    attachCustomKeyEventHandler(fn) { customKeyHandler = fn; }
+    input(data) { inputs.push(data); }
+    onData() { return { dispose() {} }; }
+    onResize() { return { dispose() {} }; }
+    write() {}
+    focus() {}
+    dispose() {}
+  }
+  class FakeFitAddon {
+    fit() {}
+  }
+
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  global.window = fakeWin;
+  global.document = fakeDoc;
+  try {
+    const mounted = await MohabbatBrowser.mount({
+      parent: new FakeNode('div'),
+      Terminal: FakeTerminal,
+      FitAddon: FakeFitAddon
+    });
+
+    const mkEvent = (key, opts = {}) => ({
+      type: 'keydown',
+      key,
+      code: opts.code || '',
+      ctrlKey: Boolean(opts.ctrlKey),
+      shiftKey: Boolean(opts.shiftKey),
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      prevented: false,
+      preventDefault() { this.prevented = true; },
+      stopPropagation() {}
+    });
+
+    // Before Kitty mode is pushed, keys pass through to xterm.js.
+    const beforeEnter = mkEvent('Enter', { ctrlKey: true });
+    assert.equal(customKeyHandler(beforeEnter), true);
+    assert.equal(inputs.length, 0);
+
+    // Push Kitty keyboard mode (CSI > 15 u).
+    const pushHandler = csiHandlers.find((h) => h.spec.prefix === '>' && h.spec.final === 'u');
+    assert.ok(pushHandler);
+    pushHandler.cb([15]);
+
+    const cases = [
+      [mkEvent('Enter', { ctrlKey: true }), '\x1b[13;5u'],
+      [mkEvent('Enter', { ctrlKey: true, shiftKey: true }), '\x1b[13;6u'],
+      [mkEvent('[', { ctrlKey: true, code: 'BracketLeft' }), '\x1b[91;5u'],
+      [mkEvent(']', { ctrlKey: true, code: 'BracketRight' }), '\x1b[93;5u']
+    ];
+    for (const [ev, want] of cases) {
+      assert.equal(customKeyHandler(ev), false);
+      assert.equal(ev.prevented, true);
+      assert.equal(inputs.at(-1), want);
+    }
+
+    // Pop Kitty keyboard mode (CSI < 1 u).
+    const popHandler = csiHandlers.find((h) => h.spec.prefix === '<' && h.spec.final === 'u');
+    assert.ok(popHandler);
+    popHandler.cb([1]);
+
+    const afterPop = mkEvent('[', { ctrlKey: true, code: 'BracketLeft' });
+    assert.equal(customKeyHandler(afterPop), true);
+    assert.equal(inputs.length, cases.length);
+
+    await mounted.dispose();
+  } finally {
+    global.window = prevWindow;
+    global.document = prevDocument;
+  }
+});
