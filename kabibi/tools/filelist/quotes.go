@@ -3,10 +3,13 @@ package filelist
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,11 +32,15 @@ type quoteChunk struct {
 }
 
 func enrichSemanticQuotes(ctx context.Context, entries []fileEntry, queryVector []float32, embedder *concurrentEmbedder, progress *progressTracker, quoteLimit int) error {
+	return enrichSemanticQuotesCached(ctx, entries, queryVector, embedder, progress, quoteLimit, nil, "")
+}
+
+func enrichSemanticQuotesCached(ctx context.Context, entries []fileEntry, queryVector []float32, embedder *concurrentEmbedder, progress *progressTracker, quoteLimit int, cache *embeddingCache, cacheIdentity string) error {
 	if embedder == nil || len(queryVector) == 0 {
 		return nil
 	}
 	for index := 0; index < min(len(entries), quoteLimit); index++ {
-		if !entries[index].hasScore {
+		if !entries[index].hasScore || entries[index].quote != "" {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -43,7 +50,7 @@ func enrichSemanticQuotes(ctx context.Context, entries []fileEntry, queryVector 
 		if err := progress.update("quote", entries[index].relPath, stats.Viewed, stats.Total); err != nil {
 			return err
 		}
-		quote, startLine, endLine, err := relevantQuote(ctx, entries[index], queryVector, embedder, progress)
+		quote, startLine, endLine, err := relevantQuoteCached(ctx, entries[index], queryVector, embedder, progress, cache, cacheIdentity, false)
 		if err != nil {
 			return fmt.Errorf("find relevant quote in %q: %w", entries[index].relPath, err)
 		}
@@ -58,8 +65,18 @@ func enrichSemanticQuotes(ctx context.Context, entries []fileEntry, queryVector 
 }
 
 func relevantQuote(ctx context.Context, entry fileEntry, queryVector []float32, embedder *concurrentEmbedder, progress *progressTracker) (string, int, int, error) {
+	return relevantQuoteCached(ctx, entry, queryVector, embedder, progress, nil, "", true)
+}
+
+func relevantQuoteCached(ctx context.Context, entry fileEntry, queryVector []float32, embedder *concurrentEmbedder, progress *progressTracker, cache *embeddingCache, cacheIdentity string, useScheduler bool) (string, int, int, error) {
 	if entry.isDir {
 		return "", 0, 0, nil
+	}
+	var signature []byte
+	if cache != nil && cacheIdentity != "" {
+		if info, err := os.Lstat(entry.absPath); err == nil {
+			signature = entrySignature(entry.absPath, info)
+		}
 	}
 	file, err := os.Open(entry.absPath)
 	if err != nil {
@@ -75,6 +92,7 @@ func relevantQuote(ctx context.Context, entry fileEntry, queryVector []float32, 
 		return "", 0, 0, nil
 	}
 
+	basePrefix := filepath.Base(entry.relPath) + "\n"
 	var pending []quoteChunk
 	var bestLines []quoteLine
 	bestScore := -1.0
@@ -85,7 +103,7 @@ func relevantQuote(ctx context.Context, entry fileEntry, queryVector []float32, 
 		var chunks []quoteChunk
 		var inputs []string
 		for _, chunk := range pending {
-			if len(entry.scoreVector) > 0 && entry.scoreText == chunk.input {
+			if len(entry.scoreVector) > 0 && (entry.scoreText == chunk.input || entry.scoreText == basePrefix+chunk.input) {
 				score, err := quoteSimilarity(queryVector, entry.scoreVector)
 				if err != nil {
 					return fmt.Errorf("reuse scored quote chunk: %w", err)
@@ -102,7 +120,7 @@ func relevantQuote(ctx context.Context, entry fileEntry, queryVector []float32, 
 		if len(inputs) > 0 {
 			embedStarted := time.Now()
 			progress.logVerbose("embedding start phase=quote path=%q chunks=%d", entry.relPath, len(inputs))
-			vectors, err := embedQuoteInputs(ctx, embedder, inputs)
+			vectors, err := embedQuoteInputsCached(ctx, embedder, inputs, cache, signature, cacheIdentity, len(queryVector), useScheduler)
 			if err != nil {
 				progress.logVerbose("embedding failed phase=quote path=%q chunks=%d duration=%s error=%q",
 					entry.relPath, len(inputs), time.Since(embedStarted), err)
@@ -126,7 +144,7 @@ func relevantQuote(ctx context.Context, entry fileEntry, queryVector []float32, 
 	}
 	if err := scanQuoteChunks(ctx, reader, func(chunk quoteChunk) error {
 		pending = append(pending, chunk)
-		if len(pending) == 16 {
+		if len(pending) == defaultEmbeddingBatchSize {
 			return processPending()
 		}
 		return nil
@@ -151,7 +169,7 @@ func relevantQuote(ctx context.Context, entry fileEntry, queryVector []float32, 
 		left, right := bestLines[:middle], bestLines[middle:]
 		embedStarted := time.Now()
 		progress.logVerbose("embedding start phase=quote-bisect path=%q chunks=2", entry.relPath)
-		vectors, err := embedQuoteInputs(ctx, embedder, []string{joinQuoteLines(left), joinQuoteLines(right)})
+		vectors, err := embedQuoteInputsCached(ctx, embedder, []string{joinQuoteLines(left), joinQuoteLines(right)}, cache, signature, cacheIdentity, len(queryVector), useScheduler)
 		if err != nil {
 			progress.logVerbose("embedding failed phase=quote-bisect path=%q duration=%s error=%q",
 				entry.relPath, time.Since(embedStarted), err)
@@ -307,11 +325,64 @@ func validateQuoteVector(query, candidate []float32) error {
 }
 
 func embedQuoteInputs(ctx context.Context, embedder *concurrentEmbedder, inputs []string) ([][]float32, error) {
-	parts := make([]ai.PromptPart, len(inputs))
+	return embedQuoteInputsCached(ctx, embedder, inputs, nil, nil, "", 0, true)
+}
+
+func quoteChunkCacheKind(input string) string {
+	sum := sha256.Sum256([]byte(input))
+	return "quote-chunk:" + hex.EncodeToString(sum[:])
+}
+
+func embedQuoteInputsCached(
+	ctx context.Context,
+	embedder *concurrentEmbedder,
+	inputs []string,
+	cache *embeddingCache,
+	signature []byte,
+	cacheIdentity string,
+	dimension int,
+	useScheduler bool,
+) ([][]float32, error) {
+	vectors := make([][]float32, len(inputs))
+	canCache := cache != nil && len(signature) > 0 && cacheIdentity != "" && dimension > 0
+	var missingIdx []int
+	var missingParts []ai.PromptPart
 	for i, input := range inputs {
-		parts[i] = ai.PromptPart{Role: ai.RoleModel, Text: input}
+		if canCache {
+			if vec, ok, err := cache.get(signature, cacheIdentity, quoteChunkCacheKind(input), embeddingRecipeQuote, dimension); err == nil && ok {
+				vectors[i] = vec
+				continue
+			}
+		}
+		missingIdx = append(missingIdx, i)
+		missingParts = append(missingParts, ai.PromptPart{Role: ai.RoleModel, Text: input})
 	}
-	return embedScheduledBatch(ctx, embedder, parts, true)
+	if len(missingParts) > 0 {
+		var fetched [][]float32
+		var err error
+		if useScheduler {
+			fetched, err = embedScheduledBatch(ctx, embedder, missingParts, true)
+		} else {
+			fetched, err = ai.EmbedBatchWithContext(ctx, embedder.embedder, missingParts)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(fetched) != len(missingParts) {
+			return nil, fmt.Errorf("embedder returned %d vectors for %d quote chunks", len(fetched), len(missingParts))
+		}
+		for j, vec := range fetched {
+			if len(vec) == 0 {
+				return nil, fmt.Errorf("embedder returned an empty vector for quote chunk %d", j+1)
+			}
+			idx := missingIdx[j]
+			vectors[idx] = vec
+			if canCache && (dimension <= 0 || len(vec) == dimension) {
+				_ = cache.put(signature, cacheIdentity, quoteChunkCacheKind(inputs[idx]), embeddingRecipeQuote, vec)
+			}
+		}
+	}
+	return vectors, nil
 }
 
 func splitQuoteChunks(content string) []quoteChunk {

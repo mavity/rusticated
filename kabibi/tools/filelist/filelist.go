@@ -24,11 +24,12 @@ import (
 )
 
 const (
-	DefaultMaxResults = 50
-	maxWalkEntries    = 4000
-	maxContentBytes   = 512 * 1024
-	maxEmbedFileBytes = 256 * 1024
-	maxConcurrent     = 4
+	DefaultMaxResults         = 50
+	maxWalkEntries            = 4000
+	maxContentBytes           = 512 * 1024
+	maxEmbedFileBytes         = 256 * 1024
+	maxConcurrent             = 4
+	defaultEmbeddingBatchSize = 64
 )
 
 type Options struct {
@@ -160,9 +161,12 @@ func listFiles(ctx context.Context, cwd string, opts Options, progress *progress
 	if err != nil {
 		return "", err
 	}
-	entries, err := collectCandidateFiles(ctx, searchRoot, relPrefix, ignorePatterns, !newSearchAPI && query == "*")
+	entries, truncated, err := collectCandidateFiles(ctx, searchRoot, relPrefix, ignorePatterns, !newSearchAPI && query == "*")
 	if err != nil {
 		return "", err
+	}
+	if truncated {
+		progress.addWarning(fmt.Sprintf("File walk stopped at %d entries; narrow directory or find_paths for complete results.", maxWalkEntries))
 	}
 	if newSearchAPI && findPaths != "" {
 		entries = filterPaths(entries, findPaths)
@@ -198,23 +202,25 @@ func listFiles(ctx context.Context, cwd string, opts Options, progress *progress
 	var quoteWork *liveQuoteManager
 	if opts.LiveQuotes && scheduler != nil && quoteLimit > 0 {
 		quoteWork = newLiveQuoteManager(ctx, scheduler, progress, quoteLimit)
+		quoteWork.setCache(cache, cacheIdentity)
 		progress.setQuoteManager(quoteWork)
 		defer quoteWork.Close()
 	}
 
 	var matched []fileEntry
 	modeLabel := ""
+	useScheduler := quoteWork != nil
 	if newSearchAPI {
 		if findContent != "" {
-			matched, modeLabel, err = filterByContent(ctx, entries, query, opts.MaxResults, scheduler, progress, cache, cacheIdentity, true)
+			matched, modeLabel, err = filterByContent(ctx, entries, query, opts.MaxResults, scheduler, progress, cache, cacheIdentity, true, opts.NoSemantic, useScheduler)
 		} else {
 			matched = entries
 			modeLabel = fmt.Sprintf("paths %q", findPaths)
 		}
 	} else if opts.SearchContent {
-		matched, modeLabel, err = filterByContent(ctx, entries, query, opts.MaxResults, scheduler, progress, cache, cacheIdentity, false)
+		matched, modeLabel, err = filterByContent(ctx, entries, query, opts.MaxResults, scheduler, progress, cache, cacheIdentity, false, opts.NoSemantic, useScheduler)
 	} else {
-		matched, modeLabel, err = filterByFilename(ctx, entries, query, opts.MaxResults, scheduler, progress, cache, cacheIdentity)
+		matched, modeLabel, err = filterByFilename(ctx, entries, query, opts.MaxResults, scheduler, progress, cache, cacheIdentity, useScheduler)
 	}
 	if err != nil {
 		return "", err
@@ -226,7 +232,7 @@ func listFiles(ctx context.Context, cwd string, opts Options, progress *progress
 			return "", err
 		}
 		matched = mergeProgressQuotes(matched, progress.matches())
-	} else if err := enrichSemanticQuotes(ctx, matched, progress.queryEmbedding(), scheduler, progress, quoteLimit); err != nil {
+	} else if err := enrichSemanticQuotesCached(ctx, matched, progress.queryEmbedding(), scheduler, progress, quoteLimit, cache, cacheIdentity); err != nil {
 		return "", err
 	}
 
@@ -521,8 +527,9 @@ func FormatAveragePerFile(duration time.Duration) string {
 	return fmt.Sprintf("%.1fms", float64(duration)/float64(time.Millisecond))
 }
 
-func collectCandidateFiles(ctx context.Context, root, relPrefix string, ignorePatterns []string, shallowOnly bool) ([]fileEntry, error) {
+func collectCandidateFiles(ctx context.Context, root, relPrefix string, ignorePatterns []string, shallowOnly bool) ([]fileEntry, bool, error) {
 	var entries []fileEntry
+	truncated := false
 	appendEntry := func(fullPath, relative string, dirEntry fs.DirEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -555,7 +562,7 @@ func collectCandidateFiles(ctx context.Context, root, relPrefix string, ignorePa
 	if shallowOnly {
 		dirEntries, err := os.ReadDir(root)
 		if err != nil {
-			return nil, fmt.Errorf("read search directory %q: %w", root, err)
+			return nil, false, fmt.Errorf("read search directory %q: %w", root, err)
 		}
 		for _, dirEntry := range dirEntries {
 			relative := dirEntry.Name()
@@ -566,11 +573,11 @@ func collectCandidateFiles(ctx context.Context, root, relPrefix string, ignorePa
 				continue
 			}
 			if err := appendEntry(filepath.Join(root, dirEntry.Name()), relative, dirEntry); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 		sortEntries(entries)
-		return entries, nil
+		return entries, false, nil
 	}
 
 	err := filepath.WalkDir(root, func(fullPath string, dirEntry fs.DirEntry, walkErr error) error {
@@ -604,15 +611,16 @@ func collectCandidateFiles(ctx context.Context, root, relPrefix string, ignorePa
 			return err
 		}
 		if len(entries) >= maxWalkEntries {
+			truncated = true
 			return fs.SkipAll
 		}
 		return nil
 	})
 	if err != nil && !errors.Is(err, fs.SkipAll) {
-		return nil, err
+		return nil, false, err
 	}
 	sortEntries(entries)
-	return entries, nil
+	return entries, truncated, nil
 }
 
 func detectExecutable(absPath string, mode fs.FileMode) (bool, error) {
@@ -645,7 +653,7 @@ func sortEntries(entries []fileEntry) {
 	})
 }
 
-func filterByFilename(ctx context.Context, entries []fileEntry, query string, maxResults int, embedder *concurrentEmbedder, progress *progressTracker, cache *embeddingCache, identity string) ([]fileEntry, string, error) {
+func filterByFilename(ctx context.Context, entries []fileEntry, query string, maxResults int, embedder *concurrentEmbedder, progress *progressTracker, cache *embeddingCache, identity string, useScheduler bool) ([]fileEntry, string, error) {
 	if query == "*" {
 		return entries, "glob '*'", nil
 	}
@@ -685,7 +693,7 @@ func filterByFilename(ctx context.Context, entries []fileEntry, query string, ma
 		if len(globMatches) > maxResults*3 {
 			candidates = globMatches
 		}
-		semantic, err := rankPathsByEmbedding(ctx, candidates, query, embedder, maxResults, progress, cache, identity)
+		semantic, err := rankPathsByEmbedding(ctx, candidates, query, embedder, maxResults, progress, cache, identity, useScheduler)
 		if err != nil {
 			return nil, "", fmt.Errorf("semantic filename search: %w", err)
 		}
@@ -699,16 +707,25 @@ func filterByFilename(ctx context.Context, entries []fileEntry, query string, ma
 	return fuzzyMatches, fmt.Sprintf("fuzzy %q", query), nil
 }
 
-func filterByContent(ctx context.Context, entries []fileEntry, query string, maxResults int, embedder *concurrentEmbedder, progress *progressTracker, cache *embeddingCache, identity string, semanticByDefault bool) ([]fileEntry, string, error) {
+func filterByContent(ctx context.Context, entries []fileEntry, query string, maxResults int, embedder *concurrentEmbedder, progress *progressTracker, cache *embeddingCache, identity string, semanticByDefault, literalOnly, useScheduler bool) ([]fileEntry, string, error) {
 	lowerQuery := strings.ToLower(query)
-	re, reErr := regexp.Compile("(?i)" + query)
+	var re *regexp.Regexp
+	var reErr error
+	if !literalOnly {
+		re, reErr = regexp.Compile("(?i)" + query)
+	}
 	var matched []fileEntry
 	var textCandidates []fileEntry
+	skippedOversizeContent := 0
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
 		}
-		if entry.isDir || entry.isSymlink || entry.size > maxContentBytes {
+		if entry.isDir || entry.isSymlink {
+			continue
+		}
+		if entry.size > maxContentBytes {
+			skippedOversizeContent++
 			continue
 		}
 		data, err := os.ReadFile(entry.absPath)
@@ -726,7 +743,7 @@ func filterByContent(ctx context.Context, entries []fileEntry, query string, max
 		}
 		for lineIndex, line := range lines {
 			hit := strings.Contains(strings.ToLower(line), lowerQuery)
-			if !hit && reErr == nil {
+			if !hit && !literalOnly && reErr == nil {
 				hit = re.MatchString(line)
 			}
 			if hit {
@@ -744,6 +761,9 @@ func filterByContent(ctx context.Context, entries []fileEntry, query string, max
 			}
 		}
 	}
+	if skippedOversizeContent > 0 {
+		progress.addWarning(fmt.Sprintf("Skipped %d file(s) larger than %s during content search.", skippedOversizeContent, formatFileSize(maxContentBytes)))
+	}
 	if embedder == nil {
 		return matched, fmt.Sprintf("literal-content %q", query), nil
 	}
@@ -755,15 +775,24 @@ func filterByContent(ctx context.Context, entries []fileEntry, query string, max
 		candidates = matched
 	}
 	eligible := make([]fileEntry, 0, len(candidates))
+	skippedOversizeEmbed := 0
 	for _, entry := range candidates {
-		if !entry.isDir && !entry.isSymlink && entry.size <= maxEmbedFileBytes {
-			eligible = append(eligible, entry)
+		if entry.isDir || entry.isSymlink {
+			continue
 		}
+		if entry.size > maxEmbedFileBytes {
+			skippedOversizeEmbed++
+			continue
+		}
+		eligible = append(eligible, entry)
+	}
+	if skippedOversizeEmbed > 0 {
+		progress.addWarning(fmt.Sprintf("Skipped %d file(s) larger than %s during semantic embedding.", skippedOversizeEmbed, formatFileSize(maxEmbedFileBytes)))
 	}
 	if len(eligible) == 0 {
 		return matched, fmt.Sprintf("semantic-content %q", query), nil
 	}
-	semantic, err := rankContentByEmbedding(ctx, eligible, query, embedder, maxResults, progress, cache, identity)
+	semantic, err := rankContentByEmbedding(ctx, eligible, query, embedder, maxResults, progress, cache, identity, useScheduler)
 	if err != nil {
 		return nil, "", fmt.Errorf("semantic content search: %w", err)
 	}
@@ -809,17 +838,17 @@ func isBinaryBlob(data []byte) bool {
 	return bytes.IndexByte(check, 0) >= 0
 }
 
-func rankPathsByEmbedding(ctx context.Context, entries []fileEntry, query string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string) ([]fileEntry, error) {
+func rankPathsByEmbedding(ctx context.Context, entries []fileEntry, query string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string, useScheduler bool) ([]fileEntry, error) {
 	parts := make([]ai.PromptPart, len(entries))
 	for index, entry := range entries {
 		parts[index] = ai.PromptPart{Role: ai.RoleModel, Text: filepath.Base(entry.relPath)}
 	}
-	return rankEmbeddingCandidates(ctx, entries, parts, query, "filename", embeddingRecipeName, embedder, maxResults, progress, cache, identity)
+	return rankEmbeddingCandidates(ctx, entries, parts, query, "filename", embeddingRecipeName, embedder, maxResults, progress, cache, identity, useScheduler)
 }
 
-func rankContentByEmbedding(ctx context.Context, entries []fileEntry, query string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string) ([]fileEntry, error) {
+func rankContentByEmbedding(ctx context.Context, entries []fileEntry, query string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string, useScheduler bool) ([]fileEntry, error) {
 	parts := make([]ai.PromptPart, len(entries))
-	return rankEmbeddingCandidates(ctx, entries, parts, query, "content", embeddingRecipeFile, embedder, maxResults, progress, cache, identity)
+	return rankEmbeddingCandidates(ctx, entries, parts, query, "content", embeddingRecipeFile, embedder, maxResults, progress, cache, identity, useScheduler)
 }
 
 func contentEmbeddingPart(entry fileEntry) (ai.PromptPart, error) {
@@ -834,7 +863,7 @@ func contentEmbeddingPart(entry fileEntry) (ai.PromptPart, error) {
 	return ai.PromptPart{Role: ai.RoleModel, Text: filepath.Base(entry.relPath) + "\n" + string(sample)}, nil
 }
 
-func rankEmbeddingCandidates(ctx context.Context, entries []fileEntry, parts []ai.PromptPart, query, kind, recipe string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string) ([]fileEntry, error) {
+func rankEmbeddingCandidates(ctx context.Context, entries []fileEntry, parts []ai.PromptPart, query, kind, recipe string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string, useScheduler bool) ([]fileEntry, error) {
 	if len(parts) != len(entries) {
 		return nil, fmt.Errorf("embed candidate input count %d does not match file count %d", len(parts), len(entries))
 	}
@@ -854,6 +883,9 @@ func rankEmbeddingCandidates(ctx context.Context, entries []fileEntry, parts []a
 		return nil, fmt.Errorf("query embedder returned an empty vector")
 	}
 	progress.setQueryEmbedding(queryVector)
+	if !useScheduler {
+		return rankEmbeddingCandidatesBatched(ctx, entries, parts, queryVector, kind, recipe, embedder, maxResults, progress, cache, identity)
+	}
 	viewed := 0
 	publish := func(phase, current string) error {
 		return progress.update(phase, current, viewed, len(entries))
@@ -923,6 +955,136 @@ func rankEmbeddingCandidates(ctx context.Context, entries []fileEntry, parts []a
 			}
 			nextIndex++
 		}
+	}
+	return progress.matches(), nil
+}
+
+func rankEmbeddingCandidatesBatched(ctx context.Context, entries []fileEntry, parts []ai.PromptPart, queryVector []float32, kind, recipe string, embedder *concurrentEmbedder, maxResults int, progress *progressTracker, cache *embeddingCache, identity string) ([]fileEntry, error) {
+	type pendingItem struct {
+		index     int
+		part      ai.PromptPart
+		signature []byte
+	}
+	viewed := 0
+	scoreCandidate := func(index int, vector []float32, scoreText string) error {
+		entry := entries[index]
+		if len(vector) == 0 || len(vector) != len(queryVector) {
+			return fmt.Errorf("candidate %q embedding has %d dimensions; query embedding has %d", entry.relPath, len(vector), len(queryVector))
+		}
+		entry.score = cosineSim(queryVector, vector)
+		if math.IsNaN(entry.score) || math.IsInf(entry.score, 0) {
+			return fmt.Errorf("candidate %q has non-finite similarity", entry.relPath)
+		}
+		if entry.score >= 0.50 {
+			entry.hasScore = true
+			entry.scoreText = scoreText
+			entry.scoreVector = append([]float32(nil), vector...)
+			progress.addMatch(entry, maxResults)
+		}
+		viewed++
+		return progress.update("candidate", entry.relPath, viewed, len(entries))
+	}
+
+	var pending []pendingItem
+	flushPending := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if err := progress.update("candidate", entries[pending[0].index].relPath, viewed, len(entries)); err != nil {
+			return err
+		}
+		batchParts := make([]ai.PromptPart, len(pending))
+		for i, item := range pending {
+			batchParts[i] = item.part
+		}
+		embedStarted := time.Now()
+		progress.logVerbose("embedding start phase=candidate kind=%s items=%d", kind, len(batchParts))
+		vectors, err := ai.EmbedBatchWithContext(ctx, embedder.embedder, batchParts)
+		if err != nil {
+			progress.logVerbose("embedding failed phase=candidate kind=%s items=%d duration=%s error=%q",
+				kind, len(batchParts), time.Since(embedStarted), err)
+			return err
+		}
+		progress.logVerbose("embedding finish phase=candidate kind=%s items=%d duration=%s",
+			kind, len(batchParts), time.Since(embedStarted))
+		if len(vectors) != len(pending) {
+			return fmt.Errorf("embedder returned %d vectors for %d embedding requests", len(vectors), len(pending))
+		}
+		for i, item := range pending {
+			vector := vectors[i]
+			if len(vector) == 0 || len(vector) != len(queryVector) {
+				return fmt.Errorf("candidate %q embedding has %d dimensions; query embedding has %d", entries[item.index].relPath, len(vector), len(queryVector))
+			}
+			if cache != nil && len(item.signature) > 0 {
+				if latest, statErr := os.Lstat(entries[item.index].absPath); statErr == nil && equalBytes(item.signature, entrySignature(entries[item.index].absPath, latest)) {
+					if putErr := cache.put(item.signature, identity, kind, recipe, vector); putErr != nil {
+						progress.addWarning(fmt.Sprintf("Could not persist semantic embedding for %q: %v", entries[item.index].relPath, putErr))
+					}
+				}
+			}
+			if err := scoreCandidate(item.index, vector, item.part.Text); err != nil {
+				return err
+			}
+		}
+		pending = pending[:0]
+		return nil
+	}
+
+	for index, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		info, statErr := os.Lstat(entry.absPath)
+		if statErr != nil {
+			return nil, fmt.Errorf("stat semantic candidate %q: %w", entry.absPath, statErr)
+		}
+		signature := entrySignature(entry.absPath, info)
+		if cache != nil {
+			vector, ok, cacheErr := cache.get(signature, identity, kind, recipe, len(queryVector))
+			if cacheErr != nil {
+				progress.logVerbose("embedding cache error kind=%s path=%q error=%q", kind, entry.relPath, cacheErr)
+				return nil, fmt.Errorf("read cached embedding for %q: %w", entry.relPath, cacheErr)
+			}
+			if ok {
+				progress.logVerbose("embedding cache hit kind=%s path=%q", kind, entry.relPath)
+				if err := scoreCandidate(index, vector, parts[index].Text); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			progress.logVerbose("embedding cache miss kind=%s path=%q", kind, entry.relPath)
+		} else {
+			progress.logVerbose("embedding cache disabled kind=%s path=%q", kind, entry.relPath)
+		}
+		part := parts[index]
+		if kind == "content" && part.Text == "" {
+			var readErr error
+			part, readErr = contentEmbeddingPart(entry)
+			if errors.Is(readErr, errBinaryContentCandidate) {
+				viewed++
+				if err := progress.update("candidate", entry.relPath, viewed, len(entries)); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+			afterRead, statErr := os.Lstat(entry.absPath)
+			if statErr != nil {
+				return nil, fmt.Errorf("restat semantic candidate %q: %w", entry.absPath, statErr)
+			}
+			signature = entrySignature(entry.absPath, afterRead)
+		}
+		pending = append(pending, pendingItem{index: index, part: part, signature: signature})
+		if len(pending) >= defaultEmbeddingBatchSize {
+			if err := flushPending(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := flushPending(); err != nil {
+		return nil, err
 	}
 	return progress.matches(), nil
 }

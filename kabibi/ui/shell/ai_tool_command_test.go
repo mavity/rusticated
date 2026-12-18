@@ -419,6 +419,34 @@ func TestIsAIToolNameAcceptsNewToolAndRejectsLegacyListFiles(t *testing.T) {
 	}
 }
 
+func TestSearchSemanticFailsCleanlyWhenAIDisabled(t *testing.T) {
+	execSess, err := NewExecutionSession(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer execSess.Close()
+	execSess.SetAIEnabled(false)
+
+	var stdout, stderr bytes.Buffer
+	err = runAIBuiltinTool(
+		context.Background(),
+		execSess,
+		"find_files",
+		[]string{"--find-content", "needle"},
+		&stdout,
+		&stderr,
+		nil,
+		false,
+		nil,
+	)
+	if err == nil {
+		t.Fatal("expected error when semantic search runs with AI disabled")
+	}
+	if !strings.Contains(stderr.String(), "AI is disabled") || !strings.Contains(stderr.String(), "--no-semantic") {
+		t.Fatalf("stderr = %q, want clear AI-disabled message mentioning --no-semantic", stderr.String())
+	}
+}
+
 func TestParseAIToolArgumentsRejectsMissingRequiredOption(t *testing.T) {
 	tools := BuildKabibiTools(nil)
 	_, err := parseAIToolArguments(tools["file_read"], nil)

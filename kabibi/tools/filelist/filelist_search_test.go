@@ -3,6 +3,7 @@ package filelist
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,7 +89,7 @@ func TestSemanticFilenameEmbedsBasenameNotDirectoryPath(t *testing.T) {
 	scheduler := newConcurrentEmbedder(context.Background(), embedder)
 	defer scheduler.Close()
 	progress := testProgressTracker(t)
-	_, err = rankPathsByEmbedding(context.Background(), []fileEntry{{relPath: "nested/needle.go", absPath: path, size: info.Size()}}, "semantic query", scheduler, 5, progress, nil, "")
+	_, err = rankPathsByEmbedding(context.Background(), []fileEntry{{relPath: "nested/needle.go", absPath: path, size: info.Size()}}, "semantic query", scheduler, 5, progress, nil, "", false)
 	closeTestProgress(progress)
 	if err != nil {
 		t.Fatalf("rankPathsByEmbedding(): %v", err)
@@ -116,7 +117,7 @@ func TestSemanticFilenameCacheAvoidsRepeatedCandidateEmbedding(t *testing.T) {
 	defer scheduler.Close()
 
 	firstProgress := testProgressTracker(t)
-	first, err := rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, firstProgress, cache, "provider:model")
+	first, err := rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, firstProgress, cache, "provider:model", false)
 	if err != nil {
 		t.Fatalf("first rankPathsByEmbedding(): %v", err)
 	}
@@ -126,7 +127,7 @@ func TestSemanticFilenameCacheAvoidsRepeatedCandidateEmbedding(t *testing.T) {
 	}
 
 	secondProgress := testProgressTracker(t)
-	second, err := rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, secondProgress, cache, "provider:model")
+	second, err := rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, secondProgress, cache, "provider:model", false)
 	if err != nil {
 		t.Fatalf("second rankPathsByEmbedding(): %v", err)
 	}
@@ -146,7 +147,7 @@ func TestSemanticFilenameCacheAvoidsRepeatedCandidateEmbedding(t *testing.T) {
 	}
 	entry.size = updated.Size()
 	thirdProgress := testProgressTracker(t)
-	_, err = rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, thirdProgress, cache, "provider:model")
+	_, err = rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, thirdProgress, cache, "provider:model", false)
 	closeTestProgress(thirdProgress)
 	if err != nil {
 		t.Fatalf("rankPathsByEmbedding() after metadata change: %v", err)
@@ -175,7 +176,7 @@ func TestSemanticContentSearchUsesCachedVectorBeforeEmbeddingInputRead(t *testin
 	scheduler := newConcurrentEmbedder(context.Background(), embedder)
 	defer scheduler.Close()
 	progress := testProgressTracker(t)
-	matches, err := rankContentByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, progress, cache, "provider:model")
+	matches, err := rankContentByEmbedding(context.Background(), []fileEntry{entry}, "concept query", scheduler, 5, progress, cache, "provider:model", false)
 	closeTestProgress(progress)
 	if err != nil {
 		t.Fatalf("rankContentByEmbedding(): %v", err)
@@ -230,7 +231,7 @@ func TestFilterByContentSkipsBinarySemanticCandidates(t *testing.T) {
 	matches, mode, err := filterByContent(context.Background(), []fileEntry{
 		{relPath: "audio_sample.wav", absPath: binaryPath, size: binaryInfo.Size()},
 		{relPath: "notes.txt", absPath: textPath, size: textInfo.Size()},
-	}, "Budapest", 5, scheduler, progress, nil, "", false)
+	}, "Budapest", 5, scheduler, progress, nil, "", false, false, false)
 	closeTestProgress(progress)
 	if err != nil {
 		t.Fatalf("filterByContent(): %v", err)
@@ -276,7 +277,7 @@ func TestSemanticContentRankingSkipsCandidateThatBecomesBinary(t *testing.T) {
 	matches, err := rankContentByEmbedding(context.Background(), []fileEntry{
 		{relPath: "changing.txt", absPath: changingPath, size: changingInfo.Size()},
 		{relPath: "notes.txt", absPath: textPath, size: textInfo.Size()},
-	}, "Budapest", scheduler, 5, progress, nil, "")
+	}, "Budapest", scheduler, 5, progress, nil, "", false)
 	closeTestProgress(progress)
 	if err != nil {
 		t.Fatalf("rankContentByEmbedding(): %v", err)
@@ -654,7 +655,7 @@ func TestSemanticSearchReportsCacheReadFailure(t *testing.T) {
 	scheduler := newConcurrentEmbedder(context.Background(), embedder)
 	defer scheduler.Close()
 	progress := testProgressTracker(t)
-	_, err = rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "semantic query", scheduler, 5, progress, cache, "provider:model")
+	_, err = rankPathsByEmbedding(context.Background(), []fileEntry{entry}, "semantic query", scheduler, 5, progress, cache, "provider:model", false)
 	closeTestProgress(progress)
 	if err == nil || !strings.Contains(err.Error(), "read cached embedding") {
 		t.Fatalf("rankPathsByEmbedding() error = %v, want explicit cache read error", err)
@@ -673,6 +674,148 @@ func TestListFilesHandlesCachelessEmbedder(t *testing.T) {
 	}
 	if !strings.Contains(result, "Persistent semantic cache disabled") {
 		t.Fatalf("result missing cache identity warning: %q", result)
+	}
+}
+
+func TestFindContentLiteralModeDoesNotMatchRegex(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("alpha beta\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := ListFiles(dir, Options{
+		FindContent: "alpha.*beta",
+		NoSemantic:  true,
+	})
+	if err != nil {
+		t.Fatalf("ListFiles(): %v", err)
+	}
+	if strings.Contains(result, "sample.txt") {
+		t.Fatalf("literal-only search matched regex pattern:\n%s", result)
+	}
+}
+
+func TestEnrichSemanticQuotesSkipsLiteralMatches(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "match.txt")
+	if err := os.WriteFile(path, []byte("line1\nneedle line\nline3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	embedder := &searchTestEmbedder{}
+	scheduler := newConcurrentEmbedder(context.Background(), embedder)
+	defer scheduler.Close()
+	progress := testProgressTracker(t)
+	entries := []fileEntry{{
+		relPath:        "match.txt",
+		absPath:        path,
+		hasScore:       true,
+		score:          0.9,
+		quote:          "needle line",
+		quoteStartLine: 2,
+		quoteEndLine:   2,
+	}}
+	if err := enrichSemanticQuotesCached(context.Background(), entries, []float32{1, 0}, scheduler, progress, 5, nil, ""); err != nil {
+		closeTestProgress(progress)
+		t.Fatalf("enrichSemanticQuotesCached(): %v", err)
+	}
+	closeTestProgress(progress)
+	if calls := embedder.calls.Load(); calls != 0 {
+		t.Fatalf("embed calls = %d, want 0 when literal quote is already present", calls)
+	}
+}
+
+func TestRelevantQuoteCachedReusesChunkCache(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "doc.txt")
+	content := strings.Repeat("semantic documentation line about architecture\n", 10)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := fileEntry{relPath: "doc.txt", absPath: path, size: info.Size()}
+	cache := &embeddingCache{dir: t.TempDir()}
+	embedder := &searchTestEmbedder{}
+	scheduler := newConcurrentEmbedder(context.Background(), embedder)
+	defer scheduler.Close()
+
+	firstProgress := testProgressTracker(t)
+	firstQuote, _, _, err := relevantQuoteCached(context.Background(), entry, []float32{1, 0}, scheduler, firstProgress, cache, "provider:model", false)
+	closeTestProgress(firstProgress)
+	if err != nil {
+		t.Fatalf("first relevantQuoteCached(): %v", err)
+	}
+	if firstQuote == "" {
+		t.Fatal("first quote was empty")
+	}
+	callsAfterFirst := embedder.calls.Load()
+	if callsAfterFirst == 0 {
+		t.Fatal("expected initial quote embedding calls on cold cache")
+	}
+
+	secondProgress := testProgressTracker(t)
+	secondQuote, _, _, err := relevantQuoteCached(context.Background(), entry, []float32{1, 0}, scheduler, secondProgress, cache, "provider:model", false)
+	closeTestProgress(secondProgress)
+	if err != nil {
+		t.Fatalf("second relevantQuoteCached(): %v", err)
+	}
+	if secondQuote != firstQuote {
+		t.Fatalf("second quote = %q, want %q", secondQuote, firstQuote)
+	}
+	if got := embedder.calls.Load(); got != callsAfterFirst {
+		t.Fatalf("embed calls after cached repeat = %d, want %d", got, callsAfterFirst)
+	}
+}
+
+type recordingBatchSizeEmbedder struct {
+	mu         sync.Mutex
+	batchSizes []int
+}
+
+func (e *recordingBatchSizeEmbedder) Embed(parts []ai.PromptPart) ([]float32, error) {
+	return []float32{1, 0}, nil
+}
+
+func (e *recordingBatchSizeEmbedder) EmbedBatchContext(ctx context.Context, parts []ai.PromptPart) ([][]float32, error) {
+	e.mu.Lock()
+	e.batchSizes = append(e.batchSizes, len(parts))
+	e.mu.Unlock()
+	out := make([][]float32, len(parts))
+	for i := range out {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+func TestRankEmbeddingCandidatesBatchedSendsMoreThanFour(t *testing.T) {
+	dir := t.TempDir()
+	var entries []fileEntry
+	for i := range 10 {
+		name := fmt.Sprintf("f%02d.go", i)
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("package sample\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, fileEntry{relPath: name, absPath: p, size: info.Size()})
+	}
+	embedder := &recordingBatchSizeEmbedder{}
+	scheduler := newConcurrentEmbedder(context.Background(), embedder)
+	defer scheduler.Close()
+	progress := testProgressTracker(t)
+	_, err := rankContentByEmbedding(context.Background(), entries, "concept query", scheduler, 10, progress, nil, "", false)
+	closeTestProgress(progress)
+	if err != nil {
+		t.Fatalf("rankContentByEmbedding(): %v", err)
+	}
+	embedder.mu.Lock()
+	defer embedder.mu.Unlock()
+	if len(embedder.batchSizes) != 2 || embedder.batchSizes[0] != 1 || embedder.batchSizes[1] != 10 {
+		t.Fatalf("batch sizes = %v, want [1 10] (query + single batch of 10 candidates)", embedder.batchSizes)
 	}
 }
 

@@ -472,6 +472,10 @@ func runAIBuiltinTool(
 
 	var embedder ai.PartEmbedder
 	if needsEmbedder {
+		if execSess != nil && !execSess.AIEnabled() {
+			fmt.Fprintf(stderr, "ai %s: semantic search is unavailable when AI is disabled (pass --no-semantic for literal matching, or use rg/grep)\n", normalizeAIToolName(name))
+			return interp.ExitStatus(1)
+		}
 		setup := func() error {
 			runner := NewLazyAIRunner(execSess)
 			defer runner.Close()

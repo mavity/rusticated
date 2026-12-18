@@ -21,6 +21,7 @@ const (
 	embeddingCacheMagic   = "KBLVEC01"
 	embeddingRecipeFile   = "file-sample-v1:basename+newline+first-1500-bytes"
 	embeddingRecipeName   = "filename-v1:basename"
+	embeddingRecipeQuote  = "quote-chunk-v1"
 )
 
 type embeddingCache struct {

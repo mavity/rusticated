@@ -18,20 +18,32 @@ type liveQuoteJob struct {
 }
 
 type liveQuoteManager struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	embedder   *concurrentEmbedder
-	progress   *progressTracker
-	limit      int
-	mu         sync.Mutex
-	queryVec   []float32
-	jobs       map[string]*liveQuoteJob
-	pending    []*liveQuoteJob
-	err        error
-	closed     bool
-	wake       chan struct{}
-	workers    sync.WaitGroup
-	activeJobs sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
+	embedder      *concurrentEmbedder
+	progress      *progressTracker
+	limit         int
+	cache         *embeddingCache
+	cacheIdentity string
+	mu            sync.Mutex
+	queryVec      []float32
+	jobs          map[string]*liveQuoteJob
+	pending       []*liveQuoteJob
+	err           error
+	closed        bool
+	wake          chan struct{}
+	workers       sync.WaitGroup
+	activeJobs    sync.WaitGroup
+}
+
+func (m *liveQuoteManager) setCache(cache *embeddingCache, identity string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.cache = cache
+	m.cacheIdentity = identity
+	m.mu.Unlock()
 }
 
 func newLiveQuoteManager(ctx context.Context, embedder *concurrentEmbedder, progress *progressTracker, limit int) *liveQuoteManager {
@@ -213,8 +225,10 @@ func (m *liveQuoteManager) extract(job *liveQuoteJob) {
 	defer m.activeJobs.Done()
 	m.mu.Lock()
 	query := append([]float32(nil), m.queryVec...)
+	cache := m.cache
+	cacheIdentity := m.cacheIdentity
 	m.mu.Unlock()
-	quote, startLine, endLine, err := relevantQuote(job.ctx, job.entry, query, m.embedder, m.progress)
+	quote, startLine, endLine, err := relevantQuoteCached(job.ctx, job.entry, query, m.embedder, m.progress, cache, cacheIdentity, true)
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		m.fail(job, err)
 		return
