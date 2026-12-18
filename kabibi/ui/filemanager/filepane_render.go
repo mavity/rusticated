@@ -14,16 +14,24 @@ import (
 
 // Color constants matching classic Norton / Far Manager blue panels.
 const (
-	colorBlue       terminal.Color = 0x0000A8
-	colorYellow     terminal.Color = 0xFFD700
-	colorWhite      terminal.Color = 0xE5E5E5
-	colorGray       terminal.Color = 0xB0B0B0
-	colorDarkGray   terminal.Color = 0x3A3A3A
-	colorNavy       terminal.Color = 0x000080
-	colorCyan       terminal.Color = 0x00D9FF
-	colorBrightCyan terminal.Color = 0x55FFFF
-	colorGreen      terminal.Color = 0x00FF87
-	colorFadedMeta  terminal.Color = 0x5664A8
+	colorBlue        terminal.Color = 0x0000A8
+	colorYellow      terminal.Color = 0xFFD700
+	colorWhite       terminal.Color = 0xE5E5E5
+	colorGray        terminal.Color = 0xB0B0B0
+	colorDarkGray    terminal.Color = 0x3A3A3A
+	colorNavy        terminal.Color = 0x000080
+	colorCyan        terminal.Color = 0x00D9FF
+	colorBrightCyan  terminal.Color = 0x55FFFF
+	colorGreen       terminal.Color = 0x00FF87
+	colorFadedMeta   terminal.Color = 0x5664A8
+	colorMutedYellow terminal.Color = 0xB89B00
+	colorMutedGreen  terminal.Color = 0x2E7D5B
+	colorMutedNavy   terminal.Color = 0x4A5580
+)
+
+const (
+	glyphExec   rune = '▸' // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE
+	glyphMarked rune = '✓' // U+2713 CHECK MARK
 )
 
 type paneGrid struct {
@@ -289,22 +297,37 @@ func renderPaneFrame(buf *CellBuf, width, height int, title string, focused bool
 
 func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSelected bool) {
 	name := item.name
-	if item.isExec && !item.isDir && name != ".." {
-		name = name + "*"
-	}
-	if item.selected && name != ".." {
-		name = "•" + name
-	}
-	if runewidth.StringWidth(name) > colWidth-2 {
-		if colWidth >= 4 {
-			name = truncateStringToWidth(name, colWidth-3) + "…"
-		} else if colWidth >= 1 {
-			name = truncateStringToWidth(name, colWidth-1)
+	var indicators []rune
+	if name != ".." {
+		if item.isExec && !item.isDir {
+			indicators = append(indicators, glyphExec)
+		}
+		if item.selected {
+			indicators = append(indicators, ' ', glyphMarked)
 		}
 	}
-	if runewidth.StringWidth(name) < colWidth {
-		name += strings.Repeat(" ", colWidth-runewidth.StringWidth(name))
+
+	indWidth := 0
+	for _, rn := range indicators {
+		indWidth += runewidth.RuneWidth(rn)
 	}
+	maxNameWidth := colWidth - 1 - indWidth
+	if runewidth.StringWidth(name) > maxNameWidth {
+		if colWidth >= 4 {
+			if maxNameWidth >= 1 {
+				name = truncateStringToWidth(name, maxNameWidth) + "…"
+			} else {
+				name = ""
+			}
+		} else if colWidth >= 1 {
+			if maxNameWidth >= 1 {
+				name = truncateStringToWidth(name, maxNameWidth+1)
+			} else {
+				name = ""
+			}
+		}
+	}
+
 	colOff := 0
 	for _, rn := range name {
 		if x+colOff >= maxX {
@@ -312,6 +335,21 @@ func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSe
 		}
 		buf.Set(x+colOff, y, paneCell(rn, item, isSelected, item.selected))
 		colOff += runewidth.RuneWidth(rn)
+	}
+	for _, rn := range indicators {
+		if x+colOff >= maxX {
+			break
+		}
+		if rn == ' ' {
+			buf.Set(x+colOff, y, paneCell(' ', item, isSelected, item.selected))
+		} else {
+			buf.Set(x+colOff, y, paneIndicatorCell(rn, isSelected))
+		}
+		colOff += runewidth.RuneWidth(rn)
+	}
+	for colOff < colWidth && x+colOff < maxX {
+		buf.Set(x+colOff, y, paneCell(' ', item, isSelected, item.selected))
+		colOff++
 	}
 }
 
@@ -512,4 +550,14 @@ func paneCell(rn rune, item fileItem, isSelected, marked bool) Cell {
 		return makeCell(rn, colorGreen, bg, false)
 	}
 	return makeCell(rn, colorCyan, bg, false)
+}
+
+func paneIndicatorCell(rn rune, isSelected bool) Cell {
+	if isSelected {
+		return makeCell(rn, colorMutedNavy, colorYellow, false)
+	}
+	if rn == glyphMarked {
+		return makeCell(rn, colorMutedYellow, colorBlue, false)
+	}
+	return makeCell(rn, colorMutedGreen, colorBlue, false)
 }

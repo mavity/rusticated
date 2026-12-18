@@ -46,8 +46,8 @@ func TestRenderFilePaneSnapshot_SingleColumnDetailsAndTotal(t *testing.T) {
 		"┌──────────── proj ────────────┐",
 		"│..                            │",
 		"│src                           │",
-		"│run.sh*                       │",
-		"│•notes.txt                    │",
+		"│run.sh▸                       │",
+		"│notes.txt ✓                   │",
 		"│                              │",
 		"├──────────────────────────────┤",
 		"│run.sh   [X] -rwxr-xr-x 2,048b│",
@@ -82,7 +82,7 @@ func TestRenderFilePaneSnapshot_MultiColumnScrollAndClip(t *testing.T) {
 	want := strings.Join([]string{
 		"┌──────────────── wide ────────────────┐",
 		"│d                  g                  │",
-		"│very-long-file-…                      │",
+		"│very-long-file-na…                    │",
 		"│f                                     │",
 		"├──────────────────────────────────────┤",
 		"│very-long-file-name-he  -rw-r--r-- 10b│",
@@ -204,15 +204,15 @@ func TestRenderPaneEntry_StatesAndTruncation(t *testing.T) {
 			colWidth: 10,
 			maxX:     11,
 			item:     fileItem{name: "run.sh", isExec: true},
-			want:     " run.sh*",
+			want:     " run.sh▸",
 		},
 		{
 			name:     "marked_file",
-			width:    14,
-			colWidth: 12,
-			maxX:     13,
+			width:    16,
+			colWidth: 14,
+			maxX:     15,
 			item:     fileItem{name: "notes.txt", selected: true},
-			want:     " •notes.txt",
+			want:     " notes.txt ✓",
 		},
 		{
 			name:     "marked_executable_file",
@@ -220,7 +220,7 @@ func TestRenderPaneEntry_StatesAndTruncation(t *testing.T) {
 			colWidth: 12,
 			maxX:     13,
 			item:     fileItem{name: "run.sh", isExec: true, selected: true},
-			want:     " •run.sh*",
+			want:     " run.sh▸ ✓",
 		},
 		{
 			name:     "truncated_with_ellipsis",
@@ -228,7 +228,15 @@ func TestRenderPaneEntry_StatesAndTruncation(t *testing.T) {
 			colWidth: 10,
 			maxX:     11,
 			item:     fileItem{name: "very-long-file"},
-			want:     " very-l…",
+			want:     " very-lon…",
+		},
+		{
+			name:     "truncated_keeps_trailing_indicators",
+			width:    16,
+			colWidth: 14,
+			maxX:     15,
+			item:     fileItem{name: "very-long-file-name-here", isExec: true, selected: true},
+			want:     " very-long…▸ ✓",
 		},
 		{
 			name:     "narrow_col_without_ellipsis",
@@ -236,7 +244,7 @@ func TestRenderPaneEntry_StatesAndTruncation(t *testing.T) {
 			colWidth: 3,
 			maxX:     5,
 			item:     fileItem{name: "abcdef"},
-			want:     " a",
+			want:     " ab",
 		},
 		{
 			name:     "clipped_at_maxX",
@@ -256,6 +264,28 @@ func TestRenderPaneEntry_StatesAndTruncation(t *testing.T) {
 				t.Fatalf("entry mismatch:\ngot:  %q\nwant: %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRenderPaneEntry_IndicatorColors(t *testing.T) {
+	item := fileItem{name: "run.sh", isExec: true, selected: true}
+
+	buf := newTestBuf(14, 1)
+	renderPaneEntry(&buf, 1, 0, 12, 13, item, false)
+	if got := buf.Get(7, 0).Style.Foreground(); got != colorMutedGreen {
+		t.Fatalf("unselected exec indicator fg = 0x%06X, want 0x%06X", got, colorMutedGreen)
+	}
+	if got := buf.Get(9, 0).Style.Foreground(); got != colorMutedYellow {
+		t.Fatalf("unselected marked indicator fg = 0x%06X, want 0x%06X", got, colorMutedYellow)
+	}
+
+	bufSel := newTestBuf(14, 1)
+	renderPaneEntry(&bufSel, 1, 0, 12, 13, item, true)
+	if got := bufSel.Get(7, 0).Style.Foreground(); got != colorMutedNavy {
+		t.Fatalf("selected exec indicator fg = 0x%06X, want 0x%06X", got, colorMutedNavy)
+	}
+	if got := bufSel.Get(9, 0).Style.Foreground(); got != colorMutedNavy {
+		t.Fatalf("selected marked indicator fg = 0x%06X, want 0x%06X", got, colorMutedNavy)
 	}
 }
 
