@@ -37,15 +37,21 @@ var netSocketType = map[int32]int{}
 
 const netFlagUDP uint32 = 1 << 2
 
-var fdOverlapped = map[int]map[*overlappedContext]struct{}{}
+const (
+	fdOpOther uint8 = 0
+	fdOpRead  uint8 = 1
+	fdOpWrite uint8 = 2
+)
 
-func trackFDOverlapped(fd int, ctx *overlappedContext) {
+var fdOverlapped = map[int]map[*overlappedContext]uint8{}
+
+func trackFDOverlapped(fd int, ctx *overlappedContext, kind uint8) {
 	active := fdOverlapped[fd]
 	if active == nil {
-		active = make(map[*overlappedContext]struct{})
+		active = make(map[*overlappedContext]uint8)
 		fdOverlapped[fd] = active
 	}
-	active[ctx] = struct{}{}
+	active[ctx] = kind
 }
 
 func untrackFDOverlapped(fd int, ctx *overlappedContext) {
@@ -57,7 +63,11 @@ func untrackFDOverlapped(fd int, ctx *overlappedContext) {
 }
 
 func awaitFDOverlapped(fd int, ctx *overlappedContext) {
-	trackFDOverlapped(fd, ctx)
+	awaitFDOverlappedKind(fd, ctx, fdOpOther)
+}
+
+func awaitFDOverlappedKind(fd int, ctx *overlappedContext, kind uint8) {
+	trackFDOverlapped(fd, ctx, kind)
 	awaitOverlapped(ctx)
 	untrackFDOverlapped(fd, ctx)
 }
@@ -67,6 +77,24 @@ func awaitFDOverlapped(fd int, ctx *overlappedContext) {
 func CancelFD(fd int) {
 	for ctx := range fdOverlapped[fd] {
 		cancelOverlapped(ctx)
+	}
+}
+
+// CancelFDRead stops pending host read operations associated with fd.
+func CancelFDRead(fd int) {
+	for ctx, kind := range fdOverlapped[fd] {
+		if kind == fdOpRead {
+			cancelOverlapped(ctx)
+		}
+	}
+}
+
+// CancelFDWrite stops pending host write operations associated with fd.
+func CancelFDWrite(fd int) {
+	for ctx, kind := range fdOverlapped[fd] {
+		if kind == fdOpWrite {
+			cancelOverlapped(ctx)
+		}
 	}
 }
 

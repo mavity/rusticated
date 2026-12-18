@@ -176,6 +176,8 @@ type LMDriver interface {
 	embeddingSettingsCreate(modelPath, backend, visionBackend, audioBackend uint64) (uint64, error)
 	embeddingSettingsDelete(settings uint64)
 	embeddingSettingsSetNumThreads(settings uint64, threads int32) error
+	embeddingSettingsSetCacheDir(settings, cacheDir uint64) error
+	embeddingSettingsSetLitertDispatchLibDir(settings, libDir uint64) error
 	embeddingEngineCreate(settings uint64) (uint64, error)
 	embeddingEngineDelete(engine uint64)
 	embeddingOptionsCreate() (uint64, error)
@@ -505,6 +507,14 @@ type drvEngineBackend struct {
 	conversationRefs int
 }
 
+func npuDispatchDir(libPath string) (string, bool) {
+	normalizedLibPath := strings.ReplaceAll(libPath, `\`, "/")
+	if !strings.EqualFold(path.Ext(normalizedLibPath), ".dll") {
+		return "", false
+	}
+	return path.Join(path.Dir(normalizedLibPath), "vendors", "intel_openvino", "dispatch"), true
+}
+
 func sharedOpenBackend(drv LMDriver, libPath, modelPath, backend string, opts EngineOptions) (engineBackend, error) {
 	if err := drv.ensureLoaded(libPath); err != nil {
 		return nil, err
@@ -569,9 +579,7 @@ func sharedOpenBackend(drv LMDriver, libPath, modelPath, backend string, opts En
 		}
 	}
 	if backend == "npu" {
-		normalizedLibPath := strings.ReplaceAll(libPath, `\`, "/")
-		if strings.EqualFold(path.Ext(normalizedLibPath), ".dll") {
-			dispatchDir := path.Join(path.Dir(normalizedLibPath), "vendors", "intel_openvino", "dispatch")
+		if dispatchDir, ok := npuDispatchDir(libPath); ok {
 			cDispatch, freeDispatch, err := drv.stringToCPtr(dispatchDir)
 			if err != nil {
 				return nil, fmt.Errorf("marshal NPU dispatch directory: %w", err)
@@ -956,6 +964,30 @@ func sharedOpenEmbedder(drv LMDriver, libPath, modelPath, backend string) (embed
 	defer drv.embeddingSettingsDelete(settings)
 	if err := drv.embeddingSettingsSetNumThreads(settings, int32(runtime.NumCPU())); err != nil {
 		return nil, fmt.Errorf("configure embedding engine thread count: %w", err)
+	}
+	if cacheDir := path.Dir(strings.ReplaceAll(modelPath, `\`, "/")); cacheDir != "" && cacheDir != "." {
+		cCacheDir, freeCacheDir, err := drv.stringToCPtr(cacheDir)
+		if err != nil {
+			return nil, fmt.Errorf("marshal embedding cache directory: %w", err)
+		}
+		if err := drv.embeddingSettingsSetCacheDir(settings, cCacheDir); err != nil {
+			freeCacheDir()
+			return nil, fmt.Errorf("configure embedding cache directory %s: %w", cacheDir, err)
+		}
+		freeCacheDir()
+	}
+	if backend == "npu" {
+		if dispatchDir, ok := npuDispatchDir(libPath); ok {
+			cDispatch, freeDispatch, err := drv.stringToCPtr(dispatchDir)
+			if err != nil {
+				return nil, fmt.Errorf("marshal embedding NPU dispatch directory: %w", err)
+			}
+			if err := drv.embeddingSettingsSetLitertDispatchLibDir(settings, cDispatch); err != nil {
+				freeDispatch()
+				return nil, fmt.Errorf("configure embedding NPU dispatch directory %s: %w", dispatchDir, err)
+			}
+			freeDispatch()
+		}
 	}
 
 	engine, err := drv.embeddingEngineCreate(settings)

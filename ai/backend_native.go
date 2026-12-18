@@ -66,6 +66,8 @@ var (
 	lmEmbeddingSettingsCreate             func(modelPath, backend, visionBackend, audioBackend, outSettings uintptr) int32
 	lmEmbeddingSettingsDelete             func(settings uintptr)
 	lmEmbeddingSettingsSetNumThreads      func(settings uintptr, threads int32) int32
+	lmEmbeddingSettingsSetCacheDir        func(settings, cacheDir uintptr) int32
+	lmEmbeddingSettingsSetDispatchDir     func(settings, libDir uintptr) int32
 	lmEmbeddingEngineCreate               func(settings, outEngine uintptr) int32
 	lmEmbeddingEngineDelete               func(engine uintptr)
 	lmEmbeddingEngineComputeBatch         func(engine, inputsBatch, numInputsPerBatch, batchSize, options, outResponses uintptr) int32
@@ -415,6 +417,16 @@ func (d *nativeDriver) embeddingSettingsSetNumThreads(settings uint64, threads i
 		return lmEmbeddingSettingsSetNumThreads(uintptr(settings), threads)
 	})
 }
+func (d *nativeDriver) embeddingSettingsSetCacheDir(settings, cacheDir uint64) error {
+	return d.callStatus("litert_lm_embedding_engine_settings_set_cache_dir", func() int32 {
+		return lmEmbeddingSettingsSetCacheDir(uintptr(settings), uintptr(cacheDir))
+	})
+}
+func (d *nativeDriver) embeddingSettingsSetLitertDispatchLibDir(settings, libDir uint64) error {
+	return d.callStatus("litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir", func() int32 {
+		return lmEmbeddingSettingsSetDispatchDir(uintptr(settings), uintptr(libDir))
+	})
+}
 func (d *nativeDriver) embeddingEngineCreate(settings uint64) (uint64, error) {
 	var out uintptr
 	err := d.callStatus("litert_lm_embedding_engine_create", func() int32 {
@@ -738,6 +750,8 @@ func ensureLMLibLoadedImpl(libPath string) error {
 			{&lmEmbeddingSettingsCreate, "litert_lm_embedding_engine_settings_create"},
 			{&lmEmbeddingSettingsDelete, "litert_lm_embedding_engine_settings_delete"},
 			{&lmEmbeddingSettingsSetNumThreads, "litert_lm_embedding_engine_settings_set_num_threads"},
+			{&lmEmbeddingSettingsSetCacheDir, "litert_lm_embedding_engine_settings_set_cache_dir"},
+			{&lmEmbeddingSettingsSetDispatchDir, "litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir"},
 			{&lmEmbeddingEngineCreate, "litert_lm_embedding_engine_create"},
 			{&lmEmbeddingEngineDelete, "litert_lm_embedding_engine_delete"},
 			{&lmEmbeddingEngineComputeBatch, "litert_lm_embedding_engine_compute_embedding_batch"},

@@ -875,16 +875,23 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 	fdFakeStr := strings.Replace(
 		string(fdFakeContent),
 		"import (\n\t\"internal/poll\"\n\t\"runtime\"\n\t\"time\"\n)",
-		"import (\n\t\"internal/poll\"\n\t\"runtime\"\n\t\"syscall\"\n\t\"time\"\n)",
+		"import (\n\t\"internal/poll\"\n\t\"runtime\"\n\t\"sync\"\n\t\"syscall\"\n\t\"time\"\n)",
 		1,
 	)
 	fdFakeStr, err = patchGoStr(fdFakeStr, []regastPatch{
 		{pat: `(?s)func \(fd \*netFD\) Close\(\) error \{.*?return fd\.pfd\.Close\(\)\n\}`,
-			repl: "func (fd *netFD) Close() error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.Close()\n\t}\n\truntime.SetFinalizer(fd, nil)\n\tsyscall.CancelFD(fd.pfd.Sysfd)\n\treturn fd.pfd.Close()\n}"},
+			repl: "func (fd *netFD) Close() error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.Close()\n\t}\n\truntime.SetFinalizer(fd, nil)\n\tclearFDDeadlineTimers(fd.pfd.Sysfd)\n\tsyscall.CancelFD(fd.pfd.Sysfd)\n\treturn fd.pfd.Close()\n}"},
+		{pat: `(?s)func \(fd \*netFD\) SetDeadline\(t time\.Time\) error \{.*?return fd\.pfd\.SetDeadline\(t\)\n\}`,
+			repl: "func (fd *netFD) SetDeadline(t time.Time) error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.SetDeadline(t)\n\t}\n\tif err := fd.pfd.SetDeadline(t); err != nil {\n\t\treturn err\n\t}\n\tscheduleFDDeadlineCancel(fd.pfd.Sysfd, true, t)\n\tscheduleFDDeadlineCancel(fd.pfd.Sysfd, false, t)\n\treturn nil\n}"},
+		{pat: `(?s)func \(fd \*netFD\) SetReadDeadline\(t time\.Time\) error \{.*?return fd\.pfd\.SetReadDeadline\(t\)\n\}`,
+			repl: "func (fd *netFD) SetReadDeadline(t time.Time) error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.SetReadDeadline(t)\n\t}\n\tif err := fd.pfd.SetReadDeadline(t); err != nil {\n\t\treturn err\n\t}\n\tscheduleFDDeadlineCancel(fd.pfd.Sysfd, true, t)\n\treturn nil\n}"},
+		{pat: `(?s)func \(fd \*netFD\) SetWriteDeadline\(t time\.Time\) error \{.*?return fd\.pfd\.SetWriteDeadline\(t\)\n\}`,
+			repl: "func (fd *netFD) SetWriteDeadline(t time.Time) error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.SetWriteDeadline(t)\n\t}\n\tif err := fd.pfd.SetWriteDeadline(t); err != nil {\n\t\treturn err\n\t}\n\tscheduleFDDeadlineCancel(fd.pfd.Sysfd, false, t)\n\treturn nil\n}"},
 	})
 	if err != nil {
 		return fmt.Errorf("patch fd_fake.go: %w", err)
 	}
+	fdFakeStr += "\nvar (\n\tfdDeadlineMu     sync.Mutex\n\tfdReadTimers     = map[int]*time.Timer{}\n\tfdWriteTimers    = map[int]*time.Timer{}\n)\n\nfunc clearFDDeadlineTimers(sysfd int) {\n\tfdDeadlineMu.Lock()\n\tif t := fdReadTimers[sysfd]; t != nil {\n\t\tt.Stop()\n\t\tdelete(fdReadTimers, sysfd)\n\t}\n\tif t := fdWriteTimers[sysfd]; t != nil {\n\t\tt.Stop()\n\t\tdelete(fdWriteTimers, sysfd)\n\t}\n\tfdDeadlineMu.Unlock()\n}\n\nfunc scheduleFDDeadlineCancel(sysfd int, isRead bool, deadline time.Time) {\n\tfdDeadlineMu.Lock()\n\ttimers := fdWriteTimers\n\tcancelFn := syscall.CancelFDWrite\n\tif isRead {\n\t\ttimers = fdReadTimers\n\t\tcancelFn = syscall.CancelFDRead\n\t}\n\tif prev := timers[sysfd]; prev != nil {\n\t\tprev.Stop()\n\t\tdelete(timers, sysfd)\n\t}\n\tif deadline.IsZero() {\n\t\tfdDeadlineMu.Unlock()\n\t\treturn\n\t}\n\td := time.Until(deadline)\n\tif d <= 0 {\n\t\tfdDeadlineMu.Unlock()\n\t\tcancelFn(sysfd)\n\t\treturn\n\t}\n\ttimers[sysfd] = time.AfterFunc(d, func() {\n\t\tfdDeadlineMu.Lock()\n\t\tdelete(timers, sysfd)\n\t\tfdDeadlineMu.Unlock()\n\t\tcancelFn(sysfd)\n\t})\n\tfdDeadlineMu.Unlock()\n}\n"
 	if !strings.Contains(fdFakeStr, "syscall.CancelFD(fd.pfd.Sysfd)") {
 		return fmt.Errorf("could not patch Close() in fd_fake.go")
 	}

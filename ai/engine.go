@@ -199,9 +199,34 @@ type embedderImpl struct {
 	backendName string
 }
 
+func filterCandidatesBySupportedBackends(candidates, supported []string) []string {
+	if len(supported) == 0 {
+		return candidates
+	}
+	var filtered []string
+	for _, cand := range candidates {
+		for _, sup := range supported {
+			if strings.EqualFold(cand, sup) {
+				filtered = append(filtered, cand)
+				break
+			}
+		}
+	}
+	if len(filtered) == 0 {
+		return candidates
+	}
+	return filtered
+}
+
 func newEmbedderImpl(libPath, modelPath, backend string) (*embedderImpl, error) {
+	candidates := resolveEmbedderBackendCandidates(backend)
+	if !isBrowserHost() && (backend == "" || backend == "auto") && os.Getenv("LITERTLM_BACKEND") == "" {
+		if info, err := inspectModel(libPath, modelPath); err == nil && info != nil {
+			candidates = filterCandidatesBySupportedBackends(candidates, info.SupportedBackends)
+		}
+	}
 	var attemptErrors []error
-	for _, cand := range resolveEmbedderBackendCandidates(backend) {
+	for _, cand := range candidates {
 		b, err := openEmbedderBackend(libPath, modelPath, cand)
 		if err == nil && b != nil {
 			return &embedderImpl{backend: b, backendName: cand}, nil

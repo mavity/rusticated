@@ -78,6 +78,8 @@ var (
 	symLMEmbeddingSettingsCreate             uint64
 	symLMEmbeddingSettingsDelete             uint64
 	symLMEmbeddingSettingsSetNumThreads      uint64
+	symLMEmbeddingSettingsSetCacheDir        uint64
+	symLMEmbeddingSettingsSetDispatchDir     uint64
 	symLMEmbeddingEngineCreate               uint64
 	symLMEmbeddingEngineDelete               uint64
 	symLMEmbeddingEngineComputeBatch         uint64
@@ -440,6 +442,14 @@ func (d *rusticatedDriver) embeddingSettingsDelete(settings uint64) {
 func (d *rusticatedDriver) embeddingSettingsSetNumThreads(settings uint64, threads int32) error {
 	return d.callStatus("litert_lm_embedding_engine_settings_set_num_threads", symLMEmbeddingSettingsSetNumThreads,
 		[]byte{i64, i32}, settings, uint64(threads))
+}
+func (d *rusticatedDriver) embeddingSettingsSetCacheDir(settings, cacheDir uint64) error {
+	return d.callStatus("litert_lm_embedding_engine_settings_set_cache_dir", symLMEmbeddingSettingsSetCacheDir,
+		[]byte{i64, i64}, settings, cacheDir)
+}
+func (d *rusticatedDriver) embeddingSettingsSetLitertDispatchLibDir(settings, libDir uint64) error {
+	return d.callStatus("litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir", symLMEmbeddingSettingsSetDispatchDir,
+		[]byte{i64, i64}, settings, libDir)
 }
 func (d *rusticatedDriver) embeddingEngineCreate(settings uint64) (uint64, error) {
 	return d.callStatusOut("litert_lm_embedding_engine_create", symLMEmbeddingEngineCreate, []byte{i64}, []uint64{settings}, 8)
@@ -814,6 +824,8 @@ func ensureLMLibLoadedImpl(libPath string) error {
 			{&symLMEmbeddingSettingsCreate, "litert_lm_embedding_engine_settings_create"},
 			{&symLMEmbeddingSettingsDelete, "litert_lm_embedding_engine_settings_delete"},
 			{&symLMEmbeddingSettingsSetNumThreads, "litert_lm_embedding_engine_settings_set_num_threads"},
+			{&symLMEmbeddingSettingsSetCacheDir, "litert_lm_embedding_engine_settings_set_cache_dir"},
+			{&symLMEmbeddingSettingsSetDispatchDir, "litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir"},
 			{&symLMEmbeddingEngineCreate, "litert_lm_embedding_engine_create"},
 			{&symLMEmbeddingEngineDelete, "litert_lm_embedding_engine_delete"},
 			{&symLMEmbeddingEngineComputeBatch, "litert_lm_embedding_engine_compute_embedding_batch"},

@@ -158,6 +158,7 @@ func runCurlBuiltin(ctx context.Context, hc interp.HandlerContext, args []string
 	}
 
 	client := buildCurlHTTPClient(&opts)
+	defer client.CloseIdleConnections()
 
 	for _, rawURL := range urls {
 		if err := executeCurlTransfer(reqCtx, hc, client, method, rawURL, bodyBytes, hasBody, &opts); err != nil {

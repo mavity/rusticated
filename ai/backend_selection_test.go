@@ -41,6 +41,19 @@ func TestResolveEmbedderBackendCandidatesPrefersNPUByDefault(t *testing.T) {
 	}
 }
 
+func TestFilterCandidatesBySupportedBackendsPreservesPreferenceOrder(t *testing.T) {
+	candidates := []string{"npu", "gpu", "cpu"}
+	if got, want := filterCandidatesBySupportedBackends(candidates, []string{"cpu", "gpu", "npu"}), []string{"npu", "gpu", "cpu"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("filterCandidates(all) = %v, want %v", got, want)
+	}
+	if got, want := filterCandidatesBySupportedBackends(candidates, []string{"cpu", "gpu"}), []string{"gpu", "cpu"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("filterCandidates(gpu+cpu) = %v, want %v", got, want)
+	}
+	if got, want := filterCandidatesBySupportedBackends(candidates, nil), candidates; !reflect.DeepEqual(got, want) {
+		t.Fatalf("filterCandidates(empty) = %v, want %v", got, want)
+	}
+}
+
 func TestEmbedderBackendReportsSelectedBackend(t *testing.T) {
 	if got := (*Embedder)(nil).Backend(); got != "" {
 		t.Fatalf("nil embedder Backend() = %q, want empty", got)
