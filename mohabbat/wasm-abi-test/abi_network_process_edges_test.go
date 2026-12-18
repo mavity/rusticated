@@ -897,6 +897,59 @@ func TestRusticatedABIEdgeProcessWaitAndSignals(t *testing.T) {
 		}
 	})
 
+	t.Run("kill live child process terminates it and unblocks Wait4", func(t *testing.T) {
+		info := syscall.GetPlatformInfo()
+		if info == nil {
+			t.Fatal("platform information is unavailable")
+		}
+		var program string
+		var argv []string
+		if info.OSKind == 1 {
+			program = "ping.exe"
+			argv = []string{"ping.exe", "-n", "30", "127.0.0.1"}
+		} else {
+			program = "/bin/sh"
+			argv = []string{"sh", "-c", "sleep 30"}
+		}
+		pid, _, err := syscall.StartProcess(program, argv, &syscall.ProcAttr{
+			Files: []uintptr{^uintptr(0), ^uintptr(0), ^uintptr(0)},
+		})
+		if err != nil {
+			t.Fatalf("StartProcess: %v", err)
+		}
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Fatalf("Kill(%d, 0) = %v, want nil", pid, err)
+		}
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatalf("Kill(%d, SIGKILL) = %v, want nil", pid, err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			var status syscall.WaitStatus
+			wpid, werr := syscall.Wait4(pid, &status, 0, nil)
+			if werr != nil {
+				done <- werr
+				return
+			}
+			if wpid != pid {
+				done <- errors.New("Wait4 returned wrong pid")
+				return
+			}
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Wait4 after Kill: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Wait4(%d) stalled after Kill(SIGKILL)", pid)
+		}
+		if err := syscall.Kill(pid, syscall.SIGKILL); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("Kill(%d, SIGKILL) after Wait4 = %v, want ESRCH", pid, err)
+		}
+	})
+
 	t.Run("missing executable returns an error", func(t *testing.T) {
 		missing := filepath.Join(os.TempDir(), "mohabbat-abi-missing-executable")
 		if info := syscall.GetPlatformInfo(); info != nil && info.OSKind != 1 {

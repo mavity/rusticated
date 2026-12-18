@@ -277,11 +277,14 @@ func Connect(fd int, sa Sockaddr) error {
 	if netSocketType[int32(fd)] == SOCK_DGRAM {
 		flags |= netFlagUDP
 	}
-	handle, _, errno := callNetOpen(addr, port, flags)
+	handle, localPort, errno := callNetOpen(addr, port, flags)
 	if errno != 0 {
 		return errnoErr(errno)
 	}
 	fdMap[int32(fd)] = fdEntry{handle: handle, path: "socket:connected"}
+	if localPort > 0 {
+		netSocketPort[int32(fd)] = int(localPort)
+	}
 	delete(netSocketBind, int32(fd))
 	return nil
 }

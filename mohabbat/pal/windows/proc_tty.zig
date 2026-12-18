@@ -780,7 +780,8 @@ pub fn processWait(s: *PalState, ov: *pal_abi.Overlapped, proc_handle: u64) void
     }
 }
 
-pub fn processSignal(s: *PalState, proc_handle: u64, _: u32) void {
+pub fn processSignal(s: *PalState, proc_handle: u64, signum: u32) void {
+    if (signum == 0) return;
     const he = mem.findHandle(s, proc_handle) orelse return;
     if (!he.is_process) return;
     if (mem.resolveKernel32(s, "TerminateProcess")) |p_term| {

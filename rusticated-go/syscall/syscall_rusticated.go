@@ -13,6 +13,7 @@ import (
 	"errors"
 	"internal/oserror"
 	"internal/strconv"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -487,12 +488,17 @@ func Getgroups() ([]int, error) {
 }
 
 func Getpid() int {
-	return 3
+	return 1
 }
 
 func Getppid() int {
-	return 2
+	return 0
 }
+
+var (
+	childProcsMu sync.Mutex
+	childProcs   = map[uint64]struct{}{}
+)
 
 func Gettimeofday(tv *Timeval) error {
 	var time timestamp
@@ -504,12 +510,22 @@ func Gettimeofday(tv *Timeval) error {
 }
 
 func Kill(pid int, signum Signal) error {
-	// WASI does not have the notion of processes nor signal handlers.
-	//
-	// Any signal that the application raises to the process itself will
-	// be interpreted as being cause for termination.
 	if pid > 0 && pid != Getpid() {
-		return ESRCH
+		h := uint64(pid)
+		childProcsMu.Lock()
+		_, ok := childProcs[h]
+		childProcsMu.Unlock()
+		if !ok {
+			return ESRCH
+		}
+		if signum == 0 {
+			return nil
+		}
+		rusticated_process_signal(h, uint32(signum))
+		return nil
+	}
+	if signum == 0 {
+		return nil
 	}
 	ProcExit(128 + int32(signum))
 	return nil
@@ -582,6 +598,10 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	// resultExt is the process handle in the low 32 bits.
 	h_child := ctx.o.resultExt & 0xFFFFFFFF
 
+	childProcsMu.Lock()
+	childProcs[h_child] = struct{}{}
+	childProcsMu.Unlock()
+
 	return int(h_child), uintptr(h_child), nil
 }
 
@@ -592,6 +612,9 @@ func Wait4(pid int, wstatus *WaitStatus, options int, rusage *Rusage) (wpid int,
 	if ctx.o.hostError != 0 {
 		return 0, errnoErr(Errno(ctx.o.hostError))
 	}
+	childProcsMu.Lock()
+	delete(childProcs, uint64(pid))
+	childProcsMu.Unlock()
 	// resultExt packs: (exitCode << 32) | exitCode
 	exitCode := int(uint32(ctx.o.resultExt))
 	if wstatus != nil {

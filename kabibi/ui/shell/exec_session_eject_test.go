@@ -835,7 +835,7 @@ func TestDirectPTYAdmissionRemainsUntilEjectOrExit(t *testing.T) {
 		err     error
 	}, 1)
 	go func() {
-		_, id, running, _, err := es.ExecuteAIToolCommand(context.Background(), command, 5, false)
+		_, id, running, _, err := es.ExecuteAIToolCommand(context.Background(), command, 1, false)
 		resultCh <- struct {
 			id      int
 			running bool

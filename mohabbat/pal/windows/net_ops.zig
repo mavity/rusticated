@@ -190,6 +190,16 @@ pub fn netOpen(s: *PalState, ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, add
         mem.completeInline(ov, err, 0, 0);
         return;
     }
+    var eff_port: u64 = 0;
+    if (mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "getsockname")) |p_gsn| {
+        const GsnFn = *const fn (usize, *SockAddrIn, *i32) callconv(win.win_cc) i32;
+        const gsn: GsnFn = @ptrCast(@alignCast(p_gsn));
+        var local_sa: SockAddrIn = .{};
+        var slen: i32 = @sizeOf(SockAddrIn);
+        if (gsn(sock, &local_sa, &slen) == 0) {
+            eff_port = std.mem.bigToNative(u16, local_sa.port_be);
+        }
+    }
     const he = mem.allocHandle(s) orelse {
         _ = close_fn(sock);
         mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
@@ -199,7 +209,7 @@ pub fn netOpen(s: *PalState, ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, add
     he.is_socket = true;
     he.is_udp = is_udp;
     he.is_overlapped = associateSocketWithIocp(s, sock);
-    mem.completeInline(ov, 0, port, he.token);
+    mem.completeInline(ov, 0, eff_port, he.token);
 }
 
 pub fn netAccept(s: *PalState, ov: *pal_abi.Overlapped, listener: u64) void {

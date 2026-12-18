@@ -254,12 +254,17 @@ func TestAppTUI_EndToEnd_RealFilesystemAndAIFallback(t *testing.T) {
 	}()
 
 	// Wait for the initial frame to be flushed to rawTermOut
+	initialFrameReady := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rawTermOut.String(), "Kabibi") {
+		if strings.Contains(rawTermOut.String(), "፧") {
+			initialFrameReady = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !initialFrameReady {
+		t.Fatalf("timed out waiting for initial frame prompt; output:\n%q", rawTermOut.String())
 	}
 
 	// Initial stack height: 3 banner/plume rows + 1 input row + spacer and footer = 6 rows.
@@ -472,12 +477,17 @@ func TestAppTUI_EndToEnd_ScrollbackEjectionOnSmallViewport(t *testing.T) {
 		)
 	}()
 
+	initialFrameReady := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rawTermOut.String(), "Kabibi") {
+		if strings.Contains(rawTermOut.String(), "፧") {
+			initialFrameReady = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !initialFrameReady {
+		t.Fatalf("timed out waiting for initial frame prompt; output:\n%q", rawTermOut.String())
 	}
 
 	// Execute 6 real filesystem commands producing 2 rows each (12 rows + 1 welcome row = 13 rows > 9 viewport rows)
@@ -748,12 +758,17 @@ func TestAppTUI_SlackGapRecovery_PushDownBeforeEjectingUp(t *testing.T) {
 		)
 	}()
 
+	initialFrameReady := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rawTermOut.String(), "Kabibi") {
+		if strings.Contains(rawTermOut.String(), "፧") {
+			initialFrameReady = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !initialFrameReady {
+		t.Fatalf("timed out waiting for initial frame prompt; output:\n%q", rawTermOut.String())
 	}
 
 	// 1. Type a 3-row wrapped input ("፧" + 170 'x' = 171 cols -> 3 rows on width 80).
@@ -906,12 +921,17 @@ func TestAppTUI_BluePanels_CtrlO_HiddenConveyorAndFarKeyRouting(t *testing.T) {
 		)
 	}()
 
+	initialFrameReady := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rawTermOut.String(), "Kabibi") {
+		if strings.Contains(rawTermOut.String(), "፧") {
+			initialFrameReady = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !initialFrameReady {
+		t.Fatalf("timed out waiting for initial frame prompt; output:\n%q", rawTermOut.String())
 	}
 
 	// 1. Press Ctrl+O (\x0f) to summon the dual blue panels
@@ -1196,12 +1216,17 @@ func TestAppTUI_BluePanels_ShownThenWithdrawn_TopAnchoredDownwardGrowth(t *testi
 		)
 	}()
 
+	initialFrameReady := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rawTermOut.String(), "Kabibi") {
+		if strings.Contains(rawTermOut.String(), "፧") {
+			initialFrameReady = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !initialFrameReady {
+		t.Fatalf("timed out waiting for initial frame prompt; output:\n%q", rawTermOut.String())
 	}
 
 	// Summon panels with Ctrl+O, then withdraw with Ctrl+O
@@ -1315,12 +1340,18 @@ func TestAppTUI_ExitWithPanelsOpenRemovesPanelsAndRetainsHistory(t *testing.T) {
 	}()
 
 	// Wait for initial frame showing blue panels
+	initialFrameReady := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rawTermOut.String(), "left") {
+		out := rawTermOut.String()
+		if strings.Contains(out, "፧") && strings.Contains(out, "┬") {
+			initialFrameReady = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !initialFrameReady {
+		t.Fatalf("timed out waiting for initial frame with panels; output:\n%q", rawTermOut.String())
 	}
 
 	if !appWidget.PanelsVisible() {

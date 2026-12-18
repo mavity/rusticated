@@ -134,11 +134,37 @@ func rusticatedSocket(
 	ra := sockaddrToAddr(raddr)
 	if la == nil && ra != nil {
 		// Populate a non-nil local address so net.selfConnect does not
-		// treat fd.laddr == nil as a spurious TCP self-connect and retry.
-		if _, ok := ra.(*TCPAddr); ok {
-			la = &TCPAddr{}
-		} else if _, ok := ra.(*UDPAddr); ok {
-			la = &UDPAddr{}
+		// treat fd.laddr == nil as a spurious TCP self-connect and retry,
+		// and callers such as go-socks5 receive a valid IP and port.
+		localPort := syscall.SocketBoundPort(sysfd)
+		if tcpRa, ok := ra.(*TCPAddr); ok {
+			var localIP IP
+			if tcpRa.IP != nil && tcpRa.IP.IsLoopback() {
+				if tcpRa.IP.To4() != nil {
+					localIP = IPv4(127, 0, 0, 1)
+				} else {
+					localIP = IPv6loopback
+				}
+			} else if tcpRa.IP != nil && tcpRa.IP.To4() != nil {
+				localIP = IPv4zero
+			} else {
+				localIP = IPv6zero
+			}
+			la = &TCPAddr{IP: localIP, Port: localPort}
+		} else if udpRa, ok := ra.(*UDPAddr); ok {
+			var localIP IP
+			if udpRa.IP != nil && udpRa.IP.IsLoopback() {
+				if udpRa.IP.To4() != nil {
+					localIP = IPv4(127, 0, 0, 1)
+				} else {
+					localIP = IPv6loopback
+				}
+			} else if udpRa.IP != nil && udpRa.IP.To4() != nil {
+				localIP = IPv4zero
+			} else {
+				localIP = IPv6zero
+			}
+			la = &UDPAddr{IP: localIP, Port: localPort}
 		}
 	}
 	fd.setAddr(la, ra)
