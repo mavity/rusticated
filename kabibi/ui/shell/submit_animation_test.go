@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/input"
+	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 )
 
@@ -313,7 +314,7 @@ func TestSilentCommandCompletionStopsSubmissionAnimation(t *testing.T) {
 func TestCommandSubmitAnimationUsesCellPositionsAndPhases(t *testing.T) {
 	const prompt = "$ "
 	const input = `echo 你好`
-	width := 12
+	width := 16
 	styles := bashInputStyles(input)
 	layout := buildVisualLayout(prompt, input, len([]rune(input)), width, styles)
 	if len(layout.inputCells) != len([]rune(input)) {
@@ -324,60 +325,94 @@ func TestCommandSubmitAnimationUsesCellPositionsAndPhases(t *testing.T) {
 	}
 
 	startedAt := time.Unix(1, 0)
-	animation := &commandSubmitAnimation{startedAt: startedAt}
+	theme := ui.Theme{
+		DefaultForeground: 0x112233,
+		DefaultBackground: 0xDDEEFF,
+		HasDefaultFG:      true,
+		HasDefaultBG:      true,
+	}
+	animation := &commandSubmitAnimation{startedAt: startedAt, theme: theme}
 	renderAt := func(elapsed time.Duration) terminal.CellBuf {
 		buf := terminal.FromANSIString(prompt+input+"\n", width)
 		applyCommandInputStyles(&buf, layout.inputCells, styles)
-		renderCommandSubmitAnimation(&buf, layout, styles, animation, startedAt.Add(elapsed))
+		renderCommandSubmitAnimation(&buf, layout, animation, startedAt.Add(elapsed))
 		return buf
 	}
 
-	wiping := renderAt(0)
+	first := layout.inputCells[0]
 	last := layout.inputCells[len(layout.inputCells)-1]
-	if got := wiping.Get(last.x, last.y).Grapheme; got != "·" {
-		t.Fatalf("initial wipe glyph = %q, want middle dot", got)
+
+	// Step 0: default style with no syntax coloring across command ± 1 cell.
+	normalStep := renderAt(0)
+	for _, x := range []int{first.x - 1, first.x, last.x, last.x + last.width} {
+		st := normalStep.Get(x, 0).Style
+		if !st.HasAttribute(terminal.CharResetForegroundDefault) || !st.HasAttribute(terminal.CharResetBackgroundDefault) {
+			t.Fatalf("step 0 cell (%d,0) did not use default fg/bg: %#x", x, st)
+		}
+		if st.HasAttribute(terminal.CharBold) {
+			t.Fatalf("step 0 cell (%d,0) unexpectedly retained CharBold", x)
+		}
+	}
+	if got := normalStep.Get(0, 0).Style.Background(); got != 0 {
+		t.Fatalf("prompt cell beyond left pad background = #%06X, want default", got)
 	}
 
-	restoring := renderAt(submitWipeDuration)
+	// Step 1 (10ms..210ms): inverted theme default fg/bg with no syntax coloring across command ± 1 cell.
+	inverted := renderAt(10 * time.Millisecond)
 	for _, position := range layout.inputCells {
-		if position.width > 0 && restoring.Get(position.x, position.y).Grapheme != " " {
-			t.Fatalf("command was not fully wiped at the restoration boundary")
+		if position.width <= 0 {
+			continue
+		}
+		st := inverted.Get(position.x, position.y).Style
+		if st.Foreground() != theme.DefaultBackground || st.Background() != theme.DefaultForeground {
+			t.Fatalf("inverted cell (%d,%d) fg/bg = #%06X/#%06X, want #%06X/#%06X",
+				position.x, position.y, st.Foreground(), st.Background(),
+				theme.DefaultBackground, theme.DefaultForeground)
+		}
+		if st.HasAttribute(terminal.CharBold) {
+			t.Fatalf("inverted cell (%d,%d) unexpectedly retained CharBold", position.x, position.y)
 		}
 	}
-
-	dark := renderAt(submitWipeDuration + submitRestoreDuration)
-	normal := renderAt(submitWipeDuration + submitRestoreDuration + submitColorDuration/2)
-	keyword := layout.inputCells[0]
-	if dark.Get(keyword.x, keyword.y).Style.Foreground() >= bashKeywordStyle.Foreground() {
-		t.Fatalf("dark flash color #%06X is not darker than syntax color #%06X",
-			dark.Get(keyword.x, keyword.y).Style.Foreground(), bashKeywordStyle.Foreground())
-	}
-	if got := normal.Get(keyword.x, keyword.y).Style.Foreground(); got != bashKeywordStyle.Foreground() {
-		t.Fatalf("mid-flash color = #%06X, want original syntax color #%06X", got, bashKeywordStyle.Foreground())
-	}
-
-	white := renderAt(submitWipeDuration + submitRestoreDuration + submitColorDuration)
-	for _, position := range layout.inputCells {
-		if position.width > 0 && white.Get(position.x, position.y).Style.Background() != 0xFFFFFF {
-			t.Fatalf("submitted input background at (%d,%d) was not white", position.x, position.y)
+	for _, x := range []int{first.x - 1, last.x + last.width} {
+		st := inverted.Get(x, 0).Style
+		if st.Foreground() != theme.DefaultBackground || st.Background() != theme.DefaultForeground {
+			t.Fatalf("inverted pad cell (%d,0) fg/bg = #%06X/#%06X, want #%06X/#%06X",
+				x, st.Foreground(), st.Background(), theme.DefaultBackground, theme.DefaultForeground)
 		}
 	}
-	for x := 0; x < visualWidth(prompt); x++ {
-		if got := white.Get(x, 0).Style.Background(); got != 0 {
-			t.Fatalf("decorative prompt background at column %d = #%06X, want default", x, got)
+	if got := inverted.Get(0, 0).Style.Background(); got != 0 {
+		t.Fatalf("prompt cell beyond left pad during invert = #%06X, want default", got)
+	}
+	if after := last.x + last.width + 1; after < width {
+		if got := inverted.Get(after, last.y).Style.Background(); got != 0 {
+			t.Fatalf("cell after right pad during invert = #%06X, want default", got)
 		}
 	}
-	lineEnd := last.x + last.width
-	if got := white.Get(lineEnd, last.y).Style.Background(); got != 0 {
-		t.Fatalf("background after submitted input = #%06X, want default", got)
-	}
-	ansi := terminal.ToANSI(white)
+	ansi := terminal.ToANSI(inverted)
 	if !strings.Contains(ansi, "\x1b[0m\x1b[K") && !strings.Contains(ansi, "\x1b[49m\x1b[K") {
 		t.Fatalf("ANSI output did not reset the background before clearing to end of line: %q", ansi)
 	}
+
+	// Step 2 (110ms..210ms): back to default style with no syntax coloring.
+	secondNormal := renderAt(110 * time.Millisecond)
+	if st := secondNormal.Get(first.x, first.y).Style; !st.HasAttribute(terminal.CharResetForegroundDefault) {
+		t.Fatalf("step 2 cell did not return to default foreground: %#x", st)
+	}
+
+	// Step 3 (210ms..410ms): inverted again.
+	secondInverted := renderAt(210 * time.Millisecond)
+	if st := secondInverted.Get(first.x, first.y).Style; st.Foreground() != theme.DefaultBackground || st.Background() != theme.DefaultForeground {
+		t.Fatalf("step 3 cell fg/bg = #%06X/#%06X, want #%06X/#%06X",
+			st.Foreground(), st.Background(), theme.DefaultBackground, theme.DefaultForeground)
+	}
+
+	// After animation ends: original glyphs and syntax styles are preserved.
 	finalFrame := renderAt(submitAnimationDuration + 50*time.Millisecond)
 	if got := finalFrame.Get(last.x, last.y).Grapheme; got != "好" {
-		t.Fatalf("animation replayed after one cycle: final glyph = %q, want original input", got)
+		t.Fatalf("final glyph = %q, want original input", got)
+	}
+	if got := finalFrame.Get(first.x, first.y).Style.Foreground(); got != bashKeywordStyle.Foreground() {
+		t.Fatalf("final keyword color = #%06X, want #%06X", got, bashKeywordStyle.Foreground())
 	}
 	if got := finalFrame.Get(0, 0).Style.Background(); got != 0 {
 		t.Fatalf("decorative prompt background after animation = #%06X, want default", got)
