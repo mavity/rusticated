@@ -198,6 +198,20 @@ func rusticated_handle_close(handle uint64)
 //go:wasmimport env dir_read
 func rusticated_dir_read(overlapped unsafe.Pointer, handle uint64, bufPtr *byte, bufLen uint32)
 
+//go:wasmimport env watch_read
+func rusticated_watch_read(overlapped unsafe.Pointer, handle uint64, bufPtr *byte, bufLen uint32)
+
+const (
+	WatchEventCreate     uint32 = 1 << 0
+	WatchEventModify     uint32 = 1 << 1
+	WatchEventRemove     uint32 = 1 << 2
+	WatchEventRenameFrom uint32 = 1 << 3
+	WatchEventRenameTo   uint32 = 1 << 4
+	WatchEventAttrib     uint32 = 1 << 5
+	WatchEventIsDir      uint32 = 1 << 6
+	WatchEventRescan     uint32 = 1 << 31
+)
+
 //go:wasmimport env path_stat
 func rusticated_path_stat(overlapped unsafe.Pointer, pathPtr *byte, pathLen uint32, flags uint32, outPtr *byte, outLen uint32)
 
@@ -495,6 +509,26 @@ func Write(fd int, p []byte) (int, error) {
 	rusticated_write(unsafe.Pointer(&ctx.o), handle, &p[0], uint32(len(p)))
 	runtime.KeepAlive(p)
 	awaitFDOverlappedKind(fd, &ctx, fdOpWrite)
+	if ctx.o.hostError != 0 {
+		return 0, errnoErr(Errno(ctx.o.hostError))
+	}
+	return int(ctx.o.resultExt), nil
+}
+
+// WatchRead waits for coalesced file-change events on an open file or directory fd.
+// Events are encoded as packed 16-byte AbiWatchEvent headers followed by 4-byte-aligned UTF-8 paths.
+func WatchRead(fd int, p []byte) (int, error) {
+	if len(p) < 16 {
+		return 0, errnoErr(EINVAL)
+	}
+	handle, err := fdToHandle(int32(fd))
+	if err != 0 {
+		return 0, errnoErr(err)
+	}
+	var ctx overlappedContext
+	rusticated_watch_read(unsafe.Pointer(&ctx.o), handle, &p[0], uint32(len(p)))
+	runtime.KeepAlive(p)
+	awaitFDOverlappedKind(fd, &ctx, fdOpRead)
 	if ctx.o.hostError != 0 {
 		return 0, errnoErr(Errno(ctx.o.hostError))
 	}

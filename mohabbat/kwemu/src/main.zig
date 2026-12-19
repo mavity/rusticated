@@ -60,6 +60,7 @@ const ENOTDIR: i64 = 20;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
+const ENOSPC: i64 = 28;
 const ESPIPE: i64 = 29;
 const EPIPE: i64 = 32;
 const ERANGE: i64 = 34;
@@ -80,6 +81,9 @@ const SYS_epoll_pwait: u64 = 22;
 const SYS_dup: u64 = 23;
 const SYS_dup3: u64 = 24;
 const SYS_fcntl: u64 = 25;
+const SYS_inotify_init1: u64 = 26;
+const SYS_inotify_add_watch: u64 = 27;
+const SYS_inotify_rm_watch: u64 = 28;
 const SYS_ioctl: u64 = 29;
 const SYS_flock: u64 = 32;
 const SYS_mkdirat: u64 = 34;
@@ -208,6 +212,7 @@ const FdKind = enum {
     socket_udp,
     memfd,
     proc_cmdline,
+    inotify,
 };
 
 const DnsReply = struct {
@@ -335,6 +340,7 @@ const ThreadState = enum {
     wait_futex,
     wait_pipe,
     wait_epoll,
+    wait_inotify,
     wait_child,
     wait_vfork,
     wait_flock,
@@ -353,6 +359,7 @@ const WaitKind = enum {
     copy_read,
     copy_write,
     openat,
+    inotify_open,
     lseek,
     stat,
     chdir_stat,
@@ -408,6 +415,7 @@ const Thread = struct {
 
     pending_va: u64 = 0,
     pending_len: usize = 0,
+    pending_flags: u32 = 0,
     pending_fd: usize = 0,
     pending_iov_va: u64 = 0,
     pending_iov_cnt: usize = 0,
@@ -504,6 +512,127 @@ var exec_vmas: [MAX_THREADS][mmu_mod.MAX_VMAS]mmu_mod.Vma = @splat(@splat(.{}));
 var open_files: [MAX_OPEN_FILES]OpenFile = @splat(.{});
 var pipes: [MAX_PIPES]Pipe = std.mem.zeroes([MAX_PIPES]Pipe);
 var eventfds: [MAX_EVENTFDS]EventFd = std.mem.zeroes([MAX_EVENTFDS]EventFd);
+
+const MAX_INOTIFIES: usize = 16;
+const MAX_INOTIFY_WATCHES: usize = 32;
+const INOTIFY_QUEUE_CAP: usize = 4096;
+
+const InotifyWatch = struct {
+    used: bool = false,
+    wd: i32 = 0,
+    mask: u32 = 0,
+    host_handle: u64 = 0,
+    in_flight: bool = false,
+    canceling: bool = false,
+    ov: env.Overlapped = .{},
+    buf: [1024]u8 = undefined,
+};
+
+const InotifyInstance = struct {
+    used: bool = false,
+    next_wd: i32 = 1,
+    watches: [MAX_INOTIFY_WATCHES]InotifyWatch = @splat(.{}),
+    queue: [INOTIFY_QUEUE_CAP]u8 = undefined,
+    q_len: usize = 0,
+};
+
+var inotifies: [MAX_INOTIFIES]InotifyInstance = std.mem.zeroes([MAX_INOTIFIES]InotifyInstance);
+
+fn watchEventsToInotifyMask(ev: u32) u32 {
+    var m: u32 = 0;
+    if ((ev & env.WATCH_EVENT_CREATE) != 0) m |= 0x0000_0100; // IN_CREATE
+    if ((ev & env.WATCH_EVENT_MODIFY) != 0) m |= 0x0000_0002; // IN_MODIFY
+    if ((ev & env.WATCH_EVENT_REMOVE) != 0) m |= 0x0000_0200; // IN_DELETE
+    if ((ev & env.WATCH_EVENT_RENAME_FROM) != 0) m |= 0x0000_0040; // IN_MOVED_FROM
+    if ((ev & env.WATCH_EVENT_RENAME_TO) != 0) m |= 0x0000_0080; // IN_MOVED_TO
+    if ((ev & env.WATCH_EVENT_ATTRIB) != 0) m |= 0x0000_0004; // IN_ATTRIB
+    if ((ev & env.WATCH_EVENT_IS_DIR) != 0) m |= 0x4000_0000; // IN_ISDIR
+    if ((ev & env.WATCH_EVENT_RESCAN) != 0) m |= 0x0000_4000; // IN_Q_OVERFLOW
+    if (m == 0) m = 0x0000_0002;
+    return m;
+}
+
+fn appendInotifyEvent(ino: *InotifyInstance, wd: i32, mask: u32, cookie: u32, name: []const u8) void {
+    const name_padded: usize = if (name.len == 0) 0 else ((name.len + 1 + 3) & ~@as(usize, 3));
+    const rec_len = 16 + name_padded;
+    if (ino.q_len + rec_len > INOTIFY_QUEUE_CAP) return;
+    std.mem.writeInt(i32, ino.queue[ino.q_len..][0..4], wd, .little);
+    std.mem.writeInt(u32, ino.queue[ino.q_len + 4 ..][0..4], mask, .little);
+    std.mem.writeInt(u32, ino.queue[ino.q_len + 8 ..][0..4], cookie, .little);
+    std.mem.writeInt(u32, ino.queue[ino.q_len + 12 ..][0..4], @intCast(name_padded), .little);
+    if (name_padded > 0) {
+        @memcpy(ino.queue[ino.q_len + 16 ..][0..name.len], name);
+        @memset(ino.queue[ino.q_len + 16 + name.len ..][0 .. name_padded - name.len], 0);
+    }
+    ino.q_len += rec_len;
+}
+
+fn wakeInotifyWaiters(ino_idx: usize) void {
+    for (&threads) |*cand| {
+        if (cand.state == .wait_inotify and cand.epoll_idx == ino_idx) {
+            cand.state = .ready;
+        }
+    }
+    wakePipeWaiters(0);
+}
+
+fn pollInotifies() void {
+    for (&inotifies, 0..) |*ino, ino_idx| {
+        if (!ino.used) continue;
+        var woke = false;
+        for (&ino.watches) |*w| {
+            if (!w.used or !w.in_flight) continue;
+            if (!w.ov.isComplete()) continue;
+            w.in_flight = false;
+            if (w.canceling) {
+                if (w.host_handle != 0) env.handle_close(w.host_handle);
+                w.* = .{};
+                continue;
+            }
+            if (w.ov.err == 0 and w.ov.result_ext >= @sizeOf(env.AbiWatchEvent)) {
+                const total: usize = @intCast(@min(w.ov.result_ext, w.buf.len));
+                var off: usize = 0;
+                while (off + @sizeOf(env.AbiWatchEvent) <= total) {
+                    const ev_bits = std.mem.readInt(u32, w.buf[off..][0..4], .little);
+                    const cookie = std.mem.readInt(u32, w.buf[off + 4 ..][0..4], .little);
+                    const plen = std.mem.readInt(u32, w.buf[off + 8 ..][0..4], .little);
+                    const rec_size = (@sizeOf(env.AbiWatchEvent) + plen + 3) & ~@as(usize, 3);
+                    if (off + @sizeOf(env.AbiWatchEvent) + plen > total) break;
+                    const name = w.buf[off + @sizeOf(env.AbiWatchEvent) ..][0..plen];
+                    const lmask = watchEventsToInotifyMask(ev_bits);
+                    const wd_out: i32 = if ((ev_bits & env.WATCH_EVENT_RESCAN) != 0) -1 else w.wd;
+                    if ((lmask & 0x0000_4000) != 0 or (lmask & w.mask) != 0 or w.mask == 0) {
+                        appendInotifyEvent(ino, wd_out, lmask, cookie, name);
+                        woke = true;
+                    }
+                    off += rec_size;
+                }
+            }
+            if (w.host_handle != 0) {
+                w.ov.reset();
+                w.in_flight = true;
+                env.watch_read(&w.ov, w.host_handle, &w.buf, w.buf.len);
+            }
+        }
+        if (woke) wakeInotifyWaiters(ino_idx);
+    }
+}
+
+fn closeInotifyInstance(ino_idx: usize) void {
+    const ino = &inotifies[ino_idx];
+    for (&ino.watches) |*w| {
+        if (!w.used) continue;
+        if (w.in_flight) {
+            w.canceling = true;
+            env.cancel(&w.ov);
+        } else {
+            if (w.host_handle != 0) env.handle_close(w.host_handle);
+            w.* = .{};
+        }
+    }
+    ino.used = false;
+    ino.q_len = 0;
+}
 var epolls: [MAX_EPOLLS]Epoll = std.mem.zeroes([MAX_EPOLLS]Epoll);
 var memfds: [MAX_MEMFDS]MemFd = @splat(.{});
 var flocks: [MAX_FLOCKS]FileLock = @splat(.{});
@@ -760,6 +889,7 @@ fn releaseOpenFile(of_idx: u16) void {
                 if (of.sub_idx < MAX_DNS_REPLIES) dns_replies[of.sub_idx] = .{};
             },
             .eventfd => eventfds[of.sub_idx].used = false,
+            .inotify => closeInotifyInstance(of.sub_idx),
             .epoll => epolls[of.sub_idx].used = false,
             .memfd => {
                 memfdFree(&memfds[of.sub_idx]);
@@ -1852,6 +1982,9 @@ fn checkOpenFileReady(of_idx: u16, want: u32) u32 {
             if (ef.val > 0) rev |= 1;
             if (ef.val < std.math.maxInt(u64) - 1) rev |= 4;
         },
+        .inotify => {
+            if (inotifies[f.sub_idx].q_len > 0) rev |= 1;
+        },
         .socket_tcp => {
             if (f.net_state == 1) {
                 return 0; // connect still in flight
@@ -2868,6 +3001,40 @@ fn handleSyscall(t: *Thread) bool {
                     t.regs.x[0] = if (as.writeUserU64(&phys, a1, out_v)) 8 else @bitCast(-EFAULT);
                     return false;
                 },
+                .inotify => {
+                    const ino = &inotifies[f.sub_idx];
+                    if (ino.q_len == 0) {
+                        if (f.nonblock) {
+                            t.regs.x[0] = @bitCast(-EAGAIN);
+                            return false;
+                        }
+                        t.regs.pc -= 4;
+                        t.state = .wait_inotify;
+                        t.epoll_idx = f.sub_idx;
+                        return true;
+                    }
+                    var take: usize = 0;
+                    while (take + 16 <= ino.q_len) {
+                        const name_len = std.mem.readInt(u32, ino.queue[take + 12 ..][0..4], .little);
+                        const rec_len = 16 + name_len;
+                        if (take + rec_len > ino.q_len) break;
+                        if (take + rec_len > n) break;
+                        take += rec_len;
+                    }
+                    if (take == 0) {
+                        t.regs.x[0] = @bitCast(-EINVAL);
+                        return false;
+                    }
+                    if (!as.copyToUser(&phys, a1, ino.queue[0..take])) {
+                        t.regs.x[0] = @bitCast(-EFAULT);
+                        return false;
+                    }
+                    const rem = ino.q_len - take;
+                    if (rem > 0) std.mem.copyForwards(u8, ino.queue[0..rem], ino.queue[take..ino.q_len]);
+                    ino.q_len = rem;
+                    t.regs.x[0] = @intCast(take);
+                    return false;
+                },
                 .memfd => {
                     const mf = &memfds[f.sub_idx];
                     const got = memfdRead(mf, f.synthetic_off, t.io_buf[0..n]);
@@ -3216,6 +3383,82 @@ fn handleSyscall(t: *Thread) bool {
             open_files[of_idx] = .{ .refcount = 1, .kind = .eventfd, .sub_idx = e_idx, .nonblock = (a1 & 0o4000) != 0 };
             proc.fds[fd] = .{ .open_file_idx = of_idx, .cloexec = (a1 & 0o2000000) != 0 };
             t.regs.x[0] = @intCast(fd);
+            return false;
+        },
+        SYS_inotify_init1 => {
+            const ino_idx: usize = blk: {
+                for (&inotifies, 0..) |*ino, idx| {
+                    if (!ino.used) break :blk idx;
+                }
+                t.regs.x[0] = @bitCast(-EMFILE);
+                return false;
+            };
+            const fd = allocFd(proc, 3) orelse {
+                t.regs.x[0] = @bitCast(-EMFILE);
+                return false;
+            };
+            const of_idx = allocOpenFile() orelse {
+                t.regs.x[0] = @bitCast(-EMFILE);
+                return false;
+            };
+            inotifies[ino_idx] = .{ .used = true, .next_wd = 1 };
+            open_files[of_idx] = .{ .refcount = 1, .kind = .inotify, .sub_idx = ino_idx, .nonblock = (a0 & 0o4000) != 0 };
+            proc.fds[fd] = .{ .open_file_idx = of_idx, .cloexec = (a0 & 0o2000000) != 0 };
+            t.regs.x[0] = @intCast(fd);
+            return false;
+        },
+        SYS_inotify_add_watch => {
+            const f = getFd(proc, a0) orelse {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            };
+            if (f.kind != .inotify) {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            }
+            const raw_path = as.readUserCStr(&phys, a1, &t.path_buf2) orelse {
+                t.regs.x[0] = @bitCast(-EFAULT);
+                return false;
+            };
+            const resolved = resolveDirPath(proc, @bitCast(AT_FDCWD), raw_path, &t.path_buf1) orelse {
+                t.regs.x[0] = @bitCast(-ENOENT);
+                return false;
+            };
+            t.epoll_idx = f.sub_idx;
+            t.pending_flags = @truncate(a2);
+            t.pending_len = resolved.len;
+            t.pending_statx = true; // true = first attempt with O_DIRECTORY
+            t.ov.base.reset();
+            hostPathOpen(t, resolved, env.O_RDONLY | env.O_DIRECTORY);
+            t.state = .wait_ov;
+            t.wait_kind = .inotify_open;
+            return true;
+        },
+        SYS_inotify_rm_watch => {
+            const f = getFd(proc, a0) orelse {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            };
+            if (f.kind != .inotify) {
+                t.regs.x[0] = @bitCast(-EBADF);
+                return false;
+            }
+            const wd: i32 = @intCast(@as(i64, @bitCast(a1)));
+            const ino = &inotifies[f.sub_idx];
+            for (&ino.watches) |*w| {
+                if (w.used and w.wd == wd) {
+                    if (w.in_flight) {
+                        w.canceling = true;
+                        env.cancel(&w.ov);
+                    } else {
+                        if (w.host_handle != 0) env.handle_close(w.host_handle);
+                        w.* = .{};
+                    }
+                    t.regs.x[0] = 0;
+                    return false;
+                }
+            }
+            t.regs.x[0] = @bitCast(-EINVAL);
             return false;
         },
         SYS_epoll_create1 => {
@@ -5451,6 +5694,50 @@ fn processCompletedThreadOv(t: *Thread) bool {
             }
             t.state = .ready;
         },
+        .inotify_open => {
+            if (t.ov.base.err != 0) {
+                if (t.pending_statx and t.ov.base.err == 54) { // ENOTDIR -> retry as regular file
+                    t.pending_statx = false;
+                    t.ov.base.reset();
+                    hostPathOpen(t, t.path_buf1[0..t.pending_len], env.O_RDONLY);
+                    return false;
+                }
+                t.regs.x[0] = @bitCast(-env.wasiToLinuxErrno(t.ov.base.err));
+                t.state = .ready;
+                return true;
+            }
+            const handle = t.ov.base.result_ext;
+            const ino = &inotifies[t.epoll_idx];
+            if (!ino.used) {
+                env.handle_close(handle);
+                t.regs.x[0] = @bitCast(-EBADF);
+                t.state = .ready;
+                return true;
+            }
+            const slot: *InotifyWatch = blk: {
+                for (&ino.watches) |*w| {
+                    if (!w.used) break :blk w;
+                }
+                env.handle_close(handle);
+                t.regs.x[0] = @bitCast(-ENOSPC);
+                t.state = .ready;
+                return true;
+            };
+            const wd = ino.next_wd;
+            ino.next_wd += 1;
+            slot.* = .{
+                .used = true,
+                .wd = wd,
+                .mask = t.pending_flags,
+                .host_handle = handle,
+                .in_flight = true,
+            };
+            slot.ov.reset();
+            env.watch_read(&slot.ov, slot.host_handle, &slot.buf, slot.buf.len);
+            t.regs.x[0] = @intCast(wd);
+            t.state = .ready;
+            return true;
+        },
         .openat => {
             if (t.ov.base.err != 0) {
                 t.regs.x[0] = @bitCast(-env.wasiToLinuxErrno(t.ov.base.err));
@@ -5975,6 +6262,7 @@ export fn run() i32 {
             },
             .running => {
                 pollNetAndReadAheads();
+                pollInotifies();
                 pollHostSignals();
                 var did_work = false;
                 for (0..MAX_THREADS) |step_i| {

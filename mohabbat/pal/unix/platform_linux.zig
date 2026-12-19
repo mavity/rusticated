@@ -33,6 +33,7 @@ const HandleEntry = struct {
     is_pipe: bool = false,
     pty_read_fd: i32 = -1,
     pty_write_fd: i32 = -1,
+    watch_fd: i32 = -1,
 };
 
 const OpKind = enum(u8) {
@@ -48,6 +49,7 @@ const OpKind = enum(u8) {
     write_fd = 9,
     net_connect = 10,
     worker_op = 11,
+    watch_read = 12,
 };
 
 const WorkOpKind = enum(u8) {
@@ -1204,6 +1206,7 @@ fn abiHandleClose(handle: u64) callconv(pal_abi.pal_cc) void {
         he.* = .{};
         return;
     }
+    if (he.watch_fd >= 0) _ = sys.sys1(sys.NR.close, @intCast(he.watch_fd));
     if (he.fd >= 0) _ = sys.sys1(sys.NR.close, @intCast(he.fd));
     he.* = .{};
 }
@@ -2745,6 +2748,153 @@ fn abiSystemInfoWait(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
     armSystemInfoWait(statePtr(), ov);
 }
 
+fn writeWatchRescanLinux(dst: []u8) usize {
+    if (dst.len < @sizeOf(pal_abi.AbiWatchEvent)) return 0;
+    const ev = pal_abi.AbiWatchEvent{
+        .events = pal_abi.WATCH_EVENT_RESCAN,
+        .cookie = 0,
+        .path_len = 0,
+        ._pad = 0,
+    };
+    @memcpy(dst[0..@sizeOf(pal_abi.AbiWatchEvent)], std.mem.asBytes(&ev));
+    return @sizeOf(pal_abi.AbiWatchEvent);
+}
+
+fn mapInotifyMask(mask: u32) u32 {
+    var out: u32 = 0;
+    if ((mask & 0x0000_0100) != 0) out |= pal_abi.WATCH_EVENT_CREATE; // IN_CREATE
+    if ((mask & 0x0000_0002) != 0) out |= pal_abi.WATCH_EVENT_MODIFY; // IN_MODIFY
+    if ((mask & 0x0000_0200) != 0 or (mask & 0x0000_0400) != 0) out |= pal_abi.WATCH_EVENT_REMOVE; // IN_DELETE | IN_DELETE_SELF
+    if ((mask & 0x0000_0040) != 0 or (mask & 0x0000_0800) != 0) out |= pal_abi.WATCH_EVENT_RENAME_FROM; // IN_MOVED_FROM | IN_MOVE_SELF
+    if ((mask & 0x0000_0080) != 0) out |= pal_abi.WATCH_EVENT_RENAME_TO; // IN_MOVED_TO
+    if ((mask & 0x0000_0004) != 0) out |= pal_abi.WATCH_EVENT_ATTRIB; // IN_ATTRIB
+    if ((mask & 0x4000_0000) != 0) out |= pal_abi.WATCH_EVENT_IS_DIR; // IN_ISDIR
+    if ((mask & 0x0000_4000) != 0) out |= pal_abi.WATCH_EVENT_RESCAN; // IN_Q_OVERFLOW
+    if (out == 0) out = pal_abi.WATCH_EVENT_MODIFY;
+    return out;
+}
+
+fn packInotifyEvents(src: []const u8, dst: []u8) usize {
+    if (dst.len < @sizeOf(pal_abi.AbiWatchEvent)) return 0;
+    var written: usize = 0;
+    var off: usize = 0;
+    while (off + 16 <= src.len) {
+        const mask = std.mem.readInt(u32, src[off + 4 ..][0..4], .little);
+        const cookie = std.mem.readInt(u32, src[off + 8 ..][0..4], .little);
+        const name_len = std.mem.readInt(u32, src[off + 12 ..][0..4], .little);
+        if (off + 16 + name_len > src.len) break;
+
+        if ((mask & 0x0000_4000) != 0) return writeWatchRescanLinux(dst);
+
+        const raw_name = src[off + 16 ..][0..name_len];
+        const actual_len = std.mem.indexOfScalar(u8, raw_name, 0) orelse raw_name.len;
+        const name = raw_name[0..actual_len];
+        const ev_bits = mapInotifyMask(mask);
+
+        var merged = false;
+        if (cookie == 0) {
+            var scan: usize = 0;
+            while (scan + @sizeOf(pal_abi.AbiWatchEvent) <= written) {
+                var existing: pal_abi.AbiWatchEvent = undefined;
+                @memcpy(std.mem.asBytes(&existing), dst[scan..][0..@sizeOf(pal_abi.AbiWatchEvent)]);
+                const rec_size = (@sizeOf(pal_abi.AbiWatchEvent) + existing.path_len + 3) & ~@as(usize, 3);
+                if (scan + rec_size > written) break;
+                const existing_path = dst[scan + @sizeOf(pal_abi.AbiWatchEvent) ..][0..existing.path_len];
+                if (existing.cookie == 0 and std.mem.eql(u8, existing_path, name)) {
+                    existing.events |= ev_bits;
+                    @memcpy(dst[scan..][0..@sizeOf(pal_abi.AbiWatchEvent)], std.mem.asBytes(&existing));
+                    merged = true;
+                    break;
+                }
+                scan += rec_size;
+            }
+        }
+        if (!merged) {
+            const rec_size = (@sizeOf(pal_abi.AbiWatchEvent) + name.len + 3) & ~@as(usize, 3);
+            if (written + rec_size > dst.len) {
+                return if (written > 0) written else writeWatchRescanLinux(dst);
+            }
+            const hdr = pal_abi.AbiWatchEvent{
+                .events = ev_bits,
+                .cookie = cookie,
+                .path_len = @intCast(name.len),
+                ._pad = 0,
+            };
+            @memcpy(dst[written..][0..@sizeOf(pal_abi.AbiWatchEvent)], std.mem.asBytes(&hdr));
+            if (name.len > 0) @memcpy(dst[written + @sizeOf(pal_abi.AbiWatchEvent) ..][0..name.len], name);
+            const pad_start = written + @sizeOf(pal_abi.AbiWatchEvent) + name.len;
+            const pad_end = written + rec_size;
+            if (pad_end > pad_start) @memset(dst[pad_start..pad_end], 0);
+            written += rec_size;
+        }
+        off += 16 + name_len;
+    }
+    if (written == 0) return writeWatchRescanLinux(dst);
+    return written;
+}
+
+fn abiWatchRead(ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
+    const s = statePtr();
+    if (len < @sizeOf(pal_abi.AbiWatchEvent)) {
+        completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+        return;
+    }
+    const he = findHandle(s, handle) orelse {
+        completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
+        return;
+    };
+    if (he.fd < 0 or he.is_socket or he.is_pty or he.is_process or he.is_pipe) {
+        completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
+        return;
+    }
+    if (he.watch_fd < 0) {
+        const ifd_res = sys.sys1(sys.NR.inotify_init1, sys.SFD_NONBLOCK | sys.SFD_CLOEXEC);
+        if (sys.isErr(ifd_res)) |e| {
+            completeInline(ov, sys.mapLinuxErrno(e), 0, 0);
+            return;
+        }
+        const ifd: i32 = @intCast(ifd_res);
+        var proc_path: [64]u8 = undefined;
+        const pslice = std.fmt.bufPrint(proc_path[0 .. proc_path.len - 1], "/proc/self/fd/{d}", .{he.fd}) catch {
+            _ = sys.sys1(sys.NR.close, @intCast(ifd));
+            completeInline(ov, pal_abi.ERROR_IO, 0, 0);
+            return;
+        };
+        proc_path[pslice.len] = 0;
+        const mask: usize = 0x0FC6; // MODIFY|ATTRIB|MOVED_FROM|MOVED_TO|CREATE|DELETE|DELETE_SELF|MOVE_SELF
+        const wd_res = sys.sys3(sys.NR.inotify_add_watch, @intCast(ifd), @intFromPtr(&proc_path), mask);
+        if (sys.isErr(wd_res)) |e| {
+            _ = sys.sys1(sys.NR.close, @intCast(ifd));
+            completeInline(ov, sys.mapLinuxErrno(e), 0, 0);
+            return;
+        }
+        he.watch_fd = ifd;
+    }
+
+    var raw: [4096]u8 = undefined;
+    const rres = sys.sys3(sys.NR.read, @intCast(he.watch_fd), @intFromPtr(&raw), raw.len);
+    if (sys.isErr(rres)) |e| {
+        if (e != 11) { // EAGAIN
+            completeInline(ov, sys.mapLinuxErrno(e), 0, 0);
+            return;
+        }
+    } else if (rres > 0) {
+        const written = packInotifyEvents(raw[0..rres], buf[0..len]);
+        completeInline(ov, 0, 0, written);
+        return;
+    }
+
+    const op = allocOp(s) orelse {
+        completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    op.kind = .watch_read;
+    op.guest_ov = ov;
+    op.fd = he.watch_fd;
+    op.buf = buf;
+    op.len = len;
+}
+
 // ─── PAL Entry & poll(2) Event Loop ──────────────────────────────────────────
 
 inline fn linkerSymAddr(comptime name: []const u8) usize {
@@ -2864,6 +3014,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         .tty_set_size = abiTtySetSize,
         .fd_isatty = abiFdIsatty,
         .system_info_wait = abiSystemInfoWait,
+        .watch_read = abiWatchRead,
     };
 
     const code_ptr = mem_base + pal_abi.PREFIX_ABI_OFFSET;
@@ -2989,7 +3140,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                         pfd_count += 1;
                     }
                 }
-            } else if ((op.kind == .read_fd or op.kind == .accept or op.kind == .udp_read) and pfd_count < pfds.len) {
+            } else if ((op.kind == .read_fd or op.kind == .accept or op.kind == .udp_read or op.kind == .watch_read) and pfd_count < pfds.len) {
                 pfds[pfd_count] = .{ .fd = op.fd, .events = sys.POLLIN, .revents = 0 };
                 pfd_ops[pfd_count] = op;
                 pfd_count += 1;
@@ -3140,6 +3291,18 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                             freeOp(s, op);
                             completeInline(gov, parsed.err, 0, 0);
                         }
+                    }
+                } else if (op.kind == .watch_read) {
+                    var raw: [4096]u8 = undefined;
+                    const res = sys.sys3(sys.NR.read, @intCast(op.fd), @intFromPtr(&raw), raw.len);
+                    if (sys.isErr(res)) |e| {
+                        if (e == 11) continue; // EAGAIN
+                        freeOp(s, op);
+                        completeInline(gov, sys.mapLinuxErrno(e), 0, 0);
+                    } else {
+                        const written = packInotifyEvents(raw[0..res], op.buf.?[0..op.len]);
+                        freeOp(s, op);
+                        completeInline(gov, 0, 0, written);
                     }
                 } else if (op.kind == .udp_read) {
                     var sa: sys.SockAddrIn = undefined;

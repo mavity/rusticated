@@ -3,7 +3,16 @@ const pal_abi = @import("pal_abi");
 
 pub const EVFILT_READ: i16 = -1;
 pub const EVFILT_WRITE: i16 = -2;
+pub const EVFILT_VNODE: i16 = -4;
 pub const EVFILT_SIGNAL: i16 = -6;
+
+pub const NOTE_DELETE: u32 = 0x00000001;
+pub const NOTE_WRITE: u32 = 0x00000002;
+pub const NOTE_EXTEND: u32 = 0x00000004;
+pub const NOTE_ATTRIB: u32 = 0x00000008;
+pub const NOTE_LINK: u32 = 0x00000010;
+pub const NOTE_RENAME: u32 = 0x00000020;
+pub const NOTE_REVOKE: u32 = 0x00000040;
 
 pub const EV_ADD: u16 = 0x0001;
 pub const EV_DELETE: u16 = 0x0002;

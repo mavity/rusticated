@@ -29,6 +29,7 @@ pub const HandleEntry = struct {
     dir_done: bool = false,
     dir_first: bool = false,
     dir_find_data: win.Win32FindDataW = .{},
+    watch_handle: win.HANDLE = null,
     seq_pos: u64 = 0,
 };
 
@@ -49,6 +50,7 @@ pub const OpKind = enum(u8) {
     signal_wait = 8,
     system_info_wait = 9,
     worker_op = 10,
+    watch_read = 11,
 };
 
 pub const WorkOpKind = enum(u8) {
@@ -371,11 +373,15 @@ pub const ClosedHandleSnapshot = struct {
     is_dir: bool = false,
     dir_find: win.HANDLE = win.INVALID_HANDLE_VALUE,
     dir_path_w: ?[*:0]u16 = null,
+    watch_handle: win.HANDLE = null,
     is_socket: bool = false,
     raw_handle: win.HANDLE = null,
 };
 
 pub fn closeHandleSnapshot(s: *PalState, snap: ClosedHandleSnapshot) void {
+    if (snap.watch_handle != null and snap.watch_handle != win.INVALID_HANDLE_VALUE) {
+        if (s.p_close_handle) |ch| _ = ch(snap.watch_handle);
+    }
     if (snap.is_pty) {
         if (snap.raw_handle != null) {
             if (resolveKernel32(s, "ClosePseudoConsole")) |p_cpc| {
@@ -420,6 +426,7 @@ pub fn snapshotHandleLocked(h: *const HandleEntry) ClosedHandleSnapshot {
         .is_dir = h.is_dir,
         .dir_find = h.dir_find,
         .dir_path_w = h.dir_path_w,
+        .watch_handle = h.watch_handle,
         .is_socket = h.is_socket,
         .raw_handle = h.handle,
     };

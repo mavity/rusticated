@@ -220,6 +220,45 @@ func TestRusticatedABIFilesystemOpenEdges(t *testing.T) {
 	})
 }
 
+func TestRusticatedABIWatchRead(t *testing.T) {
+	dir := t.TempDir()
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|0x2000, 0)
+	if err != nil {
+		t.Fatalf("open dir for watch: %v", err)
+	}
+	defer syscall.Close(fd)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(40 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(dir, "watched.txt"), []byte("ping"), 0o600)
+	}()
+
+	buf := make([]byte, 512)
+	n, err := syscall.WatchRead(fd, buf)
+	<-done
+	if err != nil {
+		t.Fatalf("WatchRead: %v", err)
+	}
+	if n < 16 {
+		t.Fatalf("WatchRead returned %d bytes, want >= 16", n)
+	}
+	events := binary.LittleEndian.Uint32(buf[0:4])
+	pathLen := binary.LittleEndian.Uint32(buf[8:12])
+	if events == 0 {
+		t.Fatalf("WatchRead returned zero event mask")
+	}
+	if int(16+pathLen) > n {
+		t.Fatalf("WatchRead pathLen %d exceeds %d bytes", pathLen, n)
+	}
+	if pathLen > 0 {
+		if got := string(buf[16 : 16+pathLen]); got != "watched.txt" {
+			t.Fatalf("WatchRead path = %q, want %q", got, "watched.txt")
+		}
+	}
+}
+
 func TestRusticatedABIFilesystemReadWriteEdges(t *testing.T) {
 	t.Run("successive reads advance by the requested buffer length", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "read-chunks")

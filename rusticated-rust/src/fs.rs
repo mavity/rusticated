@@ -902,6 +902,34 @@ impl File {
         }
     }
 
+    /// Wait asynchronously for coalesced file-change events on this open file or directory handle.
+    ///
+    /// Events are packed as 16-byte `AbiWatchEvent` headers followed by 4-byte-aligned UTF-8 paths.
+    #[cfg(target_family = "wasm")]
+    pub async fn watch_read(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        if buf.len() < core::mem::size_of::<crate::abi::AbiWatchEvent>() {
+            return (
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "watch_read buffer must be at least 16 bytes",
+                )),
+                buf,
+            );
+        }
+        let handle = self.handle;
+        let ptr = buf.as_mut_ptr();
+        let len = buf.len() as u32;
+        let (error, _, result_ext) =
+            crate::rt::wasm::OverlappedFuture::new(move |overlapped| unsafe {
+                crate::abi::imports::watch_read(overlapped, handle, ptr, len);
+            })
+            .await;
+        if error != 0 {
+            return (Err(io::Error::from_raw_os_error(error as i32)), buf);
+        }
+        (Ok(result_ext as usize), buf)
+    }
+
     /// Returns `true` when the file points at a terminal device.
     pub fn is_terminal(&self) -> bool {
         #[cfg(any(target_family = "unix", rusticated_linux))]

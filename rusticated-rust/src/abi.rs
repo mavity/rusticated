@@ -233,6 +233,39 @@ pub const STAT_KIND_DIR: u32 = 2;
 /// Symbolic link kind returned by `path_stat`.
 pub const STAT_KIND_SYMLINK: u32 = 3;
 
+/// Watch event bit indicating a file or directory was created.
+pub const WATCH_EVENT_CREATE: u32 = 1 << 0;
+/// Watch event bit indicating a file or directory was modified.
+pub const WATCH_EVENT_MODIFY: u32 = 1 << 1;
+/// Watch event bit indicating a file or directory was removed.
+pub const WATCH_EVENT_REMOVE: u32 = 1 << 2;
+/// Watch event bit indicating a file or directory was renamed from this path.
+pub const WATCH_EVENT_RENAME_FROM: u32 = 1 << 3;
+/// Watch event bit indicating a file or directory was renamed to this path.
+pub const WATCH_EVENT_RENAME_TO: u32 = 1 << 4;
+/// Watch event bit indicating metadata attributes changed.
+pub const WATCH_EVENT_ATTRIB: u32 = 1 << 5;
+/// Watch event bit indicating the target is a directory.
+pub const WATCH_EVENT_IS_DIR: u32 = 1 << 6;
+/// Watch event bit indicating the host queue overflowed and the caller should rescan.
+pub const WATCH_EVENT_RESCAN: u32 = 1 << 31;
+
+/// Packed header for each file-change record returned by `watch_read`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AbiWatchEvent {
+    /// Bitmask of `WATCH_EVENT_*` flags.
+    pub events: u32,
+    /// Optional rename correlation cookie (`0` when not applicable).
+    pub cookie: u32,
+    /// Length in bytes of the UTF-8 path immediately following this header.
+    pub path_len: u32,
+    /// Reserved padding bytes (zero).
+    pub _pad: u32,
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<AbiWatchEvent>()];
+
 /// Character device kind returned by `path_stat`.
 pub const STAT_KIND_CHAR: u32 = 4;
 
@@ -399,5 +432,12 @@ pub mod imports {
         pub fn get_platform_info(out_ptr: *mut u8, out_len: u32) -> u32;
         /// Asynchronously wait for host system-context changes.
         pub fn system_info_wait(overlapped: *mut Overlapped);
+        /// Wait for coalesced file-change events on an open file or directory handle.
+        pub fn watch_read(
+            overlapped: *mut Overlapped,
+            handle: u64,
+            buffer_ptr: *mut u8,
+            buffer_len: u32,
+        );
     }
 }

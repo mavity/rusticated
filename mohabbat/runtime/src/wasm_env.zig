@@ -905,6 +905,21 @@ fn envDirRead(caller: *zwasm.Caller, ov_ptr: i32, handle: i64, buf_ptr: i32, buf
     }
 }
 
+fn envWatchRead(caller: *zwasm.Caller, ov_ptr: i32, handle: i64, buf_ptr: i32, buf_len: i32) void {
+    const ctx = caller.data(GuestContext);
+    const ov = guestOverlapped(caller, ov_ptr);
+    const s = guestSliceChecked(caller, buf_ptr, buf_len);
+    const entry = ctx.handles.get(@bitCast(handle)) orelse {
+        virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
+        return;
+    };
+    switch (entry) {
+        .host => |h| pal_bridge.abi().watch_read(ov, h.token, s.ptr, s.len),
+        .mem_dir, .mem_file => virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0),
+        else => virtual_io.completeGuestOverlapped(ov, pal_abi.ERROR_BADF, 0, 0),
+    }
+}
+
 fn finishWrappedOrSubmit(ctx: *GuestContext, wop: *virtual_io.WrappedHostOp) void {
     if (!pollOneWrappedOp(wop, ctx)) {
         if (g_callbacks) |cb| {
@@ -1690,6 +1705,7 @@ pub fn registerForContext(linker: *zwasm.Linker, ctx: *GuestContext) !void {
     try regCtx(linker, ctx, "tty_set_size", envTtySetSize);
     try regCtx(linker, ctx, "fd_isatty", envFdIsatty);
     try regCtx(linker, ctx, "system_info_wait", envSystemInfoWait);
+    try regCtx(linker, ctx, "watch_read", envWatchRead);
     try registerKwJit(linker, ctx);
 }
 

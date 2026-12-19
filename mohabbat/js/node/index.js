@@ -516,6 +516,11 @@ class HostState {
   releaseHandle(item) {
     item.references = (item.references ?? 1) - 1;
     if (item.references > 0) return;
+    if (item._watch) {
+      try { item._watch.watcher.close(); } catch (_) {}
+      item._watch.waiter = null;
+      item._watch = null;
+    }
     // Close underlying resource if owned (handle >= 3)
     try {
       if (item.type === 'file')        fs.close(item.fd, () => {});
@@ -740,6 +745,120 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       }
     }, 250);
   };
+
+  const WATCH_EVENT_CREATE = 1 << 0;
+  const WATCH_EVENT_MODIFY = 1 << 1;
+  const WATCH_EVENT_REMOVE = 1 << 2;
+  const WATCH_EVENT_RESCAN = 0x80000000;
+
+  function packNodeWatchEvents(dirtyMap, rescan, maxLen) {
+    if (maxLen < 16) return Buffer.alloc(0);
+    if (rescan) {
+      const out = Buffer.alloc(16);
+      out.writeUInt32LE(WATCH_EVENT_RESCAN >>> 0, 0);
+      return out;
+    }
+    const chunks = [];
+    let written = 0;
+    for (const [name, events] of dirtyMap.entries()) {
+      const nameBuf = Buffer.from(name, 'utf8');
+      const recSize = (16 + nameBuf.length + 3) & ~3;
+      if (written + recSize > maxLen) {
+        if (written > 0) break;
+        const out = Buffer.alloc(16);
+        out.writeUInt32LE(WATCH_EVENT_RESCAN >>> 0, 0);
+        return out;
+      }
+      const rec = Buffer.alloc(recSize);
+      rec.writeUInt32LE(events >>> 0, 0);
+      rec.writeUInt32LE(0, 4);
+      rec.writeUInt32LE(nameBuf.length >>> 0, 8);
+      rec.writeUInt32LE(0, 12);
+      nameBuf.copy(rec, 16);
+      chunks.push(rec);
+      written += recSize;
+      dirtyMap.delete(name);
+    }
+    if (written === 0) {
+      const out = Buffer.alloc(16);
+      out.writeUInt32LE(WATCH_EVENT_RESCAN >>> 0, 0);
+      return out;
+    }
+    return Buffer.concat(chunks, written);
+  }
+
+  function watch_read(ovPtr, handle, bufferPtr, bufferLen) {
+    const ptr = Number(ovPtr) >>> 0;
+    const bPtr = Number(bufferPtr) >>> 0;
+    const bLen = Number(bufferLen) >>> 0;
+    if (bLen < 16) {
+      writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+      return;
+    }
+    const h = hs.getHandle(handle);
+    if (!h) {
+      writeOverlapped(hs.view, ptr, wasiEBADF, 0, 0);
+      return;
+    }
+    if (h.type === 'mem_dir' || h.type === 'mem_file') {
+      writeOverlapped(hs.view, ptr, wasiENOTSUP, 0, 0);
+      return;
+    }
+    if ((h.type !== 'file' && h.type !== 'dirscan') || !h.path) {
+      writeOverlapped(hs.view, ptr, wasiEBADF, 0, 0);
+      return;
+    }
+
+    const deliver = (w) => {
+      const waiter = w.waiter;
+      if (!waiter) return;
+      if (!w.rescan && w.dirty.size === 0) return;
+      w.waiter = null;
+      const out = packNodeWatchEvents(w.dirty, w.rescan, waiter.bufLen);
+      w.rescan = false;
+      if (out.length > 0) guestWrite(waiter.bufPtr, out);
+      hs.enqueue(() => hs.completeOp(waiter.ovPtr, waiter.opId, 0, 0, out.length));
+    };
+
+    if (!h._watch) {
+      const w = { watcher: null, dirty: new Map(), rescan: false, waiter: null };
+      try {
+        w.watcher = fs.watch(h.path, { persistent: false }, (eventType, filename) => {
+          const name = filename ? String(filename).replace(/\\/g, '/') : '';
+          const bits = eventType === 'rename'
+            ? (WATCH_EVENT_CREATE | WATCH_EVENT_REMOVE)
+            : WATCH_EVENT_MODIFY;
+          if (!w.rescan) {
+            if (!w.dirty.has(name) && w.dirty.size >= 1024) {
+              w.dirty.clear();
+              w.rescan = true;
+            } else {
+              w.dirty.set(name, (w.dirty.get(name) || 0) | bits);
+            }
+          }
+          deliver(w);
+        });
+        w.watcher.on('error', () => {
+          w.dirty.clear();
+          w.rescan = true;
+          deliver(w);
+        });
+      } catch (err) {
+        writeOverlapped(hs.view, ptr, mapErrno(err), 0, 0);
+        return;
+      }
+      h._watch = w;
+    }
+
+    const w = h._watch;
+    const opId = hs.registerOp(ptr, () => {
+      if (w.waiter && w.waiter.opId === opId) w.waiter = null;
+    });
+    w.waiter = { ovPtr: ptr, opId, bufPtr: bPtr, bufLen: bLen };
+    if (w.rescan || w.dirty.size > 0) {
+      deliver(w);
+    }
+  }
 
   function system_info_wait(ovPtr) {
     const ptr = Number(ovPtr) >>> 0;
@@ -3049,6 +3168,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     signal_wait,
     process_exit,
     system_info_wait,
+    watch_read,
     tty_set_mode,
     tty_get_size,
     tty_set_size,

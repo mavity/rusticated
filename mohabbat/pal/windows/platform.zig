@@ -284,7 +284,9 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
             if (op.native_io) {
                 const he_opt = op.held_handle orelse mem.findHandle(s, op.handle_token);
                 if (he_opt) |he| {
-                    const io_h: win.HANDLE = if (he.is_pty)
+                    const io_h: win.HANDLE = if (op.kind == .watch_read)
+                        he.watch_handle
+                    else if (he.is_pty)
                         (if (op.kind == .read) he.pty_read else he.pty_write)
                     else
                         he.handle;
@@ -1220,6 +1222,215 @@ fn abiSystemInfoWait(ov: *pal_abi.Overlapped) callconv(win.win_cc) void {
     armSystemInfoWait(statePtr(), ov);
 }
 
+const WATCH_STAGING_SIZE: usize = 16 * 1024;
+
+fn writeWatchRescan(dst: []u8) usize {
+    if (dst.len < @sizeOf(pal_abi.AbiWatchEvent)) return 0;
+    const ev = pal_abi.AbiWatchEvent{
+        .events = pal_abi.WATCH_EVENT_RESCAN,
+        .cookie = 0,
+        .path_len = 0,
+        ._pad = 0,
+    };
+    @memcpy(dst[0..@sizeOf(pal_abi.AbiWatchEvent)], std.mem.asBytes(&ev));
+    return @sizeOf(pal_abi.AbiWatchEvent);
+}
+
+fn mapWinNotifyAction(action: u32) u32 {
+    return switch (action) {
+        1 => pal_abi.WATCH_EVENT_CREATE, // FILE_ACTION_ADDED
+        2 => pal_abi.WATCH_EVENT_REMOVE, // FILE_ACTION_REMOVED
+        3 => pal_abi.WATCH_EVENT_MODIFY, // FILE_ACTION_MODIFIED
+        4 => pal_abi.WATCH_EVENT_RENAME_FROM, // FILE_ACTION_RENAMED_OLD_NAME
+        5 => pal_abi.WATCH_EVENT_RENAME_TO, // FILE_ACTION_RENAMED_NEW_NAME
+        else => pal_abi.WATCH_EVENT_MODIFY,
+    };
+}
+
+fn packWinWatchEvents(s: *PalState, src: []const u8, dst: []u8) usize {
+    if (dst.len < @sizeOf(pal_abi.AbiWatchEvent)) return 0;
+    if (src.len < 12) return writeWatchRescan(dst);
+
+    var written: usize = 0;
+    var off: usize = 0;
+    while (off + 12 <= src.len) {
+        const next_entry_off = std.mem.readInt(u32, src[off..][0..4], .little);
+        const action = std.mem.readInt(u32, src[off + 4 ..][0..4], .little);
+        const name_bytes = std.mem.readInt(u32, src[off + 8 ..][0..4], .little);
+        if (off + 12 + name_bytes > src.len) break;
+
+        const wlen: usize = name_bytes / 2;
+        var wtmp: [512]u16 = undefined;
+        const copy_w = @min(wlen, wtmp.len);
+        for (0..copy_w) |i| {
+            const bi = off + 12 + i * 2;
+            wtmp[i] = std.mem.readInt(u16, src[bi..][0..2], .little);
+        }
+        var utf8_buf: [1024]u8 = undefined;
+        const n = std.unicode.utf16LeToUtf8(&utf8_buf, wtmp[0..copy_w]) catch
+            mem.wideToUtf8(s, &wtmp, @intCast(copy_w), &utf8_buf, utf8_buf.len);
+        for (utf8_buf[0..n]) |*ch| {
+            if (ch.* == '\\') ch.* = '/';
+        }
+        const ev_bits = mapWinNotifyAction(action);
+
+        // Coalesce into an already-written record with the same path.
+        var merged = false;
+        var scan: usize = 0;
+        while (scan + @sizeOf(pal_abi.AbiWatchEvent) <= written) {
+            var existing: pal_abi.AbiWatchEvent = undefined;
+            @memcpy(std.mem.asBytes(&existing), dst[scan..][0..@sizeOf(pal_abi.AbiWatchEvent)]);
+            const rec_size = (@sizeOf(pal_abi.AbiWatchEvent) + existing.path_len + 3) & ~@as(usize, 3);
+            if (scan + rec_size > written) break;
+            const existing_path = dst[scan + @sizeOf(pal_abi.AbiWatchEvent) ..][0..existing.path_len];
+            if (std.mem.eql(u8, existing_path, utf8_buf[0..n])) {
+                existing.events |= ev_bits;
+                @memcpy(dst[scan..][0..@sizeOf(pal_abi.AbiWatchEvent)], std.mem.asBytes(&existing));
+                merged = true;
+                break;
+            }
+            scan += rec_size;
+        }
+
+        if (!merged) {
+            const rec_size = (@sizeOf(pal_abi.AbiWatchEvent) + n + 3) & ~@as(usize, 3);
+            if (written + rec_size > dst.len) {
+                return if (written > 0) written else writeWatchRescan(dst);
+            }
+            const hdr = pal_abi.AbiWatchEvent{
+                .events = ev_bits,
+                .cookie = 0,
+                .path_len = @intCast(n),
+                ._pad = 0,
+            };
+            @memcpy(dst[written..][0..@sizeOf(pal_abi.AbiWatchEvent)], std.mem.asBytes(&hdr));
+            if (n > 0) @memcpy(dst[written + @sizeOf(pal_abi.AbiWatchEvent) ..][0..n], utf8_buf[0..n]);
+            const pad_start = written + @sizeOf(pal_abi.AbiWatchEvent) + n;
+            const pad_end = written + rec_size;
+            if (pad_end > pad_start) @memset(dst[pad_start..pad_end], 0);
+            written += rec_size;
+        }
+
+        if (next_entry_off == 0) break;
+        off += next_entry_off;
+    }
+    if (written == 0) return writeWatchRescan(dst);
+    return written;
+}
+
+fn abiWatchRead(ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) callconv(win.win_cc) void {
+    const s = statePtr();
+    if (len < @sizeOf(pal_abi.AbiWatchEvent)) {
+        mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+        return;
+    }
+    const he = mem.acquireHandle(s, handle) orelse {
+        mem.completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
+        return;
+    };
+    if (!he.is_dir or he.dir_path_w == null) {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_NOTDIR, 0, 0);
+        return;
+    }
+    const ReadDirChangesFn = *const fn (
+        win.HANDLE,
+        [*]u8,
+        u32,
+        i32,
+        u32,
+        ?*u32,
+        *win.WinOverlapped,
+        ?*anyopaque,
+    ) callconv(win.win_cc) i32;
+    const p_rdc = mem.resolveKernel32(s, "ReadDirectoryChangesW") orelse {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+        return;
+    };
+    const rdc: ReadDirChangesFn = @ptrCast(@alignCast(p_rdc));
+
+    if (he.watch_handle == null) {
+        const cf = s.p_create_file_w orelse {
+            mem.releaseHandle(s, he);
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        const ci = s.p_create_iocp orelse {
+            mem.releaseHandle(s, he);
+            mem.completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+            return;
+        };
+        const dir_pat = he.dir_path_w.?;
+        var wlen: usize = 0;
+        while (dir_pat[wlen] != 0) : (wlen += 1) {}
+        var clean_len = wlen;
+        if (clean_len >= 2 and dir_pat[clean_len - 1] == '*' and dir_pat[clean_len - 2] == '\\') {
+            clean_len -= 2;
+            if (clean_len == 2 and dir_pat[1] == ':') clean_len = 3; // keep "C:\"
+        }
+        var dir_w: [1024]u16 = undefined;
+        if (clean_len == 0 or clean_len >= dir_w.len) {
+            mem.releaseHandle(s, he);
+            mem.completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+            return;
+        }
+        @memcpy(dir_w[0..clean_len], dir_pat[0..clean_len]);
+        dir_w[clean_len] = 0;
+        // FILE_LIST_DIRECTORY (0x0001), FILE_SHARE_READ|WRITE|DELETE (0x7), OPEN_EXISTING (3),
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED (0x4200_0000)
+        const wh = cf(@ptrCast(&dir_w), 0x0000_0001, 0x7, null, 3, 0x4200_0000, null);
+        if (wh == null or wh == win.INVALID_HANDLE_VALUE) {
+            const err = if (s.p_get_last_error) |gle| win.mapWinError(gle()) else pal_abi.ERROR_IO;
+            mem.releaseHandle(s, he);
+            mem.completeInline(ov, err, 0, 0);
+            return;
+        }
+        if (ci(wh, s.iocp, 0, 0) == null) {
+            const err = if (s.p_get_last_error) |gle| win.mapWinError(gle()) else pal_abi.ERROR_IO;
+            if (s.p_close_handle) |ch| _ = ch(wh);
+            mem.releaseHandle(s, he);
+            mem.completeInline(ov, err, 0, 0);
+            return;
+        }
+        he.watch_handle = wh;
+    }
+
+    const sb = allocStagingBuf(s, WATCH_STAGING_SIZE) orelse {
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    const op = mem.allocOp(s) orelse {
+        freeStagingBuf(s, sb);
+        mem.releaseHandle(s, he);
+        mem.completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    op.kind = .watch_read;
+    op.guest_ov = ov;
+    op.handle_token = handle;
+    op.held_handle = he;
+    op.buf = buf;
+    op.len = len;
+    op.staging_buf = sb;
+    op.staging_len = WATCH_STAGING_SIZE;
+    op.native_io = true;
+
+    // FILE_NOTIFY_CHANGE_FILE_NAME | DIR_NAME | ATTRIBUTES | SIZE | LAST_WRITE | CREATION
+    const notify_filter: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0010 | 0x0000_0040;
+    const ok = rdc(he.watch_handle, sb, @intCast(WATCH_STAGING_SIZE), 0, notify_filter, null, &op.win_ov, null);
+    if (ok == 0) {
+        const err = if (s.p_get_last_error) |gle| gle() else 1;
+        if (err != 997) {
+            mem.freeOp(s, op);
+            freeStagingBuf(s, sb);
+            mem.releaseHandle(s, he);
+            mem.completeInline(ov, win.mapWinError(err), 0, 0);
+        }
+    }
+}
+
 fn initializeAbiTable(table: *pal_abi.PalAbiTable, wasm_bytes: ?[*]const u8, wasm_len: usize) void {
     initializeAbiTableWithKwemu(table, wasm_bytes, wasm_len, null, 0);
 }
@@ -1282,6 +1493,7 @@ fn initializeAbiTableWithKwemu(
         .tty_set_size = abiTtySetSize,
         .fd_isatty = abiFdIsatty,
         .system_info_wait = abiSystemInfoWait,
+        .watch_read = abiWatchRead,
     };
 }
 
@@ -1523,7 +1735,9 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                 if (op.native_io) {
                     const he_opt = held_he orelse mem.findHandle(s, op.handle_token);
                     if (he_opt) |he| {
-                        const io_h: win.HANDLE = if (he.is_pty)
+                        const io_h: win.HANDLE = if (op.kind == .watch_read)
+                            he.watch_handle
+                        else if (he.is_pty)
                             (if (op.kind == .read) he.pty_read else he.pty_write)
                         else
                             he.handle;
@@ -1534,6 +1748,10 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                         } else {
                             const err = s.p_get_last_error.?();
                             if ((op.kind == .read or op.kind == .sock_recv) and (err == 38 or err == 109 or err == 232)) {
+                                op.win_error = 0;
+                                transferred = 0;
+                            } else if (op.kind == .watch_read and err == 1022) {
+                                // ERROR_NOTIFY_ENUM_DIR -> emit WATCH_EVENT_RESCAN
                                 op.win_error = 0;
                                 transferred = 0;
                             } else {
@@ -1598,9 +1816,13 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                     }
                     continue;
                 }
+                var watch_written: usize = 0;
                 if (staging_buf) |sb| {
                     if (guest_buf) |gb| {
-                        if ((kind == .read or kind == .sock_recv) and completion_error == 0) {
+                        if (kind == .watch_read and completion_error == 0) {
+                            const raw_n = @min(@as(usize, transferred), staging_len);
+                            watch_written = packWinWatchEvents(s, sb[0..raw_n], gb[0..guest_len]);
+                        } else if ((kind == .read or kind == .sock_recv) and completion_error == 0) {
                             const copy_n = @min(@as(usize, transferred), @min(guest_len, staging_len));
                             if (copy_n > 0) @memcpy(gb[0..copy_n], sb[0..copy_n]);
                         } else if (kind == .worker_op and wkind == .net_lookup and res_ov.@"error" == 0) {
@@ -1612,7 +1834,9 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                 }
                 if (guest_ov == null or kind == .pipe_connect) continue;
                 const gov = guest_ov.?;
-                if (kind == .worker_op) {
+                if (kind == .watch_read) {
+                    mem.completeInline(gov, completion_error, 0, watch_written);
+                } else if (kind == .worker_op) {
                     mem.completeInline(gov, res_ov.@"error", res_ov.continued, res_ov.result_ext);
                 } else if (kind == .accept) {
                     if (completion_error != 0) {
@@ -2546,6 +2770,48 @@ test "Windows ABI cancel handles timer matching and nonmatching cases" {
     try std.testing.expectEqual(@as(usize, 1), state.pending_count);
     table.cancel(&second);
     try std.testing.expectEqual(@as(usize, 0), state.pending_count);
+}
+
+test "Windows ABI watch_read validates args and packs coalesced events" {
+    var state: PalState = .{};
+    const table = testAbiTable(&state, null, 0);
+
+    var small_buf: [8]u8 = undefined;
+    var ov_small: pal_abi.Overlapped = .{};
+    table.watch_read(&ov_small, 3, &small_buf, small_buf.len);
+    try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov_small.flags);
+    try std.testing.expectEqual(pal_abi.ERROR_INVALID, ov_small.@"error");
+
+    var ok_buf: [128]u8 = undefined;
+    var ov_badf: pal_abi.Overlapped = .{};
+    table.watch_read(&ov_badf, 999, &ok_buf, ok_buf.len);
+    try std.testing.expectEqual(pal_abi.FLAG_COMPLETED, ov_badf.flags);
+    try std.testing.expectEqual(pal_abi.ERROR_BADF, ov_badf.@"error");
+
+    // Empty notify payload -> WATCH_EVENT_RESCAN
+    var out: [128]u8 = @splat(0);
+    const rescan_n = packWinWatchEvents(&state, &.{}, &out);
+    try std.testing.expectEqual(@as(usize, 16), rescan_n);
+    try std.testing.expectEqual(pal_abi.WATCH_EVENT_RESCAN, std.mem.readInt(u32, out[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, out[8..12], .little));
+
+    // Coalesce two events for the same file ("a.txt": ADDED + MODIFIED)
+    var raw: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, raw[0..4], 24, .little);
+    std.mem.writeInt(u32, raw[4..8], 1, .little);
+    std.mem.writeInt(u32, raw[8..12], 10, .little);
+    const name_w = [_]u16{ 'a', '.', 't', 'x', 't' };
+    for (name_w, 0..) |ch, idx| std.mem.writeInt(u16, raw[12 + idx * 2 ..][0..2], ch, .little);
+    std.mem.writeInt(u32, raw[24..28], 0, .little);
+    std.mem.writeInt(u32, raw[28..32], 3, .little);
+    std.mem.writeInt(u32, raw[32..36], 10, .little);
+    for (name_w, 0..) |ch, idx| std.mem.writeInt(u16, raw[36 + idx * 2 ..][0..2], ch, .little);
+
+    const packed_n = packWinWatchEvents(&state, raw[0..48], &out);
+    try std.testing.expectEqual(@as(usize, 24), packed_n);
+    try std.testing.expectEqual(pal_abi.WATCH_EVENT_CREATE | pal_abi.WATCH_EVENT_MODIFY, std.mem.readInt(u32, out[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, out[8..12], .little));
+    try std.testing.expectEqualStrings("a.txt", out[16..21]);
 }
 
 test "Windows ABI handle_close releases and clears handle variants" {

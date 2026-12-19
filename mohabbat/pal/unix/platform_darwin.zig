@@ -49,6 +49,7 @@ const OpKind = enum(u8) {
     signal_wait = 6,
     system_info_wait = 7,
     worker_op = 8,
+    watch_read = 9,
 };
 
 const WorkOpKind = enum(u8) {
@@ -576,6 +577,8 @@ fn abiCancel(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
             }
             if (op.kind == .read_fd or op.kind == .net_accept) {
                 if (op.fd >= 0) kqUpdate(s, @intCast(op.fd), sys.EVFILT_READ, sys.EV_DELETE, null);
+            } else if (op.kind == .watch_read) {
+                if (op.fd >= 0) kqUpdate(s, @intCast(op.fd), sys.EVFILT_VNODE, sys.EV_DELETE, null);
             } else if (op.kind == .write_fd or op.kind == .net_connect) {
                 if (op.fd >= 0) kqUpdate(s, @intCast(op.fd), sys.EVFILT_WRITE, sys.EV_DELETE, null);
             } else if (op.kind == .signal_wait) {
@@ -2002,6 +2005,48 @@ fn abiSystemInfoWait(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
     op.deadline_ms = nowMs(s) + 250;
 }
 
+fn abiWatchRead(ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
+    const s = statePtr();
+    if (len < @sizeOf(pal_abi.AbiWatchEvent)) {
+        completeInline(ov, pal_abi.ERROR_INVALID, 0, 0);
+        return;
+    }
+    const he = findHandle(s, handle) orelse {
+        completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
+        return;
+    };
+    if (he.fd < 0 or he.is_socket or he.is_pty or he.is_process or s.kq_fd < 0) {
+        completeInline(ov, pal_abi.ERROR_BADF, 0, 0);
+        return;
+    }
+    const kev = s.p_kevent orelse {
+        completeInline(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+        return;
+    };
+    const op = allocOp(s) orelse {
+        completeInline(ov, pal_abi.ERROR_NOMEM, 0, 0);
+        return;
+    };
+    op.kind = .watch_read;
+    op.guest_ov = ov;
+    op.fd = he.fd;
+    op.buf = buf;
+    op.len = len;
+    op.flags = if (he.is_dir) 1 else 0;
+
+    var ev: sys.Kevent = .{
+        .ident = @intCast(he.fd),
+        .filter = sys.EVFILT_VNODE,
+        .flags = sys.EV_ADD | sys.EV_CLEAR | sys.EV_ONESHOT,
+        .fflags = sys.NOTE_DELETE | sys.NOTE_WRITE | sys.NOTE_EXTEND | sys.NOTE_ATTRIB | sys.NOTE_LINK | sys.NOTE_RENAME | sys.NOTE_REVOKE,
+        .udata = op,
+    };
+    if (kev(s.kq_fd, @ptrCast(&ev), 1, null, 0, null) < 0) {
+        freeOp(s, op);
+        completeInline(ov, pal_abi.ERROR_IO, 0, 0);
+    }
+}
+
 pub fn unixPlatformMain() callconv(.c) i32 {
     const s = statePtr();
     s.* = .{};
@@ -2173,6 +2218,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         .tty_set_size = abiTtySetSize,
         .fd_isatty = abiFdIsatty,
         .system_info_wait = abiSystemInfoWait,
+        .watch_read = abiWatchRead,
     };
 
     const code_ptr = mem_base + pal_abi.PREFIX_ABI_OFFSET;
@@ -2335,6 +2381,29 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                                 completeInline(gov, pal_abi.ERROR_NOMEM, 0, 0);
                             }
                         }
+                    },
+                    .watch_read => {
+                        const is_dir = op.flags != 0;
+                        var mask: u32 = 0;
+                        if (is_dir) {
+                            mask = pal_abi.WATCH_EVENT_RESCAN | pal_abi.WATCH_EVENT_IS_DIR;
+                        } else {
+                            if ((ev.fflags & (sys.NOTE_WRITE | sys.NOTE_EXTEND)) != 0) mask |= pal_abi.WATCH_EVENT_MODIFY;
+                            if ((ev.fflags & (sys.NOTE_DELETE | sys.NOTE_REVOKE)) != 0) mask |= pal_abi.WATCH_EVENT_REMOVE;
+                            if ((ev.fflags & sys.NOTE_RENAME) != 0) mask |= pal_abi.WATCH_EVENT_RENAME_FROM;
+                            if ((ev.fflags & (sys.NOTE_ATTRIB | sys.NOTE_LINK)) != 0) mask |= pal_abi.WATCH_EVENT_ATTRIB;
+                            if (mask == 0) mask = pal_abi.WATCH_EVENT_MODIFY;
+                        }
+                        const out_ev = pal_abi.AbiWatchEvent{
+                            .events = mask,
+                            .cookie = 0,
+                            .path_len = 0,
+                            ._pad = 0,
+                        };
+                        const dst = op.buf.?[0..@sizeOf(pal_abi.AbiWatchEvent)];
+                        @memcpy(dst, std.mem.asBytes(&out_ev));
+                        freeOp(s, op);
+                        completeInline(gov, 0, 0, @sizeOf(pal_abi.AbiWatchEvent));
                     },
                     .signal_wait => {
                         const mask = op.flags;

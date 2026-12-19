@@ -1297,7 +1297,7 @@ comptime {
 
 test "zwasm runtime unit smoke" {
     _ = @import("pal_bridge.zig");
-    try std.testing.expectEqual(@as(usize, 400), @sizeOf(pal_abi.PalAbiTable));
+    try std.testing.expectEqual(@as(usize, 408), @sizeOf(pal_abi.PalAbiTable));
 }
 
 const TestExport = struct {

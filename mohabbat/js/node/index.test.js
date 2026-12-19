@@ -223,6 +223,69 @@ test('system_info_wait completes when the system context changes', async () => {
     }
 });
 
+test('watch_read detects file changes and supports cancel in Node', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rusticated-watch-'));
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const host = new HostState();
+    host.memory = memory;
+    const { env } = makeBrainImports(host, []);
+    const view = new DataView(memory.buffer);
+    const bytes = new Uint8Array(memory.buffer);
+
+    const openOv = 32;
+    const watchOv = 64;
+    const pathPtr = 256;
+    const bufPtr = 1024;
+    const bufLen = 512;
+    const dirBytes = Buffer.from(tmpDir, 'utf8');
+    bytes.set(dirBytes, pathPtr);
+
+    let dirHandle = 0n;
+    try {
+        env.path_open(openOv, pathPtr, dirBytes.length, 0x2000);
+        for (let attempt = 0; attempt < 50 && host.completionQueue.length === 0; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        host.drainQueue();
+        assert.equal(view.getUint32(openOv + 4, true), 0);
+        dirHandle = view.getBigUint64(openOv + 16, true);
+        assert.ok(dirHandle >= 3n);
+
+        // Test cancel on pending watch_read
+        env.watch_read(watchOv, dirHandle, bufPtr, bufLen);
+        assert.equal(host.hasPending(), true);
+        env.cancel(watchOv);
+        assert.equal(host.hasPending(), false);
+        assert.equal(view.getUint32(watchOv + 4, true), 11); // ECANCELED
+
+        // Arm real watch_read and create a file in tmpDir
+        view.setUint32(watchOv, 0, true);
+        view.setUint32(watchOv + 4, 0, true);
+        env.watch_read(watchOv, dirHandle, bufPtr, bufLen);
+        fs.writeFileSync(path.join(tmpDir, 'hello.txt'), 'world');
+
+        for (let attempt = 0; attempt < 100 && host.completionQueue.length === 0; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.ok(host.completionQueue.length > 0, 'file creation should complete watch_read');
+        host.drainQueue();
+        assert.equal(view.getUint32(watchOv, true), 1);
+        assert.equal(view.getUint32(watchOv + 4, true), 0);
+        const written = Number(view.getBigUint64(watchOv + 16, true));
+        assert.ok(written >= 16);
+        const events = view.getUint32(bufPtr, true);
+        const pathLen = view.getUint32(bufPtr + 8, true);
+        assert.ok(events !== 0);
+        const name = Buffer.from(bytes.subarray(bufPtr + 16, bufPtr + 16 + pathLen)).toString('utf8');
+        assert.equal(name, 'hello.txt');
+    } finally {
+        if (host.hasPending()) host.cancelOp(watchOv);
+        if (dirHandle >= 3n) env.handle_close(dirHandle);
+        host.drainQueue();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 test('get_platform_info includes the versioned system context', () => {
     const memory = new WebAssembly.Memory({ initial: 1 });
     const host = new HostState();

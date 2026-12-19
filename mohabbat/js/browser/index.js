@@ -3612,6 +3612,157 @@ function makeBrowserImports(hostState, fs, params = {}) {
     }, 250);
   };
 
+  const WATCH_EVENT_CREATE = 1 << 0;
+  const WATCH_EVENT_MODIFY = 1 << 1;
+  const WATCH_EVENT_REMOVE = 1 << 2;
+  const WATCH_EVENT_RENAME_FROM = 1 << 3;
+  const WATCH_EVENT_RENAME_TO = 1 << 4;
+  const WATCH_EVENT_RESCAN = 0x80000000;
+
+  const activeWatchers = new Set();
+
+  const packBrowserWatchEvents = (dirtyMap, rescan, maxLen) => {
+    if (maxLen < 16) return new Uint8Array(0);
+    if (rescan) {
+      const out = new Uint8Array(16);
+      new DataView(out.buffer).setUint32(0, WATCH_EVENT_RESCAN >>> 0, true);
+      return out;
+    }
+    const parts = [];
+    let written = 0;
+    for (const [name, events] of dirtyMap.entries()) {
+      const nameBytes = encoder.encode(name);
+      const recSize = (16 + nameBytes.length + 3) & ~3;
+      if (written + recSize > maxLen) {
+        if (written > 0) break;
+        const out = new Uint8Array(16);
+        new DataView(out.buffer).setUint32(0, WATCH_EVENT_RESCAN >>> 0, true);
+        return out;
+      }
+      const rec = new Uint8Array(recSize);
+      const dv = new DataView(rec.buffer);
+      dv.setUint32(0, events >>> 0, true);
+      dv.setUint32(4, 0, true);
+      dv.setUint32(8, nameBytes.length >>> 0, true);
+      dv.setUint32(12, 0, true);
+      rec.set(nameBytes, 16);
+      parts.push(rec);
+      written += recSize;
+      dirtyMap.delete(name);
+    }
+    if (written === 0) {
+      const out = new Uint8Array(16);
+      new DataView(out.buffer).setUint32(0, WATCH_EVENT_RESCAN >>> 0, true);
+      return out;
+    }
+    const out = new Uint8Array(written);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+
+  const deliverBrowserWatcher = (w) => {
+    const waiter = w.waiter;
+    if (!waiter) return;
+    if (!w.rescan && w.dirty.size === 0) return;
+    w.waiter = null;
+    const out = packBrowserWatchEvents(w.dirty, w.rescan, waiter.bufLen);
+    w.rescan = false;
+    if (out.length > 0) {
+      hostState.getGuestSlice(waiter.bufPtr, out.length).set(out);
+    }
+    hostState.enqueue(() => hostState.completeOp(waiter.ovPtr, waiter.opId, 0, 0, out.length));
+  };
+
+  const notifyBrowserWatchers = (changedPath, bits) => {
+    if (activeWatchers.size === 0 || !changedPath) return;
+    const norm = String(changedPath).replace(/\/+$/, '') || '/';
+    for (const w of activeWatchers) {
+      let rel = null;
+      if (w.isDir) {
+        const prefix = w.path === '/' ? '/' : w.path + '/';
+        if (norm.startsWith(prefix)) {
+          const rest = norm.slice(prefix.length);
+          if (rest.length > 0 && !rest.includes('/')) rel = rest;
+        }
+      } else if (norm === w.path) {
+        rel = '';
+      }
+      if (rel === null) continue;
+      if (!w.rescan) {
+        if (!w.dirty.has(rel) && w.dirty.size >= 1024) {
+          w.dirty.clear();
+          w.rescan = true;
+        } else {
+          w.dirty.set(rel, (w.dirty.get(rel) || 0) | bits);
+        }
+      }
+      deliverBrowserWatcher(w);
+    }
+  };
+
+  if (fs && !fs._watchHooked) {
+    fs._watchHooked = true;
+    const origPut = fs.putEntry.bind(fs);
+    fs.putEntry = (entry) => origPut(entry).then((res) => {
+      if (entry && entry.path) notifyBrowserWatchers(entry.path, WATCH_EVENT_CREATE | WATCH_EVENT_MODIFY);
+      return res;
+    });
+    const origRemove = fs.removeEntry.bind(fs);
+    fs.removeEntry = (targetPath) => origRemove(targetPath).then((res) => {
+      if (res !== false) notifyBrowserWatchers(targetPath, WATCH_EVENT_REMOVE);
+      return res;
+    });
+    const origRename = fs.renameEntry.bind(fs);
+    fs.renameEntry = (srcPath, dstPath) => origRename(srcPath, dstPath).then((res) => {
+      if (res !== false) {
+        notifyBrowserWatchers(srcPath, WATCH_EVENT_RENAME_FROM);
+        notifyBrowserWatchers(dstPath, WATCH_EVENT_RENAME_TO);
+      }
+      return res;
+    });
+  }
+
+  const watch_read = (ovPtr, handle, bufPtr, bufLen) => {
+    const ptr = Number(ovPtr) >>> 0;
+    const bPtr = Number(bufPtr) >>> 0;
+    const bLen = Number(bufLen) >>> 0;
+    if (bLen < 16) {
+      const opId = hostState.registerOp(ptr);
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEINVAL, 0, 0));
+      return;
+    }
+    const h = hostState.getHandle(handle);
+    if (!h || (h.type !== 'dir' && h.type !== 'file') || !h.entry || !h.entry.path) {
+      const opId = hostState.registerOp(ptr);
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEBADF, 0, 0));
+      return;
+    }
+    if (!h._watch) {
+      const normPath = String(h.entry.path).replace(/\/+$/, '') || '/';
+      const w = { path: normPath, isDir: h.type === 'dir', dirty: new Map(), rescan: false, waiter: null };
+      h._watch = w;
+      activeWatchers.add(w);
+      const prevClose = h.close;
+      h.close = () => {
+        activeWatchers.delete(w);
+        w.waiter = null;
+        if (prevClose) prevClose();
+      };
+    }
+    const w = h._watch;
+    const opId = hostState.registerOp(ptr, () => {
+      if (w.waiter && w.waiter.opId === opId) w.waiter = null;
+    });
+    w.waiter = { ovPtr: ptr, opId, bufPtr: bPtr, bufLen: bLen };
+    if (w.rescan || w.dirty.size > 0) {
+      deliverBrowserWatcher(w);
+    }
+  };
+
   const system_info_wait = (ovPtr) => {
     const ptr = Number(ovPtr) >>> 0;
     if (systemInfoSnapshot === null) systemInfoSnapshot = currentSystemContext();
@@ -4597,6 +4748,7 @@ function makeBrowserImports(hostState, fs, params = {}) {
       return 0;
     },
     system_info_wait,
+    watch_read,
 
     // ── Extension & Dynamic Library Hooks ────────────────────────────────────
     dylib_open: (ovPtr, pathPtr, pathLen, flags) => {

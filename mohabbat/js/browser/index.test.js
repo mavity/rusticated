@@ -782,6 +782,62 @@ test('system_info_wait completes when the browser locale changes', async () => {
   }
 });
 
+test('watch_read detects browser VFS changes and supports cancel', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const host = await washmhost({ test: true, memory: mem });
+  const { env, hostState, fs } = host;
+  const view = new DataView(mem.buffer);
+  const bytes = new Uint8Array(mem.buffer);
+
+  await fs.putEntry({ path: '/watchdir', type: 'dir', mode: 0o755, mtime: Date.now() });
+
+  const openOv = 1248;
+  const watchOv = 1280;
+  const pathPtr = 1400;
+  const bufPtr = 2048;
+  const bufLen = 512;
+  const dirBytes = new TextEncoder().encode('/watchdir');
+  bytes.set(dirBytes, pathPtr);
+
+  env.path_open(openOv, pathPtr, dirBytes.length, 0x2000);
+  for (let i = 0; i < 50 && hostState.completionQueue.length === 0; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  hostState.drainQueue();
+  assert.equal(view.getUint32(openOv + 4, true), wasiSuccess);
+  const dirHandle = view.getBigUint64(openOv + 16, true);
+
+  // Cancel test
+  env.watch_read(watchOv, dirHandle, bufPtr, bufLen);
+  assert.equal(hostState.hasPending(), true);
+  assert.equal(hostState.cancelOp(watchOv), true);
+  assert.equal(hostState.hasPending(), false);
+  assert.equal(view.getUint32(watchOv + 4, true), wasiECANCELED);
+
+  // Real VFS mutation test
+  view.setUint32(watchOv, 0, true);
+  view.setUint32(watchOv + 4, 0, true);
+  env.watch_read(watchOv, dirHandle, bufPtr, bufLen);
+  await fs.putEntry({ path: '/watchdir/note.txt', type: 'file', content: new TextEncoder().encode('hi'), size: 2, mode: 0o644, mtime: Date.now() });
+
+  for (let i = 0; i < 50 && hostState.completionQueue.length === 0; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(hostState.completionQueue.length > 0, 'VFS putEntry should complete watch_read');
+  hostState.drainQueue();
+  assert.equal(view.getUint32(watchOv, true), FLAG_COMPLETED);
+  assert.equal(view.getUint32(watchOv + 4, true), wasiSuccess);
+  const written = Number(view.getBigUint64(watchOv + 16, true));
+  assert.ok(written >= 16);
+  const events = view.getUint32(bufPtr, true);
+  const pathLen = view.getUint32(bufPtr + 8, true);
+  assert.ok(events !== 0);
+  const name = new TextDecoder().decode(bytes.subarray(bufPtr + 16, bufPtr + 16 + pathLen));
+  assert.equal(name, 'note.txt');
+
+  env.handle_close(dirHandle);
+});
+
 test('Parked event loop waits for stdin and exits only on explicit process exit', async () => {
   const hostState = new HostState(new WebAssembly.Memory({ initial: 1 }));
   let runCount = 0;

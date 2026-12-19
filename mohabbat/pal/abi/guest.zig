@@ -66,6 +66,22 @@ pub const PATH_SET_TIMES_FLAG_NOFOLLOW: u32 = 1 << 4;
 pub const NET_OPEN_FLAG_LISTEN: u32 = 1 << 0;
 pub const NET_OPEN_FLAG_IPV6: u32 = 1 << 1;
 
+pub const WATCH_EVENT_CREATE: u32 = 1 << 0;
+pub const WATCH_EVENT_MODIFY: u32 = 1 << 1;
+pub const WATCH_EVENT_REMOVE: u32 = 1 << 2;
+pub const WATCH_EVENT_RENAME_FROM: u32 = 1 << 3;
+pub const WATCH_EVENT_RENAME_TO: u32 = 1 << 4;
+pub const WATCH_EVENT_ATTRIB: u32 = 1 << 5;
+pub const WATCH_EVENT_IS_DIR: u32 = 1 << 6;
+pub const WATCH_EVENT_RESCAN: u32 = 1 << 31;
+
+pub const AbiWatchEvent = extern struct {
+    events: u32,
+    cookie: u32,
+    path_len: u32,
+    _pad: u32 = 0,
+};
+
 pub const AbiDirEntryHeader = extern struct {
     kind: u32,
     name_len: u32,
@@ -206,6 +222,7 @@ pub const PalAbiTable = extern struct {
     tty_set_size: *const fn (u64, u32, u32) callconv(pal_cc) u32,
     fd_isatty: *const fn (u32) callconv(pal_cc) u32,
     system_info_wait: *const fn (*Overlapped) callconv(pal_cc) void,
+    watch_read: *const fn (*Overlapped, u64, [*]u8, usize) callconv(pal_cc) void,
 };
 
 comptime {
@@ -214,7 +231,8 @@ comptime {
     if (@sizeOf(AbiStat) != 112) @compileError("AbiStat must be 112 bytes");
     if (@sizeOf(AbiMemorySlot) != 16) @compileError("AbiMemorySlot must be 16 bytes");
     if (@sizeOf(AbiPlatformInfo) != 1328) @compileError("AbiPlatformInfo must be 1328 bytes");
-    if (@sizeOf(PalAbiTable) != 50 * 8) @compileError("PalAbiTable must be 50 slots (400 bytes)");
+    if (@sizeOf(AbiWatchEvent) != 16) @compileError("AbiWatchEvent must be 16 bytes");
+    if (@sizeOf(PalAbiTable) != 51 * 8) @compileError("PalAbiTable must be 51 slots (408 bytes)");
 }
 
 test "ABI struct sizes and offsets" {
@@ -222,6 +240,8 @@ test "ABI struct sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(ProcessSpawnOverlapped));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(AbiStat));
     try std.testing.expectEqual(@as(usize, 1328), @sizeOf(AbiPlatformInfo));
-    try std.testing.expectEqual(@as(usize, 400), @sizeOf(PalAbiTable));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(AbiWatchEvent));
+    try std.testing.expectEqual(@as(usize, 408), @sizeOf(PalAbiTable));
     try std.testing.expectEqual(@as(usize, 0x188), @offsetOf(PalAbiTable, "system_info_wait"));
+    try std.testing.expectEqual(@as(usize, 0x190), @offsetOf(PalAbiTable, "watch_read"));
 }

@@ -115,6 +115,7 @@ pub const O_CREAT: u32 = 0x40;
 pub const O_EXCL: u32 = 0x80;
 pub const O_TRUNC: u32 = 0x200;
 pub const O_APPEND: u32 = 0x400;
+pub const O_DIRECTORY: u32 = 0x2000;
 
 /// Map WASI/Rusticated errno to Linux aarch64 errno.
 pub fn wasiToLinuxErrno(e: u32) i64 {
@@ -190,4 +191,21 @@ pub extern "env" fn net_lookup(ov: *Overlapped, host_ptr: [*]const u8, host_len:
 pub extern "env" fn process_spawn(ov: *Overlapped, cfg_ptr: [*]const u8, cfg_len: u32) void;
 pub extern "env" fn process_pipe(ov: *Overlapped) void;
 pub extern "env" fn process_wait(ov: *Overlapped, proc_handle: u64) void;
+pub const WATCH_EVENT_CREATE: u32 = 1 << 0;
+pub const WATCH_EVENT_MODIFY: u32 = 1 << 1;
+pub const WATCH_EVENT_REMOVE: u32 = 1 << 2;
+pub const WATCH_EVENT_RENAME_FROM: u32 = 1 << 3;
+pub const WATCH_EVENT_RENAME_TO: u32 = 1 << 4;
+pub const WATCH_EVENT_ATTRIB: u32 = 1 << 5;
+pub const WATCH_EVENT_IS_DIR: u32 = 1 << 6;
+pub const WATCH_EVENT_RESCAN: u32 = 1 << 31;
+
+pub const AbiWatchEvent = extern struct {
+    events: u32,
+    cookie: u32,
+    path_len: u32,
+    _pad: u32 = 0,
+};
+
 pub extern "env" fn signal_wait(ov: *Overlapped, signum: u32) void;
+pub extern "env" fn watch_read(ov: *Overlapped, handle: u64, buf_ptr: [*]u8, buf_len: u32) void;
