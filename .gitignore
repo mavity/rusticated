@@ -1,6 +1,8 @@
 /target/
 /harness/node_modules/
 /node-host/node_modules/
+/dload/.zig-cache/
+/dload/zig-out/
 /rusticated_demo.txt
 /harness-capture.md
 /mohab.bat

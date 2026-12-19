@@ -1120,15 +1120,7 @@ func patchWasiStatMode(content string) (string, error) {
 }
 
 func buildDloadWorkers(ws string, verbose bool) error {
-	vlogf(verbose, "🍆  Building dload workers...\n")
-	brotStubsDir := filepath.Join(ws, "target", "brot-stubs")
-	if err := ensureBrotStubs(brotStubsDir); err != nil {
-		return err
-	}
-	darwinStubsDir := filepath.Join(ws, "target", "darwin-stubs")
-	if err := ensureDarwinStubs(darwinStubsDir); err != nil {
-		return err
-	}
+	vlogf(verbose, "🍆  Building dload workers with Zig...\n")
 	elfStubsBaseDir := filepath.Join(ws, "target", "dload-elf-stubs")
 	if err := ensureElfDloadStubs(elfStubsBaseDir); err != nil {
 		return err
@@ -1140,76 +1132,64 @@ func buildDloadWorkers(ws string, verbose bool) error {
 	androidArm32Stubs := filepath.ToSlash(filepath.Join(elfStubsBaseDir, "linux-android-arm32"))
 
 	type workerTarget struct {
-		flavour   string
-		target    string
-		rustflags []string
-		outExt    string
+		flavour string
+		args    []string
+		outExt  string
 	}
 
 	targets := []workerTarget{
 		{
-			flavour:   "windows-amd64",
-			target:    "x86_64-pc-windows-gnullvm",
-			rustflags: []string{"'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", filepath.ToSlash(brotStubsDir))},
-			outExt:    ".exe",
+			flavour: "windows-amd64",
+			args:    []string{"build", "-Dtarget=x86_64-windows-gnu", "--release=small"},
+			outExt:  ".exe",
 		},
 		{
-			flavour:   "windows-arm64",
-			target:    "aarch64-pc-windows-gnullvm",
-			rustflags: []string{"'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", filepath.ToSlash(brotStubsDir))},
-			outExt:    ".exe",
+			flavour: "windows-arm64",
+			args:    []string{"build", "-Dtarget=aarch64-windows-gnu", "--release=small"},
+			outExt:  ".exe",
 		},
 		{
-			flavour:   "darwin-arm64",
-			target:    "aarch64-apple-darwin",
-			rustflags: []string{"'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=darwin-lld'", "'-Z'", "'unstable-options'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", filepath.ToSlash(darwinStubsDir))},
-			outExt:    "",
+			flavour: "darwin-arm64",
+			args:    []string{"build", "-Dtarget=aarch64-macos-none", "--release=small"},
+			outExt:  "",
 		},
 		{
-			flavour:   "linux-gnu-amd64",
-			target:    "x86_64-unknown-linux-musl",
-			rustflags: []string{"'-C'", "'link-self-contained=no'", "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", "'relocation-model=pic'", "'-C'", "'link-arg=-Bdynamic'", "'-C'", "'link-arg=-pie'", "'-C'", "'link-arg=--dynamic-linker=/lib64/ld-linux-x86-64.so.2'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", gnuAmd64Stubs), "'-C'", "'link-arg=-ldl'", "'-C'", "'link-arg=-lc'"},
-			outExt:    "",
+			flavour: "linux-gnu-amd64",
+			args:    []string{"build", "-Dtarget=x86_64-linux-musl", "-Dos-kind=2", "-Ddynamic-linker=/lib64/ld-linux-x86-64.so.2", "-Delf-stubs-dir=" + gnuAmd64Stubs, "--release=small"},
+			outExt:  "",
 		},
 		{
-			flavour:   "linux-gnu-arm64",
-			target:    "aarch64-unknown-linux-musl",
-			rustflags: []string{"'-C'", "'link-self-contained=no'", "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", "'relocation-model=pic'", "'-C'", "'link-arg=-Bdynamic'", "'-C'", "'link-arg=-pie'", "'-C'", "'link-arg=--dynamic-linker=/lib/ld-linux-aarch64.so.1'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", gnuArm64Stubs), "'-C'", "'link-arg=-ldl'", "'-C'", "'link-arg=-lc'"},
-			outExt:    "",
+			flavour: "linux-gnu-arm64",
+			args:    []string{"build", "-Dtarget=aarch64-linux-musl", "-Dos-kind=2", "-Ddynamic-linker=/lib/ld-linux-aarch64.so.1", "-Delf-stubs-dir=" + gnuArm64Stubs, "--release=small"},
+			outExt:  "",
 		},
 		{
-			flavour:   "linux-gnu-arm32",
-			target:    "armv7-unknown-linux-musleabihf",
-			rustflags: []string{"'-C'", "'link-self-contained=no'", "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", "'relocation-model=pic'", "'-C'", "'link-arg=-Bdynamic'", "'-C'", "'link-arg=-pie'", "'-C'", "'link-arg=--dynamic-linker=/lib/ld-linux-armhf.so.3'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", gnuArm32Stubs), "'-C'", "'link-arg=-ldl'", "'-C'", "'link-arg=-lc'"},
-			outExt:    "",
+			flavour: "linux-gnu-arm32",
+			args:    []string{"build", "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a", "-Dos-kind=2", "-Ddynamic-linker=/lib/ld-linux-armhf.so.3", "-Delf-stubs-dir=" + gnuArm32Stubs, "--release=small"},
+			outExt:  "",
 		},
 		{
-			flavour:   "linux-android-arm64",
-			target:    "aarch64-unknown-linux-musl",
-			rustflags: []string{"'-C'", "'link-self-contained=no'", "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", "'relocation-model=pic'", "'-C'", "'link-arg=-Bdynamic'", "'-C'", "'link-arg=-pie'", "'-C'", "'link-arg=--dynamic-linker=/system/bin/linker64'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", androidArm64Stubs), "'-C'", "'link-arg=-ldl'", "'-C'", "'link-arg=-lc'"},
-			outExt:    "",
+			flavour: "linux-android-arm64",
+			args:    []string{"build", "-Dtarget=aarch64-linux-musl", "-Dos-kind=4", "-Ddynamic-linker=/system/bin/linker64", "-Delf-stubs-dir=" + androidArm64Stubs, "--release=small"},
+			outExt:  "",
 		},
 		{
-			flavour:   "linux-android-arm32",
-			target:    "armv7-unknown-linux-musleabihf",
-			rustflags: []string{"'-C'", "'link-self-contained=no'", "'-C'", "'linker=rust-lld'", "'-C'", "'linker-flavor=ld.lld'", "'-C'", "'relocation-model=pic'", "'-C'", "'link-arg=-Bdynamic'", "'-C'", "'link-arg=-pie'", "'-C'", "'link-arg=--dynamic-linker=/system/bin/linker'", "'-C'", fmt.Sprintf("'link-arg=-L%s'", androidArm32Stubs), "'-C'", "'link-arg=-ldl'", "'-C'", "'link-arg=-lc'"},
-			outExt:    "",
+			flavour: "linux-android-arm32",
+			args:    []string{"build", "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a", "-Dos-kind=4", "-Ddynamic-linker=/system/bin/linker", "-Delf-stubs-dir=" + androidArm32Stubs, "--release=small"},
+			outExt:  "",
 		},
 	}
 
-	embeddedDir := filepath.Join(ws, "dload", "embedded")
+	dloadDir := filepath.Join(ws, "dload")
+	embeddedDir := filepath.Join(dloadDir, "embedded")
 	if err := os.MkdirAll(embeddedDir, 0o755); err != nil {
 		return err
 	}
 
 	for _, wt := range targets {
-		args := []string{"build", "-p", "dload", "--release", "--target", wt.target}
-		if len(wt.rustflags) > 0 {
-			args = append(args, "--config", fmt.Sprintf("target.%s.rustflags=[%s]", wt.target, strings.Join(wt.rustflags, ", ")))
-		}
-		cmd := rustCommand("cargo", args...)
-		cmd.Dir = ws
-		if err := runCmd(cmd, fmt.Sprintf("cargo build dload for %s", wt.flavour), verbose); err != nil {
+		cmd := exec.Command("zig", wt.args...)
+		cmd.Dir = dloadDir
+		if err := runCmd(cmd, fmt.Sprintf("zig build dload for %s", wt.flavour), verbose); err != nil {
 			return fmt.Errorf("build dload %s: %w", wt.flavour, err)
 		}
 
@@ -1217,7 +1197,7 @@ func buildDloadWorkers(ws string, verbose bool) error {
 		if strings.HasPrefix(wt.flavour, "windows") {
 			binSrcName += ".exe"
 		}
-		srcPath := filepath.Join(ws, "target", wt.target, "release", binSrcName)
+		srcPath := filepath.Join(dloadDir, "zig-out", "bin", binSrcName)
 		data, err := os.ReadFile(srcPath)
 		if err != nil {
 			return fmt.Errorf("read dload %s: %w", wt.flavour, err)
@@ -1233,7 +1213,7 @@ func buildDloadWorkers(ws string, verbose bool) error {
 
 func ensureElfDloadStubs(baseDir string) error {
 	dlSyms := []string{"dlopen", "dlsym", "dlclose", "dlerror"}
-	cSyms := []string{"malloc", "free", "read", "write", "usleep", "getauxval", "_exit"}
+	cSyms := []string{"malloc", "realloc", "free", "memcpy", "strlen", "read", "write", "usleep", "getauxval", "_exit"}
 
 	type stubSpec struct {
 		subDir   string

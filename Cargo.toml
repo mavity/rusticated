@@ -1,5 +1,5 @@
 [workspace]
-members = ["rusticated-rust", "demo", "demo/loch", "kabibi-rust", "dload"]
+members = ["rusticated-rust", "demo", "demo/loch", "kabibi-rust"]
 resolver = "3"
 
 
