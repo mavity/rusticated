@@ -202,7 +202,7 @@ func clampInt(v, lo, hi int) int {
 }
 
 func numberPrinterFromEnv() *message.Printer {
-	for _, key := range []string{"LC_ALL", "LC_NUMERIC", "LANG"} {
+	for _, key := range []string{"", "", "LANG"} {
 		locale := strings.TrimSpace(os.Getenv(key))
 		if locale == "" {
 			continue

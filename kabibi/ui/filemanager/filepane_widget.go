@@ -146,15 +146,17 @@ type FileItem struct {
 	selected   bool
 	size       int64
 	mode       os.FileMode
+	modTime    time.Time
 	metaLoaded bool
 }
 
-func (f FileItem) Name() string      { return f.name }
-func (f FileItem) IsDir() bool       { return f.isDir }
-func (f FileItem) IsExec() bool      { return f.isExec }
-func (f FileItem) Selected() bool    { return f.selected }
-func (f FileItem) Size() int64       { return f.size }
-func (f FileItem) Mode() os.FileMode { return f.mode }
+func (f FileItem) Name() string       { return f.name }
+func (f FileItem) IsDir() bool        { return f.isDir }
+func (f FileItem) IsExec() bool       { return f.isExec }
+func (f FileItem) Selected() bool     { return f.selected }
+func (f FileItem) Size() int64        { return f.size }
+func (f FileItem) Mode() os.FileMode  { return f.mode }
+func (f FileItem) ModTime() time.Time { return f.modTime }
 
 type fileItem = FileItem
 
@@ -199,24 +201,27 @@ func IsExecutableFile(path string) bool {
 	return info.Mode()&0o111 != 0
 }
 
-func numberPrinterFromEnv() *message.Printer {
-	for _, key := range []string{"LC_ALL", "LC_NUMERIC", "LANG"} {
-		locale := strings.TrimSpace(os.Getenv(key))
-		if locale == "" {
-			continue
-		}
-		locale = strings.SplitN(locale, "@", 2)[0]
-		locale = strings.SplitN(locale, ".", 2)[0]
-		if strings.EqualFold(locale, "C") || strings.EqualFold(locale, "POSIX") {
-			continue
-		}
-		locale = strings.ReplaceAll(locale, "_", "-")
-		tag, err := language.Parse(locale)
-		if err == nil && tag != language.Und {
-			return message.NewPrinter(tag)
-		}
+func systemLocaleTag() language.Tag {
+	sysLocale := strings.TrimSpace(platform.SystemLocale())
+	if sysLocale == "" {
+		return language.Und
 	}
-	return message.NewPrinter(language.English)
+	sysLocale = strings.ReplaceAll(sysLocale, "_", "-")
+	if tag, err := language.Parse(sysLocale); err == nil && tag != language.Und {
+		return tag
+	}
+	return language.Und
+}
+
+func numberPrinterForTag(tag language.Tag) *message.Printer {
+	if tag == language.Und {
+		return message.NewPrinter(language.English)
+	}
+	return message.NewPrinter(tag)
+}
+
+func numberPrinterFromSystem() *message.Printer {
+	return numberPrinterForTag(systemLocaleTag())
 }
 
 func (w *FilePaneWidget) formatNumber(value any) string {
@@ -233,10 +238,11 @@ const (
 )
 
 type retainedMeta struct {
-	size   int64
-	mode   os.FileMode
-	isExec bool
-	valid  bool
+	size    int64
+	mode    os.FileMode
+	modTime time.Time
+	isExec  bool
+	valid   bool
 }
 
 type statSweepEntry struct {
@@ -266,13 +272,14 @@ type statHint struct {
 }
 
 type statUpdate struct {
-	name   string
-	path   string
-	size   int64
-	mode   os.FileMode
-	isDir  bool
-	isExec bool
-	err    error
+	name    string
+	path    string
+	size    int64
+	mode    os.FileMode
+	modTime time.Time
+	isDir   bool
+	isExec  bool
+	err     error
 }
 
 type statBatch struct {
@@ -329,7 +336,7 @@ func NewFilePaneWidget(title string) *FilePaneWidget {
 	return &FilePaneWidget{
 		Title:         title,
 		service:       &OsFSService{},
-		numberPrinter: numberPrinterFromEnv(),
+		numberPrinter: numberPrinterFromSystem(),
 		statsDone:     true,
 	}
 }
@@ -528,10 +535,11 @@ func (w *FilePaneWidget) ensureSelectedColumnVisible() {
 func (w *FilePaneWidget) captureRetainedMeta() {
 	if item, ok := w.SelectedItem(); ok && item.metaLoaded {
 		w.lastMeta = retainedMeta{
-			size:   item.size,
-			mode:   item.mode,
-			isExec: item.isExec,
-			valid:  true,
+			size:    item.size,
+			mode:    item.mode,
+			modTime: item.modTime,
+			isExec:  item.isExec,
+			valid:   true,
 		}
 	}
 }
@@ -893,12 +901,13 @@ func statOneEntry(svc FSService, dir, name string, pathext []string) statUpdate 
 	mode := info.Mode()
 	isDir := mode.IsDir()
 	return statUpdate{
-		name:   name,
-		path:   path,
-		size:   info.Size(),
-		mode:   mode,
-		isDir:  isDir,
-		isExec: !isDir && isExecutableFromInfo(path, info, pathext),
+		name:    name,
+		path:    path,
+		size:    info.Size(),
+		mode:    mode,
+		modTime: latestFileTime(info),
+		isDir:   isDir,
+		isExec:  !isDir && isExecutableFromInfo(path, info, pathext),
 	}
 }
 
@@ -950,6 +959,7 @@ func (w *FilePaneWidget) applyStatBatch(batch statBatch) {
 		prevIsDir := w.items[idx].isDir
 		w.items[idx].size = upd.size
 		w.items[idx].mode = upd.mode
+		w.items[idx].modTime = upd.modTime
 		w.items[idx].isDir = upd.isDir
 		w.items[idx].isExec = upd.isExec
 		w.items[idx].metaLoaded = true
@@ -958,10 +968,11 @@ func (w *FilePaneWidget) applyStatBatch(batch statBatch) {
 		}
 		if upd.name == selectedName {
 			w.lastMeta = retainedMeta{
-				size:   upd.size,
-				mode:   upd.mode,
-				isExec: upd.isExec,
-				valid:  true,
+				size:    upd.size,
+				mode:    upd.mode,
+				modTime: upd.modTime,
+				isExec:  upd.isExec,
+				valid:   true,
 			}
 		}
 	}

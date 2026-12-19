@@ -2,6 +2,7 @@ package dialog
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -1821,7 +1822,33 @@ func SummarizeSources(sources []string) string {
 	if len(sources) == 1 {
 		return filepath.Base(sources[0])
 	}
-	return fmt.Sprintf("%d items", len(sources))
+	files := 0
+	dirs := 0
+	for _, src := range sources {
+		if info, err := os.Stat(src); err == nil && info.IsDir() {
+			dirs++
+		} else {
+			files++
+		}
+	}
+	return formatFileDirCount(files, dirs)
+}
+
+func formatFileDirCount(files, dirs int) string {
+	plural := func(n int, singular, plural string) string {
+		if n == 1 {
+			return fmt.Sprintf("1 %s", singular)
+		}
+		return fmt.Sprintf("%d %s", n, plural)
+	}
+	switch {
+	case files > 0 && dirs > 0:
+		return plural(files, "file", "files") + " and " + plural(dirs, "directory", "directories")
+	case dirs > 0:
+		return plural(dirs, "directory", "directories")
+	default:
+		return plural(files, "file", "files")
+	}
 }
 
 var (

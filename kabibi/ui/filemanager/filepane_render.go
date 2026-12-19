@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/mattn/go-runewidth"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
+	"golang.org/x/text/language"
 	"golang.org/x/text/message"
 	"golang.org/x/text/number"
 )
@@ -61,9 +63,6 @@ func desiredColWidthForItems(items []fileItem) int {
 	desired := baseDesiredColWidth
 	for _, item := range items {
 		needed := runewidth.StringWidth(item.name) + 1
-		for _, rn := range entryIndicators(item) {
-			needed += runewidth.RuneWidth(rn)
-		}
 		if needed > desired {
 			desired = needed
 			if desired >= maxDesiredColWidth {
@@ -165,6 +164,8 @@ type paneRenderState struct {
 	SearchPos       int
 	SearchMatch     bool
 	NumberPrinter   *message.Printer
+	LocaleTag       language.Tag
+	Now             time.Time
 }
 
 func makeCell(r rune, fg, bg terminal.Color, bold bool) Cell {
@@ -202,7 +203,7 @@ func truncateStringToWidth(s string, maxWidth int) string {
 
 func formatNumberWithPrinter(printer *message.Printer, value any) string {
 	if printer == nil {
-		printer = numberPrinterFromEnv()
+		printer = numberPrinterFromSystem()
 	}
 	return printer.Sprintf("%v", number.Decimal(value))
 }
@@ -211,26 +212,150 @@ func fileItemsTotals(items []fileItem) (int, uint64) {
 	count := 0
 	var total uint64
 	for _, item := range items {
-		if item.name == ".." || item.isDir {
+		if item.name == ".." {
 			continue
 		}
 		count++
-		if item.size > 0 {
+		if !item.isDir && item.size > 0 {
 			total += uint64(item.size)
 		}
 	}
 	return count, total
 }
 
+func hasFiles(items []fileItem) bool {
+	for _, item := range items {
+		if item.name != ".." && !item.isDir {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSelectedFiles(items []fileItem) bool {
+	for _, item := range items {
+		if item.name != ".." && !item.isDir && item.selected {
+			return true
+		}
+	}
+	return false
+}
+
+func fileTimeLayoutForTag(tag language.Tag) string {
+	if tag == language.Und {
+		return "2006-01-02 15:04:05"
+	}
+	base, _ := tag.Base()
+	region, _ := tag.Region()
+	switch base.String() {
+	case "ja", "zh", "ko", "sv", "lt", "hu", "ca", "eo":
+		return "2006-01-02 15:04:05"
+	case "de", "ru", "pl", "cs", "sk", "fi", "no", "nb", "nn", "da", "ro", "tr", "uk", "bg", "hr", "sl", "sr", "et", "lv":
+		return "02.01.2006 15:04:05"
+	case "en":
+		if region.String() == "US" {
+			return "01/02/2006 15:04:05"
+		}
+		if region.String() == "CA" || region.String() == "ZA" {
+			return "2006-01-02 15:04:05"
+		}
+		return "02/01/2006 15:04:05"
+	default:
+		return "02/01/2006 15:04:05"
+	}
+}
+
+func formatFileTime(t time.Time, tag language.Tag) string {
+	if t.IsZero() {
+		return ""
+	}
+	if tag == language.Und {
+		tag = systemLocaleTag()
+	}
+	return t.Local().Format(fileTimeLayoutForTag(tag))
+}
+
+type styledSpan struct {
+	text      string
+	highlight bool
+}
+
+func fileTimeHighlightFlags(t, now time.Time) (hlYear, hlMonth, hlDay, hlHour, hlMin, hlSec bool) {
+	t = t.Local()
+	now = now.Local()
+
+	sameYear := t.Year() == now.Year()
+	sameMonth := sameYear && t.Month() == now.Month()
+	sameDay := sameMonth && t.Day() == now.Day()
+
+	if !sameDay {
+		hlDay = true
+		if !sameMonth {
+			hlMonth = true
+		}
+		if !sameYear {
+			hlYear = true
+		}
+	}
+
+	diff := now.Sub(t)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff <= 25*time.Hour {
+		sameHour := sameDay && t.Hour() == now.Hour()
+		if !sameHour {
+			hlHour = true
+			hlMin = true
+		} else if diff < 4*time.Minute {
+			hlMin = true
+			hlSec = true
+		} else {
+			hlMin = true
+		}
+	}
+	return hlYear, hlMonth, hlDay, hlHour, hlMin, hlSec
+}
+
+func styledFileTimeSpans(t, now time.Time, tag language.Tag) []styledSpan {
+	if t.IsZero() {
+		return nil
+	}
+	if tag == language.Und {
+		tag = systemLocaleTag()
+	}
+	t = t.Local()
+	hlY, hlMo, hlD, hlH, hlMi, hlS := fileTimeHighlightFlags(t, now)
+	ys := styledSpan{text: t.Format("2006"), highlight: hlY}
+	mos := styledSpan{text: t.Format("01"), highlight: hlMo}
+	ds := styledSpan{text: t.Format("02"), highlight: hlD}
+	hs := styledSpan{text: t.Format("15"), highlight: hlH}
+	mis := styledSpan{text: t.Format("04"), highlight: hlMi}
+	ss := styledSpan{text: t.Format("05"), highlight: hlS}
+
+	var dateSpans []styledSpan
+	switch fileTimeLayoutForTag(tag) {
+	case "2006-01-02 15:04:05":
+		dateSpans = []styledSpan{ys, {text: "-"}, mos, {text: "-"}, ds}
+	case "02.01.2006 15:04:05":
+		dateSpans = []styledSpan{ds, {text: "."}, mos, {text: "."}, ys}
+	case "01/02/2006 15:04:05":
+		dateSpans = []styledSpan{mos, {text: "/"}, ds, {text: "/"}, ys}
+	default:
+		dateSpans = []styledSpan{ds, {text: "/"}, mos, {text: "/"}, ys}
+	}
+	return append(dateSpans, styledSpan{text: " "}, hs, styledSpan{text: ":"}, mis, styledSpan{text: ":"}, ss)
+}
+
 func selectedFileItemsTotals(items []fileItem) (int, uint64) {
 	count := 0
 	var total uint64
 	for _, item := range items {
-		if item.name == ".." || item.isDir || !item.selected {
+		if item.name == ".." || !item.selected {
 			continue
 		}
 		count++
-		if item.size > 0 {
+		if !item.isDir && item.size > 0 {
 			total += uint64(item.size)
 		}
 	}
@@ -421,11 +546,13 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 	metaValid := item.metaLoaded
 	displayMode := item.mode
 	displaySize := item.size
+	displayTime := item.modTime
 	displayExec := item.isExec
 	if !item.metaLoaded && s.LastMeta.valid {
 		metaValid = true
 		displayMode = s.LastMeta.mode
 		displaySize = s.LastMeta.size
+		displayTime = s.LastMeta.modTime
 		displayExec = s.LastMeta.isExec
 	}
 
@@ -439,35 +566,81 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 	if metaValid && displayExec && !item.isDir {
 		flags = append(flags, "X")
 	}
-	suffix := ""
+	attrChunk := ""
 	if len(flags) > 0 {
-		suffix = fmt.Sprintf("[%s]", strings.Join(flags, ","))
+		attrChunk = fmt.Sprintf("[%s]", strings.Join(flags, ","))
 	}
 	if metaValid {
-		if suffix != "" {
-			suffix += " "
+		if attrChunk != "" {
+			attrChunk += " "
 		}
-		suffix += displayMode.Perm().String()
+		attrChunk += displayMode.Perm().String()
 	}
-	sizeStart := -1
+	now := s.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var timeSpans []styledSpan
+	timeChunk := ""
+	if metaValid && !displayTime.IsZero() {
+		timeSpans = styledFileTimeSpans(displayTime, now, s.LocaleTag)
+		var b strings.Builder
+		for _, sp := range timeSpans {
+			b.WriteString(sp.text)
+		}
+		timeChunk = b.String()
+	}
+	sizeChunk := ""
 	if !item.isDir && metaValid {
-		if suffix != "" {
-			sizeStart = runewidth.StringWidth(suffix) + 1
-			suffix += " "
-		} else {
-			sizeStart = 0
+		sizeChunk = formatNumberWithPrinter(s.NumberPrinter, displaySize) + "b"
+	}
+
+	type footerChunk struct {
+		text   string
+		spans  []styledSpan
+		isSize bool
+	}
+	chunks := make([]footerChunk, 0, 3)
+	if attrChunk != "" {
+		chunks = append(chunks, footerChunk{text: attrChunk})
+	}
+	if timeChunk != "" {
+		chunks = append(chunks, footerChunk{text: timeChunk, spans: timeSpans})
+	}
+	if sizeChunk != "" {
+		chunks = append(chunks, footerChunk{text: sizeChunk, isSize: true})
+	}
+
+	const chunkGap = 2
+	joinWidth := func(cs []footerChunk) int {
+		if len(cs) == 0 {
+			return 0
 		}
-		suffix += formatNumberWithPrinter(s.NumberPrinter, displaySize) + "b"
+		w := 0
+		for i, c := range cs {
+			if i > 0 {
+				w += chunkGap
+			}
+			w += runewidth.StringWidth(c.text)
+		}
+		return w
 	}
+
 	availableWidth := s.Width - 2
-	if suffixWidth := runewidth.StringWidth(suffix); suffixWidth > availableWidth {
-		suffix = truncateStringToWidth(suffix, availableWidth)
+	// Omit whole chunks in order: attributes, then time, then size.
+	for len(chunks) > 0 && joinWidth(chunks)+chunkGap > availableWidth {
+		chunks = chunks[1:]
 	}
-	suffixWidth := runewidth.StringWidth(suffix)
-	suffixX := s.Width - 1 - suffixWidth
-	nameWidth := suffixX - 2
-	if nameWidth < 0 {
-		nameWidth = 0
+
+	suffixWidth := joinWidth(chunks)
+	suffixX := s.Width - 1
+	nameWidth := availableWidth
+	if suffixWidth > 0 {
+		suffixX = s.Width - 1 - suffixWidth
+		nameWidth = suffixX - chunkGap
+		if nameWidth < 0 {
+			nameWidth = 0
+		}
 	}
 	name := truncateStringToWidth(displayName, nameWidth)
 	col := 1
@@ -479,21 +652,44 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 		col += runewidth.RuneWidth(rn)
 	}
 	col = suffixX
-	suffixOffset := 0
-	for _, rn := range suffix {
-		if col >= s.Width-1 {
-			break
+	for i, chunk := range chunks {
+		if i > 0 {
+			for g := 0; g < chunkGap && col < s.Width-1; g++ {
+				buf.Set(col, detailY, makeCell(' ', colorGray, colorBlue, false))
+				col++
+			}
 		}
-		fg := colorGray
-		if faded {
-			fg = colorFadedMeta
-		} else if sizeStart >= 0 && suffixOffset >= sizeStart && unicode.IsDigit(rn) {
-			fg = colorBrightCyan
+		if len(chunk.spans) > 0 {
+			for _, sp := range chunk.spans {
+				fg := colorGray
+				if faded {
+					fg = colorFadedMeta
+				} else if sp.highlight {
+					fg = colorBrightCyan
+				}
+				for _, rn := range sp.text {
+					if col >= s.Width-1 {
+						break
+					}
+					buf.Set(col, detailY, makeCell(rn, fg, colorBlue, false))
+					col += runewidth.RuneWidth(rn)
+				}
+			}
+			continue
 		}
-		buf.Set(col, detailY, makeCell(rn, fg, colorBlue, false))
-		runeWidth := runewidth.RuneWidth(rn)
-		col += runeWidth
-		suffixOffset += runeWidth
+		for _, rn := range chunk.text {
+			if col >= s.Width-1 {
+				break
+			}
+			fg := colorGray
+			if faded {
+				fg = colorFadedMeta
+			} else if chunk.isSize && unicode.IsDigit(rn) {
+				fg = colorBrightCyan
+			}
+			buf.Set(col, detailY, makeCell(rn, fg, colorBlue, false))
+			col += runewidth.RuneWidth(rn)
+		}
 	}
 }
 
@@ -513,14 +709,10 @@ func renderPaneSelectedTotals(buf *CellBuf, width, y int, items []fileItem, stat
 	tsW := runewidth.StringWidth(totalSizeStr)
 
 	selCountStr := formatNumberWithPrinter(printer, int64(selCount))
-	selSizeStr := formatNumberWithPrinter(printer, selTotal) + "b"
 	scW := runewidth.StringWidth(selCountStr)
-	ssW := runewidth.StringWidth(selSizeStr)
 
 	selCountEnd := 5 + tcW
 	selCountStart := selCountEnd - scW
-	selSizeEnd := 8 + tcW + tsW
-	selSizeStart := selSizeEnd - ssW
 
 	setIfInside := func(col int, rn rune, fg terminal.Color) {
 		if col >= 1 && col < width-1 {
@@ -542,14 +734,21 @@ func renderPaneSelectedTotals(buf *CellBuf, width, y int, items []fileItem, stat
 	}
 	setIfInside(selCountEnd, ']', colorGray)
 
-	col = selSizeStart
-	for _, rn := range selSizeStr {
-		fg := colorGray
-		if unicode.IsDigit(rn) {
-			fg = colorYellow
+	if hasSelectedFiles(items) {
+		selSizeStr := formatNumberWithPrinter(printer, selTotal) + "b"
+		ssW := runewidth.StringWidth(selSizeStr)
+		selSizeEnd := 8 + tcW + tsW
+		selSizeStart := selSizeEnd - ssW
+
+		col = selSizeStart
+		for _, rn := range selSizeStr {
+			fg := colorGray
+			if unicode.IsDigit(rn) {
+				fg = colorYellow
+			}
+			setIfInside(col, rn, fg)
+			col += runewidth.RuneWidth(rn)
 		}
-		setIfInside(col, rn, fg)
-		col += runewidth.RuneWidth(rn)
 	}
 }
 
@@ -560,8 +759,11 @@ func renderPaneTotal(buf *CellBuf, width, height int, items []fileItem, statsDon
 	if fadedTotal && hasLastTotal {
 		displayTotal = lastTotal
 	}
-	prefix := fmt.Sprintf("[%s]──", formatNumberWithPrinter(printer, int64(count)))
-	totalPart := fmt.Sprintf("%sb", formatNumberWithPrinter(printer, displayTotal))
+	showSize := hasFiles(items)
+	prefix := fmt.Sprintf("[%s]", formatNumberWithPrinter(printer, int64(count)))
+	if showSize {
+		prefix += "──"
+	}
 	y := height - 1
 	col := 4
 	for _, rn := range prefix {
@@ -575,6 +777,10 @@ func renderPaneTotal(buf *CellBuf, width, height int, items []fileItem, statsDon
 		buf.Set(col, y, makeCell(rn, fg, colorBlue, false))
 		col += runewidth.RuneWidth(rn)
 	}
+	if !showSize {
+		return
+	}
+	totalPart := fmt.Sprintf("%sb", formatNumberWithPrinter(printer, displayTotal))
 	for _, rn := range totalPart {
 		if col >= width-1 {
 			break

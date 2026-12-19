@@ -1,6 +1,8 @@
 package dialog
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -186,5 +188,39 @@ func TestProgressCollisionFrameExpandsInPlaceAndResolves(t *testing.T) {
 	}
 	if selected != filemanager.ColSkipAll {
 		t.Fatalf("collision choice = %v, want skip all", selected)
+	}
+}
+
+func TestSummarizeSources(t *testing.T) {
+	root := t.TempDir()
+	f1 := filepath.Join(root, "a.txt")
+	f2 := filepath.Join(root, "b.txt")
+	d1 := filepath.Join(root, "dir1")
+	d2 := filepath.Join(root, "dir2")
+	for _, f := range []string{f1, f2} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range []string{d1, d2} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := SummarizeSources([]string{f1}); got != "a.txt" {
+		t.Fatalf("single file = %q, want a.txt", got)
+	}
+	if got := SummarizeSources([]string{f1, f2}); got != "2 files" {
+		t.Fatalf("two files = %q, want %q", got, "2 files")
+	}
+	if got := SummarizeSources([]string{d1, d2}); got != "2 directories" {
+		t.Fatalf("two dirs = %q, want %q", got, "2 directories")
+	}
+	if got := SummarizeSources([]string{f1, f2, d1, d2}); got != "2 files and 2 directories" {
+		t.Fatalf("mixed = %q, want %q", got, "2 files and 2 directories")
+	}
+	if got := SummarizeSources([]string{f1, d1}); got != "1 file and 1 directory" {
+		t.Fatalf("singular mixed = %q, want %q", got, "1 file and 1 directory")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -50,8 +51,8 @@ func TestRenderFilePaneSnapshot_SingleColumnDetailsAndTotal(t *testing.T) {
 		"│notes.txt ✓                   │",
 		"│                              │",
 		"├─✓─[1]──1,234b────────────────┤",
-		"│run.sh   [X] -rwxr-xr-x 2,048b│",
-		"└───[2]──3,282b────────────────┘",
+		"│run.sh  [X] -rwxr-xr-x  2,048b│",
+		"└───[3]──3,282b────────────────┘",
 	}, "\n")
 	if got := cellBufText(buf); got != want {
 		t.Fatalf("snapshot mismatch:\ngot:\n%s\n\nwant:\n%s", got, want)
@@ -85,7 +86,7 @@ func TestRenderFilePaneSnapshot_MultiColumnScrollAndClip(t *testing.T) {
 		"│very-long-file-name-here              │",
 		"│f                                     │",
 		"├──────────────────────────────────────┤",
-		"│very-long-file-name-he  -rw-r--r-- 10b│",
+		"│very-long-file-name-h  -rw-r--r--  10b│",
 		"└───[7]──70b───────────────────────────┘",
 	}, "\n")
 	if got := cellBufText(buf); got != want {
@@ -118,7 +119,7 @@ func TestRenderFilePaneSnapshot_SearchOverlay(t *testing.T) {
 		"│notes                     │",
 		"│                          │",
 		"├──────────────────────────┤",
-		"│notes       -rw-r--r-- 20b│",
+		"│notes      -rw-r--r--  20b│",
 		"└─────────────────────[n|o]┘",
 	}, "\n")
 	if got := cellBufText(buf); got != want {
@@ -149,7 +150,7 @@ func TestRenderFilePaneSnapshot_RetainedMetaWhileStatsLoading(t *testing.T) {
 		"│                          │",
 		"│                          │",
 		"├──────────────────────────┤",
-		"│pendin  [R] -r--r--r-- 42b│",
+		"│pendi  [R] -r--r--r--  42b│",
 		"└───[1]──512b──────────────┘",
 	}, "\n")
 	if got := cellBufText(buf); got != want {
@@ -356,7 +357,7 @@ func TestRenderPaneTotal_States(t *testing.T) {
 			name:      "completed_totals",
 			width:     22,
 			statsDone: true,
-			want:      "    [2]──1,234b",
+			want:      "    [3]──1,234b",
 		},
 		{
 			name:         "loading_uses_retained_total",
@@ -364,13 +365,13 @@ func TestRenderPaneTotal_States(t *testing.T) {
 			statsDone:    false,
 			hasLastTotal: true,
 			lastTotal:    512,
-			want:         "    [2]──512b",
+			want:         "    [3]──512b",
 		},
 		{
 			name:      "clipped_by_width",
 			width:     12,
 			statsDone: true,
-			want:      "    [2]──1,",
+			want:      "    [3]──1,",
 		},
 	}
 
@@ -473,12 +474,12 @@ func TestPaneGridMetrics_DynamicColumnWidth(t *testing.T) {
 			wantColW:    32,
 		},
 		{
-			name:        "indicators_count_toward_desired_width",
-			width:       44, // innerW = 42 -> 18 + 3 ('▸', ' ', '✓') + 1 = 22 -> 42 / 22 = 1
+			name:        "indicators_do_not_extend_desired_width",
+			width:       40, // innerW = 38 -> 18 + 1 = 19 -> 38 / 19 = 2 -> colW 19
 			items:       []fileItem{{name: strings.Repeat("a", 18), isExec: true, selected: true}},
-			wantDesired: 22,
-			wantCols:    1,
-			wantColW:    42,
+			wantDesired: 19,
+			wantCols:    2,
+			wantColW:    19,
 		},
 		{
 			name:        "parent_dir_ignores_indicator_width",
@@ -505,16 +506,16 @@ func TestPaneGridMetrics_DynamicColumnWidth(t *testing.T) {
 
 func TestRenderPaneSelectedTotals_AlignmentAndColors(t *testing.T) {
 	printer := message.NewPrinter(language.English)
-	items := make([]fileItem, 0, 181)
+	items := make([]fileItem, 0, 182)
 	items = append(items, fileItem{name: "..", isDir: true, selected: true})
 	items = append(items, fileItem{name: "dir", isDir: true, selected: true, size: 999999})
 	items = append(items, fileItem{name: "a.bin", selected: true, size: 60000})
 	items = append(items, fileItem{name: "b.bin", selected: true, size: 8025})
-	// 179 remaining files summing to 725,140,000 -> total 725,208,025 across 181 files.
-	for i := 0; i < 178; i++ {
+	// 178 remaining files summing to 725,140,000 -> total 725,208,025 across 181 non-".." entries (180 files + 1 dir).
+	for i := 0; i < 177; i++ {
 		items = append(items, fileItem{name: "f", size: 4000000})
 	}
-	items = append(items, fileItem{name: "last", size: 13140000})
+	items = append(items, fileItem{name: "last", size: 17140000})
 
 	buf := renderFilePane(paneRenderState{
 		Title:         "sel",
@@ -528,7 +529,7 @@ func TestRenderPaneSelectedTotals_AlignmentAndColors(t *testing.T) {
 	})
 
 	lines := strings.Split(cellBufText(buf), "\n")
-	wantSep := "├───✓─[2]───────68,025b────┤"
+	wantSep := "├───✓─[3]───────68,025b────┤"
 	wantBot := "└───[181]──725,208,025b────┘"
 	if lines[3] != wantSep {
 		t.Fatalf("separator mismatch:\ngot:  %q\nwant: %q", lines[3], wantSep)
@@ -547,5 +548,151 @@ func TestRenderPaneSelectedTotals_AlignmentAndColors(t *testing.T) {
 		if got := buf.Get(col, 3).Style.Foreground(); got != colorGray {
 			t.Fatalf("separator col %d (%q) fg = 0x%06X, want colorGray 0x%06X", col, buf.Get(col, 3).Grapheme, got, colorGray)
 		}
+	}
+}
+
+func TestRenderPaneTotals_OmitsSizeWithoutFiles(t *testing.T) {
+	printer := message.NewPrinter(language.English)
+	items := []fileItem{
+		{name: "..", isDir: true, metaLoaded: true, mode: os.ModeDir | 0o755},
+		{name: "subdir", isDir: true, selected: true, metaLoaded: true, mode: os.ModeDir | 0o755},
+	}
+
+	buf := renderFilePane(paneRenderState{
+		Title:         "dirs",
+		Width:         24,
+		Height:        6,
+		Focused:       true,
+		Items:         items,
+		SelectedIdx:   1,
+		StatsDone:     true,
+		NumberPrinter: printer,
+	})
+
+	lines := strings.Split(cellBufText(buf), "\n")
+	wantSep := "├─✓─[1]────────────────┤"
+	wantBot := "└───[1]────────────────┘"
+	if lines[3] != wantSep {
+		t.Fatalf("separator mismatch:\ngot:  %q\nwant: %q", lines[3], wantSep)
+	}
+	if lines[5] != wantBot {
+		t.Fatalf("bottom mismatch:\ngot:  %q\nwant: %q", lines[5], wantBot)
+	}
+}
+
+func TestRenderPaneSelectedDetails_TimeAndChunkOmission(t *testing.T) {
+	printer := message.NewPrinter(language.English)
+	ts := time.Date(2026, 12, 19, 14, 30, 45, 0, time.Local)
+	items := []fileItem{
+		{
+			name:       ".gitattributes",
+			size:       25,
+			mode:       0o644,
+			modTime:    ts,
+			metaLoaded: true,
+		},
+	}
+
+	tests := []struct {
+		name  string
+		width int
+		want  string
+	}{
+		{
+			name:  "all_chunks_fit",
+			width: 58,
+			want:  "│.gitattributes  [H] -rw-r--r--  12/19/2026 14:30:45  25b│",
+		},
+		{
+			name:  "drops_attrs_keeps_time_and_size",
+			width: 36,
+			want:  "│.gitattr  12/19/2026 14:30:45  25b│",
+		},
+		{
+			name:  "drops_attrs_and_time_keeps_size",
+			width: 20,
+			want:  "│.gitattributes 25b│",
+		},
+		{
+			name:  "drops_all_chunks_shows_name_only",
+			width: 6,
+			want:  "│.gi │",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := renderFilePane(paneRenderState{
+				Title:         "t",
+				Width:         tc.width,
+				Height:        5,
+				Focused:       true,
+				Items:         items,
+				SelectedIdx:   0,
+				StatsDone:     true,
+				NumberPrinter: printer,
+				LocaleTag:     language.AmericanEnglish,
+			})
+			lines := strings.Split(cellBufText(buf), "\n")
+			if lines[3] != tc.want {
+				t.Fatalf("detail mismatch (width=%d):\ngot:  %q\nwant: %q", tc.width, lines[3], tc.want)
+			}
+		})
+	}
+}
+
+func TestFileTimeHighlightFlags(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 30, 45, 0, time.Local)
+	tests := []struct {
+		name                 string
+		ts                   time.Time
+		wantY, wantMo, wantD bool
+		wantH, wantMi, wantS bool
+	}{
+		{
+			name:   "same_hour_under_4min_highlights_min_sec",
+			ts:     time.Date(2026, 12, 19, 14, 28, 10, 0, time.Local),
+			wantMi: true, wantS: true,
+		},
+		{
+			name:   "same_hour_over_4min_highlights_min_only",
+			ts:     time.Date(2026, 12, 19, 14, 20, 0, 0, time.Local),
+			wantMi: true,
+		},
+		{
+			name:  "same_day_different_hour_highlights_hour_min",
+			ts:    time.Date(2026, 12, 19, 10, 15, 0, 0, time.Local),
+			wantH: true, wantMi: true,
+		},
+		{
+			name:  "prev_day_within_25h_highlights_day_hour_min",
+			ts:    time.Date(2026, 12, 18, 14, 0, 0, 0, time.Local),
+			wantD: true, wantH: true, wantMi: true,
+		},
+		{
+			name:  "same_month_over_25h_highlights_day_only",
+			ts:    time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local),
+			wantD: true,
+		},
+		{
+			name:   "same_year_diff_month_highlights_month_day",
+			ts:     time.Date(2026, 10, 10, 12, 0, 0, 0, time.Local),
+			wantMo: true, wantD: true,
+		},
+		{
+			name:  "diff_year_highlights_full_date_no_time",
+			ts:    time.Date(2025, 12, 19, 14, 30, 45, 0, time.Local),
+			wantY: true, wantMo: true, wantD: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			y, mo, d, h, mi, s := fileTimeHighlightFlags(tc.ts, now)
+			if y != tc.wantY || mo != tc.wantMo || d != tc.wantD || h != tc.wantH || mi != tc.wantMi || s != tc.wantS {
+				t.Fatalf("flags = (Y=%v Mo=%v D=%v H=%v Mi=%v S=%v), want (Y=%v Mo=%v D=%v H=%v Mi=%v S=%v)",
+					y, mo, d, h, mi, s, tc.wantY, tc.wantMo, tc.wantD, tc.wantH, tc.wantMi, tc.wantS)
+			}
+		})
 	}
 }

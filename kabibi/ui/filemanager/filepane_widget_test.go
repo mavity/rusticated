@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 	"github.com/mavity/rusticated/platform"
+	"golang.org/x/text/language"
 	"golang.org/x/text/number"
 )
 
@@ -336,8 +337,8 @@ func TestOsFSServiceReadDirMetadataAndNonRecursiveTotals(t *testing.T) {
 		t.Fatalf("WaitStats: %v", err)
 	}
 	count, size := pane.fileTotals()
-	if count != 1 || size != 5 {
-		t.Fatalf("directory totals = (%d, %d), want (1, 5) without descending", count, size)
+	if count != 2 || size != 5 {
+		t.Fatalf("directory totals = (%d, %d), want (2, 5) without descending", count, size)
 	}
 }
 
@@ -435,32 +436,23 @@ func TestFilePaneWidgetLstatsSelectedFileAfterNavigation(t *testing.T) {
 	}
 }
 
-func TestNumberPrinterUsesLocaleEnvironmentOrCommaFallback(t *testing.T) {
-	t.Setenv("LC_ALL", "de_DE.UTF-8")
-	t.Setenv("LC_NUMERIC", "en_US.UTF-8")
-	t.Setenv("LANG", "en_US")
-	if got := numberPrinterFromEnv().Sprintf("%v", number.Decimal(uint64(1234567))); got != "1.234.567" {
+func TestNumberPrinterUsesLocaleTagOrCommaFallback(t *testing.T) {
+	if got := numberPrinterForTag(language.German).Sprintf("%v", number.Decimal(uint64(1234567))); got != "1.234.567" {
 		t.Fatalf("German locale number = %q, want 1.234.567", got)
 	}
-
-	t.Setenv("LC_ALL", "C")
-	t.Setenv("LC_NUMERIC", "")
-	t.Setenv("LANG", "")
-	if got := numberPrinterFromEnv().Sprintf("%v", number.Decimal(uint64(1234567))); got != "1,234,567" {
+	if got := numberPrinterForTag(language.Und).Sprintf("%v", number.Decimal(uint64(1234567))); got != "1,234,567" {
 		t.Fatalf("fallback number = %q, want 1,234,567", got)
 	}
 }
 
 func TestFilePaneWidgetRendersTotalAndSelectedDetails(t *testing.T) {
-	t.Setenv("LC_ALL", "en_US.UTF-8")
-	t.Setenv("LC_NUMERIC", "")
-	t.Setenv("LANG", "")
 	svc := &mockFSService{entries: []FSEntry{{
 		Name: ".sample.bin",
 		Size: 1234,
 		Mode: 0o444,
 	}}}
 	pane := NewFilePaneWidget("files")
+	pane.numberPrinter = numberPrinterForTag(language.AmericanEnglish)
 	defer pane.Close()
 	pane.SetService(svc)
 	if err := pane.LoadDir("/files"); err != nil {
@@ -494,7 +486,7 @@ func TestFilePaneWidgetRendersTotalAndSelectedDetails(t *testing.T) {
 			t.Fatalf("selected details %q do not contain %q", details.String(), want)
 		}
 	}
-	suffix := "[R,H] -r--r--r-- 1,234b"
+	suffix := "[R,H] -r--r--r--  1,234b"
 	trimmedDetails := strings.TrimRight(details.String(), " ")
 	if !strings.HasPrefix(strings.TrimLeft(trimmedDetails, " "), ".sample.bin") || !strings.HasSuffix(trimmedDetails, suffix) {
 		t.Fatalf("selected detail should left-align the name and right-align %q: %q", suffix, details.String())
@@ -503,7 +495,7 @@ func TestFilePaneWidgetRendersTotalAndSelectedDetails(t *testing.T) {
 	if got := buf.Get(suffixStart, 6).Style.Foreground(); got != colorGray {
 		t.Fatalf("attribute color = 0x%06X, want muted gray", got)
 	}
-	sizeStart := suffixStart + len("[R,H] -r--r--r-- ")
+	sizeStart := suffixStart + len("[R,H] -r--r--r--  ")
 	if got := buf.Get(sizeStart, 6).Style.Foreground(); got != colorBrightCyan {
 		t.Fatalf("size digit color = 0x%06X, want bright cyan", got)
 	}
@@ -563,11 +555,12 @@ func TestFilePaneWidgetParentDirectoryDetailsUseMetadataWithoutSize(t *testing.T
 	got := strings.TrimRight(details.String(), " ")
 	wantName := filepath.Base(parentDir)
 	wantSuffix := parentInfo.Mode().Perm().String()
+	wantTime := formatFileTime(latestFileTime(parentInfo), systemLocaleTag())
 	if !strings.HasPrefix(strings.TrimLeft(got, " "), wantName) {
 		t.Fatalf("parent details should show its actual name %q: %q", wantName, details.String())
 	}
-	if !strings.HasSuffix(got, wantSuffix) {
-		t.Fatalf("parent details should show its actual attributes %q: %q", wantSuffix, details.String())
+	if !strings.HasSuffix(got, wantSuffix+"  "+wantTime) {
+		t.Fatalf("parent details should show attributes and timestamp %q: %q", wantSuffix+"  "+wantTime, details.String())
 	}
 	if strings.Contains(got, "[D]") {
 		t.Fatalf("parent details should not show a directory indicator: %q", details.String())
@@ -1020,10 +1013,6 @@ func (g *gatedFSService) Lstat(path string) (os.FileInfo, error) {
 }
 
 func TestFilePaneWidget_ImmediateRenderShowsFadedRetainedMetaAndTotal(t *testing.T) {
-	t.Setenv("LC_ALL", "en_US.UTF-8")
-	t.Setenv("LC_NUMERIC", "")
-	t.Setenv("LANG", "")
-
 	dirA := filepath.Clean("/dirA")
 	dirB := filepath.Clean("/dirB")
 	svc := &gatedFSService{
