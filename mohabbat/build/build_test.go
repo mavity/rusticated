@@ -1012,6 +1012,40 @@ func TestReadAppDefaultMounts(t *testing.T) {
 	}
 }
 
+func TestReadAppWebDefaultMounts(t *testing.T) {
+	goDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module demo\n\n// mohabbat:web_default_mounts=zig, go, rust\n\ngo 1.27.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allMounts, err := readAppDefaultMounts(goDir)
+	if err != nil || len(allMounts) != 0 {
+		t.Fatalf("readAppDefaultMounts(goDir) = (%v, %v), want empty", allMounts, err)
+	}
+	webMounts, err := readAppWebDefaultMounts(goDir)
+	if err != nil {
+		t.Fatalf("readAppWebDefaultMounts(goDir): %v", err)
+	}
+	if strings.Join(webMounts, ",") != "zig,go,rust" {
+		t.Fatalf("webMounts = %v, want [zig go rust]", webMounts)
+	}
+
+	rustDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rustDir, "Cargo.toml"), []byte("[package]\nname = \"demo\"\n\n[package.metadata.mohabbat]\nweb_default_mounts = [\"python\", \"node\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allRust, err := readAppDefaultMounts(rustDir)
+	if err != nil || len(allRust) != 0 {
+		t.Fatalf("readAppDefaultMounts(rustDir) = (%v, %v), want empty", allRust, err)
+	}
+	webRust, err := readAppWebDefaultMounts(rustDir)
+	if err != nil {
+		t.Fatalf("readAppWebDefaultMounts(rustDir): %v", err)
+	}
+	if strings.Join(webRust, ",") != "python,node" {
+		t.Fatalf("webRust = %v, want [python node]", webRust)
+	}
+}
+
 func TestFilterShallowEntriesFollowsPathSymlinks(t *testing.T) {
 	def, ok := getShallowToolchainDef("node")
 	if !ok {

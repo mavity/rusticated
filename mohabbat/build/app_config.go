@@ -8,13 +8,27 @@ import (
 )
 
 type AppConfig struct {
-	DefaultMounts []string           `json:"defaultMounts,omitempty"`
-	ShallowMounts []ShallowMountSpec `json:"shallowMounts,omitempty"`
+	DefaultMounts    []string           `json:"defaultMounts,omitempty"`
+	ShallowMounts    []ShallowMountSpec `json:"shallowMounts,omitempty"`
+	WebDefaultMounts []string           `json:"webDefaultMounts,omitempty"`
+	WebShallowMounts []ShallowMountSpec `json:"webShallowMounts,omitempty"`
 }
 
 // readAppDefaultMounts reads optional default_mounts from the target project's
 // existing descriptor (go.mod comment or Cargo.toml [package.metadata.mohabbat]).
+// default_mounts applies to all hosts (native desktop, Node, and browser).
 func readAppDefaultMounts(targetDir string) ([]string, error) {
+	return readAppMountDirective(targetDir, "mohabbat:default_mounts=", "default_mounts")
+}
+
+// readAppWebDefaultMounts reads optional web_default_mounts from the target
+// project's descriptor. web_default_mounts applies only to the browser loader
+// and is ignored by native desktop and Node hosts.
+func readAppWebDefaultMounts(targetDir string) ([]string, error) {
+	return readAppMountDirective(targetDir, "mohabbat:web_default_mounts=", "web_default_mounts")
+}
+
+func readAppMountDirective(targetDir, goPrefix, cargoKey string) ([]string, error) {
 	if targetDir == "" {
 		return nil, nil
 	}
@@ -26,8 +40,8 @@ func readAppDefaultMounts(targetDir string) ([]string, error) {
 				continue
 			}
 			comment := strings.TrimSpace(strings.TrimPrefix(trimmed, "//"))
-			if strings.HasPrefix(comment, "mohabbat:default_mounts=") {
-				raw := strings.TrimPrefix(comment, "mohabbat:default_mounts=")
+			if strings.HasPrefix(comment, goPrefix) {
+				raw := strings.TrimPrefix(comment, goPrefix)
 				return parseMountList(raw), nil
 			}
 		}
@@ -44,9 +58,10 @@ func readAppDefaultMounts(targetDir string) ([]string, error) {
 				inSection = trimmed == "[package.metadata.mohabbat]"
 				continue
 			}
-			if inSection && strings.HasPrefix(trimmed, "default_mounts") {
-				if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
-					val := strings.TrimSpace(trimmed[eq+1:])
+			if inSection && strings.HasPrefix(trimmed, cargoKey) {
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, cargoKey))
+				if strings.HasPrefix(rest, "=") {
+					val := strings.TrimSpace(rest[1:])
 					val = strings.TrimPrefix(val, "[")
 					val = strings.TrimSuffix(val, "]")
 					return parseMountList(val), nil
@@ -71,10 +86,9 @@ func parseMountList(raw string) []string {
 	return out
 }
 
-func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
-	mounts, err := readAppDefaultMounts(targetDir)
-	if err != nil || len(mounts) == 0 {
-		return "", err
+func expandShallowMounts(mounts []string) ([]string, []ShallowMountSpec, error) {
+	if len(mounts) == 0 {
+		return nil, nil, nil
 	}
 	seen := map[string]bool{}
 	var shallowSpecs []ShallowMountSpec
@@ -94,21 +108,46 @@ func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
 		}
 		spec, err := buildShallowMountSpec(def.canonical)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		shallowSpecs = append(shallowSpecs, spec)
 	}
 	if needsC && !hasC && !seen["c"] {
 		spec, err := buildShallowMountSpec("c")
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 		shallowSpecs = append([]ShallowMountSpec{spec}, shallowSpecs...)
 		mounts = append([]string{"c"}, mounts...)
 	}
+	return mounts, shallowSpecs, nil
+}
+
+func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
+	mounts, err := readAppDefaultMounts(targetDir)
+	if err != nil {
+		return "", err
+	}
+	webMounts, err := readAppWebDefaultMounts(targetDir)
+	if err != nil {
+		return "", err
+	}
+	if len(mounts) == 0 && len(webMounts) == 0 {
+		return "", nil
+	}
+	mounts, shallowSpecs, err := expandShallowMounts(mounts)
+	if err != nil {
+		return "", err
+	}
+	webMounts, webShallowSpecs, err := expandShallowMounts(webMounts)
+	if err != nil {
+		return "", err
+	}
 	payload, err := json.Marshal(AppConfig{
-		DefaultMounts: mounts,
-		ShallowMounts: shallowSpecs,
+		DefaultMounts:    mounts,
+		ShallowMounts:    shallowSpecs,
+		WebDefaultMounts: webMounts,
+		WebShallowMounts: webShallowSpecs,
 	})
 	if err != nil {
 		return "", err

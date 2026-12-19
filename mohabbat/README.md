@@ -50,6 +50,25 @@ The Windows executable requires a 64-bit CLR. Its application manifest
 advertises AMD64 and ARM64 support, and the CLR selects the matching embedded
 components.
 
+## Default toolchain mounts
+
+Target projects can declare default toolchain mounts in their existing
+descriptor (`go.mod` comments or `Cargo.toml` `[package.metadata.mohabbat]`):
+
+- **All hosts (native desktop, Node, and browser):**
+  - `go.mod`: `// mohabbat:default_mounts=zig,go`
+  - `Cargo.toml`: `default_mounts = ["zig", "go"]`
+  - Emits `defaultMounts` / `shallowMounts` in `app-config.json` and the
+    `mohabbat.config` WASM custom section.
+- **Browser only:**
+  - `go.mod`: `// mohabbat:web_default_mounts=zig,go,rust,python,node`
+  - `Cargo.toml`: `web_default_mounts = ["zig", "go", "rust", "python", "node"]`
+  - Emits `webDefaultMounts` / `webShallowMounts`, which are consumed only by
+    the HTML browser loader (`browser-boot.js`). Native desktop (`runtime/src/main.zig`)
+    and Node hosts (`brot/node/starter.js`, `js/node/index.js`) ignore these
+    fields so they do not register lazy mounts or add toolchain `PATH`/env
+    entries unless `--mount=...` is passed explicitly.
+
 ## Test launcher
 
 From the repository root, run the unified test launcher:

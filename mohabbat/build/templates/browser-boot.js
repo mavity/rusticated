@@ -124,11 +124,32 @@
     if (appConfigBytes) {
       try {
         const cfg = JSON.parse(dec.decode(appConfigBytes));
-        if (cfg && Array.isArray(cfg.defaultMounts)) {
-          defaultMounts = cfg.defaultMounts.filter((s) => typeof s === 'string' && s.trim() !== '');
-        }
-        if (cfg && Array.isArray(cfg.shallowMounts)) {
-          shallowMounts = cfg.shallowMounts;
+        if (cfg && typeof cfg === 'object') {
+          const addMounts = (list) => {
+            if (!Array.isArray(list)) return;
+            for (const s of list) {
+              if (typeof s !== 'string') continue;
+              const trimmed = s.trim();
+              if (trimmed !== '' && !defaultMounts.includes(trimmed)) {
+                defaultMounts.push(trimmed);
+              }
+            }
+          };
+          const addShallow = (list) => {
+            if (!Array.isArray(list)) return;
+            for (const sm of list) {
+              if (!sm || typeof sm !== 'object') continue;
+              if (typeof sm.toolchain === 'string' &&
+                  shallowMounts.some((existing) => existing && existing.toolchain === sm.toolchain)) {
+                continue;
+              }
+              shallowMounts.push(sm);
+            }
+          };
+          addMounts(cfg.defaultMounts);
+          addMounts(cfg.webDefaultMounts);
+          addShallow(cfg.shallowMounts);
+          addShallow(cfg.webShallowMounts);
         }
       } catch (err) {
         console.warn('Invalid app-config.json in MHBTPOOL:', err);
