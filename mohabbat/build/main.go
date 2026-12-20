@@ -3,7 +3,6 @@ package build
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"flag"
 	"fmt"
 	"mohabbat/mohabbat"
 	"os"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/spf13/pflag"
 )
 
 func findMohabbatDir() (string, error) {
@@ -134,20 +135,86 @@ func (s *stepPrinter) done() {
 	}
 }
 
+// Options configures a single Mohabbat build invocation.
+type Options struct {
+	Verbose    bool
+	RunnerMode bool
+	OutputPath string
+	Target     string
+}
+
+// BuildWasmWithConfig compiles a project to WASM and appends mohabbat.config when present.
+func BuildWasmWithConfig(repoRoot, targetDir, outWasmPath string, verbose bool) error {
+	if err := os.MkdirAll(filepath.Dir(outWasmPath), 0o755); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
+	}
+	if err := mohabbat.BuildProjectToWasm(repoRoot, targetDir, outWasmPath, verbose); err != nil {
+		return err
+	}
+	cfgPath := outWasmPath + ".app-config.json"
+	appConfigJsonPath, err := writeAppConfigIfNeeded(targetDir, cfgPath)
+	if err != nil {
+		return fmt.Errorf("read app metadata in %s: %w", targetDir, err)
+	}
+	if appConfigJsonPath != "" {
+		defer os.Remove(appConfigJsonPath)
+		cfgBytes, err := os.ReadFile(appConfigJsonPath)
+		if err != nil {
+			return fmt.Errorf("read app-config.json: %w", err)
+		}
+		wasmBytes, err := os.ReadFile(outWasmPath)
+		if err != nil {
+			return fmt.Errorf("read built wasm: %w", err)
+		}
+		patched := appendWasmCustomSection(wasmBytes, "mohabbat.config", cfgBytes)
+		if err := os.WriteFile(outWasmPath, patched, 0o644); err != nil {
+			return fmt.Errorf("write configured wasm: %w", err)
+		}
+	}
+	return nil
+}
+
 // Main runs the Mohabbat vegetable builder CLI.
 func Main() {
-	var (
-		verbose    bool
-		runnerMode bool
-		outputPath string
-	)
+	var opts Options
+	fs := pflag.NewFlagSet("mohabbat build", pflag.ContinueOnError)
+	fs.BoolVarP(&opts.Verbose, "verbose", "v", false, "Verbose build output")
+	fs.BoolVar(&opts.RunnerMode, "runner", false, "Build payload-free Windows WASM runner")
+	fs.StringVarP(&opts.OutputPath, "out", "o", "", "Output executable path")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: go run . [flags] <target>")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		if err == pflag.ErrHelp {
+			return
+		}
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(2)
+	}
+	if opts.RunnerMode {
+		if fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "Error: --runner does not take a target argument (usage: go run . --runner [-o <out.exe>])")
+			os.Exit(2)
+		}
+	} else {
+		if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+			fmt.Fprintln(os.Stderr, "Error: an application target is required (usage: go run . [flags] <target>)")
+			os.Exit(2)
+		}
+		opts.Target = strings.TrimSpace(fs.Arg(0))
+	}
+	if _, err := Build(opts); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
 
-	flag.BoolVar(&verbose, "v", false, "Verbose build output")
-	flag.BoolVar(&verbose, "verbose", false, "Verbose build output")
-	flag.BoolVar(&runnerMode, "runner", false, "Build payload-free Windows WASM runner")
-	flag.StringVar(&outputPath, "o", "", "Output executable path")
-	flag.StringVar(&outputPath, "out", "", "Output executable path")
-	flag.Parse()
+// Build executes the Mohabbat build pipeline and returns the absolute output path.
+func Build(opts Options) (string, error) {
+	verbose := opts.Verbose
+	runnerMode := opts.RunnerMode
+	outputPath := opts.OutputPath
 
 	totalStart := time.Now()
 	fmt.Println("================================================================================")
@@ -156,34 +223,29 @@ func Main() {
 
 	nextDir, err := findMohabbatDir()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return "", err
 	}
 
 	repoRoot := filepath.Dir(nextDir)
-	var targetName string
+	targetName := strings.TrimSpace(opts.Target)
 	if runnerMode {
-		if flag.NArg() != 0 {
-			fmt.Fprintln(os.Stderr, "Error: -runner does not take a target argument (usage: build -runner [-o <out.exe>])")
-			os.Exit(2)
+		if targetName != "" {
+			return "", fmt.Errorf("--runner does not take a target argument")
 		}
 		if outputPath == "" {
 			outputPath = filepath.Join(repoRoot, "release", "dist", "mohabbat-runner.exe")
 		}
 	} else {
-		if flag.NArg() != 1 || strings.TrimSpace(flag.Arg(0)) == "" {
-			fmt.Fprintln(os.Stderr, "Error: an application target is required (usage: build [flags] <target>)")
-			os.Exit(2)
+		if targetName == "" {
+			return "", fmt.Errorf("an application target is required")
 		}
-		targetName = strings.TrimSpace(flag.Arg(0))
 		if outputPath == "" {
 			outputPath = filepath.Join(repoRoot, "release", "dist", targetName+".exe")
 		}
 	}
 	outputPath, err = filepath.Abs(outputPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: resolve output path: %v\n", err)
-		os.Exit(1)
+		return "", fmt.Errorf("resolve output path: %w", err)
 	}
 
 	workDir := filepath.Join(nextDir, ".build")
@@ -195,8 +257,7 @@ func Main() {
 
 	for _, dir := range []string{workDir, zigBuildDir, componentsDir, unixOutDir, filepath.Dir(outputPath)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: create directory %s: %v\n", dir, err)
-			os.Exit(1)
+			return "", fmt.Errorf("create directory %s: %w", dir, err)
 		}
 	}
 
@@ -204,8 +265,7 @@ func Main() {
 	step := beginStep(verbose, "🍆  [1/5] Checking build tools and prerequisites...")
 	if err := checkTools(); err != nil {
 		step.fail()
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return "", err
 	}
 	step.done()
 
@@ -218,14 +278,12 @@ func Main() {
 		step = beginStep(verbose, "🍆  Compiling WASM brain %s -> %s...", targetName, brainWasmPath)
 		if err := mohabbat.BuildProjectToWasm(repoRoot, targetDir, brainWasmPath, verbose); err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error building %s.wasm: %v\n", targetName, err)
-			os.Exit(1)
+			return "", fmt.Errorf("building %s.wasm: %w", targetName, err)
 		}
 		appConfigJsonPath, err = writeAppConfigIfNeeded(targetDir, filepath.Join(componentsDir, brainName+".app-config.json"))
 		if err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error reading app metadata in %s: %v\n", targetDir, err)
-			os.Exit(1)
+			return "", fmt.Errorf("reading app metadata in %s: %w", targetDir, err)
 		}
 		step.done()
 	}
@@ -238,8 +296,7 @@ func Main() {
 	zwasmRootPath, err := prepareZwasmOverlay(zigBuildDir, verbose)
 	if err != nil {
 		step.fail()
-		fmt.Fprintf(os.Stderr, "Error preparing zwasm source overlay: %v\n", err)
-		os.Exit(1)
+		return "", fmt.Errorf("preparing zwasm source overlay: %w", err)
 	}
 	zwasmOptsPath := filepath.Join(nextDir, "runtime", "src", "build_options.zig")
 	runtimeDir := filepath.Join(nextDir, "runtime")
@@ -424,7 +481,7 @@ func Main() {
 		for _, e := range errs {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", e)
 		}
-		os.Exit(1)
+		return "", errs[0]
 	}
 
 	zigOutDir := filepath.Join(nextDir, "zig-out")
@@ -472,7 +529,7 @@ func Main() {
 		for _, e := range errs {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", e)
 		}
-		os.Exit(1)
+		return "", errs[0]
 	}
 	step.done()
 
@@ -485,8 +542,7 @@ func Main() {
 		windowsRunnerExe := filepath.Join(workDir, "MohabbatWindowsRunner.exe")
 		if err := buildWindowsRunnerExe(windowsHostDir, workDir, windowsRunnerExe, "anycpu", verbose); err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error building Windows runner: %v\n", err)
-			os.Exit(1)
+			return "", fmt.Errorf("building Windows runner: %w", err)
 		}
 		step.done()
 
@@ -500,8 +556,7 @@ func Main() {
 		}
 		if err := assembleRunner(windowsRunnerExe, runnerAssets, outputPath); err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error during runner assembly: %v\n", err)
-			os.Exit(1)
+			return "", fmt.Errorf("runner assembly: %w", err)
 		}
 		step.done()
 	} else {
@@ -510,14 +565,12 @@ func Main() {
 		windowsHostExe := filepath.Join(workDir, "MohabbatWindowsHost.exe")
 		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose); err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error building Windows host: %v\n", err)
-			os.Exit(1)
+			return "", fmt.Errorf("building Windows host: %w", err)
 		}
 		windowsHostX64Exe := filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
 		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose); err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error building Windows x64 host: %v\n", err)
-			os.Exit(1)
+			return "", fmt.Errorf("building Windows x64 host: %w", err)
 		}
 		step.done()
 
@@ -537,8 +590,7 @@ func Main() {
 			p := filepath.Join(unixOutDir, name)
 			if _, err := os.Stat(p); err != nil {
 				step.fail()
-				fmt.Fprintf(os.Stderr, "Error: missing required Brot runner: %s\n", p)
-				os.Exit(1)
+				return "", fmt.Errorf("missing required Brot runner: %s", p)
 			}
 			brotPaths[name] = p
 		}
@@ -584,15 +636,13 @@ func Main() {
 
 		if err := assembleVegetable(windowsHostExe, assemblyAssets, templatesDir, outputPath); err != nil {
 			step.fail()
-			fmt.Fprintf(os.Stderr, "Error during vegetable assembly: %v\n", err)
-			os.Exit(1)
+			return "", fmt.Errorf("vegetable assembly: %w", err)
 		}
 		step.done()
 	}
 	outputBytes, err := os.ReadFile(outputPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading assembled output: %v\n", err)
-		os.Exit(1)
+		return "", fmt.Errorf("reading assembled output: %w", err)
 	}
 	hash := sha256.Sum256(outputBytes)
 	hashHex := hex.EncodeToString(hash[:])
@@ -604,4 +654,5 @@ func Main() {
 	fmt.Printf("🍆  SHA-256:  %s\n", strings.ToUpper(hashHex))
 	fmt.Printf("🍆  Duration: %v\n", duration)
 	fmt.Println("================================================================================")
+	return outputPath, nil
 }

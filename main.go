@@ -1,8 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -10,15 +15,186 @@ import (
 	"mohabbat/mohabbat/test"
 )
 
+func printRootHelp() {
+	fmt.Println(`Usage:
+  go run . [flags] <target>                      Build a vegetable (default: release/dist/<target>.exe)
+  go run . -r [flags] <target> [guest args...]   Build and run a target (or .wasm file)
+  go run . <target> -r [guest args...]           Build and run a target (post-positional form)
+  go run . -t [filters...] [flags]               Run the unified test launcher
+  go run . --runner [-o <out.exe>]               Build the payload-free Windows WASM runner
+
+Build flags:
+  -o, --out string        Output executable path
+      --runner            Build payload-free Windows WASM runner
+  -v, --verbose           Verbose build output
+
+Run flags (-r, --run):
+      --platform string   Host platform override (node)
+      --vegetable         Build and run the full vegetable instead of the cached runner
+  -v, --verbose           Verbose build output
+
+Test flags (-t, --test):
+      --test-platform strings        Platforms (native, x64-emulated, wasm, wasm-mohabbat, wasm-node, rust, zig, node)
+      --stdio-idle-timeout duration  Fail a runner after this long without output (default 3m0s)
+      --suite-timeout duration       Maximum duration of one test suite (default 30m0s)`)
+}
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "-t" {
-		if err := runTestCLI(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "-h", "--help":
+			printRootHelp()
+			return
+		case "-t", "--test":
+			if err := runTestCLI(args[1:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "-r", "--run":
+			exitForRun(runTargetCLI(args[1:]))
+			return
 		}
-		return
+		if len(args) >= 2 && !strings.HasPrefix(args[0], "-") && (args[1] == "-r" || args[1] == "--run") {
+			reordered := append([]string{args[0]}, args[2:]...)
+			exitForRun(runTargetCLI(reordered))
+			return
+		}
 	}
 	build.Main()
+}
+
+func exitForRun(err error) {
+	if err == nil {
+		return
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		os.Exit(exitErr.ExitCode())
+	}
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
+}
+
+func runTargetCLI(args []string) error {
+	var (
+		verbose   bool
+		platform  string
+		vegetable bool
+	)
+	fs := pflag.NewFlagSet("mohabbat -r", pflag.ContinueOnError)
+	fs.SetInterspersed(false)
+	fs.BoolVarP(&verbose, "verbose", "v", false, "Verbose build output")
+	fs.StringVar(&platform, "platform", "", "Host platform override (node)")
+	fs.BoolVar(&vegetable, "vegetable", false, "Build and run the full vegetable instead of the cached runner")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: go run . -r [flags] <target> [guest args...]")
+		fmt.Fprintln(os.Stderr, "       go run . <target> -r [guest args...]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() < 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		fs.Usage()
+		return fmt.Errorf("a target or .wasm path is required")
+	}
+	target := strings.TrimSpace(fs.Arg(0))
+	guestArgs := fs.Args()[1:]
+
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	if platform != "" && platform != "node" {
+		return fmt.Errorf("unsupported --platform %q (supported: node)", platform)
+	}
+
+	isWasmFile := strings.HasSuffix(strings.ToLower(target), ".wasm")
+	if isWasmFile {
+		if _, err := os.Stat(target); err != nil {
+			return fmt.Errorf("locate wasm module %s: %w", target, err)
+		}
+	}
+
+	if vegetable && platform == "" && !isWasmFile {
+		outPath, err := build.Build(build.Options{
+			Verbose: verbose,
+			Target:  target,
+		})
+		if err != nil {
+			return err
+		}
+		return execAttached(runVegetableCommand(outPath, guestArgs), repoRoot)
+	}
+
+	var wasmPath string
+	if isWasmFile {
+		wasmPath, err = filepath.Abs(target)
+		if err != nil {
+			return err
+		}
+	} else {
+		targetDir := filepath.Join(repoRoot, filepath.FromSlash(target))
+		wasmPath = filepath.Join(repoRoot, "target", "run", filepath.Base(targetDir)+".wasm")
+		if err := build.BuildWasmWithConfig(repoRoot, targetDir, wasmPath, verbose); err != nil {
+			return err
+		}
+	}
+
+	if platform == "node" {
+		nodeEntry := filepath.Join(repoRoot, "mohabbat", "js", "node", "index.js")
+		cmdArgs := append([]string{nodeEntry, wasmPath}, guestArgs...)
+		return execAttached(exec.Command("node", cmdArgs...), repoRoot)
+	}
+
+	if runtime.GOOS != "windows" {
+		if isWasmFile {
+			return fmt.Errorf("native payload-free runner is currently Windows-only; use --platform=node on %s", runtime.GOOS)
+		}
+		outPath, err := build.Build(build.Options{
+			Verbose: verbose,
+			Target:  target,
+		})
+		if err != nil {
+			return err
+		}
+		return execAttached(runVegetableCommand(outPath, guestArgs), repoRoot)
+	}
+
+	runnerPath := filepath.Join(repoRoot, "target", "test-host", "mohabbat-runner.exe")
+	if _, err := os.Stat(runnerPath); err != nil {
+		if _, err := build.Build(build.Options{
+			Verbose:    verbose,
+			RunnerMode: true,
+			OutputPath: runnerPath,
+		}); err != nil {
+			return fmt.Errorf("build payload-free runner: %w", err)
+		}
+	}
+	cmdArgs := append([]string{wasmPath}, guestArgs...)
+	return execAttached(exec.Command(runnerPath, cmdArgs...), repoRoot)
+}
+
+func runVegetableCommand(vegPath string, guestArgs []string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		return exec.Command(vegPath, guestArgs...)
+	}
+	return exec.Command("sh", append([]string{vegPath}, guestArgs...)...)
+}
+
+func execAttached(cmd *exec.Cmd, dir string) error {
+	cmd.Dir = dir
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 func runTestCLI(args []string) error {
