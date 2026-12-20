@@ -528,7 +528,7 @@
         !fs.existsSync(path.join(resolvedExtensionPath, 'package.json'))) {
       return null;
     }
-    return path.join(repositoryRoot, 'release', 'dist', 'kabibi.html');
+    return path.join(repositoryRoot, 'dist', 'kabibi.html');
   }
 
   function decodeBase64Bytes(b64Bytes) {

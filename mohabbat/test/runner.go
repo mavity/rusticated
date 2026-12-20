@@ -819,9 +819,9 @@ func (r *testRun) runNode() {
 
 	for _, relPath := range selected {
 		if relPath == "kabibi/vscode/test/desktop-host.integration.test.js" {
-			kabibiSh := filepath.Join(r.root, "release", "dist", "kabibi.sh")
+			kabibiSh := filepath.Join(r.root, "dist", "kabibi.sh")
 			if !fileExists(kabibiSh) {
-				r.disable("node", target, relPath, "stat release/dist/kabibi.sh", "missing development vegetable")
+				r.disable("node", target, relPath, "stat dist/kabibi.sh", "missing development vegetable")
 				continue
 			}
 			plat, arch := nodePlatformArch()

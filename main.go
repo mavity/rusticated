@@ -17,7 +17,7 @@ import (
 
 func printRootHelp() {
 	fmt.Println(`Usage:
-  go run . [flags] <target>                      Build a vegetable (default: release/dist/<target>.exe)
+  go run . [flags] <target>                      Build a vegetable (default: dist/<target>.exe)
   go run . -r [flags] <target> [guest args...]   Build and run a target (or .wasm file)
   go run . <target> -r [guest args...]           Build and run a target (post-positional form)
   go run . -t [filters...] [flags]               Run the unified test launcher

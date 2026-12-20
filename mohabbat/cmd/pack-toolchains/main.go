@@ -488,7 +488,7 @@ func main() {
 		crtStrip   int
 	)
 
-	flag.StringVar(&outDir, "out", filepath.Join("release", "dist", "toolchain"), "Output directory for toolchain ZIPs")
+	flag.StringVar(&outDir, "out", filepath.Join("dist", "toolchain"), "Output directory for toolchain ZIPs")
 	flag.BoolVar(&ensure, "ensure", true, "Automatically pull upstream archives for any missing toolchain or ZIP in outDir")
 	flag.BoolVar(&force, "force", false, "Re-download and repack all selected toolchains even if already present")
 	flag.StringVar(&onlyRaw, "only", "", "Comma-separated subset of toolchains (crt-musl,zig,go,rust,python,node)")

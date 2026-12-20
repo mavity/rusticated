@@ -226,7 +226,7 @@ Preserve the VS Code terminal-provider approach and Copilot tool surface.
 
 At activation, the Node extension host detects the repository layout
 `kabibi/vscode` using the repository `go.mod` and extension `package.json`
-markers. In that case select `../../release/dist/kabibi.bat`, the Node
+markers. In that case select `../../dist/kabibi.bat`, the Node
 washmhost source at `../../mohabbat/washmhost/js/node/index.js`, and the
 browser washmhost source at `../../mohabbat/washmhost/js/browser/index.js`
 rather than reading a stale staged `kabibi/vscode/washmhost.js`. The
@@ -245,7 +245,7 @@ Run these commands from the repository root (the directory containing the root
 development path consumed by the extension:
 
 ```
-go run . kabibi -o release/dist/kabibi.bat
+go run . kabibi -o dist/kabibi.bat
 ```
 
 Then launch VS Code with the source extension and a disposable profile:
@@ -270,7 +270,7 @@ isolated `--extensions-dir` is intentionally empty; the development extension
 is loaded from `--extensionDevelopmentPath`, not installed into that directory.
 
 On activation, the extension identifies the checkout from its directory layout
-and repository markers, selects `release/dist/kabibi.bat`, and imports the Node
+and repository markers, selects `dist/kabibi.bat`, and imports the Node
 washmhost source from `mohabbat/washmhost/js/node/index.js`. It does not use a
 VSIX, download, or installed extension version for this launch. If the
 development vegetable has not been built, startup reports that missing artifact
@@ -512,7 +512,7 @@ runs.
 
 2. **Copilot tool execution and ejected-job routing.** Each `exec` gets a fresh shell that is discarded on normal completion. An ejected execution is retained under the ID returned by that `exec`, and only `term_*` uses that ID. Ensure IDs route to the correct job across concurrent calls without relying on VS Code chat identity. Preserve behavior in `tools_exec.go` and `exec_session.go`; do not recreate it in JavaScript.
 
-3. **Extension host bootstrap.** `extension.js` selects browser washmhost or constructs a Node washmhost instance inside the Node extension host, then overrides that instance's import functions before WASM instantiation. The Web workspace mapping is implemented in that same file; Desktop and remote Node use real paths. A source-checkout extension loads the freshly built `../../release/dist/kabibi.bat`; an installed extension loads its staged package asset. The VS Code terminal provider remains the only terminal UI: its output goes to VS Code to render.
+3. **Extension host bootstrap.** `extension.js` selects browser washmhost or constructs a Node washmhost instance inside the Node extension host, then overrides that instance's import functions before WASM instantiation. The Web workspace mapping is implemented in that same file; Desktop and remote Node use real paths. A source-checkout extension loads the freshly built `../../dist/kabibi.bat`; an installed extension loads its staged package asset. The VS Code terminal provider remains the only terminal UI: its output goes to VS Code to render.
 
 4. **Build and release staging.** `release/main.go`, the extension manifest, and packaged host assets must agree. A passing source-level test is not enough if the VSIX omits a runtime file.
 

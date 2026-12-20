@@ -1,5 +1,5 @@
 // Command toolchain stages aarch64-linux Zig, Go, Rust, and Alpine musl CRT
-// single-file ZIPs in release/dist/toolchain/ (gitignored)
+// single-file ZIPs in dist/toolchain/ (gitignored)
 // for manual upload to the Cloudflare R2 assets bucket.
 package main
 
@@ -25,7 +25,7 @@ func main() {
 		force  bool
 		only   string
 	)
-	defaultOut := filepath.Join(ws, "release", "dist", "toolchain")
+	defaultOut := filepath.Join(ws, "dist", "toolchain")
 	flag.StringVar(&outDir, "out", defaultOut, "Output directory for toolchain ZIPs")
 	flag.BoolVar(&force, "force", false, "Re-download and repack all selected toolchains")
 	flag.StringVar(&only, "only", "", "Comma-separated subset of toolchains (crt-musl,zig,go,rust)")

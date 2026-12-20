@@ -454,7 +454,7 @@
       const customArtifact = params.get('artifact') || params.get('wasm');
       const candidates = customArtifact
         ? [customArtifact]
-        : ['./kabibi.html', './release/dist/kabibi.html'];
+        : ['./kabibi.html', './dist/kabibi.html'];
 
       let lastError = null;
       for (const candidate of candidates) {

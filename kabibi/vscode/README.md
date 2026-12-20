@@ -61,14 +61,14 @@ instance with the source extension:
 
 ```powershell
 $repo = (Get-Location).Path
-go run . kabibi -o release\dist\kabibi.bat
+go run . kabibi -o dist\kabibi.bat
 $userData = Join-Path $repo 'target\vscode-ext\user'
 $extensions = Join-Path $repo 'target\vscode-ext\extensions'
 $extension = Join-Path $repo 'kabibi\vscode'
 code "--user-data-dir=$userData" "--extensions-dir=$extensions" "--extensionDevelopmentPath=$extension" "$repo"
 ```
 
-The extension detects the repository's `../../release/dist/kabibi.bat` at
+The extension detects the repository's `../../dist/kabibi.bat` at
 startup and uses it instead of the staged vegetable. Pass an absolute
 `--extensionDevelopmentPath`; the isolated extensions directory is intentionally
 not where the source extension is installed. Installed extensions continue to

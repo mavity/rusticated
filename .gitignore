@@ -5,11 +5,8 @@
 /dload/zig-out/
 /rusticated_demo.txt
 /harness-capture.md
-/mohab.bat
-/demo.bat
-/washmhost/target/
 /*.bat
 /*.wasm
+/*.exe
 /mohabbat/rusticated-jit/
-/release/dist/
-/release/dist/**/*
+/dist/

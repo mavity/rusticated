@@ -453,9 +453,9 @@ test('kwemu.wasm executes an AArch64 Linux ELF directly from a mounted ZIP', asy
 });
 
 test('mounted Zig, Go, and Rust (with crt-musl) run under kwemu.wasm', async (t) => {
-  const toolchainsDir = path.join(repoRoot, 'release', 'dist', 'toolchain');
+  const toolchainsDir = path.join(repoRoot, 'dist', 'toolchain');
   if (!fs.existsSync(path.join(toolchainsDir, 'zig.zip'))) {
-    t.skip('release/dist/toolchain/*.zip not present (run go run ./release/toolchain)');
+    t.skip('dist/toolchain/*.zip not present (run go run ./release/toolchain)');
     return;
   }
 

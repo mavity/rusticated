@@ -233,14 +233,14 @@ func Build(opts Options) (string, error) {
 			return "", fmt.Errorf("--runner does not take a target argument")
 		}
 		if outputPath == "" {
-			outputPath = filepath.Join(repoRoot, "release", "dist", "mohabbat-runner.exe")
+			outputPath = filepath.Join(repoRoot, "dist", "mohabbat-runner.exe")
 		}
 	} else {
 		if targetName == "" {
 			return "", fmt.Errorf("an application target is required")
 		}
 		if outputPath == "" {
-			outputPath = filepath.Join(repoRoot, "release", "dist", targetName+".exe")
+			outputPath = filepath.Join(repoRoot, "dist", targetName+".exe")
 		}
 	}
 	outputPath, err = filepath.Abs(outputPath)

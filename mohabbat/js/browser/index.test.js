@@ -12,6 +12,7 @@ const washmhostSource = fs.readFileSync(new URL('./index.js', import.meta.url), 
 const browserHostContext = vm.createContext({
   AbortController: globalThis.AbortController,
   ArrayBuffer,
+  atob: globalThis.atob,
   Blob: globalThis.Blob,
   crypto: globalThis.crypto,
   DataView,
@@ -1036,24 +1037,33 @@ test('Virtual eval dylib evaluates sync, async Promise, handles errors and overf
 });
 
 test('Vegetable unpacker unpacks payload WASM using embedded decompressor', async () => {
-  // Use trivial.bat or mohab.bat from repository root
+  // Prefer built .html vegetables (current release format), with legacy .sh/.bat fallbacks
   const vegCandidates = [
+    path.join('dist', 'kabibi.html'),
+    path.join('dist', 'trivial.html'),
+    path.join('dist', 'mohab.html'),
+    path.join('dist', 'demo.html'),
+    'kabibi.html',
+    'trivial.html',
+    'mohab.html',
+    'demo.html',
+    path.join('kabibi', 'vscode', 'kabibi.html'),
     'kabibi.sh',
     'trivial.sh',
     'mohab.sh',
     'demo.sh',
-    path.join('release', 'dist', 'kabibi.sh'),
-    path.join('release', 'dist', 'trivial.sh'),
-    path.join('release', 'dist', 'mohab.sh'),
-    path.join('release', 'dist', 'demo.sh'),
+    path.join('dist', 'kabibi.sh'),
+    path.join('dist', 'trivial.sh'),
+    path.join('dist', 'mohab.sh'),
+    path.join('dist', 'demo.sh'),
     'trivial.bat',
     'mohab.bat',
     'demo.bat',
     'kabibi.bat',
-    path.join('release', 'dist', 'trivial.bat'),
-    path.join('release', 'dist', 'mohab.bat'),
-    path.join('release', 'dist', 'demo.bat'),
-    path.join('release', 'dist', 'kabibi.bat')
+    path.join('dist', 'trivial.bat'),
+    path.join('dist', 'mohab.bat'),
+    path.join('dist', 'demo.bat'),
+    path.join('dist', 'kabibi.bat')
   ];
   let vegPath = null;
   for (const cand of vegCandidates) {
@@ -1445,9 +1455,9 @@ test('path_set_times rejects invalid values and unsupported symlink updates', as
   assert.equal(new DataView(mem.buffer).getUint32(124, true), wasiENOTSUP);
 });
 
-test('loadVegetable tries relative candidate first and falls back to release/dist, and supports late terminal attachment', async () => {
-  assert.deepEqual(Array.from(normalizeVegetableCandidates('kabibi.sh')), ['./kabibi.sh', './release/dist/kabibi.sh']);
-  assert.deepEqual(Array.from(normalizeVegetableCandidates('./kabibi.sh')), ['./kabibi.sh', './release/dist/kabibi.sh']);
+test('loadVegetable tries relative candidate first and falls back to dist, and supports late terminal attachment', async () => {
+  assert.deepEqual(Array.from(normalizeVegetableCandidates('kabibi.sh')), ['./kabibi.sh', './dist/kabibi.sh']);
+  assert.deepEqual(Array.from(normalizeVegetableCandidates('./kabibi.sh')), ['./kabibi.sh', './dist/kabibi.sh']);
 
   // Minimal valid WASM module exporting memory (1 page) and a no-op run() function
   const minimalWasm = new Uint8Array([
@@ -1467,7 +1477,7 @@ test('loadVegetable tries relative candidate first and falls back to release/dis
     if (url === './kabibi.sh') {
       return { ok: false, status: 404 };
     }
-    if (url === './release/dist/kabibi.sh') {
+    if (url === './dist/kabibi.sh') {
       return {
         ok: true,
         status: 200,
@@ -1480,9 +1490,9 @@ test('loadVegetable tries relative candidate first and falls back to release/dis
   };
 
   const controller = await loadVegetable('kabibi.sh', { fetch: fakeFetch });
-  assert.deepEqual(requestedUrls, ['./kabibi.sh', './release/dist/kabibi.sh']);
+  assert.deepEqual(requestedUrls, ['./kabibi.sh', './dist/kabibi.sh']);
   assert.equal(getActiveHost(), controller);
-  assert.equal(controller.getLoadedWasmURL(), './release/dist/kabibi.sh');
+  assert.equal(controller.getLoadedWasmURL(), './dist/kabibi.sh');
   assert.equal(controller.hasTerminal(), false);
   const filesystem = controller.getFS();
   assert.equal(typeof controller.mountDirectory, 'undefined');

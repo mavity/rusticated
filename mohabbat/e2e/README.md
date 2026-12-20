@@ -32,7 +32,7 @@ Important options:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `-exe` | `..\..\release\dist\kabibi.exe` | Target executable, launched directly (not through a `.bat`) |
+| `-exe` | `..\..\dist\kabibi.exe` | Target executable, launched directly (not through a `.bat`) |
 | `-arg` | none | Target argument; repeat the flag to supply multiple arguments |
 | `-dir` | `..\..` | Target working directory |
 | `-out-dir` | `..\..\target\mohabbat-e2e` | Run artifact root |

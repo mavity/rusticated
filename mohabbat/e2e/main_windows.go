@@ -373,7 +373,7 @@ func main() {
 
 func parseFlags() config {
 	cfg := config{}
-	flag.StringVar(&cfg.executable, "exe", filepath.Join("..", "..", "release", "dist", "kabibi.exe"), "Executable to launch in ConPTY")
+	flag.StringVar(&cfg.executable, "exe", filepath.Join("..", "..", "dist", "kabibi.exe"), "Executable to launch in ConPTY")
 	flag.Var(&cfg.appArgs, "arg", "Argument for the target executable; may be repeated")
 	flag.StringVar(&cfg.workingDir, "dir", filepath.Join("..", ".."), "Target working directory")
 	flag.StringVar(&cfg.outputDir, "out-dir", filepath.Join("..", "..", "target", "mohabbat-e2e"), "Directory for run artifacts")

@@ -43,13 +43,13 @@ Starting from v0.9 building is a Golang script:
 go run . <project>
 ```
 
-This dumps a built 🍆vegetable into the **release/dist**.
+This dumps a built 🍆vegetable into the **dist** directory.
 
 ```bash
 go run ./release
 ```
 
-This rebuilds all the 🍆vegetables into the **release/dist**.
+This rebuilds all the 🍆vegetables into the **dist** directory.
 
 Those are 3-20Mb in size.
 

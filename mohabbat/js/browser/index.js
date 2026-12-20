@@ -3399,7 +3399,9 @@ function withDefaultProxyEnv(rawEnv, fs = null, toolchains = null) {
     const curPath = outObj.PATH || '/usr/local/bin:/usr/bin:/bin';
     const parts = curPath.split(':').filter(Boolean);
     const merged = [];
-    for (const d of [...extraBins, ...parts]) {
+    // Only prepend directories not already present so e.g. crt-musl's /usr/bin
+    // does not jump ahead of /opt/rust/bin or /usr/local/bin.
+    for (const d of [...extraBins.filter((dir) => !parts.includes(dir)), ...parts]) {
       if (!merged.includes(d)) merged.push(d);
     }
     outObj.PATH = merged.join(':');
@@ -5398,7 +5400,7 @@ async function loadKwemuModule(params = {}) {
     if (!fetchFn) return null;
     const candidates = Array.isArray(src)
       ? src
-      : (typeof src === 'string' && src ? [src] : ['./kwemu.wasm', './release/dist/kwemu.wasm', './mohabbat/kwemu/zig-out/bin/kwemu.wasm']);
+      : (typeof src === 'string' && src ? [src] : ['./kwemu.wasm', './dist/kwemu.wasm', './mohabbat/kwemu/zig-out/bin/kwemu.wasm']);
     for (const url of candidates) {
       try {
         const res = await fetchFn(url);
@@ -6043,20 +6045,20 @@ function normalizeVegetableCandidates(target) {
   }
   if (typeof target === 'string') {
     const trimmed = target.trim();
-    if (!trimmed) return ['./kabibi.sh', './release/dist/kabibi.sh'];
+    if (!trimmed) return ['./kabibi.sh', './dist/kabibi.sh'];
     const normalized = trimmed.startsWith('./') || trimmed.startsWith('../') || trimmed.startsWith('/') || /^[a-z]+:\/\//i.test(trimmed)
       ? trimmed
       : `./${trimmed}`;
     const relativeName = normalized.replace(/^\.\//, '');
-    if (!relativeName.startsWith('release/dist/') && !normalized.startsWith('/') && !/^[a-z]+:\/\//i.test(normalized)) {
-      return [normalized, `./release/dist/${relativeName}`];
+    if (!relativeName.startsWith('dist/') && !normalized.startsWith('/') && !/^[a-z]+:\/\//i.test(normalized)) {
+      return [normalized, `./dist/${relativeName}`];
     }
     return [normalized];
   }
   if (target !== null && typeof target !== 'undefined') {
     return [target];
   }
-  return ['./kabibi.sh', './release/dist/kabibi.sh'];
+  return ['./kabibi.sh', './dist/kabibi.sh'];
 }
 
 async function resolveWasmBinary(wasmSource, fetchImpl = fetch, onSourceResolved) {
@@ -6096,7 +6098,7 @@ async function resolveWasmBinary(wasmSource, fetchImpl = fetch, onSourceResolved
   throw new Error('Unsupported WASM binary source');
 }
 
-async function loadVegetable(candidates = ['./kabibi.sh', './release/dist/kabibi.sh'], options = {}) {
+async function loadVegetable(candidates = ['./kabibi.sh', './dist/kabibi.sh'], options = {}) {
   const wasmCandidates = normalizeVegetableCandidates(candidates);
   return washmhost({
     ...options,

@@ -46,7 +46,7 @@ test('development vegetable resolves from the source checkout layout', async (t)
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kabibi-extension-dev-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const extensionPath = path.join(root, 'kabibi', 'vscode');
-  const vegetablePath = path.join(root, 'release', 'dist', 'kabibi.html');
+  const vegetablePath = path.join(root, 'dist', 'kabibi.html');
   await fs.mkdir(extensionPath, { recursive: true });
   await fs.mkdir(path.dirname(vegetablePath), { recursive: true });
   await fs.writeFile(path.join(root, 'go.mod'), 'module test\n');
@@ -71,7 +71,7 @@ test('source checkout selects the development artifact even before it is built',
 
   assert.equal(
     extension.findDevelopmentVegetable(extensionPath),
-    path.join(root, 'release', 'dist', 'kabibi.html')
+    path.join(root, 'dist', 'kabibi.html')
   );
 });
 
@@ -251,12 +251,12 @@ test('applyEnvLayers joins PATH using provided delimiter without duplicating ent
 });
 
 test('washmhost-browser unpackVegetableBundle decodes .html vegetables', async (t) => {
-  const htmlPath = path.resolve(__dirname, '..', '..', '..', 'release', 'dist', 'kabibi.html');
+  const htmlPath = path.resolve(__dirname, '..', '..', '..', 'dist', 'kabibi.html');
   let bytes;
   try {
     bytes = await fs.readFile(htmlPath);
   } catch {
-    t.skip('release/dist/kabibi.html not built');
+    t.skip('dist/kabibi.html not built');
     return;
   }
   const browserHostPath = path.resolve(__dirname, '..', '..', '..', 'mohabbat', 'js', 'browser', 'index.js');

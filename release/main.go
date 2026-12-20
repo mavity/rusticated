@@ -51,11 +51,11 @@ var allTargets = []Target{
 func printHelp(version string) {
 	fmt.Printf(`Mohabbat Release Builder v%s
 Orchestrates building all workspace projects into self-contained vegetables
-	and staging a complete website distribution in release/dist/.
+	and staging a complete website distribution in dist/.
 
 Mohabbat turns Go and Rust projects into single-file polyglot executables (*.html)
 capable of running across Linux, Windows, macOS, and in browsers.
-This tool executes the build pipeline sequentially to populate release/dist/.
+This tool executes the build pipeline sequentially to populate dist/.
 The first build error immediately halts the batch.
 
 USAGE:
@@ -136,9 +136,9 @@ func main() {
 		}
 	}
 
-	distDir := filepath.Join(ws, "release", "dist")
+	distDir := filepath.Join(ws, "dist")
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "🍆  error: failed to create release/dist directory: %v\n", err)
+		fmt.Fprintf(os.Stderr, "🍆  error: failed to create dist directory: %v\n", err)
 		os.Exit(1)
 	}
 	if err := os.Remove(filepath.Join(distDir, "vegetables.zip")); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -162,7 +162,7 @@ func main() {
 		destPath := filepath.Join(distDir, t.OutputName)
 
 		fmt.Println("\n--------------------------------------------------------------------------------")
-		fmt.Printf("🍆  [%d/%d] Assembling %s -> release/dist/%s [%s]\n", idx, len(allTargets), t.ProjectDir, t.OutputName, t.Language)
+		fmt.Printf("🍆  [%d/%d] Assembling %s -> dist/%s [%s]\n", idx, len(allTargets), t.ProjectDir, t.OutputName, t.Language)
 		fmt.Println("--------------------------------------------------------------------------------")
 
 		tStep := time.Now()
@@ -199,7 +199,7 @@ func main() {
 		fmt.Printf("🍆  Completed %s (%s) in %s\n", t.OutputName, formatSize(destSize), dStep.Round(time.Millisecond))
 	}
 
-	// Step 3: Stage website bundle into release/dist
+	// Step 3: Stage website bundle into dist
 	fmt.Println("\n--------------------------------------------------------------------------------")
 	fmt.Println("🍆  [Website Bundle] Staging index.html with embedded icons, README.md, port-proxy, and .nojekyll")
 	fmt.Println("--------------------------------------------------------------------------------")
@@ -281,11 +281,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "\n🍆  FAILED: create .nojekyll: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("🍆  Website bundle staged cleanly in release/dist/")
+	fmt.Println("🍆  Website bundle staged cleanly in dist/")
 
 	totalDuration := time.Since(totalStart).Round(time.Millisecond)
 	printBuildSummary(artifacts, totalDuration)
-	fmt.Println("🍆  Success: Website and vegetables staged in release/dist/ for GitHub Pages.")
+	fmt.Println("🍆  Success: Website and vegetables staged in dist/ for GitHub Pages.")
 }
 
 const (
