@@ -308,14 +308,15 @@ type FilePaneWidget struct {
 	OnExitSnapshot     func(repoRoot, commitHash string)
 	OnSnapshotOpenFile func(treeFS *gitcore.TreeFS, relPath, displayPath string)
 
-	mode               PaneMode
-	nav                *GitNavigatorState
-	snapshotBanner     string
-	snapshotRepoRoot   string
-	snapshotCommitHash string
-	snapshotMountPath  string
-	snapshotTreeFS     *gitcore.TreeFS
-	origService        FSService
+	mode                PaneMode
+	nav                 *GitNavigatorState
+	snapshotBanner      string
+	snapshotTitlePrefix string
+	snapshotRepoRoot    string
+	snapshotCommitHash  string
+	snapshotMountPath   string
+	snapshotTreeFS      *gitcore.TreeFS
+	origService         FSService
 
 	dir             string
 	items           []fileItem
@@ -417,7 +418,11 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 		w.hasLastTotal = true
 	}
 	w.dir = path
-	w.Title = strings.TrimSpace(dirTitleName(path))
+	if w.mode == GitSnapshotMode {
+		w.Title = w.snapshotTitleForDir()
+	} else {
+		w.Title = strings.TrimSpace(dirTitleName(path))
+	}
 	w.items = make([]fileItem, 0, len(entries)+1)
 	if filepath.Dir(path) != path {
 		w.items = append(w.items, fileItem{name: "..", isDir: true})
@@ -1385,8 +1390,13 @@ func (w *FilePaneWidget) renderBuf(focused bool) CellBuf {
 		return renderGitNavigator(w.Width, w.Height, w.Title, focused, w.nav, w.searching, w.searchText, w.searchPos)
 	}
 	w.ensureSelectedColumnVisible()
+	titlePrefix := ""
+	if w.mode == GitSnapshotMode {
+		titlePrefix = w.snapshotTitlePrefix
+	}
 	return renderFilePane(paneRenderState{
 		Title:           w.Title,
+		TitlePrefix:     titlePrefix,
 		Dir:             w.dir,
 		SnapshotBanner:  w.snapshotBanner,
 		Width:           w.Width,
@@ -1520,6 +1530,25 @@ func (w *FilePaneWidget) ExitGitNavigator() {
 	}
 }
 
+func (w *FilePaneWidget) snapshotTitleForDir() string {
+	shortHash := w.snapshotShortHash()
+	rootPrefix := w.snapshotMountPath
+	if rootPrefix == "" {
+		rootPrefix = "/.git/" + shortHash
+	}
+	curClean := strings.Trim(strings.ReplaceAll(w.dir, `\`, "/"), "/")
+	rootClean := strings.Trim(strings.ReplaceAll(rootPrefix, `\`, "/"), "/")
+	rel := strings.Trim(strings.TrimPrefix(curClean, rootClean), "/")
+	if rel == "" {
+		return shortHash
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) == 1 {
+		return shortHash + "/" + parts[0]
+	}
+	return shortHash + "/.../" + parts[len(parts)-1]
+}
+
 // EnterGitSnapshot switches this pane into read-only GitSnapshotMode backed by treeFS.
 func (w *FilePaneWidget) EnterGitSnapshot(repoRoot, commitHash string, branches []string, treeFS *gitcore.TreeFS, mountPath string) error {
 	if w.origService == nil {
@@ -1533,11 +1562,14 @@ func (w *FilePaneWidget) EnterGitSnapshot(repoRoot, commitHash string, branches 
 	if rootVirtual == "" {
 		rootVirtual = "/.git/" + shortHash
 	}
-	banner := "SNAPSHOT " + shortHash
-	if len(branches) > 0 {
-		banner += " · " + strings.Join(branches, ", ")
+	msg := ""
+	ts := ""
+	if treeFS != nil {
+		msg = treeFS.Message()
+		if !treeFS.ModTime().IsZero() {
+			ts = treeFS.ModTime().Local().Format("2006-01-02 15:04")
+		}
 	}
-	banner += " · read-only"
 
 	w.CloseSearch()
 	w.mode = GitSnapshotMode
@@ -1545,7 +1577,8 @@ func (w *FilePaneWidget) EnterGitSnapshot(repoRoot, commitHash string, branches 
 	w.snapshotCommitHash = commitHash
 	w.snapshotMountPath = mountPath
 	w.snapshotTreeFS = treeFS
-	w.snapshotBanner = banner
+	w.snapshotBanner = msg
+	w.snapshotTitlePrefix = ts
 	w.service = &TreeFSService{TreeFS: treeFS, Prefix: rootVirtual}
 	w.dir = rootVirtual
 	return w.LoadDirFocus(rootVirtual, "")
@@ -1560,6 +1593,7 @@ func (w *FilePaneWidget) ExitGitSnapshot() {
 	commitHash := w.snapshotCommitHash
 	w.CloseSearch()
 	w.snapshotBanner = ""
+	w.snapshotTitlePrefix = ""
 	w.snapshotTreeFS = nil
 	w.snapshotMountPath = ""
 	if w.origService != nil {

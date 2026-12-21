@@ -47,7 +47,7 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 
 	base := time.Date(2026, 12, 15, 9, 30, 0, 0, time.UTC)
 	rootHash := writeCommit("README.md", "hello\n", "Initial commit", base)
-	topHash := writeCommit("src/main.go", "package main\n", "Add main", base.Add(time.Hour))
+	topHash := writeCommit("src/sub/main.go", "package main\n", "Add main\n\nSecond line explaining the change in detail so it wraps cleanly inside the snapshot header view.\nThird line.\nFourth line should be truncated.", base.Add(time.Hour))
 
 	pane := NewFilePaneWidget("test")
 	defer pane.Close()
@@ -77,9 +77,89 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 		if !strings.Contains(text, "Files (1)") {
 			t.Fatalf("size %v missing inspector Files (1):\n%s", sz, text)
 		}
-		if !strings.Contains(text, "src/main.go") {
-			t.Fatalf("size %v missing changed file src/main.go:\n%s", sz, text)
+		if !strings.Contains(text, "src/sub/main.go") {
+			t.Fatalf("size %v missing changed file src/sub/main.go:\n%s", sz, text)
 		}
+	}
+
+	// Verify snapshot header (1-3 rows, message only, truncated) and title highlight.
+	repo, err := gitcore.Open(dir)
+	if err != nil {
+		t.Fatalf("gitcore.Open: %v", err)
+	}
+	topTFS, err := gitcore.OpenTreeFS(repo, topHash)
+	if err != nil {
+		t.Fatalf("OpenTreeFS(top): %v", err)
+	}
+	if err := pane.EnterGitSnapshot(dir, topHash, nil, topTFS, ""); err != nil {
+		t.Fatalf("EnterGitSnapshot(top): %v", err)
+	}
+	pane.Layout(Rect{W: 60, H: 16})
+	topSnapBuf := pane.renderBuf(true)
+	var topRow0 strings.Builder
+	for x := 0; x < topSnapBuf.Width; x++ {
+		topRow0.WriteString(topSnapBuf.Get(x, 0).Grapheme)
+	}
+	row0 := topRow0.String()
+	tsStr := topTFS.ModTime().Local().Format("2006-01-02 15:04")
+	if !strings.Contains(row0, tsStr) || !strings.Contains(row0, topHash[:7]) {
+		t.Fatalf("expected timestamp %q and hash %q in title row %q", tsStr, topHash[:7], row0)
+	}
+	tsX := -1
+	hashX := -1
+	for x := 0; x < topSnapBuf.Width; x++ {
+		if tsX == -1 && strings.HasPrefix(rowFrom(topSnapBuf, x), tsStr) {
+			tsX = x
+		}
+		if hashX == -1 && strings.HasPrefix(rowFrom(topSnapBuf, x), topHash[:7]) {
+			hashX = x
+		}
+	}
+	if tsX < 0 || hashX < 0 {
+		t.Fatalf("expected timestamp %q and hash %q in title row %q", tsStr, topHash[:7], row0)
+	}
+	if got := topSnapBuf.Get(tsX, 0).Style.Background(); got != colorBlue {
+		t.Fatalf("timestamp bg = %v, want colorBlue (%v) when focused", got, colorBlue)
+	}
+	if got := topSnapBuf.Get(hashX, 0).Style.Background(); got != colorYellow {
+		t.Fatalf("hash bg = %v, want colorYellow (%v) when focused", got, colorYellow)
+	}
+
+	var topText strings.Builder
+	for y := 0; y < topSnapBuf.Height; y++ {
+		for x := 0; x < topSnapBuf.Width; x++ {
+			topText.WriteString(topSnapBuf.Get(x, y).Grapheme)
+		}
+		topText.WriteByte('\n')
+	}
+	if strings.Contains(topText.String(), "SNAPSHOT ") {
+		t.Fatalf("snapshot header should only show commit message, got:\n%s", topText.String())
+	}
+	if !strings.Contains(topText.String(), "Add main") || !strings.Contains(topText.String(), "…") {
+		t.Fatalf("expected wrapped+truncated commit message in snapshot header, got:\n%s", topText.String())
+	}
+
+	// Verify 1-level (<hash>/src) and 2-level (<hash>/.../sub) snapshot titles.
+	pane.SelectByName("src")
+	pane.ActivateSelected()
+	if want := topHash[:7] + "/src"; pane.Title != want {
+		t.Fatalf("1-level title = %q, want %q", pane.Title, want)
+	}
+	pane.SelectByName("sub")
+	pane.ActivateSelected()
+	if want := topHash[:7] + "/.../sub"; pane.Title != want {
+		t.Fatalf("2-level title = %q, want %q", pane.Title, want)
+	}
+
+	// Ascend back to snapshot root and exit to GitNavMode.
+	pane.SelectByName("..")
+	pane.ActivateSelected()
+	pane.SelectByName("..")
+	pane.ActivateSelected()
+	pane.SelectByName("..")
+	pane.ActivateSelected()
+	if pane.Mode() != GitNavMode {
+		t.Fatalf("Mode after exiting top snapshot = %v, want GitNavMode", pane.Mode())
 	}
 
 	// Move down to root commit and verify snapshot round-trip.
@@ -89,10 +169,6 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 		t.Fatalf("expected root commit selected after Down, got %+v", row)
 	}
 
-	repo, err := gitcore.Open(dir)
-	if err != nil {
-		t.Fatalf("gitcore.Open: %v", err)
-	}
 	tfs, err := gitcore.OpenTreeFS(repo, rootHash)
 	if err != nil {
 		t.Fatalf("OpenTreeFS: %v", err)
@@ -113,8 +189,8 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 		}
 		sb.WriteByte('\n')
 	}
-	if !strings.Contains(sb.String(), "SNAPSHOT "+rootHash[:7]) {
-		t.Fatalf("expected snapshot banner, got:\n%s", sb.String())
+	if !strings.Contains(sb.String(), "Initial commit") {
+		t.Fatalf("expected commit message in snapshot header, got:\n%s", sb.String())
 	}
 
 	// Activating ".." at snapshot root returns to GitNavMode with rootHash selected.
@@ -137,6 +213,14 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 	if !ok || sel.Name() != ".git" {
 		t.Fatalf("expected .git focused after exiting GitNavMode, got %+v", sel)
 	}
+}
+
+func rowFrom(buf CellBuf, startX int) string {
+	var b strings.Builder
+	for x := startX; x < buf.Width; x++ {
+		b.WriteString(buf.Get(x, 0).Grapheme)
+	}
+	return b.String()
 }
 
 func TestDotGitBadgeRendersMutedColor(t *testing.T) {

@@ -79,6 +79,11 @@ func (t *TreeFS) ModTime() time.Time {
 	return t.modTime
 }
 
+// Message returns the snapshot commit's message with trailing newlines trimmed.
+func (t *TreeFS) Message() string {
+	return strings.TrimRight(t.commit.Message, "\r\n")
+}
+
 func cleanTreeRelPath(p string) string {
 	p = strings.ReplaceAll(p, `\`, "/")
 	p = path.Clean("/" + strings.TrimPrefix(p, "/"))
