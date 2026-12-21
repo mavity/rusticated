@@ -1,5 +1,7 @@
 /target/
 /harness/node_modules/
+
+eadme
 /node-host/node_modules/
 /dload/.zig-cache/
 /dload/zig-out/

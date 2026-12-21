@@ -14,6 +14,7 @@ import (
 
 	"github.com/charmbracelet/x/input"
 	"github.com/mavity/rusticated/kabibi/browser"
+	"github.com/mavity/rusticated/kabibi/gitcore"
 	"github.com/mavity/rusticated/kabibi/slashcmd"
 	"github.com/mavity/rusticated/kabibi/tools/filelist"
 	"github.com/mavity/rusticated/kabibi/ui"
@@ -37,6 +38,7 @@ type AppWidget struct {
 
 	sh                        *shell.Shell
 	panels                    *filemanager.DualPaneWidget
+	snapshotMounts            *gitcore.SnapshotMountManager
 	panelsVisible             bool
 	fullScreenClaimed         bool
 	closed                    bool
@@ -79,6 +81,7 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 		onExit:          opts.OnExit,
 		disableAI:       opts.DisableAI,
 		compositor:      terminal.NewTerminal(1, 1),
+		snapshotMounts:  gitcore.NewSnapshotMountManager(),
 	}
 
 	w.sh = shell.New(shell.ShellOptions{
@@ -136,11 +139,17 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 	// Wire directory changes inside the active pane back to ExecutionSession.Dir()
 	w.panels.Left.OnChangeDir = func(path string) {
 		if w.panels.ActivePaneIndex() == 0 {
+			if w.panels.Left.Mode() == filemanager.GitSnapshotMode && w.panels.Left.SnapshotMountPath() == "" {
+				return
+			}
 			_ = w.sh.SetDir(path)
 		}
 	}
 	w.panels.Right.OnChangeDir = func(path string) {
 		if w.panels.ActivePaneIndex() == 1 {
+			if w.panels.Right.Mode() == filemanager.GitSnapshotMode && w.panels.Right.SnapshotMountPath() == "" {
+				return
+			}
 			_ = w.sh.SetDir(path)
 		}
 	}
@@ -152,6 +161,8 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 	w.panels.Right.OnOpenFile = func(path string) {
 		w.handlePaneOpenFile(path)
 	}
+	w.wireGitPaneCallbacks(w.panels.Left, 0)
+	w.wireGitPaneCallbacks(w.panels.Right, 1)
 
 	if opts.PanelsVisible {
 		w.SetPanelsVisible(true)
@@ -938,13 +949,23 @@ func (w *AppWidget) HandleEvent(e input.Event) bool {
 					w.invalidate()
 					return true
 				}
+				if active != nil && active.Mode() == filemanager.GitNavMode {
+					active.HandleEvent(keyEv)
+					w.invalidate()
+					return true
+				}
 				w.SetPanelsVisible(false)
 				return true
 
 			case "tab":
 				w.panels.ToggleActivePane()
 				if active := w.panels.ActivePane(); active != nil && active.Dir() != "" {
-					_ = w.sh.SetDir(active.Dir())
+					if active.Mode() == filemanager.DirMode ||
+						(active.Mode() == filemanager.GitSnapshotMode && active.SnapshotMountPath() != "") {
+						_ = w.sh.SetDir(active.Dir())
+					} else if active.SnapshotRepoRoot() != "" {
+						_ = w.sh.SetDir(active.SnapshotRepoRoot())
+					}
 				}
 				w.invalidate()
 				return true
@@ -992,23 +1013,43 @@ func (w *AppWidget) HandleEvent(e input.Event) bool {
 				}
 
 			case "f2":
+				if active := w.panels.ActivePane(); w.guardSnapshotReadOnly(active) {
+					return true
+				}
 				w.openRenameDialog()
 				return true
 			case "f4":
+				if active := w.panels.ActivePane(); active != nil && active.Mode() == filemanager.GitSnapshotMode {
+					w.openSnapshotEditorOnSelected(active)
+					return true
+				}
 				w.openEditorOnSelected()
 				return true
 			case "f5":
+				if active := w.panels.ActivePane(); active != nil && active.Mode() == filemanager.GitSnapshotMode {
+					w.openSnapshotCopyOutDialog(active)
+					return true
+				}
 				w.openTransferDialog(filemanager.OpCopy)
 				return true
 			case "f6":
+				if active := w.panels.ActivePane(); w.guardSnapshotReadOnly(active) {
+					return true
+				}
 				w.openTransferDialog(filemanager.OpMove)
 				return true
 			case "f7":
+				if active := w.panels.ActivePane(); w.guardSnapshotReadOnly(active) {
+					return true
+				}
 				w.openMkdirDialog()
 				return true
 			case "f8", "delete":
 				if keyStr == "delete" && hasInput {
 					return w.sh.HandleEvent(keyEv)
+				}
+				if active := w.panels.ActivePane(); w.guardSnapshotReadOnly(active) {
+					return true
 				}
 				w.openDeleteDialog()
 				return true

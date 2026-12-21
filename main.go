@@ -169,14 +169,12 @@ func runTargetCLI(args []string) error {
 	}
 
 	runnerPath := filepath.Join(repoRoot, "target", "test-host", "mohabbat-runner.exe")
-	if _, err := os.Stat(runnerPath); err != nil {
-		if _, err := build.Build(build.Options{
-			Verbose:    verbose,
-			RunnerMode: true,
-			OutputPath: runnerPath,
-		}); err != nil {
-			return fmt.Errorf("build payload-free runner: %w", err)
-		}
+	if _, err := build.Build(build.Options{
+		Verbose:    verbose,
+		RunnerMode: true,
+		OutputPath: runnerPath,
+	}); err != nil {
+		return fmt.Errorf("build payload-free runner: %w", err)
 	}
 	cmdArgs := append([]string{wasmPath}, guestArgs...)
 	return execAttached(exec.Command(runnerPath, cmdArgs...), repoRoot)

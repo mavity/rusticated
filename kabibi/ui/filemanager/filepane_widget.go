@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/x/input"
+	"github.com/mavity/rusticated/kabibi/gitcore"
 	"github.com/mavity/rusticated/kabibi/ui"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 	"github.com/mavity/rusticated/platform"
@@ -148,6 +149,7 @@ type FileItem struct {
 	mode       os.FileMode
 	modTime    time.Time
 	metaLoaded bool
+	gitBadge   string
 }
 
 func (f FileItem) Name() string       { return f.name }
@@ -157,6 +159,7 @@ func (f FileItem) Selected() bool     { return f.selected }
 func (f FileItem) Size() int64        { return f.size }
 func (f FileItem) Mode() os.FileMode  { return f.mode }
 func (f FileItem) ModTime() time.Time { return f.modTime }
+func (f FileItem) GitBadge() string   { return f.gitBadge }
 
 type fileItem = FileItem
 
@@ -272,14 +275,15 @@ type statHint struct {
 }
 
 type statUpdate struct {
-	name    string
-	path    string
-	size    int64
-	mode    os.FileMode
-	modTime time.Time
-	isDir   bool
-	isExec  bool
-	err     error
+	name     string
+	path     string
+	size     int64
+	mode     os.FileMode
+	modTime  time.Time
+	isDir    bool
+	isExec   bool
+	gitBadge string
+	err      error
 }
 
 type statBatch struct {
@@ -293,11 +297,25 @@ type statBatch struct {
 // Title is structural state passed by the parent; operational state (items,
 // selection, scroll) is managed internally.
 type FilePaneWidget struct {
-	Title           string            // display name shown in the title bar
-	OnOpenFile      func(path string) // called when the user presses Enter on a regular file
-	OnChangeDir     func(path string) // called when the pane changes its directory
-	OnMetadataError func(path string, err error)
-	OnDispatch      func(func())
+	Title              string            // display name shown in the title bar
+	OnOpenFile         func(path string) // called when the user presses Enter on a regular file
+	OnChangeDir        func(path string) // called when the pane changes its directory
+	OnMetadataError    func(path string, err error)
+	OnDispatch         func(func())
+	OnEnterGit         func(repoPath string)
+	OnOpenCommit       func(repoRoot, commitHash string, branches []string)
+	OnExitGit          func(repoRoot string)
+	OnExitSnapshot     func(repoRoot, commitHash string)
+	OnSnapshotOpenFile func(treeFS *gitcore.TreeFS, relPath, displayPath string)
+
+	mode               PaneMode
+	nav                *GitNavigatorState
+	snapshotBanner     string
+	snapshotRepoRoot   string
+	snapshotCommitHash string
+	snapshotMountPath  string
+	snapshotTreeFS     *gitcore.TreeFS
+	origService        FSService
 
 	dir             string
 	items           []fileItem
@@ -900,14 +918,27 @@ func statOneEntry(svc FSService, dir, name string, pathext []string) statUpdate 
 	}
 	mode := info.Mode()
 	isDir := mode.IsDir()
+	badge := ""
+	if name == ".git" {
+		if _, isSnapshot := svc.(*TreeFSService); !isSnapshot {
+			if info, ok := gitcore.RepoBadge(path); ok {
+				if info.Uncommitted > 0 {
+					badge = fmt.Sprintf("%d %s", info.Uncommitted, info.Branch)
+				} else {
+					badge = info.Branch
+				}
+			}
+		}
+	}
 	return statUpdate{
-		name:    name,
-		path:    path,
-		size:    info.Size(),
-		mode:    mode,
-		modTime: latestFileTime(info),
-		isDir:   isDir,
-		isExec:  !isDir && isExecutableFromInfo(path, info, pathext),
+		name:     name,
+		path:     path,
+		size:     info.Size(),
+		mode:     mode,
+		modTime:  latestFileTime(info),
+		isDir:    isDir,
+		isExec:   !isDir && isExecutableFromInfo(path, info, pathext),
+		gitBadge: badge,
 	}
 }
 
@@ -962,6 +993,7 @@ func (w *FilePaneWidget) applyStatBatch(batch statBatch) {
 		w.items[idx].modTime = upd.modTime
 		w.items[idx].isDir = upd.isDir
 		w.items[idx].isExec = upd.isExec
+		w.items[idx].gitBadge = upd.gitBadge
 		w.items[idx].metaLoaded = true
 		if upd.isDir != prevIsDir {
 			dirChanged = true
@@ -1122,6 +1154,11 @@ func (w *FilePaneWidget) insertSearchText(text string) {
 }
 
 func (w *FilePaneWidget) updateSearchMatch() {
+	if w.mode == GitNavMode && w.nav != nil {
+		w.nav.SetSearchQuery(string(w.searchText))
+		w.searchMatch = w.nav.visibleCount() > 0
+		return
+	}
 	if len(w.searchText) == 0 {
 		w.selectIndex(w.searchStart)
 		w.searchMatch = true
@@ -1344,10 +1381,14 @@ func (w *FilePaneWidget) RenderBuf() CellBuf {
 
 func (w *FilePaneWidget) renderBuf(focused bool) CellBuf {
 	w.drainPendingResults()
+	if w.mode == GitNavMode {
+		return renderGitNavigator(w.Width, w.Height, w.Title, focused, w.nav, w.searching, w.searchText, w.searchPos)
+	}
 	w.ensureSelectedColumnVisible()
 	return renderFilePane(paneRenderState{
 		Title:           w.Title,
 		Dir:             w.dir,
+		SnapshotBanner:  w.snapshotBanner,
 		Width:           w.Width,
 		Height:          w.Height,
 		Focused:         focused,
@@ -1371,15 +1412,215 @@ func (w *FilePaneWidget) itemsPerCol() int {
 	return itemsPerCol
 }
 
+// Mode returns the pane's active view mode (DirMode, GitNavMode, or GitSnapshotMode).
+func (w *FilePaneWidget) Mode() PaneMode {
+	if w == nil {
+		return DirMode
+	}
+	return w.mode
+}
+
+// Navigator returns the active GitNavigatorState when in GitNavMode.
+func (w *FilePaneWidget) Navigator() *GitNavigatorState {
+	if w == nil {
+		return nil
+	}
+	return w.nav
+}
+
+// SnapshotTreeFS returns the read-only TreeFS when in GitSnapshotMode.
+func (w *FilePaneWidget) SnapshotTreeFS() *gitcore.TreeFS {
+	if w == nil {
+		return nil
+	}
+	return w.snapshotTreeFS
+}
+
+// SnapshotMountPath returns the usermount path when mounted on Rusticated/WASM.
+func (w *FilePaneWidget) SnapshotMountPath() string {
+	if w == nil {
+		return ""
+	}
+	return w.snapshotMountPath
+}
+
+// SnapshotRepoRoot returns the source repository root when in GitNavMode or GitSnapshotMode.
+func (w *FilePaneWidget) SnapshotRepoRoot() string {
+	if w == nil {
+		return ""
+	}
+	return w.snapshotRepoRoot
+}
+
+// SnapshotCommitHash returns the active snapshot commit hash.
+func (w *FilePaneWidget) SnapshotCommitHash() string {
+	if w == nil {
+		return ""
+	}
+	return w.snapshotCommitHash
+}
+
+// SnapshotRelPath converts an item name in the current snapshot directory to a repo-relative slash path.
+func (w *FilePaneWidget) SnapshotRelPath(itemName string) string {
+	if w == nil || w.mode != GitSnapshotMode {
+		return itemName
+	}
+	rootPrefix := w.snapshotMountPath
+	if rootPrefix == "" {
+		rootPrefix = "/.git/" + w.snapshotShortHash()
+	}
+	curClean := strings.Trim(strings.ReplaceAll(w.dir, `\`, "/"), "/")
+	rootClean := strings.Trim(strings.ReplaceAll(rootPrefix, `\`, "/"), "/")
+	rel := strings.Trim(strings.TrimPrefix(curClean, rootClean), "/")
+	if rel == "" {
+		return itemName
+	}
+	return rel + "/" + itemName
+}
+
+func (w *FilePaneWidget) snapshotShortHash() string {
+	if len(w.snapshotCommitHash) > 7 {
+		return w.snapshotCommitHash[:7]
+	}
+	return w.snapshotCommitHash
+}
+
+// EnterGitNavigator switches this pane into GitNavMode for repoPath.
+func (w *FilePaneWidget) EnterGitNavigator(repoPath string, focusHash string) error {
+	nav, err := NewGitNavigator(repoPath)
+	if err != nil {
+		return err
+	}
+	if focusHash != "" {
+		nav.SelectByHash(focusHash)
+	}
+	w.CloseSearch()
+	w.nav = nav
+	w.mode = GitNavMode
+	w.snapshotRepoRoot = nav.Root()
+	w.Title = "git: " + filepath.Base(nav.Root())
+	return nil
+}
+
+// ExitGitNavigator returns this pane from GitNavMode to DirMode at the repo root focusing .git.
+func (w *FilePaneWidget) ExitGitNavigator() {
+	if w == nil || w.mode != GitNavMode {
+		return
+	}
+	repoRoot := w.snapshotRepoRoot
+	w.CloseSearch()
+	w.mode = DirMode
+	w.nav = nil
+	if w.origService != nil {
+		w.service = w.origService
+		w.origService = nil
+	}
+	if repoRoot != "" {
+		_ = w.LoadDirFocus(repoRoot, ".git")
+	}
+}
+
+// EnterGitSnapshot switches this pane into read-only GitSnapshotMode backed by treeFS.
+func (w *FilePaneWidget) EnterGitSnapshot(repoRoot, commitHash string, branches []string, treeFS *gitcore.TreeFS, mountPath string) error {
+	if w.origService == nil {
+		w.origService = w.service
+	}
+	shortHash := commitHash
+	if len(shortHash) > 7 {
+		shortHash = shortHash[:7]
+	}
+	rootVirtual := mountPath
+	if rootVirtual == "" {
+		rootVirtual = "/.git/" + shortHash
+	}
+	banner := "SNAPSHOT " + shortHash
+	if len(branches) > 0 {
+		banner += " · " + strings.Join(branches, ", ")
+	}
+	banner += " · read-only"
+
+	w.CloseSearch()
+	w.mode = GitSnapshotMode
+	w.snapshotRepoRoot = repoRoot
+	w.snapshotCommitHash = commitHash
+	w.snapshotMountPath = mountPath
+	w.snapshotTreeFS = treeFS
+	w.snapshotBanner = banner
+	w.service = &TreeFSService{TreeFS: treeFS, Prefix: rootVirtual}
+	w.dir = rootVirtual
+	return w.LoadDirFocus(rootVirtual, "")
+}
+
+// ExitGitSnapshot leaves GitSnapshotMode and restores GitNavMode on the same commit.
+func (w *FilePaneWidget) ExitGitSnapshot() {
+	if w == nil || w.mode != GitSnapshotMode {
+		return
+	}
+	repoRoot := w.snapshotRepoRoot
+	commitHash := w.snapshotCommitHash
+	w.CloseSearch()
+	w.snapshotBanner = ""
+	w.snapshotTreeFS = nil
+	w.snapshotMountPath = ""
+	if w.origService != nil {
+		w.service = w.origService
+		w.origService = nil
+	}
+	if w.nav != nil {
+		w.mode = GitNavMode
+		w.nav.SelectByHash(commitHash)
+		w.Title = "git: " + filepath.Base(repoRoot)
+		return
+	}
+	if err := w.EnterGitNavigator(repoRoot, commitHash); err != nil {
+		w.mode = DirMode
+		_ = w.LoadDirFocus(repoRoot, ".git")
+	}
+}
+
 // ActivateSelected steps into the selected directory (focusing the previous child
 // directory name when ascending via "..") or invokes OnOpenFile for regular files.
 func (w *FilePaneWidget) ActivateSelected() bool {
 	if w == nil {
 		return false
 	}
+	if w.mode == GitNavMode {
+		if w.nav == nil {
+			return false
+		}
+		row, ok := w.nav.SelectedRow()
+		if !ok || row.IsWorkingTree {
+			return false
+		}
+		if w.OnOpenCommit != nil {
+			w.OnOpenCommit(w.nav.Root(), row.Hash, row.Branches)
+			return true
+		}
+		return false
+	}
 	item, ok := w.SelectedItem()
 	if !ok {
 		return false
+	}
+	if w.mode == DirMode && item.name == ".git" && w.OnEnterGit != nil {
+		w.OnEnterGit(filepath.Join(w.dir, ".git"))
+		return true
+	}
+	if w.mode == GitSnapshotMode && item.name == ".." {
+		rootPrefix := w.snapshotMountPath
+		if rootPrefix == "" {
+			rootPrefix = "/.git/" + w.snapshotShortHash()
+		}
+		curClean := strings.Trim(strings.ReplaceAll(w.dir, `\`, "/"), "/")
+		rootClean := strings.Trim(strings.ReplaceAll(rootPrefix, `\`, "/"), "/")
+		if curClean == rootClean {
+			if w.OnExitSnapshot != nil {
+				w.OnExitSnapshot(w.snapshotRepoRoot, w.snapshotCommitHash)
+			} else {
+				w.ExitGitSnapshot()
+			}
+			return true
+		}
 	}
 	if item.isDir {
 		if item.name == ".." {
@@ -1390,6 +1631,11 @@ func (w *FilePaneWidget) ActivateSelected() bool {
 			target := filepath.Join(w.dir, item.name)
 			_ = w.LoadDirFocus(target, "")
 		}
+		return true
+	}
+	if w.mode == GitSnapshotMode && w.OnSnapshotOpenFile != nil {
+		rel := w.SnapshotRelPath(item.name)
+		w.OnSnapshotOpenFile(w.snapshotTreeFS, rel, w.snapshotShortHash()+":"+rel)
 		return true
 	}
 	if w.OnOpenFile != nil {
@@ -1414,6 +1660,41 @@ func (w *FilePaneWidget) HandleEvent(e input.Event) bool {
 		}
 		ev = *k
 	default:
+		return false
+	}
+
+	if w.mode == GitNavMode && w.nav != nil {
+		switch ev.String() {
+		case "up":
+			w.nav.Move(-1)
+			return true
+		case "down":
+			w.nav.Move(1)
+			return true
+		case "pgup":
+			step := max(1, w.Height-4)
+			w.nav.Move(-step)
+			return true
+		case "pgdown":
+			step := max(1, w.Height-4)
+			w.nav.Move(step)
+			return true
+		case "home":
+			w.nav.Select(0)
+			return true
+		case "end":
+			w.nav.Select(w.nav.visibleCount() - 1)
+			return true
+		case "enter":
+			return w.ActivateSelected()
+		case "esc":
+			if w.OnExitGit != nil {
+				w.OnExitGit(w.nav.Root())
+			} else {
+				w.ExitGitNavigator()
+			}
+			return true
+		}
 		return false
 	}
 

@@ -149,6 +149,7 @@ func paneVisibleIndexRange(firstVisibleCol, width, height int, items []fileItem)
 type paneRenderState struct {
 	Title           string
 	Dir             string
+	SnapshotBanner  string
 	Width           int
 	Height          int
 	Focused         bool
@@ -376,7 +377,18 @@ func renderFilePane(s paneRenderState) CellBuf {
 		return buf
 	}
 
-	grid := paneGridMetrics(s.Width, s.Height, s.Items)
+	contentY := 1
+	listHeight := s.Height
+	if s.SnapshotBanner != "" && innerH >= 3 {
+		for x := 1; x < s.Width-1; x++ {
+			buf.Set(x, 1, makeCell(' ', colorWhite, colorNavy, false))
+		}
+		drawClippedText(&buf, 2, 1, innerW-1, s.SnapshotBanner, colorYellow, colorNavy, true)
+		contentY = 2
+		listHeight = s.Height - 1
+	}
+
+	grid := paneGridMetrics(s.Width, listHeight, s.Items)
 	selectedIdx := s.SelectedIdx
 	if selectedIdx < 0 {
 		selectedIdx = 0
@@ -400,7 +412,7 @@ func renderFilePane(s paneRenderState) CellBuf {
 				renderPaneEntry(
 					&buf,
 					1+c*grid.colWidth,
-					1+r,
+					contentY+r,
 					grid.colWidth,
 					s.Width-1,
 					s.Items[idx],
@@ -502,6 +514,28 @@ func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSe
 		}
 		buf.Set(x+colOff, y, paneCell(rn, item, isSelected, item.selected))
 		colOff += runewidth.RuneWidth(rn)
+	}
+	if item.gitBadge != "" && item.name == ".git" {
+		rem := colWidth - colOff - indWidth - 2
+		if rem > 0 {
+			badge := " " + item.gitBadge
+			if runewidth.StringWidth(badge) > rem+1 {
+				badge = " " + truncateStringToWidth(item.gitBadge, rem)
+			}
+			badgeFG := colorDimDir
+			badgeBG := colorBlue
+			if isSelected {
+				badgeFG = colorDarkGray
+				badgeBG = colorYellow
+			}
+			for _, rn := range badge {
+				if x+colOff >= maxX {
+					break
+				}
+				buf.Set(x+colOff, y, makeCell(rn, badgeFG, badgeBG, false))
+				colOff += runewidth.RuneWidth(rn)
+			}
+		}
 	}
 	for _, rn := range indicators {
 		if x+colOff >= maxX {
