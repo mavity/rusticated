@@ -1,0 +1,618 @@
+package filemanager
+
+import (
+	"fmt"
+	"os"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/mattn/go-runewidth"
+	"github.com/mavity/rusticated/kabibi/gitcore"
+	"github.com/mavity/rusticated/kabibi/ui/terminal"
+)
+
+const (
+	colorRed    terminal.Color = 0xFF5555
+	colorDimDir terminal.Color = 0x8E9BB0
+)
+
+// PaneMode identifies what view a FilePaneWidget is currently displaying.
+type PaneMode uint8
+
+const (
+	DirMode PaneMode = iota
+	GitNavMode
+	GitSnapshotMode
+)
+
+// GitNavigatorState holds the scrollable commit graph and inspector state for
+// a pane in GitNavMode.
+type GitNavigatorState struct {
+	walker        *gitcore.GraphWalker
+	repoRoot      string
+	rows          []gitcore.GraphRow
+	selectedIdx   int
+	scrollOffset  int
+	detail        gitcore.CommitDetail
+	detailForKey  string
+	detailErr     string
+	searchQuery   string
+	filteredIdx   []int // indices into rows when searchQuery != ""
+	pageSize      int
+	loadingFailed string
+}
+
+// NewGitNavigator opens the repository at repoPath and loads the initial graph page.
+func NewGitNavigator(repoPath string) (*GitNavigatorState, error) {
+	walker, err := gitcore.OpenGraphWalker(repoPath)
+	if err != nil {
+		return nil, err
+	}
+	nav := &GitNavigatorState{
+		walker:   walker,
+		repoRoot: walker.Root(),
+		pageSize: 128,
+	}
+	nav.loadMoreIfNeeded(0)
+	nav.refreshDetail()
+	return nav, nil
+}
+
+// Root returns the repository root directory.
+func (n *GitNavigatorState) Root() string {
+	if n == nil {
+		return ""
+	}
+	return n.repoRoot
+}
+
+// Repository returns the underlying open gitcore.Repository.
+func (n *GitNavigatorState) Repository() *gitcore.Repository {
+	if n == nil || n.walker == nil {
+		return nil
+	}
+	return n.walker.Repository()
+}
+
+// visibleCount returns the number of currently visible rows (respecting filter).
+func (n *GitNavigatorState) visibleCount() int {
+	if n == nil {
+		return 0
+	}
+	if n.searchQuery != "" {
+		return len(n.filteredIdx)
+	}
+	return len(n.rows)
+}
+
+func (n *GitNavigatorState) rowAtVisible(visIdx int) (gitcore.GraphRow, bool) {
+	if n == nil || visIdx < 0 {
+		return gitcore.GraphRow{}, false
+	}
+	if n.searchQuery != "" {
+		if visIdx >= len(n.filteredIdx) {
+			return gitcore.GraphRow{}, false
+		}
+		return n.rows[n.filteredIdx[visIdx]], true
+	}
+	if visIdx >= len(n.rows) {
+		return gitcore.GraphRow{}, false
+	}
+	return n.rows[visIdx], true
+}
+
+// SelectedRow returns the currently highlighted GraphRow.
+func (n *GitNavigatorState) SelectedRow() (gitcore.GraphRow, bool) {
+	if n == nil {
+		return gitcore.GraphRow{}, false
+	}
+	return n.rowAtVisible(n.selectedIdx)
+}
+
+// Select moves selection to visible index idx, loading additional pages if needed.
+func (n *GitNavigatorState) Select(idx int) {
+	if n == nil {
+		return
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	n.loadMoreIfNeeded(idx + 16)
+	count := n.visibleCount()
+	if count == 0 {
+		n.selectedIdx = 0
+		return
+	}
+	if idx >= count {
+		idx = count - 1
+	}
+	n.selectedIdx = idx
+	n.refreshDetail()
+}
+
+// Move shifts selection by delta rows.
+func (n *GitNavigatorState) Move(delta int) {
+	if n == nil {
+		return
+	}
+	n.Select(n.selectedIdx + delta)
+}
+
+// SelectByHash focuses the commit with the given full hash (loading pages if needed).
+func (n *GitNavigatorState) SelectByHash(hash string) bool {
+	if n == nil || hash == "" {
+		return false
+	}
+	n.searchQuery = ""
+	n.filteredIdx = nil
+	for {
+		for i, r := range n.rows {
+			if r.Hash == hash {
+				n.selectedIdx = i
+				n.refreshDetail()
+				return true
+			}
+		}
+		if !n.walker.HasMore() {
+			return false
+		}
+		before := len(n.rows)
+		n.rows = append(n.rows, n.walker.LoadNext(n.pageSize)...)
+		if len(n.rows) == before {
+			return false
+		}
+	}
+}
+
+// SetSearchQuery filters visible rows case-insensitively across hash, refs, author, and subject.
+func (n *GitNavigatorState) SetSearchQuery(query string) {
+	if n == nil {
+		return
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	n.searchQuery = q
+	if q == "" {
+		n.filteredIdx = nil
+		if n.selectedIdx >= len(n.rows) {
+			n.selectedIdx = 0
+		}
+		n.refreshDetail()
+		return
+	}
+	var out []int
+	for i, r := range n.rows {
+		if strings.Contains(strings.ToLower(r.ShortHash), q) ||
+			strings.Contains(strings.ToLower(r.Subject), q) ||
+			strings.Contains(strings.ToLower(r.AuthorName), q) ||
+			strings.Contains(strings.ToLower(strings.Join(r.Branches, " ")), q) ||
+			strings.Contains(strings.ToLower(strings.Join(r.Tags, " ")), q) {
+			out = append(out, i)
+		}
+	}
+	n.filteredIdx = out
+	n.selectedIdx = 0
+	n.scrollOffset = 0
+	n.refreshDetail()
+}
+
+func (n *GitNavigatorState) loadMoreIfNeeded(targetIdx int) {
+	if n == nil || n.walker == nil || !n.walker.HasMore() {
+		return
+	}
+	for n.walker.HasMore() && len(n.rows) <= targetIdx {
+		before := len(n.rows)
+		page := n.walker.LoadNext(n.pageSize)
+		if len(page) == 0 {
+			break
+		}
+		n.rows = append(n.rows, page...)
+		if len(n.rows) == before {
+			break
+		}
+	}
+}
+
+func (n *GitNavigatorState) rowKey(r gitcore.GraphRow) string {
+	if r.IsWorkingTree {
+		return "__working_tree__"
+	}
+	return r.Hash
+}
+
+func (n *GitNavigatorState) refreshDetail() {
+	row, ok := n.SelectedRow()
+	if !ok {
+		n.detail = gitcore.CommitDetail{}
+		n.detailForKey = ""
+		n.detailErr = ""
+		return
+	}
+	key := n.rowKey(row)
+	if key == n.detailForKey {
+		return
+	}
+	n.detailForKey = key
+	detail, err := n.walker.Detail(row)
+	if err != nil {
+		n.detail = gitcore.CommitDetail{}
+		n.detailErr = err.Error()
+		return
+	}
+	n.detail = detail
+	n.detailErr = ""
+}
+
+// ── Rendering (adaptive vertical / horizontal split) ──────────────────────────
+
+type graphDisplayLine struct {
+	isHeader bool
+	isSpacer bool
+	rowIdx   int // visible row index for commit lines
+	text     string
+	prefix   string
+}
+
+func buildGraphDisplayLines(nav *GitNavigatorState, startRow, maxRows, maxLines int) ([]graphDisplayLine, int) {
+	lines := make([]graphDisplayLine, 0, maxLines)
+	selLine := -1
+	count := nav.visibleCount()
+	for i := startRow; i < count && len(lines) < maxLines && (i-startRow) < maxRows; i++ {
+		r, ok := nav.rowAtVisible(i)
+		if !ok {
+			continue
+		}
+		if r.DateHeader != "" && nav.searchQuery == "" {
+			if r.ShowDateSpacer {
+				lines = append(lines, graphDisplayLine{isSpacer: true, text: r.DateHeaderPrefix})
+				if len(lines) >= maxLines {
+					break
+				}
+			}
+			hdr := r.DateHeader
+			if r.DateHeaderPrefix != "" {
+				hdr = r.DateHeaderPrefix + " " + hdr
+			}
+			lines = append(lines, graphDisplayLine{isHeader: true, text: hdr})
+			if len(lines) >= maxLines {
+				break
+			}
+		}
+		if i == nav.selectedIdx {
+			selLine = len(lines)
+		}
+		lines = append(lines, graphDisplayLine{rowIdx: i})
+	}
+	return lines, selLine
+}
+
+func renderGitNavigator(width, height int, title string, focused bool, nav *GitNavigatorState, searching bool, searchText []rune, searchPos int) CellBuf {
+	buf := NewCellBuf(width, height)
+	if width <= 0 || height <= 0 {
+		return buf
+	}
+	renderPaneFrame(&buf, width, height, title, focused)
+	if width < 4 || height < 4 || nav == nil {
+		return buf
+	}
+
+	innerX, innerY := 1, 1
+	innerW, innerH := width-2, height-2
+
+	// Reserve bottom row for search bar or status hint.
+	bodyH := innerH
+	if searching && bodyH > 1 {
+		bodyH--
+	}
+
+	vertical := innerW >= 88 || (innerW >= 62 && innerW >= bodyH*2)
+
+	if vertical {
+		leftW := (innerW * 58) / 100
+		if leftW < 30 {
+			leftW = min(30, innerW-1)
+		}
+		rightW := innerW - leftW - 1
+		for y := 0; y < bodyH; y++ {
+			buf.Set(innerX+leftW, innerY+y, makeCell('│', colorGray, colorBlue, false))
+		}
+		renderGraphListPane(&buf, innerX, innerY, leftW, bodyH, nav, focused)
+		if rightW > 0 {
+			renderCommitInspectorPane(&buf, innerX+leftW+1, innerY, rightW, bodyH, nav)
+		}
+	} else {
+		topH := (bodyH * 45) / 100
+		if topH < 4 {
+			topH = min(4, bodyH)
+		}
+		botH := bodyH - topH - 1
+		for x := 0; x < innerW; x++ {
+			buf.Set(innerX+x, innerY+topH, makeCell('─', colorGray, colorBlue, false))
+		}
+		renderGraphListPane(&buf, innerX, innerY, innerW, topH, nav, focused)
+		if botH > 0 {
+			renderCommitInspectorPane(&buf, innerX, innerY+topH+1, innerW, botH, nav)
+		}
+	}
+
+	// Render compact hint on bottom border when not searching.
+	if searching {
+		renderPaneSearch(&buf, width, height, searchText, searchPos, nav.visibleCount() > 0)
+	} else {
+		hint := " Enter:snapshot  Esc:exit  Alt+type:filter "
+		if runewidth.StringWidth(hint) < width-2 {
+			drawClippedText(&buf, 2, height-1, width-4, hint, colorFadedMeta, colorBlue, false)
+		}
+	}
+	return buf
+}
+
+func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, focused bool) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	count := nav.visibleCount()
+	if count == 0 {
+		msg := "No commits"
+		if nav.searchQuery != "" {
+			msg = "No matching commits"
+		}
+		drawClippedText(buf, x, y, w, msg, colorGray, colorBlue, false)
+		return
+	}
+
+	if nav.selectedIdx < nav.scrollOffset {
+		nav.scrollOffset = nav.selectedIdx
+	}
+	// Ensure selected row is visible accounting for date header rows.
+	for nav.scrollOffset < nav.selectedIdx {
+		lines, selLine := buildGraphDisplayLines(nav, nav.scrollOffset, h+4, h)
+		_ = lines
+		if selLine >= 0 && selLine < h {
+			break
+		}
+		nav.scrollOffset++
+	}
+
+	lines, _ := buildGraphDisplayLines(nav, nav.scrollOffset, h+4, h)
+	for dy, dl := range lines {
+		rowY := y + dy
+		if dl.isSpacer || dl.isHeader {
+			drawClippedText(buf, x, rowY, w, dl.text, colorFadedMeta, colorBlue, false)
+			continue
+		}
+		r, ok := nav.rowAtVisible(dl.rowIdx)
+		if !ok {
+			continue
+		}
+		isSel := dl.rowIdx == nav.selectedIdx && focused
+		bg := colorBlue
+		if isSel {
+			bg = colorYellow
+			for cx := 0; cx < w; cx++ {
+				buf.Set(x+cx, rowY, makeCell(' ', colorNavy, bg, false))
+			}
+		}
+
+		col := x
+		maxX := x + w
+		writeSeg := func(s string, fg terminal.Color, bold bool) {
+			for _, rn := range s {
+				rw := runewidth.RuneWidth(rn)
+				if col+rw > maxX {
+					return
+				}
+				buf.Set(col, rowY, makeCell(rn, fg, bg, bold))
+				col += rw
+			}
+		}
+
+		if r.IsWorkingTree {
+			fg := colorGreen
+			if isSel {
+				fg = colorNavy
+			}
+			writeSeg("* ", fg, true)
+			writeSeg(r.Subject, fg, isSel)
+			continue
+		}
+
+		graphFG := colorGray
+		hashFG := colorCyan
+		timeFG := colorFadedMeta
+		refFG := colorGreen
+		subjFG := colorWhite
+		if isSel {
+			graphFG = colorDarkGray
+			hashFG = colorNavy
+			timeFG = colorDarkGray
+			refFG = colorMutedGreen
+			subjFG = colorNavy
+		}
+
+		writeSeg(r.Prefix+" ", graphFG, false)
+		writeSeg(r.ShortHash+" ", hashFG, r.IsHead)
+		if !r.Date.IsZero() {
+			writeSeg(r.Date.Local().Format("15:04")+" ", timeFG, false)
+		}
+		if len(r.Branches) > 0 || len(r.Tags) > 0 {
+			var labels []string
+			labels = append(labels, r.Branches...)
+			for _, tag := range r.Tags {
+				labels = append(labels, "tag:"+tag)
+			}
+			writeSeg("("+strings.Join(labels, ",") + ") ", refFG, r.IsHead)
+		}
+		writeSeg(r.Subject, subjFG, isSel || r.IsHead)
+	}
+}
+
+func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	if nav.detailErr != "" {
+		drawClippedText(buf, x, y, w, "error: "+nav.detailErr, colorRed, colorBlue, false)
+		return
+	}
+	d := nav.detail
+	rowY := y
+	endY := y + h
+
+	if !d.IsWorkingTree && d.Hash != "" {
+		drawClippedText(buf, x, rowY, w, "commit "+d.Hash, colorCyan, colorBlue, true)
+		rowY++
+		if rowY < endY && d.AuthorName != "" {
+			author := fmt.Sprintf("%s <%s>  %s", d.AuthorName, d.AuthorEmail, d.Date.Local().Format("2006-01-02 15:04"))
+			drawClippedText(buf, x, rowY, w, author, colorGray, colorBlue, false)
+			rowY++
+		}
+		if rowY < endY && len(d.Parents) > 1 {
+			shortP := make([]string, len(d.Parents))
+			for i, p := range d.Parents {
+				if len(p) > 7 {
+					p = p[:7]
+				}
+				shortP[i] = p
+			}
+			drawClippedText(buf, x, rowY, w, "parents "+strings.Join(shortP, " "), colorFadedMeta, colorBlue, false)
+			rowY++
+		}
+		if rowY < endY && (len(d.Branches) > 0 || len(d.Tags) > 0) {
+			var labels []string
+			labels = append(labels, d.Branches...)
+			for _, tag := range d.Tags {
+				labels = append(labels, "tag:"+tag)
+			}
+			drawClippedText(buf, x, rowY, w, "refs "+strings.Join(labels, ", "), colorGreen, colorBlue, false)
+			rowY++
+		}
+	}
+
+	if d.FullMessage != "" && rowY < endY {
+		if h > 9 {
+			rowY++ // blank line before message
+		}
+		msgLines := strings.Split(d.FullMessage, "\n")
+		maxMsg := (endY - rowY) / 2
+		if maxMsg < 2 {
+			maxMsg = 2
+		}
+		for i, line := range msgLines {
+			if rowY >= endY || i >= maxMsg {
+				break
+			}
+			drawClippedText(buf, x, rowY, w, line, colorWhite, colorBlue, i == 0)
+			rowY++
+		}
+	}
+
+	if h > 9 && rowY < endY {
+		rowY++
+	}
+	if rowY < endY {
+		hdr := fmt.Sprintf("Files (%d)", len(d.Files))
+		drawClippedText(buf, x, rowY, w, hdr, colorYellow, colorBlue, true)
+		rowY++
+	}
+	for _, f := range d.Files {
+		if rowY >= endY {
+			break
+		}
+		stColor := colorYellow
+		switch f.Status {
+		case 'A':
+			stColor = colorGreen
+		case 'D':
+			stColor = colorRed
+		case 'R':
+			stColor = colorCyan
+		}
+		buf.Set(x, rowY, makeCell(rune(f.Status), stColor, colorBlue, true))
+		if w > 2 {
+			drawClippedText(buf, x+2, rowY, w-2, f.Path, colorWhite, colorBlue, false)
+		}
+		rowY++
+	}
+}
+
+func drawClippedText(buf *CellBuf, x, y, maxW int, s string, fg, bg terminal.Color, bold bool) {
+	if maxW <= 0 {
+		return
+	}
+	col := 0
+	for _, rn := range s {
+		rw := runewidth.RuneWidth(rn)
+		if col+rw > maxW {
+			break
+		}
+		buf.Set(x+col, y, makeCell(rn, fg, bg, bold))
+		col += rw
+	}
+}
+
+// ── Native FSService adapter over *gitcore.TreeFS ─────────────────────────────
+
+type treeFileInfo struct {
+	info gitcore.TreeEntryInfo
+}
+
+func (f treeFileInfo) Name() string       { return f.info.Name }
+func (f treeFileInfo) Size() int64        { return f.info.Size }
+func (f treeFileInfo) Mode() os.FileMode  { return f.info.Mode }
+func (f treeFileInfo) ModTime() time.Time { return f.info.ModTime }
+func (f treeFileInfo) IsDir() bool        { return f.info.IsDir }
+func (f treeFileInfo) Sys() any           { return nil }
+
+// TreeFSService adapts a read-only *gitcore.TreeFS to filemanager.FSService so
+// snapshot browsing works identically on native desktop and WASM builds.
+type TreeFSService struct {
+	TreeFS *gitcore.TreeFS
+	Prefix string // optional virtual root prefix (e.g. "/.git/a1b2c3d")
+}
+
+func (s *TreeFSService) rel(p string) string {
+	norm := strings.ReplaceAll(p, `\`, "/")
+	if s.Prefix != "" {
+		pref := strings.TrimSuffix(strings.ReplaceAll(s.Prefix, `\`, "/"), "/")
+		norm = strings.TrimPrefix(norm, pref)
+	}
+	norm = path.Clean("/" + strings.TrimPrefix(norm, "/"))
+	norm = strings.TrimPrefix(norm, "/")
+	if norm == "." {
+		return ""
+	}
+	return norm
+}
+
+func (s *TreeFSService) ReadDir(dirPath string) ([]FSEntry, error) {
+	if s == nil || s.TreeFS == nil {
+		return nil, os.ErrNotExist
+	}
+	entries, err := s.TreeFS.ListDir(s.rel(dirPath))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FSEntry, len(entries))
+	for i, e := range entries {
+		out[i] = FSEntry{
+			Name:   e.Name,
+			IsDir:  e.IsDir,
+			IsExec: e.IsExec,
+			Size:   e.Size,
+			Mode:   e.Mode,
+		}
+	}
+	return out, nil
+}
+
+func (s *TreeFSService) Lstat(p string) (os.FileInfo, error) {
+	if s == nil || s.TreeFS == nil {
+		return nil, os.ErrNotExist
+	}
+	info, err := s.TreeFS.StatInfo(s.rel(p))
+	if err != nil {
+		return nil, err
+	}
+	return treeFileInfo{info: info}, nil
+}

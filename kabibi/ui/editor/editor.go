@@ -117,6 +117,53 @@ func NewEditor(path string) (*editorModel, error) {
 	return newEditor(path)
 }
 
+// NewReadOnlyEditor opens a file from disk strictly in read-only mode.
+func NewReadOnlyEditor(path string) (*editorModel, error) {
+	ed, err := newEditor(path)
+	if err != nil {
+		return nil, err
+	}
+	ed.readOnly = true
+	return ed, nil
+}
+
+// NewReadOnlyContentEditor opens in-memory bytes in read-only mode with syntax
+// highlighting derived from displayPath.
+func NewReadOnlyContentEditor(displayPath string, data []byte) *editorModel {
+	spec, isBinary := detectEncoding(data)
+	content := decodeBytes(data, spec)
+	eol := "\n"
+	if strings.Contains(content, "\r\n") {
+		eol = "\r\n"
+		content = strings.ReplaceAll(content, "\r\n", "\n")
+	}
+	lines := strings.Split(content, "\n")
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+	lx := lexers.Match(filepath.Base(displayPath))
+	if lx == nil {
+		lx = lexers.Fallback
+	}
+	lx = chroma.Coalesce(lx)
+	ed := &editorModel{
+		path:          displayPath,
+		eol:           eol,
+		lines:         lines,
+		rawBytes:      append([]byte(nil), data...),
+		encoding:      spec,
+		lexer:         lx,
+		readOnly:      true,
+		isBinary:      isBinary,
+		hexReadOnly:   true,
+		numberPrinter: numberPrinterFromEnv(),
+	}
+	if isBinary {
+		ed.hexMode = true
+	}
+	return ed
+}
+
 func newEditor(path string) (*editorModel, error) {
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
