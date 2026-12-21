@@ -3,6 +3,7 @@ package browser
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/mavity/rusticated/kabibi/usermount"
@@ -127,5 +128,13 @@ func TestBrowserDirFSRoundTrip(t *testing.T) {
 	}
 	if _, errno := fs.Stat("renamed.txt", 0); errno != 0 {
 		t.Fatalf("Stat(renamed.txt) errno = %d", errno)
+	}
+
+	expr, err := buildMountRPCExpr("dir-1", "read", map[string]any{"fid": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(expr, "Promise.resolve(") || !strings.HasSuffix(expr, ").then(JSON.stringify)") {
+		t.Fatalf("buildMountRPCExpr must await async mountedDirOp before JSON.stringify, got: %s", expr)
 	}
 }

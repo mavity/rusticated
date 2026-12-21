@@ -2,7 +2,6 @@ package mount
 
 import (
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -156,20 +155,4 @@ func (m *Manager) Close() error {
 		}
 	}
 	return firstErr
-}
-
-// FetchURL is a small helper reused by tests.
-func FetchURL(client *http.Client, u string) ([]byte, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Get(u)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(resp.Body)
 }
