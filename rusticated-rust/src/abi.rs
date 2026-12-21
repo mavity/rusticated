@@ -250,6 +250,46 @@ pub const WATCH_EVENT_IS_DIR: u32 = 1 << 6;
 /// Watch event bit indicating the host queue overflowed and the caller should rescan.
 pub const WATCH_EVENT_RESCAN: u32 = 1 << 31;
 
+/// Mount flag restricting a userland mount to read-only operations.
+pub const MOUNT_FLAG_READONLY: u32 = 1 << 0;
+
+/// Userland mount operation codes (`MountRequestHeader.op`).
+pub const MOUNT_OP_STAT: u8 = 1;
+pub const MOUNT_OP_OPEN: u8 = 2;
+pub const MOUNT_OP_READ: u8 = 3;
+pub const MOUNT_OP_READDIR: u8 = 4;
+pub const MOUNT_OP_READLINK: u8 = 5;
+pub const MOUNT_OP_CLOSE: u8 = 6;
+pub const MOUNT_OP_WRITE: u8 = 7;
+pub const MOUNT_OP_TRUNCATE: u8 = 8;
+pub const MOUNT_OP_MKDIR: u8 = 9;
+pub const MOUNT_OP_REMOVE: u8 = 10;
+pub const MOUNT_OP_RENAME: u8 = 11;
+
+/// Fixed 40-byte request frame header delivered by `mount_read`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MountRequestHeader {
+    pub req_id: u64,
+    pub fid: u64,
+    pub offset: u64,
+    pub flags: u32,
+    pub max_len: u32,
+    pub payload_len: u32,
+    pub op: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Fixed 24-byte reply frame header submitted to `mount_reply`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MountReplyHeader {
+    pub req_id: u64,
+    pub aux: u64,
+    pub error: u32,
+    pub payload_len: u32,
+}
+
 /// Packed header for each file-change record returned by `watch_read`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -437,6 +477,27 @@ pub mod imports {
             overlapped: *mut Overlapped,
             handle: u64,
             buffer_ptr: *mut u8,
+            buffer_len: u32,
+        );
+        /// Register a userland-served mount at the normalized POSIX path.
+        pub fn mount_open(
+            overlapped: *mut Overlapped,
+            path_ptr: *const u8,
+            path_len: u32,
+            flags: u32,
+        );
+        /// Receive one complete VFS request frame from a mount server handle.
+        pub fn mount_read(
+            overlapped: *mut Overlapped,
+            handle: u64,
+            buffer_ptr: *mut u8,
+            buffer_len: u32,
+        );
+        /// Submit one complete VFS reply frame keyed by `req_id` to a mount server handle.
+        pub fn mount_reply(
+            overlapped: *mut Overlapped,
+            handle: u64,
+            buffer_ptr: *const u8,
             buffer_len: u32,
         );
     }

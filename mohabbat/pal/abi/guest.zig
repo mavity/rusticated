@@ -28,6 +28,7 @@ pub const ERROR_EXIST: u32 = 20;
 pub const ERROR_INVALID: u32 = 28;
 pub const ERROR_IO: u32 = 29;
 pub const ERROR_ISDIR: u32 = 31;
+pub const ERROR_MSGSIZE: u32 = 35;
 pub const ERROR_NOENT: u32 = 44;
 pub const ERROR_NOMEM: u32 = 48;
 pub const ERROR_UNSUPPORTED: u32 = 52;
@@ -36,6 +37,7 @@ pub const ERROR_NOTTY: u32 = 59;
 pub const ERROR_OVERFLOW: u32 = 61;
 pub const ERROR_PERM: u32 = 63;
 pub const ERROR_PIPE: u32 = 64;
+pub const ERROR_ROFS: u32 = 69;
 pub const ERROR_SPIPE: u32 = 70;
 pub const ERROR_TIMEDOUT: u32 = 73;
 
@@ -74,6 +76,38 @@ pub const WATCH_EVENT_RENAME_TO: u32 = 1 << 4;
 pub const WATCH_EVENT_ATTRIB: u32 = 1 << 5;
 pub const WATCH_EVENT_IS_DIR: u32 = 1 << 6;
 pub const WATCH_EVENT_RESCAN: u32 = 1 << 31;
+
+pub const MOUNT_FLAG_READONLY: u32 = 1 << 0;
+
+pub const MOUNT_OP_STAT: u8 = 1;
+pub const MOUNT_OP_OPEN: u8 = 2;
+pub const MOUNT_OP_READ: u8 = 3;
+pub const MOUNT_OP_READDIR: u8 = 4;
+pub const MOUNT_OP_READLINK: u8 = 5;
+pub const MOUNT_OP_CLOSE: u8 = 6;
+pub const MOUNT_OP_WRITE: u8 = 7;
+pub const MOUNT_OP_TRUNCATE: u8 = 8;
+pub const MOUNT_OP_MKDIR: u8 = 9;
+pub const MOUNT_OP_REMOVE: u8 = 10;
+pub const MOUNT_OP_RENAME: u8 = 11;
+
+pub const MountRequestHeader = extern struct {
+    req_id: u64 = 0,
+    fid: u64 = 0,
+    offset: u64 = 0,
+    flags: u32 = 0,
+    max_len: u32 = 0,
+    payload_len: u32 = 0,
+    op: u8 = 0,
+    _pad: [3]u8 = @splat(0),
+};
+
+pub const MountReplyHeader = extern struct {
+    req_id: u64 = 0,
+    aux: u64 = 0,
+    @"error": u32 = 0,
+    payload_len: u32 = 0,
+};
 
 pub const AbiWatchEvent = extern struct {
     events: u32,

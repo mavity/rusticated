@@ -2,6 +2,7 @@ const std = @import("std");
 const pal_abi = @import("pal_abi");
 const guest_memory = @import("guest_memory.zig");
 const mount_fs = @import("mount_fs.zig");
+const mount_user = @import("mount_user.zig");
 
 pub const GuestOwner = struct {
     ptr: *anyopaque,
@@ -513,6 +514,9 @@ pub const HandleEntry = union(enum) {
     child_proc: *ChildProc,
     mem_file: *mount_fs.OpenMemFile,
     mem_dir: *mount_fs.OpenMemDir,
+    mount_server: *mount_user.UserMountServer,
+    user_file: *mount_user.OpenUserFile,
+    user_dir: *mount_user.OpenUserDir,
     null_stream,
 };
 
@@ -623,6 +627,15 @@ pub const HandleTable = struct {
                 break :blk .{ .mem_file = dup };
             },
             .mem_dir => .null_stream,
+            .mount_server => .null_stream,
+            .user_file => |uf| blk: {
+                uf.addRef();
+                break :blk .{ .user_file = uf };
+            },
+            .user_dir => |ud| blk: {
+                ud.addRef();
+                break :blk .{ .user_dir = ud };
+            },
             .null_stream => .null_stream,
         };
     }
@@ -634,6 +647,12 @@ pub const HandleTable = struct {
             .free, .null_stream => {},
             .mem_file => |mf| mf.deinit(),
             .mem_dir => |md| md.deinit(),
+            .mount_server => |srv| {
+                srv.close();
+                srv.releaseRef();
+            },
+            .user_file => |uf| uf.releaseRef(),
+            .user_dir => |ud| ud.releaseRef(),
             .host => |h| {
                 if (h.ref) |hr| {
                     hr.release(close_host_fn);
@@ -683,6 +702,9 @@ pub const HandleTable = struct {
                 .pty_child_read => |p| if (p.parent_to_child.cancelOp(owner_ptr, ov_off)) return true,
                 .pty_child_write => |p| if (p.child_to_parent.cancelOp(owner_ptr, ov_off)) return true,
                 .child_proc => |c| if (c.cancelWaiter(owner_ptr, ov_off)) return true,
+                .mount_server => |srv| if (srv.cancelOp(owner_ptr, ov_off)) return true,
+                .user_file => |uf| if (uf.server.cancelOp(owner_ptr, ov_off)) return true,
+                .user_dir => |ud| if (ud.server.cancelOp(owner_ptr, ov_off)) return true,
                 .free, .host, .null_stream, .mem_file, .mem_dir => {},
             }
         }

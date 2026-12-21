@@ -1,6 +1,7 @@
 const std = @import("std");
 const pal_abi = @import("pal_abi");
 const mount_args = @import("mount_args.zig");
+const mount_user = @import("mount_user.zig");
 
 pub const NodeKind = enum {
     file,
@@ -41,8 +42,14 @@ pub const MountEntry = struct {
     lazy_loaded: bool = true,
     lazy_failed: bool = false,
     lazy_root_prefixes: []const []const u8 = &.{},
+    user_server: ?*mount_user.UserMountServer = null,
 
     pub fn deinit(self: *MountEntry, alloc: std.mem.Allocator) void {
+        if (self.user_server) |srv| {
+            srv.close();
+            srv.releaseRef();
+            self.user_server = null;
+        }
         self.root.deinit(alloc);
         alloc.destroy(self.root);
         alloc.free(self.mount_path);
@@ -184,6 +191,74 @@ pub const MountTable = struct {
                 return;
             }
         }
+    }
+
+    pub fn addUserMount(self: *MountTable, alloc: std.mem.Allocator, mount_path: []const u8, server: *mount_user.UserMountServer) !*MountEntry {
+        const norm = try mount_args.normalizePosixMountPath(alloc, mount_path);
+        errdefer alloc.free(norm);
+
+        for (self.mounts.items) |existing| {
+            if (std.mem.eql(u8, existing.mount_path, norm)) {
+                return error.AlreadyExists;
+            }
+        }
+
+        const root = try alloc.create(VfsNode);
+        errdefer alloc.destroy(root);
+        root.* = .{
+            .kind = .dir,
+            .mode = 0o755,
+        };
+
+        const m = try alloc.create(MountEntry);
+        errdefer alloc.destroy(m);
+        server.addRef();
+        m.* = .{
+            .mount_path = norm,
+            .root = root,
+            .user_server = server,
+        };
+        try self.mounts.append(alloc, m);
+        return m;
+    }
+
+    pub fn removeUserMountByServer(self: *MountTable, alloc: std.mem.Allocator, server: *mount_user.UserMountServer) void {
+        for (self.mounts.items, 0..) |m, idx| {
+            if (m.user_server == server) {
+                _ = self.mounts.orderedRemove(idx);
+                m.deinit(alloc);
+                alloc.destroy(m);
+                return;
+            }
+        }
+    }
+
+    pub const UserMountHit = struct {
+        server: *mount_user.UserMountServer,
+        rel_path: []u8,
+    };
+
+    pub fn findUserMountForPath(self: *const MountTable, alloc: std.mem.Allocator, raw_path: []const u8, cwd: []const u8) !?UserMountHit {
+        if (self.mounts.items.len == 0) return null;
+        const norm = normalizeGuestPath(alloc, raw_path, cwd) catch return null;
+        defer alloc.free(norm);
+
+        var i: usize = self.mounts.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = self.mounts.items[i];
+            if (m.user_server) |srv| {
+                if (m.relPath(norm)) |rel| {
+                    return .{
+                        .server = srv,
+                        .rel_path = try alloc.dupe(u8, rel),
+                    };
+                }
+            } else if (m.relPath(norm)) |rel| {
+                if (m.lookupDirect(rel) != null) return null;
+            }
+        }
+        return null;
     }
 
     fn ensureParentDir(alloc: std.mem.Allocator, root: *VfsNode, rel: []const u8, mtime_ns: i64) !struct { parent: *VfsNode, leaf: []const u8 } {
@@ -557,7 +632,14 @@ pub const MountTable = struct {
         const norm = normalizeGuestPath(alloc, raw_path, cwd) catch return false;
         defer alloc.free(norm);
 
-        for (self.mounts.items) |m| {
+        var i: usize = self.mounts.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = self.mounts.items[i];
+            if (m.user_server) |srv| {
+                if (m.covers(norm)) return srv.readonly;
+                continue;
+            }
             if (std.mem.eql(u8, m.mount_path, "/")) {
                 if (m.relPath(norm)) |rel| {
                     if (m.lookupDirect(rel) != null) return true;
