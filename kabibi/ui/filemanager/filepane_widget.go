@@ -295,8 +295,9 @@ type statBatch struct {
 }
 
 type snapshotChangeResult struct {
-	gen     uint64
-	changes map[string]byte
+	gen       uint64
+	isDirMode bool
+	changes   map[string]byte
 }
 
 // FilePaneWidget is the complete model for a single file-browser pane.
@@ -474,6 +475,8 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 	w.startStatSweep(svc)
 	if w.mode == GitSnapshotMode && w.snapshotTreeFS != nil {
 		w.startSnapshotChanges()
+	} else if w.mode == DirMode {
+		w.startDirChanges(svc)
 	}
 	return nil
 }
@@ -1566,8 +1569,89 @@ func (w *FilePaneWidget) startSnapshotChanges() {
 	}()
 }
 
+func (w *FilePaneWidget) startDirChanges(svc FSService) {
+	if w == nil {
+		return
+	}
+	w.cancelSnapshotChanges()
+	if _, ok := svc.(*OsFSService); !ok || w.dir == "" {
+		return
+	}
+	gen := w.snapshotChangeGen
+	if w.snapshotChangeCh == nil {
+		w.snapshotChangeCh = make(chan snapshotChangeResult, 2)
+	}
+	dir := w.dir
+	names := make([]string, 0, len(w.items))
+	for _, it := range w.items {
+		if it.name != ".." {
+			names = append(names, it.name)
+		}
+	}
+	dispatch := w.OnDispatch
+	ch := w.snapshotChangeCh
+	ctx, cancel := context.WithCancel(context.Background())
+	w.snapshotChangeCancel = cancel
+	done := make(chan struct{})
+	w.snapshotChangeDone = done
+
+	go func() {
+		defer close(done)
+		changes, err := gitcore.DirChangeStatus(ctx, dir, names)
+		if err != nil || ctx.Err() != nil || len(changes) == 0 {
+			return
+		}
+		res := snapshotChangeResult{gen: gen, isDirMode: true, changes: changes}
+		if dispatch != nil {
+			dispatch(func() {
+				w.applySnapshotChanges(res)
+			})
+			return
+		}
+		select {
+		case ch <- res:
+		default:
+		}
+	}()
+}
+
+// WaitGitChanges blocks until any in-flight async Git change-marker computation
+// completes or ctx expires.
+func (w *FilePaneWidget) WaitGitChanges(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	w.drainSnapshotChanges()
+	done := w.snapshotChangeDone
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		w.drainSnapshotChanges()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (w *FilePaneWidget) applySnapshotChanges(res snapshotChangeResult) {
-	if w == nil || res.gen != w.snapshotChangeGen || w.mode != GitSnapshotMode {
+	if w == nil || res.gen != w.snapshotChangeGen {
+		return
+	}
+	if res.isDirMode {
+		if w.mode != DirMode {
+			return
+		}
+		for i := range w.items {
+			if w.items[i].name == ".." {
+				continue
+			}
+			w.items[i].gitChange = res.changes[w.items[i].name]
+		}
+		return
+	}
+	if w.mode != GitSnapshotMode {
 		return
 	}
 	for i := range w.items {

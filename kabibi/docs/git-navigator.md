@@ -6,7 +6,7 @@ Kabibi integrates an interactive Git commit-graph navigator and read-only commit
 
 Each `FilePaneWidget` operates independently in one of three modes:
 
-- **Directory mode (default):** Normal filesystem browsing.
+- **Directory mode (default):** Normal filesystem browsing. When the viewed directory is inside a Git repository (including linked worktrees and submodules), files and subdirectories display the same non-emoji 1-cell change markers as snapshot mode (`✚` added/untracked in bright green, `◈` modified in bright yellow, `⇄` renamed in bright cyan), computed asynchronously and cancellably from the repository's `HEAD` tree, per-worktree index, and stat-cache fast path (`os.Lstat` size/mtime check, falling back to content hashing with `core.autocrlf` normalization only when metadata differs) rather than running a full-repo `worktree.Status()` walk. Untracked detection covers entries in the viewed directory (respecting `.gitignore` and `.git/info/exclude`, without recursive untracked disk walks inside subdirectories). Submodule entries (`160000`) are checked against their own `HEAD` hash and tracked/staged dirty state rather than `Lstat`-ed as regular files.
 - **Git Navigator mode:** Adaptive split view of the repository's commit graph and selected commit inspector.
 - **Git Snapshot mode:** Virtual read-only file panel showing the repository tree at a selected commit.
 
@@ -40,10 +40,10 @@ Displays metadata and file changes for the highlighted commit (or working tree):
 
 Consistent with the file manager contract, single printable characters always go to the shell prompt:
 
-- `Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End` navigate rows.
+- `Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End` navigate rows; `Left` and `Home` jump to the synthetic `..` row at index `0`.
 - `Tab` switches between the left and right file manager panels.
-- `Enter` on a commit opens Git Snapshot mode for that commit.
-- `Esc` or activating `..` exits Git Navigator back to the repository root directory with `.git` focused.
+- `Enter` on a commit opens Git Snapshot mode for that commit; `Enter` on `..` exits back to the repository root with `.git` focused.
+- `Esc` exits Git Navigator back to the repository root directory with `.git` focused. Running `cd <path>` in the shell exits Git Navigator or Git Snapshot mode cleanly (releasing any snapshot mount) and loads the target directory.
 - `Alt` + type performs instant search/filter across visible entries.
 
 ## 3. Read-Only Commit Snapshot View
