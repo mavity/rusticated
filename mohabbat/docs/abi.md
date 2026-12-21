@@ -81,6 +81,8 @@ pub const Overlapped = extern struct {
 | `49` (`0x188`) | `system_info_wait` | Async | Host system-context change notification |
 | `50` (`0x190`) | `watch_read` | Async | Filesystem watch events (16-byte `AbiWatchEvent`) |
 
+Runtime-only guest `"env"` imports `mount_open`, `mount_read`, and `mount_reply` extend the WASM `"env"` surface to 46 imports without adding `PalAbiTable` slots; see [mounts.md](mounts.md).
+
 ## 5. Platform Realizations
 
 - **Windows (`pal/windows/`):** Single IOCP harvested in batches on the PAL owner thread; blocking console/filesystem/cert ops execute on `PacedScalingPolicy` workers posting via `PostQueuedCompletionStatus`. `path_remove` retries after clearing `FILE_ATTRIBUTE_READONLY` to match Unix unlink semantics.

@@ -27,7 +27,7 @@ Because the PAL retains native pointers into guest linear memory across async wa
 
 ## 4. Guest `"env"` Adapter & Multi-Instance Lifecycle
 
-`runtime/src/wasm_env.zig` (`registerForContext`) binds all **43** Rusticated `"env"` imports (`host_panic` through `system_info_wait` plus `watch_read`), and `registerKwJit` binds `kw_host_jit_{caps,compile,free}` per instance via `zwasm.Linker.defineFuncCtx`:
+`runtime/src/wasm_env.zig` (`registerForContext`) binds all **46** Rusticated `"env"` imports (`host_panic` through `system_info_wait`, `watch_read`, and the runtime-only userland mount trio `mount_open`, `mount_read`, `mount_reply` documented in [mounts.md](mounts.md)), and `registerKwJit` binds `kw_host_jit_{caps,compile,free}` per instance via `zwasm.Linker.defineFuncCtx`:
 
 - **Span validation (`runtime/src/guest_memory.zig`):** Checked addition against `guest_mem_len` on every `(offset, len)` pair before translating to `guest_mem_base + offset`; out-of-bounds spans trap or call `host_panic`.
 - **Cold boot vs. warm re-entry (`runtime/src/main.zig`):**

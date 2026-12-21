@@ -34,6 +34,6 @@ Every runner subprocess executes under a stdio idle watchdog (`--stdio-idle-time
 
 ## 4. ABI Suite & Build Artifact Gates
 
-- **WASM ABI regression suite (`mohabbat/wasm-abi-test/`):** Runs on both `wasm-mohabbat` and `wasm-node`, covering platform info, args/env, random, CWD, FDs, timestamps, directory ops, hard/soft links, chmod, errno mapping, timers, DNS, TCP/UDP loopback, TTY ioctls, and child-process pipes/exit status.
-- **ABI coverage:** The 43 guest `"env"` imports exercised by the suite are listed in [abi.md](abi.md).
+- **WASM ABI regression suite (`mohabbat/wasm-abi-test/`):** Runs on both `wasm-mohabbat` and `wasm-node`, covering platform info, args/env, random, CWD, FDs, timestamps, directory ops, hard/soft links, chmod, errno mapping, timers, DNS, TCP/UDP loopback, TTY ioctls, child-process pipes/exit status, and userland mount round-trips (`mount_open`/`mount_read`/`mount_reply`, `EMSGSIZE`, caller cancellation, and `handle_close` unmount).
+- **ABI coverage:** The 46 guest `"env"` imports exercised by the suite are listed in [abi.md](abi.md) and [mounts.md](mounts.md).
 - **Build artifact gates (`mohabbat/build/build_test.go`):** MZ/PE validation, DOS stub (`<= 59` B, LF-only), `MHBTPOOL` Zstd round-trip, `MHBTTAIL`/`MHBTNODE` trailers, HTML5 RAWTEXT/prescan checks, zero-relocation PAL slices, and zero-text-relocation `zwasm` runtime slices (`<= 32 KiB` RW prefix).

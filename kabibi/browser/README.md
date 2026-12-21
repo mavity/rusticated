@@ -52,12 +52,14 @@ dual-pane file-manager toggle. The browser asks for read/write access to a
 selected directory, then Kabibi opens its TUI path dialog with the current
 shell directory as the default guest mount path. Relative paths resolve from
 the current shell directory, and `~` / `~/...` expand to the guest home
-directory. Kabibi installs the directory-mount adapter from its
-embedded browser runtime on the active guest filesystem. Mounted directories
-are available to that guest's shell commands and dual-pane file manager for the
-current tab session; their handles are not persisted across reloads. Mounting
-requires the browser File System Access API in a secure context. If it is
-unavailable, the picker is not opened.
+directory. Kabibi registers and serves the mounted directory from Go userland via
+Rusticated's userland mount ABI (`mount_open`, `mount_read`, `mount_reply`, and
+`handle_close`; see `mohabbat/docs/mounts.md`), while JavaScript owns only the
+File System Access API picker and underlying directory handle access. Mounted
+directories are available to that guest's shell commands, spawned `kwemu`
+children, and dual-pane file manager for the current tab session; their handles
+are not persisted across reloads. Mounting requires the browser File System
+Access API in a secure context. If it is unavailable, the picker is not opened.
 The browser API does not expose Unix permissions, symbolic-link creation, or
 setting file timestamps; permission bits are guest-side metadata, while
 unsupported link/time operations report an error.
