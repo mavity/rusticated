@@ -37,21 +37,16 @@ That custom set of low-level APIs (rusticated platform) can be loosely considere
 
 # Building and running
 
-Starting from v0.9 building is a Golang script:
+Build and run projects from the repository root with the Go builder (`go run . -h` for all flags):
 
 ```bash
-go run . <project>
+go run . [flags] <target>                      # Build a vegetable (default: dist/<target>.exe)
+go run . -r [flags] <target> [guest args...]   # Build and run a target (or .wasm file)
+go run . <target> -r [guest args...]           # Build and run a target (post-positional form)
+go run . -t [filters...] [flags]               # Run the unified test launcher
+go run . --runner [-o <out.exe>]               # Build the payload-free Windows WASM runner
+go run ./release                               # Rebuild all vegetables into dist/
 ```
-
-This dumps a built 🍆vegetable into the **dist** directory.
-
-```bash
-go run ./release
-```
-
-This rebuilds all the 🍆vegetables into the **dist** directory.
-
-Those are 3-20Mb in size.
 
 ## Node.js fallback
 
@@ -104,15 +99,25 @@ The beauty of Go on rusticated is that its *green threads* (goroutines) are a pe
 
 For Rust to have the same freedom as Go on rusticated, sacrifices had to be made.
 
-Unlike Go, many Rust's system APIs are synchoronous and blocking. The language supports async/await, but it's still not a default for I/O APIs.
+Unlike Go, many of Rust's system APIs are synchronous and blocking. The language supports async/await, but it's still not the default for I/O APIs.
 
-The Rust may eventually convert to fully async model, but that may take years. Our rusticated sysroot jumps the gun now, rewriting system libraries in a way that completely removes blocking APIs and replaces them with asynchronous. It's much more drastic than what Compio does: normal file I/O and stdio is completely absent on rusticated and replaced with async.
+Rust may eventually convert to a fully async model, but that may take years. Our rusticated sysroot jumps the gun now, rewriting system libraries in a way that completely removes blocking APIs and replaces them with asynchronous ones. It's much more drastic than what Compio does: normal file I/O and stdio are completely absent on rusticated and replaced with async.
 
-### Expample projects
+### Example projects
 
-That means many third-party libraries will fail to build. But the project contains a set of demos for at least few basic examples. A simple one is:
+- [demo](demo/src/main.rs) — async file I/O, terminal I/O, timeouts, and concurrent cancellation (`--help` for details).
+- [demo/loch](demo/loch/README.md) — async `ratatui` TUI with raw TTY mode and resize streams.
+- [kabibi-rust](kabibi-rust/README.md) — experimental Rust port of Kabibi on the async sysroot.
 
-[demo](demo) — reading and writing files, reading/writing from terminal, using timeouts and concurrency to cancel io.
+## Modules & Projects
+
+- [mohabbat](mohabbat/README.md) — platform architecture, PALs, `zwasm` runtime, builder, HTML polyglots, mounts, `kwemu`, and test launcher.
+- [kabibi](kabibi/README.md) — flagship shell, dual-pane file manager, editor, AI agent tools, browser host, and VS Code extension.
+- [ai](ai/README.md) — Go LiteRT-LM / WebGPU / cloud inference, `ai.Session`, context compaction, auth, and asset management.
+- [dload](dload/README.md) — out-of-process Zig + Go dynamic library satellite over `stdin`/`stdout` pipes.
+- [demo-go](demo-go/main.go) — Go showcases ([trivial](demo-go/trivial/main.go), [curl](demo-go/curl/main.go), [server](demo-go/server/main.go); pass `--help` for details).
+- [pope](pope/README.md) — standalone CLI AI harness demo.
+- [ocr4](ocr4/README.md) — two-phase CRAFT + EasyOCR + Gemma 4 OCR pipeline.
 
 # Online presence
 

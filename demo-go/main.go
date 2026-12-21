@@ -12,7 +12,22 @@ import (
 	_ "unsafe"
 )
 
+const about = `demo-go — Rusticated Go showcase.
+
+Exercises unmodified Go stdlib calls over the asynchronous Rusticated WASM ABI:
+directory/stat/tempdir operations (os.Getwd, os.Stat, os.ReadDir, os.TempDir),
+syscall.GetPlatformInfo(), a 5-second stdin read cancelled via
+context.WithTimeout, and file write/read round-trip.
+`
+
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "-h" || arg == "--help" {
+			fmt.Fprint(os.Stdout, about)
+			return
+		}
+	}
+
 	// ── 1. Environment Diagnostics ─────────────────────────────────────────
 	cwd, err := os.Getwd()
 	if err != nil {

@@ -1,72 +1,53 @@
-# kabibi: Dual-Pane File Manager & AI Chat
+# Kabibi
 
-## Current Architecture
+Kabibi is a portable terminal shell, dual-pane file manager, syntax-highlighted editor, and AI assistant written in Go. It runs natively on desktop OSes and as a single-file Mohabbat vegetable across Windows, Linux, macOS, Android, web browsers, and VS Code.
 
-Kabibi's interactive UI runs through `ui.Host`, `terminal.CellBuf`, and the native widgets in `ui/app` and `ui/shell`. It does not use Bubble Tea, Bubbles, Lipgloss, or Glamour. The legacy chat, markdown, and in-repository LiteRT FFI implementation has been removed; historical notes later in this README are not descriptions of the current executable.
+## Architecture
 
-## Retired Architecture (Historical)
+- **Composite TUI (`ui/app`, `ui/widgets`, `ui/dialog`, `ui/terminal`):** Native `ui.Host` + `terminal.CellBuf` diff renderer with bottom-gravity scrollback ejection, recursive `Grid`/`Frame` modal dialogs, and a stateful `charmbracelet/x/vt` terminal backend.
+- **Shell (`ui/shell`, `piped.go`):** Persistent `mvdan.cc/sh/v3` interpreter with a three-way pre-execution classifier (shell / incomplete / AI), embedded reentrant `u-root` coreutils, pure-Go Git (`gitcore`), syntax-aware completions, background command ejection, and headless piped mode.
+- **File Manager & Editor (`ui/filemanager`, `ui/editor`):** `Ctrl+O` dual-pane browser with progress/collision dialogs, instant search, and a `chroma/v2`-highlighted text editor.
+- **AI & Tools (`ui/shell/ai_*.go`, `tools/`):** Direct 5-tool agent surface (`run`, `run_read`, `run_send`, `file_read`, `file_write`), semantic file search (`search` / `ai find-files`), hashlines, TFLite OCR, `/model` / `ai setup` over `ai.TerminalSession`, and CDP browser automation (`web` / `cdp`).
 
-Kabibi is a terminal-based dual-pane file manager and AI chat application written in Go. Its interactive UI uses the native CellBuf/Host architecture, without Bubble Tea or Lipgloss.
+## Native Build & Test
 
-### 1. Dual-Pane File Manager
-*   **Panels**: Implements classic Left/Right directory viewing panels. 
-*   **Data Models**: Uses custom ileItem structs loaded via os.ReadDir(), storing attributes like size, modification time, and file mode.
-*   **File Operations**: Operations like Copy, Move, and Delete (currently bound to F5, F6, F8) invoke native os commands in background goroutines. They broadcast progress (ileOpProgressMsg) back to the Bubbletea UI via channels to avoid blocking the main event loop.
-*   **Modals & Dialogs**: dialog.go drives modal overlays (inputs and confirmations) that block the browser view while capturing input (e.g., creating dirs or confirming deletes).
+```text
+go -C kabibi run .
+go -C kabibi test -v ./...
+go run . -t kabibi
+```
 
-### 2. Terminal & Shell Integration
-*   **Plume Shell**: Includes an embedded u-root coreutils bash-like shell.
-*   **Execution**: Simple strings typed without modifier keys go to the shell input prompt. Resulting outputs (shellResultMsg) are rendered into the UI buffer while syncing the active file panel with the process's working directory.
+## Command-Line Usage
 
-### 3. AI Chat Integration (Gemma 4 / Litert)
-*   **Chat View**: Accessible via a quick double Tab press, it overlays the active pane with a chat interface.
-*   **Local AI Assets**: Features asynchronous downloading of gemma and litertlm models. 
-*   **Streaming**: Conversation tokens stream seamlessly into the chat UI (iTokenMsg) while the local AI model executes, avoiding UI freezes during inference.
+Verified against `kabibi/main.go`:
 
-### 4. Text Editor (F4)
-*   **Core**: Custom text editor built within the UI utilizing chroma/v2 for syntax highlighting.
-*   **Clipboard**: Incorporates system clipboard interaction (totto/clipboard) + OSC52 fallbacks.
+- `kabibi --help` / `kabibi help` — print CLI help.
+- `kabibi -c "command"` / `--command "command"` — execute a command or AI prompt in batch mode and exit.
+- `kabibi -p "prompt"` / `--prompt "prompt"` — execute a one-shot prompt and exit.
+- `kabibi --edit <file>` / `kabibi edit <file>` — open a file in the editor, save on exit, and close Kabibi.
+- `kabibi --mount <spec>` — mount a toolchain, archive, URL, or Git repo (WASM vegetable only, repeatable).
+- `kabibi --disable-ai` — disable Kabibi AI behavior in this shell process.
+- `kabibi --vscode-tool-server` — run the VS Code terminal-tool protocol over stdio.
+- `kabibi -v` / `--verbose` — verbose diagnostics (prompts and tool I/O; `find-files` progress goes to stderr).
+- `kabibi --version` — print the Kabibi version.
+- A single positional file path runs as a shell script; other positional words are joined with spaces and sent directly to AI as a one-shot prompt.
+- With no command-line input, Kabibi starts its TUI when stdin is a terminal, or headless piped mode when stdin is redirected.
 
----
+## Documentation
 
-## Planned UX Improvements (FAR Manager Alignment)
-
-To improve workflow efficiency and match the revered UX of FAR Manager, the following modifications are planned:
-
-### Interaction & Flow
-*   **F5 / F6 (Copy & Move)**: Moving away from immediate Yes/No confirmation, F5/F6 will now open an editable input dialog pre-filled with the opposite pane�s path, allowing on-the-fly destination adjustments.
-*   **Collision Detection / Prompting**: Overwrite operations will no longer silently clobber existing files. Background workers will pause upon collision, throwing a dialog for user resolution (Overwrite, Skip, Append, Overwrite All, Skip All).
-*   **Editor Keys**: The editor will utilize F2 to save files (replacing standard Ctrl+S). Pressing Esc will intelligently exit if clean, or launch an unsaved changes confirmation dialog if dirty. Shift+Arrows will handle text selection.
-*   **Selection Globbing (+ / -)**: Pressing + or - will launch a "Select by Mask" dialog, allowing users to bulk-select or deselect files via wildcards (e.g., *.go).
-*   **Nimble Dialogs**: Dialogs will support single-keystroke resolutions; pressing the highlighted character (e.g., O for Overwrite) will immediately fulfill the action without requiring Tab cycling + Enter. 
-*   **Minimal Dialog Layout**: The button layout will transition from verbose block styling to a minimal, centered <Action>   [Cancel] format matching FAR.
-
-### Color Palette & ANSI Fallbacks
-*   **Dialogs & Popups**: Migrating to a vivid, high-contrast, and comfortable palette to rapidly center the user's attention.
-*   **Editor Vibe**: Transitioning the text editor to a "Light text on Deep Blue" palette. The blue background will be a noticeably deeper and distinct shade compared to the standard panel blue.
-*   **ANSI Safe Wrappers**: To ensure visual consistency across *all* terminals, every modern 24-bit/TrueColor sequence used for the UI will be wrapped in flat, guaranteed old-style 16-color ANSI equivalents. If legacy terminals strip or fail on the rich shades, the UI will safely degrade to the standard dark blue wrappers, preserving UX clarity.
-
-# NATIVE
-
-In order to run kabibi native (sometimes faster than building via washmhost) run this in the root directory of the the repo:
-
-`go -C kabibi run .`
-
-For tests:
-
-`go -C kabibi test -v`
-
--v stands for verbose to see test details.
-
-## Command-line usage
-
-* `kabibi --help` or `kabibi help` prints the command-line help.
-* `kabibi -c "command"` / `kabibi --command "command"` executes a shell command or AI prompt and exits.
-* `kabibi -p "prompt"` / `kabibi --prompt "prompt"` runs a one-shot prompt and exits.
-* `kabibi --edit <file>` or `kabibi edit <file>` opens the full-screen editor; Escape saves changes and exits Kabibi.
-* A single existing positional file is executed as a shell script. Other positional words are joined with spaces and sent directly to AI with the CLI help included in system context.
-* AI tools can be invoked directly in the Kabibi shell with `ai <tool> [options]`, or one-shot from the command line with `kabibi ai <tool> [options]`; for example, `ai find-files --directory src --find-content "browser navigation"` or `ai find-files --find-paths "**/*.go"`. Content searches use semantic embeddings by default; `--no-semantic` opts into literal matching only. `--find-paths` is structural and can restrict a content search.
-* Tool names and option names accept either hyphens or underscores. Use `ai --help` to list tools and `ai <tool> --help` to see a tool's options. String arrays accept repeated options; other arrays and objects take JSON values.
-* Direct tool results are Markdown: the interactive TUI renders them as ANSI, while one-shot and redirected output prints the Markdown source.
-* One-shot invocations use a fresh shell session. Tools that depend on existing shell history, a retained PTY process, or an open browser tab need to run in the Kabibi session that owns that state.
-* `-v` writes incremental `ai find-files` progress and embedding-stage diagnostics to stderr; result Markdown remains on stdout.
+- [Shell Widget & Session](ui/shell/README.md) — split between `Shell` widget and `ExecutionSession`, concurrency, and PTY strategy.
+- [Browser Terminal](browser/README.md) — `KabibiBrowser.mount`, directory mounting (`/mount`), and browser tests.
+- [VS Code Extension](vscode/README.md) — terminal profile, Copilot tools, settings, and packaging.
+- [Composite TUI & Bottom Gravity](docs/ui.md) — unified `CellBuf`, bottom-gravity equations, slack-gap state machine, and blue-panel visibility.
+- [Shared Widgets & Modal Dialogs](docs/widgets.md) — `TextInput`, `Checkbox`, `ButtonRow`, `ProgressBar`, recursive `Grid`/`Frame`, and in-place progress collision handling.
+- [`CellBuf` & Terminal Backend](docs/cellbuf.md) — `FromANSI`/`ToANSI`, soft-wrap rules, stateful `Terminal`, LNM, concurrency, and command framing.
+- [File Manager & Editor](docs/filemanager.md) — dual-pane key bindings, footer formatting, Kitty/macOS `Option` handling, and editor bindings.
+- [Shell Classifier, Ejection & Completions](docs/shell.md) — pre-execution classifier, piped mode, `Subshell()` command ejection, and syntax-aware completion.
+- [Embedded `u-root` Reentrancy](docs/uroot.md) — `core.IO` contract, 7 reentrancy rules, platform matrix, and package naming exceptions.
+- [In-Process Git](docs/git.md) — pre-routed `adrianliechti/go-git` middleware, volume-rooted `osFS`, global flags, shell rewriters, and auth/SSH transport.
+- [Built-in `sed`, `grep` & `rg`](docs/builtins.md) — shared byte-preserving `regast` sentinel/dialect engine and compatibility contract.
+- [AI Agent Tools & File Search](docs/agent-tools.md) — 5-tool surface, `search`/`ai find-files`, binary embedding cache, and 4:1 interactive progress scheduler.
+- [CDP Browser Automation](docs/cdp-browser.md) — detached Chrome/Edge management, `DevToolsActivePort`, tab registry, and AX/network delta transactions.
+- [AI Model Onboarding](docs/onboarding.md) — `/model` menu, searchable picker, download consent, and custom endpoints.
+- [HTML Hosting & WebGL2 Display](docs/web-host.md) — mount contract, naked WebGL2 thick-glass optics, dual pendulum light rig, ray-paraboloid math, and DoF blur.
+- [VS Code Extension Contract](docs/vscode.md) — API target, AI-disabled shell mode, Desktop vs. Web host matrix, and job-registry invariants.

@@ -1,39 +1,50 @@
-# Mohabbat Next Architecture
+# Mohabbat
 
-This directory contains an isolated implementation of the Mohabbat redesign.
-It does not modify or integrate with the existing `mohabbat/` implementation.
+Mohabbat builds self-contained, single-file polyglot executables (**vegetables**) that run unmodified Rust and Go applications across Windows, Linux, macOS, Android, Node.js, and web browsers using a single asynchronous Rusticated ABI.
 
 ## Components
 
 ```text
 pal/
-  abi/                    # Runtime-to-PAL contract
-  windows/                # Windows PAL (Zig freestanding)
-  unix/                   # Linux and macOS PALs (Zig freestanding)
+  abi/                    # Canonical Runtime-to-PAL contract (PalAbiTable)
+  windows/                # Windows PAL (Zig freestanding, IOCP + worker pool)
+  unix/                   # Linux/Android and macOS PALs (Zig freestanding)
 brot/
-  unix/                   # Native Zig launchers
-  windows-host/           # AnyCPU CLR host and Zstandard dependency
-runtime/                  # Movable zwasm runtime slices (Zig freestanding)
-build/                    # Go build and assembly orchestration
+  unix/                   # Native Zig micro-launchers (static-PIE / Mach-O)
+  windows-host/           # AnyCPU CLR host (Program.cs) and payload-free runner (Runner.cs)
+  node/                   # Node starter and zstd.wasm decoder
+runtime/                  # OS-blind movable zwasm runtime slices (Zig freestanding)
+kwemu/                    # Embedded AArch64 Linux ELF emulator (kwemu.wasm)
+js/                       # Browser and Node.js WASM host implementations
+build/                    # Go build, validation, and polyglot assembly orchestration
+test/                     # Unified multi-language, multi-target test launcher
+wasm-abi-test/            # Go WASM ABI regression suite
+e2e/                      # Windows ConPTY interactive performance harness
 ```
 
-The Go builder assembles an application-specific vegetable. Each vegetable
-contains the platform launchers, OS/architecture-specific PAL and runtime
-components, and the target application's `brain.wasm` in one shared compressed
-pool. The Windows host reads the pool through the `MHBTTAIL` trailer; Unix
-launchers extract and run the matching Brot component.
+The Go builder assembles an application-specific vegetable containing the platform launchers, OS/architecture-specific PAL and `zwasm` runtime slices, `brain.wasm`, optional `kwemu.wasm`, and browser/Node host assets in one shared Zstandard-compressed `MHBTPOOL`. Windows reads the pool via the `MHBTTAIL` EOF trailer; Unix bootstraps extract and run the matching Brot micro-launcher; browsers decode the Base122h-encoded pool directly from `<noembed id=p>`.
 
-The production host (`Program.cs`) enters the runtime slice with the embedded
-application WASM module and forwards application arguments to the guest. For
-standalone WASM execution (`-r` and `-t`), `go run . -runner`
-assembles a separate payload-free runner (`Runner.cs`) containing only the
-Windows PAL and `zwasm` runtime slices, which accepts `<module.wasm> [args...]`.
+For standalone WASM execution (`-r` and `-t`), `go run . --runner` assembles a payload-free runner (`Runner.cs`) containing only the Windows PAL and `zwasm` runtime slices, accepting `<module.wasm> [args...]`.
+
+## Documentation
+
+- [Native Rusticated ABI](docs/abi.md) — execution chain, movable memory layout, `Overlapped` lifetimes, and 51-slot `PalAbiTable`.
+- [Async PAL & Worker Pool](docs/async-pal.md) — two-tier async execution and `PacedScalingPolicy` scaling/retirement.
+- [Builder, Brot & Pool Format](docs/build.md) — toolchain pipeline, `MHBTPOOL`/`MHBTTAIL`/`MHBTNODE`, and Unix handshake.
+- [`zwasm` Movable Runtime](docs/zwasm.md) — freestanding JIT configuration, RW-prefix relocations, fixed-base linear memory, and `"env"` adapter.
+- [Unified Test Launcher](docs/tests.md) — sparse `Runner × Target` matrix, event sink, runner adapters, and artifact gates.
+- [Mounts (`--mount` & `?mount`)](docs/mounts.md) — archives, built-in AArch64 toolchains, micro-Git shallow fetch, and overlay VFS.
+- [`kwemu` AArch64 Emulation](docs/kwemu.md) — embedded `kwemu.wasm`, async ELF dispatch, virtual I/O, and syscall translation.
+- [HTML Polyglot & Browser Host](docs/html.md) — PE/shell/HTML5 layout, Base122h, `zstd.wasm` takeover, loader-owned terminal, and `/dev/eval`.
+- [Browser Virtual Network](docs/browser-net.md) — cross-tab TCP over `BroadcastChannel` and `<port>.kabi.bi` HTTP exposure.
+- [Windows E2E Harness](e2e/README.md) — ConPTY typing and process-counter diagnostic runner.
 
 ## Build and run
 
 From the repository root, provide an application directory as the target:
 
 ```text
+go run . -r demo-go
 go run . demo-go
 dist/demo-go.exe
 ```
@@ -84,7 +95,7 @@ release vegetables.
 
 It runs native Go suites, Windows x64-emulated Go suites on Windows ARM64,
 Go suites compiled for Rusticated WASM and executed via `go tool test2json` on
-both the payload-free Mohabbat-Next runner (`wasm-mohabbat`) and the Node
+both the payload-free Mohabbat runner (`wasm-mohabbat`) and the Node
 host (`wasm-node`), Rust tests for `wasm32-rusticated-unknown-unknown` using
 the testing-enabled Rusticated sysroot (`rusticated-test`) and the payload-free
 runner, native Zig unit suites via `zig_test_runner.zig`, and Node TAP suites in

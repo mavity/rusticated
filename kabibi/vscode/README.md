@@ -9,9 +9,8 @@ Copilot to a visible Kabibi, CMD, or Bash terminal.
 - Open **🐚︎ Kabibi** from the terminal profile picker or with
   **🐚︎ Kabibi: Open Shell**. Running terminal tabs use the short label
   **🐚︎ Kb**.
-- Use `exec` to run a command in a fresh shell execution session.
-- Use `term_read`, `term_input`, and `term_kill` only with a background job ID
-  returned by `exec`.
+- Use `kabibi_run` to run a command in a fresh shell execution session.
+- Use `kabibi_run_read` and `kabibi_run_send` only with a job ID returned by `kabibi_run`.
 - Read and write the browser workspace at `/workspace`; Desktop and remote
   Node hosts use the workspace's actual filesystem paths.
 - Run ARM64 Linux ELF binaries via the embedded `kwemu` emulator on both Web
@@ -27,7 +26,7 @@ Copilot to a visible Kabibi, CMD, or Bash terminal.
 | `kabibi.toolchainBaseUrl` | `https://assets.kabi.bi/` | Web & Desktop | Base URL for downloading opt-in toolchain ZIP archives. |
 | `kabibi.mounts` | `[]` | Desktop / Remote Node | Opt-in read-only mounts (toolchain names or `/mount/path:source` specs) loaded before shell boot and shared across terminals and Copilot tools. |
 
-Normally completed `exec` calls discard their shell session. A command that
+Normally completed `kabibi_run` calls discard their shell session. A command that
 outlives its foreground timeout is ejected into a managed background job; its
 ID remains valid until it exits, is terminated, or the extension's idle lease
 expires.
@@ -61,18 +60,18 @@ instance with the source extension:
 
 ```powershell
 $repo = (Get-Location).Path
-go run . kabibi -o dist\kabibi.bat
+go run . -o dist\kabibi.html kabibi
 $userData = Join-Path $repo 'target\vscode-ext\user'
 $extensions = Join-Path $repo 'target\vscode-ext\extensions'
 $extension = Join-Path $repo 'kabibi\vscode'
 code "--user-data-dir=$userData" "--extensions-dir=$extensions" "--extensionDevelopmentPath=$extension" "$repo"
 ```
 
-The extension detects the repository's `../../dist/kabibi.bat` at
+The extension detects the repository's `../../dist/kabibi.html` at
 startup and uses it instead of the staged vegetable. Pass an absolute
 `--extensionDevelopmentPath`; the isolated extensions directory is intentionally
 not where the source extension is installed. Installed extensions continue to
-use their packaged `kabibi.bat`.
+use their packaged `kabibi.html`.
 
-See the repository's [VS Code implementation and acceptance plan](../docs/7-vscode.md)
-for the host matrix and exhaustive manual validation procedure.
+See the repository's [VS Code extension contract](../docs/vscode.md)
+for the host matrix and product boundary details.

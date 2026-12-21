@@ -22,8 +22,10 @@ pub const O_DIRECTORY: u32 = switch (builtin.cpu.arch) {
 pub const PROT_READ: usize = 1;
 pub const PROT_WRITE: usize = 2;
 pub const PROT_EXEC: usize = 4;
+pub const MAP_SHARED: usize = 0x01;
 pub const MAP_PRIVATE: usize = 0x02;
 pub const MAP_ANONYMOUS: usize = 0x20;
+pub const MAP_POPULATE: usize = 0x08000;
 
 pub const POLLIN: i16 = 0x0001;
 pub const POLLOUT: i16 = 0x0004;
@@ -421,6 +423,9 @@ pub const NR = switch (builtin.cpu.arch) {
         pub const inotify_rm_watch = 255;
         pub const futex = 202;
         pub const getrandom = 318;
+        pub const io_uring_setup = 425;
+        pub const io_uring_enter = 426;
+        pub const io_uring_register = 427;
     },
     .aarch64 => struct {
         pub const fork = 107;
@@ -479,6 +484,9 @@ pub const NR = switch (builtin.cpu.arch) {
         pub const mprotect = 226;
         pub const wait4 = 260;
         pub const getrandom = 278;
+        pub const io_uring_setup = 425;
+        pub const io_uring_enter = 426;
+        pub const io_uring_register = 427;
     },
     else => @compileError("Unsupported arch"),
 };

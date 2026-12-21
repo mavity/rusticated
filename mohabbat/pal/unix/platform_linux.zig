@@ -3,6 +3,7 @@ const std = @import("std");
 const pal_abi = @import("pal_abi");
 const sys = @import("linux_sys.zig");
 const worker_pool = @import("worker_pool.zig");
+const io_uring = @import("io_uring.zig");
 
 const UnixPlatformHost = extern struct {
     runtime_slice: [*]const u8,
@@ -119,6 +120,7 @@ const PalState = struct {
     signal_fd: i32 = -1,
     signal_mask: u64 = 0,
     event_fd: i32 = -1,
+    uring: ?io_uring.IoUring = null,
     pool_ptr: ?*worker_pool.LinuxWorkerPool = null,
     system_info_hash: u64 = 0,
     has_system_info_hash: bool = false,
@@ -2895,7 +2897,7 @@ fn abiWatchRead(ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) ca
     op.len = len;
 }
 
-// ─── PAL Entry & poll(2) Event Loop ──────────────────────────────────────────
+// ─── PAL Entry & io_uring / ppoll Event Loop ───────────────────────────────
 
 inline fn linkerSymAddr(comptime name: []const u8) usize {
     return switch (builtin.cpu.arch) {
@@ -2944,6 +2946,8 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     if (sys.isErr(efd_res) == null) {
         s.event_fd = @intCast(efd_res);
     }
+    s.uring = io_uring.IoUring.init(io_uring.DEFAULT_ENTRIES);
+    defer if (s.uring) |*ring| ring.deinit();
     const pool_bytes = pageAlign(@sizeOf(worker_pool.LinuxWorkerPool));
     const pool_res = sys.sys6(sys.NR.mmap, 0, pool_bytes, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
     if (sys.isErr(pool_res) == null) {
@@ -3178,7 +3182,13 @@ pub fn unixPlatformMain() callconv(.c) i32 {
             break :blk @intFromPtr(&ts);
         } else 0;
 
-        _ = sys.sys4(sys.NR.ppoll, @intFromPtr(pfds.ptr), pfd_count, ts_ptr, 0);
+        const handled_by_uring = if (s.uring) |*ring| blk: {
+            const ts_opt: ?*const sys.Timespec = if (ts_ptr != 0) &ts else null;
+            break :blk ring.pollWait(pfds[0..pfd_count], ts_opt);
+        } else false;
+        if (!handled_by_uring) {
+            _ = sys.sys4(sys.NR.ppoll, @intFromPtr(pfds.ptr), pfd_count, ts_ptr, 0);
+        }
 
         for (0..pfd_count) |i| {
             if (pfds[i].revents != 0) {

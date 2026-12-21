@@ -3,6 +3,11 @@ use std::fs::File;
 use std::io::{AsyncRead, AsyncWrite};
 use std::tty::{stdin, stdout};
 
+const ABOUT: &str = "demo — Rust async I/O showcase on the custom Rusticated sysroot (rusticated-rust).\n\n\
+Exercises std::main!(async_main()), AbiPlatformInfo via std::abi::imports::get_platform_info,\n\
+async terminal read/write raced against std::time::sleep via std::rt::select,\n\
+and async file creation/read/write (std::fs::File) with zero blocking I/O.\n";
+
 std::main!(async_main());
 
 fn string_from_buf(buf: &[u8]) -> &str {
@@ -12,6 +17,10 @@ fn string_from_buf(buf: &[u8]) -> &str {
 
 async fn async_main() {
     let mut out = stdout();
+    if std::env::args().skip(1).any(|a| a == "-h" || a == "--help") {
+        write_all(&mut out, ABOUT.as_bytes()).await;
+        return;
+    }
     let mut input = stdin();
 
     print_env_and_dir_diagnostics(&mut out).await;

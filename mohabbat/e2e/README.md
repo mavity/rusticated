@@ -1,4 +1,4 @@
-# Mohabbat-Next end-to-end performance harness
+# Mohabbat end-to-end performance harness
 
 This Windows-only harness launches an executable directly in ConPTY and waits
 for the Kabibi prompt marker `፧` (U+1367). It then records an idle baseline and
@@ -13,7 +13,7 @@ is Kabibi's default prompt terminator; the harness then preserves the existing
 2-second idle period before sending any typing input. If the marker does not
 appear before `-startup-timeout`, the harness fails without sending input.
 
-From the repository root, build the Mohabbat-Next Kabibi vegetable and run it:
+From the repository root, build the Kabibi vegetable and run the harness:
 
 ```powershell
 go run . kabibi
@@ -82,13 +82,13 @@ IDs. The system-wide snapshot's own duration is recorded because it can be
 relatively expensive. Counter-query errors are attached to the sample instead
 of being replaced with zero.
 
-The current Windows PAL uses `CreateThread` for each stdio read/write and
-socket send/receive worker; each worker performs one operation and returns.
-This is not a persistent worker pool. A pending stdin read can keep its
-one-shot worker blocked until input arrives, but fast output workers may start
-and finish between thread snapshots. The unprivileged snapshots therefore
-measure observed live threads and a lower bound on distinct thread IDs, not an
-exact worker-creation count.
+The Windows PAL runs blocking stdio/PTY, filesystem, and TLS certificate
+operations on its paced worker pool (`mohabbat/pal/windows/worker_pool.zig`),
+which scales workers up on demand and retires idle workers linearly over time.
+Short-lived or newly spawned workers may start or retire between 1-second
+thread snapshots, and Windows may reuse thread IDs. The unprivileged snapshots
+therefore measure observed live threads and a lower bound on distinct thread
+IDs rather than an exact worker-creation count.
 
 To study response timing, correlate `pty.input` records (input start/completion
 and sequence) with subsequent `pty.output` chunks using `elapsed_ns` and
