@@ -148,8 +148,9 @@ func paneVisibleIndexRange(firstVisibleCol, width, height int, items []fileItem)
 
 type paneRenderState struct {
 	Title           string
+	TitlePrefix     string // optional unhighlighted prefix rendered before Title (e.g. snapshot timestamp)
 	Dir             string
-	SnapshotBanner  string
+	SnapshotBanner  string // commit message rendered across 1..3 rows below the top frame
 	Width           int
 	Height          int
 	Focused         bool
@@ -369,7 +370,7 @@ func renderFilePane(s paneRenderState) CellBuf {
 		return buf
 	}
 
-	renderPaneFrame(&buf, s.Width, s.Height, s.Title, s.Focused)
+	renderPaneFrameWithPrefix(&buf, s.Width, s.Height, s.TitlePrefix, s.Title, s.Focused)
 
 	innerW := s.Width - 2
 	innerH := s.Height - 2
@@ -380,12 +381,23 @@ func renderFilePane(s paneRenderState) CellBuf {
 	contentY := 1
 	listHeight := s.Height
 	if s.SnapshotBanner != "" && innerH >= 3 {
-		for x := 1; x < s.Width-1; x++ {
-			buf.Set(x, 1, makeCell(' ', colorWhite, colorNavy, false))
+		maxRows := 3
+		if innerH-2 < maxRows {
+			maxRows = innerH - 2
 		}
-		drawClippedText(&buf, 2, 1, innerW-1, s.SnapshotBanner, colorYellow, colorNavy, true)
-		contentY = 2
-		listHeight = s.Height - 1
+		if maxRows < 1 {
+			maxRows = 1
+		}
+		bannerLines := wrapSnapshotMessage(s.SnapshotBanner, innerW-1, maxRows)
+		for i, line := range bannerLines {
+			rowY := 1 + i
+			for x := 1; x < s.Width-1; x++ {
+				buf.Set(x, rowY, makeCell(' ', colorWhite, colorNavy, false))
+			}
+			drawClippedText(&buf, 2, rowY, innerW-1, line, colorWhite, colorNavy, i == 0)
+		}
+		contentY = 1 + len(bannerLines)
+		listHeight = s.Height - len(bannerLines)
 	}
 
 	grid := paneGridMetrics(s.Width, listHeight, s.Items)
@@ -434,6 +446,10 @@ func renderFilePane(s paneRenderState) CellBuf {
 }
 
 func renderPaneFrame(buf *CellBuf, width, height int, title string, focused bool) {
+	renderPaneFrameWithPrefix(buf, width, height, "", title, focused)
+}
+
+func renderPaneFrameWithPrefix(buf *CellBuf, width, height int, prefix, title string, focused bool) {
 	bg := colorBlue
 	buf.Fill(Rect{X: 0, Y: 0, W: width, H: height}, makeCell(' ', colorWhite, bg, false))
 
@@ -456,10 +472,15 @@ func renderPaneFrame(buf *CellBuf, width, height int, title string, focused bool
 	if title == "" {
 		title = "."
 	}
-	if runewidth.StringWidth(title) > width-2 {
-		title = truncateStringToWidth(title, width-2)
+	prefix = strings.TrimSpace(prefix)
+	if width <= 2 {
+		return
 	}
-	if width > 2 {
+
+	if prefix == "" {
+		if runewidth.StringWidth(title) > width-2 {
+			title = truncateStringToWidth(title, width-2)
+		}
 		label := " " + title + " "
 		if runewidth.StringWidth(label) > width-2 {
 			label = " " + truncateStringToWidth(title, width-4) + " "
@@ -479,7 +500,133 @@ func renderPaneFrame(buf *CellBuf, width, height int, title string, focused bool
 			buf.Set(start+colOff, 0, makeCell(rn, titleFG, titleBG, true))
 			colOff += runewidth.RuneWidth(rn)
 		}
+		return
 	}
+
+	// Prefix + title layout: timestamp stays unhighlighted on blue even when focused;
+	// highlight covers only the <hash>/.../<subdir> title portion.
+	prefixSeg := " " + prefix + " "
+	titleSeg := " " + title + " "
+	prefixW := runewidth.StringWidth(prefixSeg)
+	maxTitleW := width - 2 - prefixW
+	if maxTitleW < 4 {
+		if maxTitleW < 0 {
+			prefixSeg = ""
+			prefixW = 0
+			maxTitleW = width - 2
+		}
+		if runewidth.StringWidth(titleSeg) > maxTitleW {
+			titleSeg = " " + truncateStringToWidth(title, max(1, maxTitleW-2)) + " "
+		}
+	} else if runewidth.StringWidth(titleSeg) > maxTitleW {
+		titleSeg = " " + truncateStringToWidth(title, max(1, maxTitleW-2)) + " "
+	}
+	totalW := prefixW + runewidth.StringWidth(titleSeg)
+	start := 1 + (width-2-totalW)/2
+	colOff := 0
+	for _, rn := range prefixSeg {
+		if start+colOff >= width-1 {
+			break
+		}
+		buf.Set(start+colOff, 0, makeCell(rn, colorGray, bg, false))
+		colOff += runewidth.RuneWidth(rn)
+	}
+	titleBG := colorBlue
+	titleFG := colorGray
+	if focused {
+		titleBG = colorYellow
+		titleFG = colorDarkGray
+	}
+	for _, rn := range titleSeg {
+		if start+colOff >= width-1 {
+			break
+		}
+		buf.Set(start+colOff, 0, makeCell(rn, titleFG, titleBG, true))
+		colOff += runewidth.RuneWidth(rn)
+	}
+}
+
+func wrapSnapshotMessage(msg string, maxW, maxRows int) []string {
+	if maxW <= 0 || maxRows <= 0 {
+		return nil
+	}
+	var out []string
+	truncated := false
+	rawLines := strings.Split(strings.ReplaceAll(msg, "\r\n", "\n"), "\n")
+	for li, raw := range rawLines {
+		raw = strings.TrimSpace(raw)
+		if raw == "" && len(out) == 0 {
+			continue
+		}
+		if raw == "" {
+			if len(out) < maxRows {
+				out = append(out, "")
+				continue
+			}
+			truncated = true
+			break
+		}
+		rem := raw
+		for rem != "" {
+			if len(out) >= maxRows {
+				truncated = true
+				break
+			}
+			if runewidth.StringWidth(rem) <= maxW {
+				out = append(out, rem)
+				rem = ""
+				break
+			}
+			// Prefer breaking on the last space within maxW.
+			cut := 0
+			lastSpace := -1
+			w := 0
+			for i, rn := range rem {
+				rw := runewidth.RuneWidth(rn)
+				if w+rw > maxW {
+					break
+				}
+				w += rw
+				cut = i + len(string(rn))
+				if rn == ' ' {
+					lastSpace = i
+				}
+			}
+			if lastSpace > 0 {
+				out = append(out, strings.TrimRight(rem[:lastSpace], " "))
+				rem = strings.TrimLeft(rem[lastSpace+1:], " ")
+			} else if cut > 0 {
+				out = append(out, rem[:cut])
+				rem = rem[cut:]
+			} else {
+				break
+			}
+		}
+		if truncated {
+			break
+		}
+		if li < len(rawLines)-1 && len(out) >= maxRows {
+			// Check if any non-empty lines remain.
+			for j := li + 1; j < len(rawLines); j++ {
+				if strings.TrimSpace(rawLines[j]) != "" {
+					truncated = true
+					break
+				}
+			}
+			break
+		}
+	}
+	if len(out) == 0 {
+		out = []string{"(empty commit message)"}
+	}
+	if truncated && len(out) > 0 {
+		last := out[len(out)-1]
+		if runewidth.StringWidth(last)+1 > maxW {
+			last = truncateStringToWidth(last, max(0, maxW-1))
+		}
+		out[len(out)-1] = last + "…"
+	}
+	return out
 }
 
 func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSelected bool) {

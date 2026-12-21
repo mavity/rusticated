@@ -50,7 +50,8 @@ Consistent with the file manager contract, single printable characters always go
 
 Opening a commit switches the pane into a virtual read-only `FilePaneWidget` backed by `gitTreeFS` over `go-git`'s `*object.Tree` (with zero disk extraction and thread-safe caching for rapid stat/readdir sweeps):
 
-- **Header banner:** An extra compact line below the pane frame identifies the pane as a read-only snapshot (short hash, branch/ref label when present, and `read-only` marker).
+- **Panel title:** Displays `<timestamp> <hash>` at the snapshot root, `<timestamp> <hash>/<dir>` one level deep, and `<timestamp> <hash>/.../<dir>` when deeper than one level below the root. When the panel is active/focused, the yellow highlight covers only `<hash>...`, leaving `<timestamp>` unhighlighted on the blue border background.
+- **Header banner:** One to three wrapped rows directly below the pane frame showing only the commit message (truncated with `…` if longer than three rows).
 - **Navigation:** Full subdirectory browsing inside the commit tree. Activating `..` at the snapshot root returns to Git Navigator with that exact commit still selected.
 - **Read & copy:** `F4` opens the selected file in the built-in editor in read-only mode (`[RO]` status indicator, mutating edits and saves blocked, full syntax highlighting). `F5` copies selected files or directories out to the opposite pane's real directory using the standard progress dialog.
 - **Mutation guards:** `F2` rename, `F6` move, `F7` mkdir, and `F8` delete are disabled in snapshot mode and report a read-only status message.
