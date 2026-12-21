@@ -11,6 +11,7 @@ import (
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/mavity/rusticated/kabibi/gitcore"
+	"github.com/mavity/rusticated/kabibi/ui/terminal"
 )
 
 func TestGitNavigatorAndSnapshotModes(t *testing.T) {
@@ -204,7 +205,23 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 		t.Fatalf("expected root commit still selected after exiting snapshot, got %+v", row)
 	}
 
-	// Pressing Esc exits GitNavMode back to DirMode focusing .git.
+	// Verify synthetic ".." appears at top of Git Navigator and activates exit.
+	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyHome})
+	if !pane.Navigator().IsParentSelected() {
+		t.Fatal("expected Home to select synthetic '..' row at top of Git Navigator")
+	}
+	pane.ActivateSelected()
+	if pane.Mode() != DirMode {
+		t.Fatalf("Mode after activating '..' = %v, want DirMode", pane.Mode())
+	}
+	if sel, ok := pane.SelectedItem(); !ok || sel.Name() != ".git" {
+		t.Fatalf("expected .git focused after exiting GitNavMode via '..', got %+v", sel)
+	}
+
+	// Re-enter and verify Esc also exits GitNavMode back to DirMode focusing .git.
+	if err := pane.EnterGitNavigator(dir, ""); err != nil {
+		t.Fatalf("re-EnterGitNavigator: %v", err)
+	}
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyEscape})
 	if pane.Mode() != DirMode {
 		t.Fatalf("Mode after Esc = %v, want DirMode", pane.Mode())
@@ -239,5 +256,41 @@ func TestDotGitBadgeRendersMutedColor(t *testing.T) {
 	}
 	if c.Style.Foreground() != colorDimDir {
 		t.Fatalf("expected badge fg colorDimDir (%v), got %v", colorDimDir, c.Style.Foreground())
+	}
+}
+
+func TestSnapshotChangeIndicatorsAndColors(t *testing.T) {
+	cases := []struct {
+		name      string
+		gitChange byte
+		wantGlyph string
+		wantFG    terminal.Color
+	}{
+		{"added.go", 'A', "✚", colorGreen},
+		{"mod.go", 'M', "◈", colorYellow},
+		{"ren.go", 'R', "⇄", colorBrightCyan},
+	}
+	for _, tc := range cases {
+		item := FileItem{name: tc.name, gitChange: tc.gitChange, metaLoaded: true}
+		buf := NewCellBuf(30, 3)
+		renderPaneEntry(&buf, 1, 1, 20, 29, item, false)
+		// Leading space sits at 1+len(name); glyph sits one column after it.
+		if sp := buf.Get(1+len(tc.name), 1).Grapheme; sp != " " {
+			t.Fatalf("%s: expected separating space before indicator, got %q", tc.name, sp)
+		}
+		gx := 2 + len(tc.name)
+		cell := buf.Get(gx, 1)
+		if cell.Grapheme != tc.wantGlyph {
+			t.Fatalf("%s: glyph = %q, want %q", tc.name, cell.Grapheme, tc.wantGlyph)
+		}
+		if cell.Style.Foreground() != tc.wantFG {
+			t.Fatalf("%s: fg = %v, want %v", tc.name, cell.Style.Foreground(), tc.wantFG)
+		}
+		// When selected, indicator uses colorMutedNavy.
+		bufSel := NewCellBuf(30, 3)
+		renderPaneEntry(&bufSel, 1, 1, 20, 29, item, true)
+		if got := bufSel.Get(gx, 1).Style.Foreground(); got != colorMutedNavy {
+			t.Fatalf("%s (selected): fg = %v, want colorMutedNavy", tc.name, got)
+		}
 	}
 }

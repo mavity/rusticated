@@ -55,6 +55,9 @@ func NewGitNavigator(repoPath string) (*GitNavigatorState, error) {
 		pageSize: 128,
 	}
 	nav.loadMoreIfNeeded(0)
+	if len(nav.rows) > 0 {
+		nav.selectedIdx = 1 // land on HEAD/first commit; ".." sits at index 0
+	}
 	nav.refreshDetail()
 	return nav, nil
 }
@@ -75,7 +78,14 @@ func (n *GitNavigatorState) Repository() *gitcore.Repository {
 	return n.walker.Repository()
 }
 
+// IsParentSelected reports whether the synthetic ".." row at the top of the
+// Git Navigator is currently selected.
+func (n *GitNavigatorState) IsParentSelected() bool {
+	return n != nil && n.searchQuery == "" && n.selectedIdx == 0
+}
+
 // visibleCount returns the number of currently visible rows (respecting filter).
+// When unfiltered, index 0 is the synthetic ".." exit row.
 func (n *GitNavigatorState) visibleCount() int {
 	if n == nil {
 		return 0
@@ -83,7 +93,7 @@ func (n *GitNavigatorState) visibleCount() int {
 	if n.searchQuery != "" {
 		return len(n.filteredIdx)
 	}
-	return len(n.rows)
+	return len(n.rows) + 1
 }
 
 func (n *GitNavigatorState) rowAtVisible(visIdx int) (gitcore.GraphRow, bool) {
@@ -96,10 +106,14 @@ func (n *GitNavigatorState) rowAtVisible(visIdx int) (gitcore.GraphRow, bool) {
 		}
 		return n.rows[n.filteredIdx[visIdx]], true
 	}
-	if visIdx >= len(n.rows) {
+	if visIdx == 0 {
 		return gitcore.GraphRow{}, false
 	}
-	return n.rows[visIdx], true
+	ri := visIdx - 1
+	if ri >= len(n.rows) {
+		return gitcore.GraphRow{}, false
+	}
+	return n.rows[ri], true
 }
 
 // SelectedRow returns the currently highlighted GraphRow.
@@ -149,7 +163,7 @@ func (n *GitNavigatorState) SelectByHash(hash string) bool {
 	for {
 		for i, r := range n.rows {
 			if r.Hash == hash {
-				n.selectedIdx = i
+				n.selectedIdx = i + 1 // account for synthetic ".." at visible index 0
 				n.refreshDetail()
 				return true
 			}
@@ -174,7 +188,9 @@ func (n *GitNavigatorState) SetSearchQuery(query string) {
 	n.searchQuery = q
 	if q == "" {
 		n.filteredIdx = nil
-		if n.selectedIdx >= len(n.rows) {
+		if len(n.rows) > 0 {
+			n.selectedIdx = 1
+		} else {
 			n.selectedIdx = 0
 		}
 		n.refreshDetail()
@@ -248,6 +264,7 @@ func (n *GitNavigatorState) refreshDetail() {
 type graphDisplayLine struct {
 	isHeader bool
 	isSpacer bool
+	isParent bool
 	rowIdx   int // visible row index for commit lines
 	text     string
 	prefix   string
@@ -258,6 +275,13 @@ func buildGraphDisplayLines(nav *GitNavigatorState, startRow, maxRows, maxLines 
 	selLine := -1
 	count := nav.visibleCount()
 	for i := startRow; i < count && len(lines) < maxLines && (i-startRow) < maxRows; i++ {
+		if i == 0 && nav.searchQuery == "" {
+			if i == nav.selectedIdx {
+				selLine = len(lines)
+			}
+			lines = append(lines, graphDisplayLine{isParent: true, rowIdx: 0})
+			continue
+		}
 		r, ok := nav.rowAtVisible(i)
 		if !ok {
 			continue
@@ -381,6 +405,20 @@ func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, f
 			drawClippedText(buf, x, rowY, w, dl.text, colorFadedMeta, colorBlue, false)
 			continue
 		}
+		if dl.isParent {
+			isSel := dl.rowIdx == nav.selectedIdx && focused
+			bg := colorBlue
+			fg := colorWhite
+			if isSel {
+				bg = colorYellow
+				fg = colorDarkGray
+				for cx := 0; cx < w; cx++ {
+					buf.Set(x+cx, rowY, makeCell(' ', fg, bg, false))
+				}
+			}
+			drawClippedText(buf, x, rowY, w, "..", fg, bg, false)
+			continue
+		}
 		r, ok := nav.rowAtVisible(dl.rowIdx)
 		if !ok {
 			continue
@@ -449,6 +487,13 @@ func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, f
 
 func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState) {
 	if w <= 0 || h <= 0 {
+		return
+	}
+	if nav.IsParentSelected() {
+		drawClippedText(buf, x, y, w, "..", colorWhite, colorBlue, true)
+		if h > 1 {
+			drawClippedText(buf, x, y+1, w, "Exit to "+nav.Root(), colorGray, colorBlue, false)
+		}
 		return
 	}
 	if nav.detailErr != "" {

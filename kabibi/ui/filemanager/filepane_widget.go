@@ -150,6 +150,7 @@ type FileItem struct {
 	modTime    time.Time
 	metaLoaded bool
 	gitBadge   string
+	gitChange  byte // 'A', 'M', 'R', or 0 (snapshot mode indicator)
 }
 
 func (f FileItem) Name() string       { return f.name }
@@ -160,6 +161,7 @@ func (f FileItem) Size() int64        { return f.size }
 func (f FileItem) Mode() os.FileMode  { return f.mode }
 func (f FileItem) ModTime() time.Time { return f.modTime }
 func (f FileItem) GitBadge() string   { return f.gitBadge }
+func (f FileItem) GitChange() byte    { return f.gitChange }
 
 type fileItem = FileItem
 
@@ -428,12 +430,17 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 		w.items = append(w.items, fileItem{name: "..", isDir: true})
 	}
 	for _, e := range entries {
+		var gitCh byte
+		if w.mode == GitSnapshotMode && w.snapshotTreeFS != nil {
+			gitCh = w.snapshotTreeFS.ChangeStatus(w.SnapshotRelPath(e.Name))
+		}
 		w.items = append(w.items, fileItem{
-			name:   e.Name,
-			isDir:  e.IsDir,
-			isExec: e.IsExec,
-			size:   e.Size,
-			mode:   e.Mode,
+			name:      e.Name,
+			isDir:     e.IsDir,
+			isExec:    e.IsExec,
+			size:      e.Size,
+			mode:      e.Mode,
+			gitChange: gitCh,
 		})
 	}
 	// Sort: ".." first, then dirs before files, then alphabetically.
@@ -1518,15 +1525,30 @@ func (w *FilePaneWidget) ExitGitNavigator() {
 		return
 	}
 	repoRoot := w.snapshotRepoRoot
+	w.ResetToDirMode()
+	if repoRoot != "" {
+		_ = w.LoadDirFocus(repoRoot, ".git")
+	}
+}
+
+// ResetToDirMode clears GitNavMode or GitSnapshotMode state and restores the
+// original filesystem service without triggering a directory load.
+func (w *FilePaneWidget) ResetToDirMode() {
+	if w == nil || w.mode == DirMode {
+		return
+	}
 	w.CloseSearch()
 	w.mode = DirMode
 	w.nav = nil
+	w.snapshotBanner = ""
+	w.snapshotTitlePrefix = ""
+	w.snapshotTreeFS = nil
+	w.snapshotMountPath = ""
+	w.snapshotCommitHash = ""
+	w.snapshotRepoRoot = ""
 	if w.origService != nil {
 		w.service = w.origService
 		w.origService = nil
-	}
-	if repoRoot != "" {
-		_ = w.LoadDirFocus(repoRoot, ".git")
 	}
 }
 
@@ -1621,6 +1643,14 @@ func (w *FilePaneWidget) ActivateSelected() bool {
 	if w.mode == GitNavMode {
 		if w.nav == nil {
 			return false
+		}
+		if w.nav.IsParentSelected() {
+			if w.OnExitGit != nil {
+				w.OnExitGit(w.nav.Root())
+			} else {
+				w.ExitGitNavigator()
+			}
+			return true
 		}
 		row, ok := w.nav.SelectedRow()
 		if !ok || row.IsWorkingTree {

@@ -232,8 +232,8 @@ func (w *AppWidget) SetPanelsVisible(v bool) {
 	w.sh.SetBottomAligned(v)
 	if v {
 		if cwd := w.sh.Dir(); cwd != "" {
-			if active := w.panels.ActivePane(); active != nil && active.Dir() != cwd {
-				_ = active.LoadDir(cwd)
+			if active := w.panels.ActivePane(); active != nil {
+				w.syncPaneToShellDir(active, cwd)
 			}
 		}
 	}
@@ -375,8 +375,8 @@ func (w *AppWidget) onShellCommandFinished(cwd string) {
 	active := w.panels.ActivePane()
 	other := w.panels.OtherPane()
 	if active != nil {
-		if cwd != "" && filepath.Clean(cwd) != filepath.Clean(active.Dir()) {
-			_ = active.LoadDir(cwd)
+		if cwd != "" {
+			w.syncPaneToShellDir(active, cwd)
 		} else {
 			_ = active.Refresh()
 		}

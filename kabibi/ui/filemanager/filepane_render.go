@@ -32,8 +32,11 @@ const (
 )
 
 const (
-	glyphExec   rune = '▸' // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE
-	glyphMarked rune = '✓' // U+2713 CHECK MARK
+	glyphExec     rune = '▸' // U+25B8 BLACK RIGHT-POINTING SMALL TRIANGLE
+	glyphMarked   rune = '✓' // U+2713 CHECK MARK
+	glyphAdded    rune = '✚' // U+271A HEAVY GREEK CROSS
+	glyphModified rune = '◈' // U+25C8 WHITE DIAMOND CONTAINING BLACK SMALL DIAMOND
+	glyphRenamed  rune = '⇄' // U+21C4 RIGHTWARDS ARROW OVER LEFTWARDS ARROW
 
 	baseDesiredColWidth = 18
 	maxDesiredColWidth  = 32 // 1.8 * baseDesiredColWidth (32.4 floored)
@@ -52,6 +55,14 @@ func entryIndicators(item fileItem) []rune {
 	var indicators []rune
 	if item.isExec && !item.isDir {
 		indicators = append(indicators, glyphExec)
+	}
+	switch item.gitChange {
+	case 'A':
+		indicators = append(indicators, ' ', glyphAdded)
+	case 'M':
+		indicators = append(indicators, ' ', glyphModified)
+	case 'R':
+		indicators = append(indicators, ' ', glyphRenamed)
 	}
 	if item.selected {
 		indicators = append(indicators, ' ', glyphMarked)
@@ -1042,8 +1053,17 @@ func paneIndicatorCell(rn rune, isSelected bool) Cell {
 	if isSelected {
 		return makeCell(rn, colorMutedNavy, colorYellow, false)
 	}
-	if rn == glyphMarked {
+	switch rn {
+	case glyphMarked:
 		return makeCell(rn, colorMutedYellow, colorBlue, false)
+	case glyphModified:
+		return makeCell(rn, colorYellow, colorBlue, false)
+	case glyphAdded:
+		return makeCell(rn, colorGreen, colorBlue, false)
+	case glyphExec:
+		return makeCell(rn, colorMutedGreen, colorBlue, false)
+	case glyphRenamed:
+		return makeCell(rn, colorBrightCyan, colorBlue, false)
 	}
 	return makeCell(rn, colorMutedGreen, colorBlue, false)
 }
