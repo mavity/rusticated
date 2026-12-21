@@ -1158,7 +1158,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
             finishMountBootstrap(g, g.mount_bootstrap.?.err_msg);
             g.mount_bootstrap.?.deinit();
             g.mount_bootstrap = null;
-        } else if (!g.mounts.isEmpty()) {
+        } else {
             wasm_env.setMounts(&g.mounts);
         }
 

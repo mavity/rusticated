@@ -23,6 +23,278 @@ const READ_FLAG_POSITIONAL = 1 << 24;
 // This request flag selects the write-specific u64 offset at ovPtr + 24.
 const WRITE_FLAG_POSITIONAL = 1 << 25;
 
+const MOUNT_FLAG_READONLY = 1 << 0;
+const MOUNT_OP_STAT     = 1;
+const MOUNT_OP_OPEN     = 2;
+const MOUNT_OP_READ     = 3;
+const MOUNT_OP_READDIR  = 4;
+const MOUNT_OP_READLINK = 5;
+const MOUNT_OP_CLOSE    = 6;
+const MOUNT_OP_WRITE    = 7;
+const MOUNT_OP_TRUNCATE = 8;
+const MOUNT_OP_MKDIR    = 9;
+const MOUNT_OP_REMOVE   = 10;
+const MOUNT_OP_RENAME   = 11;
+const MOUNT_REQ_HDR_SIZE = 40;
+const MOUNT_REP_HDR_SIZE = 24;
+
+function isUserMountWriteOp(op) {
+  return op === MOUNT_OP_WRITE || op === MOUNT_OP_TRUNCATE ||
+         op === MOUNT_OP_MKDIR || op === MOUNT_OP_REMOVE || op === MOUNT_OP_RENAME;
+}
+
+function normalizeUserMountPath(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return null;
+  const parts = [];
+  for (const seg of raw.split(/[/\\]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  return parts.length === 0 ? '/' : '/' + parts.join('/');
+}
+
+function normalizeGuestPosixForUserMount(raw, cwd) {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return null;
+  const parts = [];
+  const isAbs = raw[0] === '/' || raw[0] === '\\';
+  if (!isAbs && cwd) {
+    if (/^[A-Za-z]:[\\/]/.test(cwd)) return null;
+    for (const seg of cwd.split(/[/\\]+/)) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') { if (parts.length > 0) parts.pop(); continue; }
+      parts.push(seg);
+    }
+  }
+  for (const seg of raw.split(/[/\\]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (parts.length > 0) parts.pop(); continue; }
+    parts.push(seg);
+  }
+  return parts.length === 0 ? '/' : '/' + parts.join('/');
+}
+
+class UserMountServer {
+  constructor(mountPath, readonly) {
+    this.mountPath = mountPath;
+    this.readonly = !!readonly;
+    this.closed = false;
+    this.nextReqId = 1n;
+    this.reqQueue = [];
+    this.waiters = [];
+    this.pending = new Map();
+  }
+
+  covers(normPath) {
+    if (this.mountPath === '/') return true;
+    if (normPath === this.mountPath) return true;
+    return normPath.length > this.mountPath.length &&
+           normPath.startsWith(this.mountPath) &&
+           normPath[this.mountPath.length] === '/';
+  }
+
+  relPath(normPath) {
+    if (!this.covers(normPath)) return null;
+    if (this.mountPath === '/') return normPath.length <= 1 ? '' : normPath.slice(1);
+    if (normPath.length === this.mountPath.length) return '';
+    return normPath.slice(this.mountPath.length + 1);
+  }
+
+  buildFrame(reqId, op, flags, fid, offset, maxLen, payloadBytes) {
+    const payload = payloadBytes ? Buffer.from(payloadBytes) : Buffer.alloc(0);
+    const frame = Buffer.alloc(MOUNT_REQ_HDR_SIZE + payload.length);
+    frame.writeBigUInt64LE(BigInt(reqId), 0);
+    frame.writeBigUInt64LE(BigInt(fid), 8);
+    frame.writeBigUInt64LE(BigInt(offset), 16);
+    frame.writeUInt32LE(flags >>> 0, 24);
+    frame.writeUInt32LE(maxLen >>> 0, 28);
+    frame.writeUInt32LE(payload.length >>> 0, 32);
+    frame.writeUInt8(op & 0xff, 36);
+    if (payload.length > 0) payload.copy(frame, MOUNT_REQ_HDR_SIZE);
+    return frame;
+  }
+
+  sendClose(fid) {
+    if (this.closed) return;
+    const reqId = this.nextReqId++;
+    this.reqQueue.push(this.buildFrame(reqId, MOUNT_OP_CLOSE, 0, fid, 0n, 0, null));
+    this.pumpWaiters();
+  }
+
+  submitRequest(callerHs, op, flags, fid, offset, maxLen, payloadBytes, kind, ovPtr, outPtr, outLen, openHandle, isPositional) {
+    const ptr = Number(ovPtr) >>> 0;
+    if (this.closed) {
+      writeOverlapped(callerHs.view, ptr, wasiENOENT, 0, 0);
+      return;
+    }
+    if (this.readonly && isUserMountWriteOp(op)) {
+      writeOverlapped(callerHs.view, ptr, wasiEROFS, 0, 0);
+      return;
+    }
+    const reqId = this.nextReqId++;
+    const opId = callerHs.registerOp(ptr);
+    this.pending.set(reqId, {
+      hs: callerHs,
+      ovPtr: ptr,
+      opId,
+      kind,
+      outPtr: Number(outPtr) >>> 0,
+      outLen: Number(outLen) >>> 0,
+      openHandle: openHandle || null,
+      isPositional: !!isPositional
+    });
+    callerHs.setOpCanceler(ptr, opId, () => {
+      this.pending.delete(reqId);
+    });
+    this.reqQueue.push(this.buildFrame(reqId, op, flags, fid, offset, maxLen, payloadBytes));
+    this.pumpWaiters();
+  }
+
+  readAsync(serverHs, ovPtr, bufPtr, bufLen) {
+    const ptr = Number(ovPtr) >>> 0;
+    if (this.closed) {
+      writeOverlapped(serverHs.view, ptr, wasiECANCELED, 0, 0);
+      return;
+    }
+    const opId = serverHs.registerOp(ptr);
+    const waiter = {
+      hs: serverHs,
+      ovPtr: ptr,
+      opId,
+      bufPtr: Number(bufPtr) >>> 0,
+      bufLen: Number(bufLen) >>> 0
+    };
+    serverHs.setOpCanceler(ptr, opId, () => {
+      const idx = this.waiters.indexOf(waiter);
+      if (idx >= 0) this.waiters.splice(idx, 1);
+    });
+    this.waiters.push(waiter);
+    this.pumpWaiters();
+  }
+
+  pumpWaiters() {
+    while (this.waiters.length > 0 && this.reqQueue.length > 0) {
+      const w = this.waiters.shift();
+      if (!w.hs.isOpActive(w.ovPtr, w.opId)) continue;
+      const head = this.reqQueue[0];
+      if (w.bufLen < head.length) {
+        const needed = head.length;
+        w.hs.enqueue(() => {
+          if (!w.hs.isOpActive(w.ovPtr, w.opId)) return;
+          w.hs.completeOp(w.ovPtr, w.opId, wasiEMSGSIZE, needed, 0);
+        });
+        continue;
+      }
+      const frame = this.reqQueue.shift();
+      w.hs.enqueue(() => {
+        if (!w.hs.isOpActive(w.ovPtr, w.opId)) return;
+        w.hs.getGuestSlice(w.bufPtr, frame.length).set(frame);
+        w.hs.completeOp(w.ovPtr, w.opId, 0, 0, frame.length);
+      });
+    }
+  }
+
+  reply(buf) {
+    if (this.closed) return wasiEBADF;
+    if (buf.length < MOUNT_REP_HDR_SIZE) return wasiEINVAL;
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const reqId = dv.getBigUint64(0, true);
+    const aux = dv.getBigUint64(8, true);
+    const err = dv.getUint32(16, true);
+    const payloadLen = dv.getUint32(20, true);
+    if (buf.length !== MOUNT_REP_HDR_SIZE + payloadLen) return wasiEINVAL;
+    const payload = buf.subarray(MOUNT_REP_HDR_SIZE, MOUNT_REP_HDR_SIZE + payloadLen);
+
+    const p = this.pending.get(reqId);
+    if (!p) return 0; // Unknown or canceled reqId: ignore late reply.
+    this.pending.delete(reqId);
+
+    const payloadCopy = Buffer.from(payload);
+    p.hs.enqueue(() => {
+      if (!p.hs.isOpActive(p.ovPtr, p.opId)) return;
+      if (err !== 0) {
+        p.hs.completeOp(p.ovPtr, p.opId, err, aux, 0);
+        return;
+      }
+      switch (p.kind) {
+        case 'stat': {
+          if (payloadCopy.length < 112 || p.outLen < 112) {
+            p.hs.completeOp(p.ovPtr, p.opId, wasiEIO, 0, 0);
+            return;
+          }
+          p.hs.getGuestSlice(p.outPtr, 112).set(payloadCopy.subarray(0, 112));
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, 0);
+          return;
+        }
+        case 'open': {
+          const kind = payloadCopy.length >= 4 ? payloadCopy.readUInt32LE(0) : STAT_KIND_FILE;
+          const gh = kind === STAT_KIND_DIR
+            ? p.hs.allocHandle({ type: 'user_dir', server: this, fid: aux, offset: 0n })
+            : p.hs.allocHandle({ type: 'user_file', server: this, fid: aux, offset: 0n });
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, gh);
+          return;
+        }
+        case 'read': {
+          const n = Math.min(p.outLen, payloadCopy.length);
+          if (n > 0) p.hs.getGuestSlice(p.outPtr, n).set(payloadCopy.subarray(0, n));
+          if (!p.isPositional && p.openHandle) p.openHandle.offset += BigInt(n);
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, n);
+          return;
+        }
+        case 'readdir': {
+          const n = Math.min(p.outLen, payloadCopy.length);
+          if (n > 0) p.hs.getGuestSlice(p.outPtr, n).set(payloadCopy.subarray(0, n));
+          if (p.openHandle && aux > p.openHandle.offset) p.openHandle.offset = aux;
+          p.hs.completeOp(p.ovPtr, p.opId, 0, aux, n);
+          return;
+        }
+        case 'readlink': {
+          const n = Math.min(p.outLen, payloadCopy.length);
+          if (n > 0) p.hs.getGuestSlice(p.outPtr, n).set(payloadCopy.subarray(0, n));
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, payloadCopy.length);
+          return;
+        }
+        case 'write': {
+          if (!p.isPositional && p.openHandle) p.openHandle.offset += aux;
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, aux);
+          return;
+        }
+        default: {
+          p.hs.completeOp(p.ovPtr, p.opId, 0, aux, 0);
+          return;
+        }
+      }
+    });
+    return 0;
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.reqQueue.length = 0;
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift();
+      w.hs.enqueue(() => {
+        if (!w.hs.isOpActive(w.ovPtr, w.opId)) return;
+        w.hs.completeOp(w.ovPtr, w.opId, wasiECANCELED, 0, 0);
+      });
+    }
+    for (const p of this.pending.values()) {
+      p.hs.enqueue(() => {
+        if (!p.hs.isOpActive(p.ovPtr, p.opId)) return;
+        p.hs.completeOp(p.ovPtr, p.opId, wasiENOENT, 0, 0);
+      });
+    }
+    this.pending.clear();
+  }
+}
+
 let cachedRootCerts = null;
 function getRootCerts() {
   if (cachedRootCerts) return cachedRootCerts;
@@ -440,6 +712,7 @@ class HostState {
     this.cwd = path.resolve(options.cwd || process.cwd());
     this.env = { ...(options.env || process.env) };
     this.mounts = options.mounts || null;
+    this.userMounts = options.userMounts || [];
     this.kwemuWasm = options.kwemuWasm || null;
     this.brotWasm = options.brotWasm || null;
     const before = BigInt(Date.now()) * 1_000_000n;
@@ -524,6 +797,14 @@ class HostState {
     // Close underlying resource if owned (handle >= 3)
     try {
       if (item.type === 'file')        fs.close(item.fd, () => {});
+      else if (item.type === 'mount_server') {
+        item.server.close();
+        const idx = this.userMounts.indexOf(item.server);
+        if (idx >= 0) this.userMounts.splice(idx, 1);
+      }
+      else if (item.type === 'user_file' || item.type === 'user_dir') {
+        item.server.sendClose(item.fid);
+      }
       else if (item.type === 'socket') {
         item.socket.destroy();
         if (item.leftovers) item.leftovers = null;
@@ -702,6 +983,72 @@ class HostState {
 export function makeBrainImports(hostState, argv, ptyAddon = null) {
   const hs = hostState;
   const loadPtyAddon = createPtyAddonLoader(ptyAddon);
+
+  const findUserMount = (rawPath) => {
+    if (!hs.userMounts || hs.userMounts.length === 0) return null;
+    const norm = normalizeGuestPosixForUserMount(rawPath, hs.cwd);
+    if (!norm) return null;
+    for (let i = hs.userMounts.length - 1; i >= 0; i--) {
+      const srv = hs.userMounts[i];
+      const rel = srv.relPath(norm);
+      if (rel !== null) return { server: srv, relPath: rel };
+    }
+    return null;
+  };
+
+  function mount_open(ovPtr, pathPtr, pathLen, flags) {
+    const ptr = Number(ovPtr) >>> 0;
+    const raw = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
+    const norm = normalizeUserMountPath(raw);
+    if (!norm) {
+      writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+      return;
+    }
+    for (const existing of hs.userMounts) {
+      if (existing.mountPath === norm) {
+        writeOverlapped(hs.view, ptr, wasiEEXIST, 0, 0);
+        return;
+      }
+    }
+    const readonly = ((Number(flags) >>> 0) & MOUNT_FLAG_READONLY) !== 0;
+    const srv = new UserMountServer(norm, readonly);
+    hs.userMounts.push(srv);
+    const gh = hs.allocHandle({ type: 'mount_server', server: srv });
+    writeOverlapped(hs.view, ptr, 0, 0, gh);
+  }
+
+  function mount_read(ovPtr, handle, bufPtr, bufLen) {
+    const ptr = Number(ovPtr) >>> 0;
+    const bPtr = Number(bufPtr) >>> 0;
+    const bLen = Number(bufLen) >>> 0;
+    if (bPtr + bLen > hs.view.byteLength) {
+      writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+      return;
+    }
+    const h = hs.getHandle(handle);
+    if (!h || h.type !== 'mount_server') {
+      writeOverlapped(hs.view, ptr, wasiEBADF, 0, 0);
+      return;
+    }
+    h.server.readAsync(hs, ptr, bPtr, bLen);
+  }
+
+  function mount_reply(ovPtr, handle, bufPtr, bufLen) {
+    const ptr = Number(ovPtr) >>> 0;
+    const bPtr = Number(bufPtr) >>> 0;
+    const bLen = Number(bufLen) >>> 0;
+    if (bPtr + bLen > hs.view.byteLength) {
+      writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+      return;
+    }
+    const h = hs.getHandle(handle);
+    if (!h || h.type !== 'mount_server') {
+      writeOverlapped(hs.view, ptr, wasiEBADF, 0, 0);
+      return;
+    }
+    const err = h.server.reply(hs.getGuestSlice(bPtr, bLen));
+    writeOverlapped(hs.view, ptr, err, 0, err === 0 ? bLen : 0);
+  }
   let systemInfoSnapshot = null;
   const systemInfoWaiters = new Map();
   let systemInfoTimer = null;
@@ -1026,7 +1373,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
     const h = hs.getHandle(handle);
     if (!h) { writeOverlapped(view, ovPtrNum, wasiEBADF, 0, 0); return; }
-    if (positioned && h.type !== 'file' && h.type !== 'mem_file') {
+    if (h.type === 'mount_server') {
+      writeOverlapped(view, ovPtrNum, wasiEINVAL, 0, 0);
+      return;
+    }
+    if (positioned && h.type !== 'file' && h.type !== 'mem_file' && h.type !== 'user_file') {
       writeOverlapped(view, ovPtrNum, wasiESPIPE, 0, 0);
       return;
     }
@@ -1035,6 +1386,12 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const bPtr = Number(bufferPtr) >>> 0;
     if (bPtr + bLen > view.byteLength) {
       writeOverlapped(view, ovPtrNum, wasiEINVAL, 0, 0);
+      return;
+    }
+
+    if (h.type === 'user_file') {
+      const pos = positioned ? BigInt(position) : h.offset;
+      h.server.submitRequest(hs, MOUNT_OP_READ, requestFlags, h.fid, pos, bLen, null, 'read', ovPtrNum, bPtr, bLen, h, positioned);
       return;
     }
 
@@ -1274,8 +1631,17 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
 
     const h = hs.getHandle(handle);
     if (!h) { writeOverlapped(view, ovPtrNum, wasiEBADF, 0, 0); return; }
-    if (positioned && h.type !== 'file') {
+    if (h.type === 'mount_server') {
+      writeOverlapped(view, ovPtrNum, wasiEINVAL, 0, 0);
+      return;
+    }
+    if (positioned && h.type !== 'file' && h.type !== 'user_file') {
       writeOverlapped(view, ovPtrNum, wasiESPIPE, 0, 0);
+      return;
+    }
+    if (h.type === 'user_file') {
+      const pos = positioned ? BigInt(position) : h.offset;
+      h.server.submitRequest(hs, MOUNT_OP_WRITE, requestFlags, h.fid, pos, dataCopy.length, dataCopy, 'write', ovPtrNum, 0, 0, h, positioned);
       return;
     }
     if (h.type === 'stdio') {
@@ -1359,8 +1725,13 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ovPtr i32, handle i64, length i64)
   function handle_truncate(ovPtr, handle, length) {
     const ptr = Number(ovPtr);
-    const opId = hs.registerOp(ptr);
     const h = hs.getHandle(handle);
+    if (h && h.type === 'user_file') {
+      const target = BigInt(length) < 0n ? 0n : BigInt(length);
+      h.server.submitRequest(hs, MOUNT_OP_TRUNCATE, 0, h.fid, target, 0, null, 'truncate', ptr, 0, 0, h, false);
+      return;
+    }
+    const opId = hs.registerOp(ptr);
     if (!h || h.type !== 'file') {
       hs.enqueue(() => hs.completeOp(ptr, opId, wasiEBADF, 0, 0));
       return;
@@ -1413,6 +1784,17 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const isExcl   = (iFlags & 128)  !== 0;
     const isTrunc  = (iFlags & 512)  !== 0;
     const isAppend = (iFlags & 1024) !== 0;
+
+    const umHit = findUserMount(rawPath);
+    if (umHit) {
+      const isWrite = access !== 0 || isCreate || isTrunc || isAppend;
+      if (umHit.server.readonly && isWrite) {
+        writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
+        return;
+      }
+      umHit.server.submitRequest(hs, MOUNT_OP_OPEN, iFlags >>> 0, 0n, 0n, 0, Buffer.from(umHit.relPath), 'open', ovPtr, 0, 0, null, false);
+      return;
+    }
 
     if (hs.mounts && !hs.mounts.isEmpty()) {
       const isWrite = access !== 0 || isCreate || isTrunc || isAppend;
@@ -1528,7 +1910,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function seek(ovPtr, handle, offset, whence) {
     const ptr = Number(ovPtr) >>> 0;
     const h = hs.getHandle(handle);
-    if (!h || (h.type !== 'file' && h.type !== 'mem_file')) {
+    if (!h || (h.type !== 'file' && h.type !== 'mem_file' && h.type !== 'user_file')) {
       writeOverlapped(hs.view, ptr, wasiEBADF, 0, 0);
       return;
     }
@@ -1539,6 +1921,21 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
       return;
     }
     const origin = Number(whence);
+    if (h.type === 'user_file') {
+      if (origin !== 0 && origin !== 1) {
+        writeOverlapped(hs.view, ptr, wasiENOSYS, 0, 0);
+        return;
+      }
+      const base = origin === 0 ? 0n : h.offset;
+      const next = base + seekOffset;
+      if (next < 0n) {
+        writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
+        return;
+      }
+      h.offset = next;
+      writeOverlapped(hs.view, ptr, wasiSuccess, 0, next);
+      return;
+    }
     if (origin !== 0 && origin !== 1 && origin !== 2) {
       writeOverlapped(hs.view, ptr, wasiEINVAL, 0, 0);
       return;
@@ -1608,6 +2005,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     const bPtr = Number(bufferPtr);
     const h = hs.getHandle(handle);
     if (!h) { writeOverlapped(hs.view, ovPtr, wasiEBADF, 0, 0); return; }
+
+    if (h.type === 'user_dir') {
+      h.server.submitRequest(hs, MOUNT_OP_READDIR, 0, h.fid, h.offset, bLen, null, 'readdir', ovPtr, bPtr, bLen, h, false);
+      return;
+    }
 
     if (h.type === 'mem_dir') {
       let written = 0;
@@ -1708,6 +2110,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function path_stat(ovPtr, pathPtr, pathLen, flags, outPtr, outLen) {
     const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
     const noFollow = (Number(flags) & 1) !== 0;
+    const umHit = findUserMount(rawPath);
+    if (umHit) {
+      umHit.server.submitRequest(hs, MOUNT_OP_STAT, Number(flags) >>> 0, 0n, 0n, Number(outLen) >>> 0, Buffer.from(umHit.relPath), 'stat', ovPtr, outPtr, outLen, null, false);
+      return;
+    }
     if (hs.mounts && !hs.mounts.isEmpty()) {
       const res = hs.mounts.resolve(rawPath, hs.cwd, !noFollow);
       if (res.errno) {
@@ -1822,6 +2229,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function path_readlink(ovPtr, pathPtr, pathLen, outPtr, outLen) {
     const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
     const output = hs.getGuestSlice(Number(outPtr), Number(outLen));
+    const umHit = findUserMount(rawPath);
+    if (umHit) {
+      umHit.server.submitRequest(hs, MOUNT_OP_READLINK, 0, 0n, 0n, Number(outLen) >>> 0, Buffer.from(umHit.relPath), 'readlink', ovPtr, outPtr, outLen, null, false);
+      return;
+    }
     if (hs.mounts && !hs.mounts.isEmpty()) {
       const res = hs.mounts.resolve(rawPath, hs.cwd, false);
       if (res.errno) {
@@ -1943,6 +2355,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ovPtr i32, pathPtr i32, pathLen i32, flags i32)
   function path_remove(ovPtr, pathPtr, pathLen, flags = 0) {
     const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
+    const umHit = findUserMount(rawPath);
+    if (umHit) {
+      umHit.server.submitRequest(hs, MOUNT_OP_REMOVE, Number(flags) >>> 0, 0n, 0n, 0, Buffer.from(umHit.relPath), 'remove', ovPtr, 0, 0, null, false);
+      return;
+    }
     if (hs.mounts && hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
       writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
       return;
@@ -1979,6 +2396,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   // Signature: (ovPtr i32, pathPtr i32, pathLen i32, mode i32)
   function path_mkdir(ovPtr, pathPtr, pathLen, mode) {
     const rawPath = Buffer.from(hs.getGuestSlice(Number(pathPtr), Number(pathLen))).toString();
+    const umHit = findUserMount(rawPath);
+    if (umHit) {
+      umHit.server.submitRequest(hs, MOUNT_OP_MKDIR, Number(mode) >>> 0, 0n, 0n, 0, Buffer.from(umHit.relPath), 'mkdir', ovPtr, 0, 0, null, false);
+      return;
+    }
     if (hs.mounts && hs.mounts.isReadOnlyTarget(rawPath, hs.cwd)) {
       writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
       return;
@@ -1995,6 +2417,22 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   function path_rename(ovPtr, oldPtr, oldLen, newPtr, newLen) {
     const rawOld = Buffer.from(hs.getGuestSlice(Number(oldPtr), Number(oldLen))).toString();
     const rawNew = Buffer.from(hs.getGuestSlice(Number(newPtr), Number(newLen))).toString();
+    const hitOld = findUserMount(rawOld);
+    const hitNew = findUserMount(rawNew);
+    if (hitOld || hitNew) {
+      if (!hitOld || !hitNew || hitOld.server !== hitNew.server) {
+        writeOverlapped(hs.view, Number(ovPtr), wasiEACCES, 0, 0);
+        return;
+      }
+      const oldBuf = Buffer.from(hitOld.relPath);
+      const newBuf = Buffer.from(hitNew.relPath);
+      const payload = Buffer.alloc(4 + oldBuf.length + newBuf.length);
+      payload.writeUInt32LE(oldBuf.length, 0);
+      oldBuf.copy(payload, 4);
+      newBuf.copy(payload, 4 + oldBuf.length);
+      hitOld.server.submitRequest(hs, MOUNT_OP_RENAME, 0, 0n, 0n, 0, payload, 'rename', ovPtr, 0, 0, null, false);
+      return;
+    }
     if (hs.mounts && (hs.mounts.isReadOnlyTarget(rawOld, hs.cwd) || hs.mounts.isReadOnlyTarget(rawNew, hs.cwd))) {
       writeOverlapped(hs.view, Number(ovPtr), wasiEROFS, 0, 0);
       return;
@@ -2531,6 +2969,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           terminalSize: childTerminalSize || undefined,
           terminalHandles: childTerminalHandles || undefined,
           mounts: hs.mounts,
+          userMounts: hs.userMounts,
           kwemuWasm: hs.kwemuWasm,
           brotWasm: hs.brotWasm,
         });
@@ -3169,6 +3608,9 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     process_exit,
     system_info_wait,
     watch_read,
+    mount_open,
+    mount_read,
+    mount_reply,
     tty_set_mode,
     tty_get_size,
     tty_set_size,

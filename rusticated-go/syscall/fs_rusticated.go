@@ -202,6 +202,15 @@ func rusticated_dir_read(overlapped unsafe.Pointer, handle uint64, bufPtr *byte,
 //go:wasmimport env watch_read
 func rusticated_watch_read(overlapped unsafe.Pointer, handle uint64, bufPtr *byte, bufLen uint32)
 
+//go:wasmimport env mount_open
+func rusticated_mount_open(overlapped unsafe.Pointer, pathPtr *byte, pathLen uint32, flags uint32)
+
+//go:wasmimport env mount_read
+func rusticated_mount_read(overlapped unsafe.Pointer, handle uint64, bufPtr *byte, bufLen uint32)
+
+//go:wasmimport env mount_reply
+func rusticated_mount_reply(overlapped unsafe.Pointer, handle uint64, bufPtr *byte, bufLen uint32)
+
 const (
 	WatchEventCreate     uint32 = 1 << 0
 	WatchEventModify     uint32 = 1 << 1
@@ -211,6 +220,25 @@ const (
 	WatchEventAttrib     uint32 = 1 << 5
 	WatchEventIsDir      uint32 = 1 << 6
 	WatchEventRescan     uint32 = 1 << 31
+)
+
+const (
+	MountFlagReadOnly uint32 = 1 << 0
+
+	MountOpStat     uint8 = 1
+	MountOpOpen     uint8 = 2
+	MountOpRead     uint8 = 3
+	MountOpReaddir  uint8 = 4
+	MountOpReadlink uint8 = 5
+	MountOpClose    uint8 = 6
+	MountOpWrite    uint8 = 7
+	MountOpTruncate uint8 = 8
+	MountOpMkdir    uint8 = 9
+	MountOpRemove   uint8 = 10
+	MountOpRename   uint8 = 11
+
+	MountRequestHeaderSize = 40
+	MountReplyHeaderSize   = 24
 )
 
 //go:wasmimport env path_stat
@@ -534,6 +562,66 @@ func WatchRead(fd int, p []byte) (int, error) {
 		return 0, errnoErr(Errno(ctx.o.hostError))
 	}
 	return int(ctx.o.resultExt), nil
+}
+
+// MountOpen registers a userland-served mount at the normalized POSIX path and
+// returns a mount server fd. Closing the fd unmounts the path.
+func MountOpen(path string, flags uint32) (int, error) {
+	if path == "" {
+		return -1, errnoErr(EINVAL)
+	}
+	var ctx overlappedContext
+	rusticated_mount_open(unsafe.Pointer(&ctx.o), (*byte)(unsafe.StringData(path)), uint32(len(path)), flags)
+	runtime.KeepAlive(path)
+	awaitOverlapped(&ctx)
+	if ctx.o.hostError != 0 {
+		return -1, errnoErr(Errno(ctx.o.hostError))
+	}
+	fd, errno := allocFD(ctx.o.resultExt, "mount:"+path)
+	if errno != 0 {
+		rusticated_handle_close(ctx.o.resultExt)
+		return -1, errnoErr(errno)
+	}
+	return int(fd), nil
+}
+
+// MountRead receives one complete request frame from a mount server fd.
+// When the buffer is too small, err is EMSGSIZE and required reports the full frame size.
+func MountRead(fd int, p []byte) (int, uint64, error) {
+	if len(p) == 0 {
+		return 0, 0, errnoErr(EINVAL)
+	}
+	handle, err := fdToHandle(int32(fd))
+	if err != 0 {
+		return 0, 0, errnoErr(err)
+	}
+	var ctx overlappedContext
+	rusticated_mount_read(unsafe.Pointer(&ctx.o), handle, &p[0], uint32(len(p)))
+	runtime.KeepAlive(p)
+	awaitFDOverlappedKind(fd, &ctx, fdOpRead)
+	if ctx.o.hostError != 0 {
+		return 0, ctx.o.continued, errnoErr(Errno(ctx.o.hostError))
+	}
+	return int(ctx.o.resultExt), 0, nil
+}
+
+// MountReply submits one complete reply frame keyed by req_id to a mount server fd.
+func MountReply(fd int, p []byte) error {
+	if len(p) < MountReplyHeaderSize {
+		return errnoErr(EINVAL)
+	}
+	handle, err := fdToHandle(int32(fd))
+	if err != 0 {
+		return errnoErr(err)
+	}
+	var ctx overlappedContext
+	rusticated_mount_reply(unsafe.Pointer(&ctx.o), handle, &p[0], uint32(len(p)))
+	runtime.KeepAlive(p)
+	awaitFDOverlappedKind(fd, &ctx, fdOpWrite)
+	if ctx.o.hostError != 0 {
+		return errnoErr(Errno(ctx.o.hostError))
+	}
+	return nil
 }
 
 // ── ReadDir ───────────────────────────────────────────────────────────────

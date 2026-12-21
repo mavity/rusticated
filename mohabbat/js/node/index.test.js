@@ -1402,3 +1402,89 @@ test('Windows path_stat distinguishes executable files and honors session path_c
     }
 });
 
+test('userland mount_open, mount_read (with EMSGSIZE), mount_reply, cancel, and handle_close unmount in Node', async () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const host = new HostState({ listenProcessSignals: false });
+    host.memory = memory;
+    const { env } = makeBrainImports(host, []);
+    const view = new DataView(memory.buffer);
+    const bytes = new Uint8Array(memory.buffer);
+
+    const flush = () => {
+        while (host.completionQueue.length > 0) host.completionQueue.shift()();
+    };
+
+    // mount_open("/mnt/um", MOUNT_FLAG_READONLY)
+    const mpLen = writeString(memory, 256, '/mnt/um');
+    env.mount_open(0, 256, mpLen, 1);
+    assert.equal(view.getUint32(4, true), 0);
+    const mountHandle = view.getBigUint64(16, true);
+    assert.ok(mountHandle >= 3n);
+
+    // Generic read/write on mount_handle fails with EINVAL (28)
+    view.setUint32(32, 0, true);
+    env.read(32, mountHandle, 512, 64);
+    assert.equal(view.getUint32(36, true), 28);
+    view.setUint32(32, 0, true);
+    env.write(32, mountHandle, 512, 64);
+    assert.equal(view.getUint32(36, true), 28);
+
+    // Readonly mount rejects path_mkdir with EROFS (69)
+    const mkLen = writeString(memory, 300, '/mnt/um/sub');
+    view.setUint32(32, 0, true);
+    env.path_mkdir(32, 300, mkLen, 0o755);
+    assert.equal(view.getUint32(36, true), 69);
+
+    // Caller submits path_stat("/mnt/um/hello.txt")
+    const stPathLen = writeString(memory, 300, '/mnt/um/hello.txt');
+    view.setUint32(64, 0, true);
+    env.path_stat(64, 300, stPathLen, 0, 1024, 112);
+
+    // Short mount_read returns EMSGSIZE (35) with required frame size in continued, keeping frame queued
+    view.setUint32(96, 0, true);
+    env.mount_read(96, mountHandle, 1536, 16);
+    flush();
+    assert.equal(view.getUint32(100, true), 35);
+    const needed = Number(view.getBigUint64(104, true));
+    assert.equal(needed, 40 + 'hello.txt'.length);
+
+    // Retry mount_read with sufficient buffer succeeds
+    view.setUint32(96, 0, true);
+    env.mount_read(96, mountHandle, 1536, 256);
+    flush();
+    assert.equal(view.getUint32(100, true), 0);
+    assert.equal(Number(view.getBigUint64(112, true)), needed);
+    const reqId = view.getBigUint64(1536, true);
+    assert.equal(bytes[1536 + 36], 1); // MOUNT_OP_STAT
+
+    // Build reply with 112-byte AbiStat (size = 77, kind = 1)
+    const repPtr = 2048;
+    bytes.fill(0, repPtr, repPtr + 24 + 112);
+    view.setBigUint64(repPtr, reqId, true);
+    view.setBigUint64(repPtr + 8, 0n, true);
+    view.setUint32(repPtr + 16, 0, true);
+    view.setUint32(repPtr + 20, 112, true);
+    view.setUint32(repPtr + 24, 1, true); // STAT_KIND_FILE
+    view.setBigUint64(repPtr + 24 + 16, 77n, true); // size
+    view.setUint32(128, 0, true);
+    env.mount_reply(128, mountHandle, repPtr, 24 + 112);
+    flush();
+    assert.equal(view.getUint32(132, true), 0);
+    assert.equal(view.getUint32(68, true), 0);
+    assert.equal(view.getBigUint64(1024 + 16, true), 77n);
+
+    // Cancel pending caller op and ensure late reply is ignored
+    view.setUint32(64, 0, true);
+    env.path_stat(64, 300, stPathLen, 0, 1024, 112);
+    env.cancel(64);
+    assert.equal(view.getUint32(68, true), 11); // ECANCELED
+
+    // handle_close unmounts and fails any pending caller op with ENOENT (44)
+    view.setUint32(64, 0, true);
+    env.path_stat(64, 300, stPathLen, 0, 1024, 112);
+    env.handle_close(mountHandle);
+    flush();
+    assert.equal(view.getUint32(68, true), 44);
+    assert.equal(host.userMounts.length, 0);
+});
+

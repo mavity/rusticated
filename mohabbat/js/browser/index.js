@@ -16,6 +16,279 @@ const READ_FLAG_POSITIONAL = 1 << 24;
 // This request flag selects the write-specific u64 offset at ovPtr + 24.
 const WRITE_FLAG_POSITIONAL = 1 << 25;
 
+const MOUNT_FLAG_READONLY = 1 << 0;
+const MOUNT_OP_STAT     = 1;
+const MOUNT_OP_OPEN     = 2;
+const MOUNT_OP_READ     = 3;
+const MOUNT_OP_READDIR  = 4;
+const MOUNT_OP_READLINK = 5;
+const MOUNT_OP_CLOSE    = 6;
+const MOUNT_OP_WRITE    = 7;
+const MOUNT_OP_TRUNCATE = 8;
+const MOUNT_OP_MKDIR    = 9;
+const MOUNT_OP_REMOVE   = 10;
+const MOUNT_OP_RENAME   = 11;
+const MOUNT_REQ_HDR_SIZE = 40;
+const MOUNT_REP_HDR_SIZE = 24;
+
+function isUserMountWriteOp(op) {
+  return op === MOUNT_OP_WRITE || op === MOUNT_OP_TRUNCATE ||
+         op === MOUNT_OP_MKDIR || op === MOUNT_OP_REMOVE || op === MOUNT_OP_RENAME;
+}
+
+function normalizeUserMountPath(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return null;
+  const parts = [];
+  for (const seg of raw.split(/[/\\]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  return parts.length === 0 ? '/' : '/' + parts.join('/');
+}
+
+function normalizeGuestPosixForUserMount(raw, cwd) {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return null;
+  const parts = [];
+  const isAbs = raw[0] === '/' || raw[0] === '\\';
+  if (!isAbs && cwd) {
+    if (/^[A-Za-z]:[\\/]/.test(cwd)) return null;
+    for (const seg of cwd.split(/[/\\]+/)) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') { if (parts.length > 0) parts.pop(); continue; }
+      parts.push(seg);
+    }
+  }
+  for (const seg of raw.split(/[/\\]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (parts.length > 0) parts.pop(); continue; }
+    parts.push(seg);
+  }
+  return parts.length === 0 ? '/' : '/' + parts.join('/');
+}
+
+class BrowserUserMountServer {
+  constructor(mountPath, readonly) {
+    this.mountPath = mountPath;
+    this.readonly = !!readonly;
+    this.closed = false;
+    this.nextReqId = 1n;
+    this.reqQueue = [];
+    this.waiters = [];
+    this.pending = new Map();
+  }
+
+  covers(normPath) {
+    if (this.mountPath === '/') return true;
+    if (normPath === this.mountPath) return true;
+    return normPath.length > this.mountPath.length &&
+           normPath.startsWith(this.mountPath) &&
+           normPath[this.mountPath.length] === '/';
+  }
+
+  relPath(normPath) {
+    if (!this.covers(normPath)) return null;
+    if (this.mountPath === '/') return normPath.length <= 1 ? '' : normPath.slice(1);
+    if (normPath.length === this.mountPath.length) return '';
+    return normPath.slice(this.mountPath.length + 1);
+  }
+
+  buildFrame(reqId, op, flags, fid, offset, maxLen, payloadBytes) {
+    const payload = payloadBytes ? payloadBytes : new Uint8Array(0);
+    const frame = new Uint8Array(MOUNT_REQ_HDR_SIZE + payload.length);
+    const dv = new DataView(frame.buffer);
+    dv.setBigUint64(0, BigInt(reqId), true);
+    dv.setBigUint64(8, BigInt(fid), true);
+    dv.setBigUint64(16, BigInt(offset), true);
+    dv.setUint32(24, flags >>> 0, true);
+    dv.setUint32(28, maxLen >>> 0, true);
+    dv.setUint32(32, payload.length >>> 0, true);
+    frame[36] = op & 0xff;
+    if (payload.length > 0) frame.set(payload, MOUNT_REQ_HDR_SIZE);
+    return frame;
+  }
+
+  sendClose(fid) {
+    if (this.closed) return;
+    const reqId = this.nextReqId++;
+    this.reqQueue.push(this.buildFrame(reqId, MOUNT_OP_CLOSE, 0, fid, 0n, 0, null));
+    this.pumpWaiters();
+  }
+
+  submitRequest(callerHs, op, flags, fid, offset, maxLen, payloadBytes, kind, ovPtr, opId, outPtr, outLen, openHandle, isPositional) {
+    const ptr = Number(ovPtr) >>> 0;
+    if (this.closed) {
+      callerHs.enqueue(() => callerHs.completeOp(ptr, opId, wasiENOENT, 0, 0));
+      return;
+    }
+    if (this.readonly && isUserMountWriteOp(op)) {
+      callerHs.enqueue(() => callerHs.completeOp(ptr, opId, wasiEROFS, 0, 0));
+      return;
+    }
+    const reqId = this.nextReqId++;
+    this.pending.set(reqId, {
+      hs: callerHs,
+      ovPtr: ptr,
+      opId,
+      kind,
+      outPtr: Number(outPtr) >>> 0,
+      outLen: Number(outLen) >>> 0,
+      openHandle: openHandle || null,
+      isPositional: !!isPositional
+    });
+    callerHs.setOpCancel(ptr, opId, () => {
+      this.pending.delete(reqId);
+    });
+    this.reqQueue.push(this.buildFrame(reqId, op, flags, fid, offset, maxLen, payloadBytes));
+    this.pumpWaiters();
+  }
+
+  readAsync(serverHs, ovPtr, opId, bufPtr, bufLen) {
+    const ptr = Number(ovPtr) >>> 0;
+    if (this.closed) {
+      serverHs.enqueue(() => serverHs.completeOp(ptr, opId, wasiECANCELED, 0, 0));
+      return;
+    }
+    const waiter = {
+      hs: serverHs,
+      ovPtr: ptr,
+      opId,
+      bufPtr: Number(bufPtr) >>> 0,
+      bufLen: Number(bufLen) >>> 0
+    };
+    serverHs.setOpCancel(ptr, opId, () => {
+      const idx = this.waiters.indexOf(waiter);
+      if (idx >= 0) this.waiters.splice(idx, 1);
+    });
+    this.waiters.push(waiter);
+    this.pumpWaiters();
+  }
+
+  pumpWaiters() {
+    while (this.waiters.length > 0 && this.reqQueue.length > 0) {
+      const w = this.waiters.shift();
+      if (!w.hs.isOpActive(w.ovPtr, w.opId)) continue;
+      const head = this.reqQueue[0];
+      if (w.bufLen < head.length) {
+        const needed = head.length;
+        w.hs.enqueue(() => {
+          if (!w.hs.isOpActive(w.ovPtr, w.opId)) return;
+          w.hs.completeOp(w.ovPtr, w.opId, wasiEMSGSIZE, needed, 0);
+        });
+        continue;
+      }
+      const frame = this.reqQueue.shift();
+      w.hs.enqueue(() => {
+        if (!w.hs.isOpActive(w.ovPtr, w.opId)) return;
+        w.hs.getGuestSlice(w.bufPtr, frame.length).set(frame);
+        w.hs.completeOp(w.ovPtr, w.opId, 0, 0, frame.length);
+      });
+    }
+  }
+
+  reply(buf) {
+    if (this.closed) return wasiEBADF;
+    if (buf.length < MOUNT_REP_HDR_SIZE) return wasiEINVAL;
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const reqId = dv.getBigUint64(0, true);
+    const aux = dv.getBigUint64(8, true);
+    const err = dv.getUint32(16, true);
+    const payloadLen = dv.getUint32(20, true);
+    if (buf.length !== MOUNT_REP_HDR_SIZE + payloadLen) return wasiEINVAL;
+    const payloadCopy = buf.slice(MOUNT_REP_HDR_SIZE, MOUNT_REP_HDR_SIZE + payloadLen);
+
+    const p = this.pending.get(reqId);
+    if (!p) return 0;
+    this.pending.delete(reqId);
+
+    p.hs.enqueue(() => {
+      if (!p.hs.isOpActive(p.ovPtr, p.opId)) return;
+      if (err !== 0) {
+        p.hs.completeOp(p.ovPtr, p.opId, err, aux, 0);
+        return;
+      }
+      switch (p.kind) {
+        case 'stat': {
+          if (payloadCopy.length < 112 || p.outLen < 112) {
+            p.hs.completeOp(p.ovPtr, p.opId, wasiEIO, 0, 0);
+            return;
+          }
+          p.hs.getGuestSlice(p.outPtr, 112).set(payloadCopy.subarray(0, 112));
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, 0);
+          return;
+        }
+        case 'open': {
+          const kind = payloadCopy.length >= 4
+            ? new DataView(payloadCopy.buffer, payloadCopy.byteOffset, 4).getUint32(0, true)
+            : 1;
+          const srv = this;
+          const gh = kind === 2
+            ? p.hs.allocHandle({ type: 'user_dir', server: srv, fid: aux, offset: 0n, close: () => srv.sendClose(aux) })
+            : p.hs.allocHandle({ type: 'user_file', server: srv, fid: aux, offset: 0n, close: () => srv.sendClose(aux) });
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, gh);
+          return;
+        }
+        case 'read': {
+          const n = Math.min(p.outLen, payloadCopy.length);
+          if (n > 0) p.hs.getGuestSlice(p.outPtr, n).set(payloadCopy.subarray(0, n));
+          if (!p.isPositional && p.openHandle) p.openHandle.offset += BigInt(n);
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, n);
+          return;
+        }
+        case 'readdir': {
+          const n = Math.min(p.outLen, payloadCopy.length);
+          if (n > 0) p.hs.getGuestSlice(p.outPtr, n).set(payloadCopy.subarray(0, n));
+          if (p.openHandle && aux > p.openHandle.offset) p.openHandle.offset = aux;
+          p.hs.completeOp(p.ovPtr, p.opId, 0, aux, n);
+          return;
+        }
+        case 'readlink': {
+          const n = Math.min(p.outLen, payloadCopy.length);
+          if (n > 0) p.hs.getGuestSlice(p.outPtr, n).set(payloadCopy.subarray(0, n));
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, payloadCopy.length);
+          return;
+        }
+        case 'write': {
+          if (!p.isPositional && p.openHandle) p.openHandle.offset += aux;
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, aux);
+          return;
+        }
+        default: {
+          p.hs.completeOp(p.ovPtr, p.opId, 0, aux, 0);
+          return;
+        }
+      }
+    });
+    return 0;
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.reqQueue.length = 0;
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift();
+      w.hs.enqueue(() => {
+        if (!w.hs.isOpActive(w.ovPtr, w.opId)) return;
+        w.hs.completeOp(w.ovPtr, w.opId, wasiECANCELED, 0, 0);
+      });
+    }
+    for (const p of this.pending.values()) {
+      p.hs.enqueue(() => {
+        if (!p.hs.isOpActive(p.ovPtr, p.opId)) return;
+        p.hs.completeOp(p.ovPtr, p.opId, wasiENOENT, 0, 0);
+      });
+    }
+    this.pending.clear();
+  }
+}
+
 // ── WASI (wasip1) errno mapping ───────────────────────────────────────────────
 const wasiSuccess          = 0;
 const wasiE2BIG            = 1;
@@ -1244,6 +1517,7 @@ class HostState {
     // Signal waiters: signum -> Map<ovPtr, opId>
     this.signalWaiters = new Map();
     this.completionQueue = [];
+    this.userMounts = [];
 
     // Stdin FIFO and pending read requests
     this.stdinBuffer = [];
@@ -3728,6 +4002,83 @@ function makeBrowserImports(hostState, fs, params = {}) {
     });
   }
 
+  const findUserMount = (rawPath) => {
+    if (!hostState.userMounts || hostState.userMounts.length === 0) return null;
+    const norm = normalizeGuestPosixForUserMount(rawPath, hostState.cwd);
+    if (!norm) return null;
+    for (let i = hostState.userMounts.length - 1; i >= 0; i--) {
+      const srv = hostState.userMounts[i];
+      const rel = srv.relPath(norm);
+      if (rel !== null) return { server: srv, relPath: rel };
+    }
+    return null;
+  };
+
+  const mount_open = (ovPtr, pathPtr, pathLen, flags) => {
+    const ptr = Number(ovPtr) >>> 0;
+    const opId = hostState.registerOp(ptr);
+    const raw = pathStr(pathPtr, pathLen);
+    const norm = normalizeUserMountPath(raw);
+    if (!norm) {
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEINVAL, 0, 0));
+      return;
+    }
+    for (const existing of hostState.userMounts) {
+      if (existing.mountPath === norm) {
+        hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEEXIST, 0, 0));
+        return;
+      }
+    }
+    const readonly = ((Number(flags) >>> 0) & MOUNT_FLAG_READONLY) !== 0;
+    const srv = new BrowserUserMountServer(norm, readonly);
+    hostState.userMounts.push(srv);
+    const gh = hostState.allocHandle({
+      type: 'mount_server',
+      server: srv,
+      close: () => {
+        srv.close();
+        const idx = hostState.userMounts.indexOf(srv);
+        if (idx >= 0) hostState.userMounts.splice(idx, 1);
+      }
+    });
+    hostState.enqueue(() => hostState.completeOp(ptr, opId, 0, 0, gh));
+  };
+
+  const mount_read = (ovPtr, handle, bufPtr, bufLen) => {
+    const ptr = Number(ovPtr) >>> 0;
+    const opId = hostState.registerOp(ptr);
+    const bPtr = Number(bufPtr) >>> 0;
+    const bLen = Number(bufLen) >>> 0;
+    if (bPtr + bLen > hostState.view.byteLength) {
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEINVAL, 0, 0));
+      return;
+    }
+    const h = hostState.getHandle(handle);
+    if (!h || h.type !== 'mount_server') {
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEBADF, 0, 0));
+      return;
+    }
+    h.server.readAsync(hostState, ptr, opId, bPtr, bLen);
+  };
+
+  const mount_reply = (ovPtr, handle, bufPtr, bufLen) => {
+    const ptr = Number(ovPtr) >>> 0;
+    const opId = hostState.registerOp(ptr);
+    const bPtr = Number(bufPtr) >>> 0;
+    const bLen = Number(bufLen) >>> 0;
+    if (bPtr + bLen > hostState.view.byteLength) {
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEINVAL, 0, 0));
+      return;
+    }
+    const h = hostState.getHandle(handle);
+    if (!h || h.type !== 'mount_server') {
+      hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEBADF, 0, 0));
+      return;
+    }
+    const err = h.server.reply(hostState.getGuestSlice(bPtr, bLen));
+    hostState.enqueue(() => hostState.completeOp(ptr, opId, err, 0, err === 0 ? bLen : 0));
+  };
+
   const watch_read = (ovPtr, handle, bufPtr, bufLen) => {
     const ptr = Number(ovPtr) >>> 0;
     const bPtr = Number(bufPtr) >>> 0;
@@ -3956,12 +4307,21 @@ function makeBrowserImports(hostState, fs, params = {}) {
         hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEBADF, 0, 0));
         return;
       }
-      if (positioned && h.type !== 'file') {
+      if (h.type === 'mount_server') {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+        return;
+      }
+      if (positioned && h.type !== 'file' && h.type !== 'user_file') {
         hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiESPIPE, 0, 0));
         return;
       }
       if (uPtr + uLen > view.byteLength) {
         hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+        return;
+      }
+      if (h.type === 'user_file') {
+        const pos = positioned ? BigInt(position) : h.offset;
+        h.server.submitRequest(hostState, MOUNT_OP_READ, requestFlags, h.fid, pos, uLen, null, 'read', ovPtrNum, opId, uPtr, uLen, h, positioned);
         return;
       }
 
@@ -4073,7 +4433,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
         hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEBADF, 0, 0));
         return;
       }
-      if (positioned && h.type !== 'file') {
+      if (h.type === 'mount_server') {
+        hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiEINVAL, 0, 0));
+        return;
+      }
+      if (positioned && h.type !== 'file' && h.type !== 'user_file') {
         hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiESPIPE, 0, 0));
         return;
       }
@@ -4083,6 +4447,12 @@ function makeBrowserImports(hostState, fs, params = {}) {
       }
 
       const chunk = hostState.getGuestSlice(uPtr, uLen).slice();
+
+      if (h.type === 'user_file') {
+        const pos = positioned ? BigInt(position) : h.offset;
+        h.server.submitRequest(hostState, MOUNT_OP_WRITE, requestFlags, h.fid, pos, chunk.length, chunk, 'write', ovPtrNum, opId, 0, 0, h, positioned);
+        return;
+      }
 
       if (h.type === 'stdout') {
         hostState.writeTTYOutput('stdout', chunk);
@@ -4159,6 +4529,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
         hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEBADF, 0, 0));
         return;
       }
+      if (h.type === 'user_file') {
+        const target = BigInt(length) < 0n ? 0n : BigInt(length);
+        h.server.submitRequest(hostState, MOUNT_OP_TRUNCATE, 0, h.fid, target, 0, null, 'truncate', ptr, opId, 0, 0, h, false);
+        return;
+      }
       if (h.type !== 'file' || !h.entry || h.entry.type !== 'file') {
         const err = h.entry?.type === 'dir' ? wasiEISDIR : wasiEBADF;
         hostState.enqueue(() => hostState.completeOp(ptr, opId, err, 0, 0));
@@ -4223,6 +4598,23 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const h = hostState.getHandle(handle);
       const ptr = Number(ovPtr);
       const opId = hostState.registerOp(ptr);
+      if (h && h.type === 'user_file') {
+        const seekOffset = typeof offset === 'bigint' ? offset : BigInt(offset);
+        const w = Number(whence);
+        if (w !== 0 && w !== 1) {
+          hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiENOSYS, 0, 0));
+          return;
+        }
+        const base = w === 0 ? 0n : h.offset;
+        const next = base + seekOffset;
+        if (next < 0n) {
+          hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEINVAL, 0, 0));
+          return;
+        }
+        h.offset = next;
+        hostState.enqueue(() => hostState.completeOp(ptr, opId, 0, 0, next));
+        return;
+      }
       if (!h || h.type !== 'file') {
         hostState.enqueue(() => hostState.completeOp(ptr, opId, wasiEBADF, 0, 0));
         return;
@@ -4250,6 +4642,19 @@ function makeBrowserImports(hostState, fs, params = {}) {
     path_open: (ovPtr, pathPtr, pathLen, flags, mode) => {
       const p = pathStr(pathPtr, pathLen);
       const opId = hostState.registerOp(Number(ovPtr));
+
+      const umHit = findUserMount(p);
+      if (umHit) {
+        const iFlags = Number(flags) >>> 0;
+        const access = iFlags & 3;
+        const isWrite = access !== 0 || (iFlags & (64 | 512 | 1024)) !== 0;
+        if (umHit.server.readonly && isWrite) {
+          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEROFS, 0, 0));
+          return;
+        }
+        umHit.server.submitRequest(hostState, MOUNT_OP_OPEN, iFlags, 0n, 0n, 0, encoder.encode(umHit.relPath), 'open', ovPtr, opId, 0, 0, null, false);
+        return;
+      }
 
       if (p === '/dev/eval' || p === 'dev/eval') {
         const evalProxy = {
@@ -4375,6 +4780,12 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const p = pathStr(pathPtr, pathLen);
       const opId = hostState.registerOp(Number(ovPtr));
 
+      const umHit = findUserMount(p);
+      if (umHit) {
+        umHit.server.submitRequest(hostState, MOUNT_OP_STAT, Number(flags) >>> 0, 0n, 0n, Number(outLen) >>> 0, encoder.encode(umHit.relPath), 'stat', ovPtr, opId, outPtr, outLen, null, false);
+        return;
+      }
+
       if (p === '/dev/eval' || p === 'dev/eval') {
         if (Number(outLen) < 112) {
           hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiERANGE, 0, 112));
@@ -4452,6 +4863,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const p = pathStr(pathPtr, pathLen);
       const output = hostState.getGuestSlice(Number(outPtr), Number(outLen));
       const opId = hostState.registerOp(Number(ovPtr));
+      const umHit = findUserMount(p);
+      if (umHit) {
+        umHit.server.submitRequest(hostState, MOUNT_OP_READLINK, 0, 0n, 0n, Number(outLen) >>> 0, encoder.encode(umHit.relPath), 'readlink', ovPtr, opId, outPtr, outLen, null, false);
+        return;
+      }
       resolveStoredPath(p, false).then(({ entry }) => {
         if (!entry) {
           hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiENOENT, 0, 0));
@@ -4481,6 +4897,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
     dir_read: (ovPtr, handle, bufPtr, bufLen) => {
       const h = hostState.getHandle(handle);
       const opId = hostState.registerOp(Number(ovPtr));
+
+      if (h && h.type === 'user_dir') {
+        h.server.submitRequest(hostState, MOUNT_OP_READDIR, 0, h.fid, h.offset, Number(bufLen) >>> 0, null, 'readdir', ovPtr, opId, bufPtr, bufLen, h, false);
+        return;
+      }
 
       if (!h || h.type !== 'dir') {
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEBADF, 0, 0));
@@ -4584,6 +5005,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
     path_remove: (ovPtr, pathPtr, pathLen, flags = 0) => {
       const p = pathStr(pathPtr, pathLen);
       const opId = hostState.registerOp(Number(ovPtr));
+      const umHit = findUserMount(p);
+      if (umHit) {
+        umHit.server.submitRequest(hostState, MOUNT_OP_REMOVE, Number(flags) >>> 0, 0n, 0n, 0, encoder.encode(umHit.relPath), 'remove', ovPtr, opId, 0, 0, null, false);
+        return;
+      }
       const removeFlags = Number(flags);
       if (removeFlags !== 0 && removeFlags !== 0x200) {
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEINVAL, 0, 0));
@@ -4608,6 +5034,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
     path_mkdir: (ovPtr, pathPtr, pathLen, mode) => {
       const p = pathStr(pathPtr, pathLen);
       const opId = hostState.registerOp(Number(ovPtr));
+      const umHit = findUserMount(p);
+      if (umHit) {
+        umHit.server.submitRequest(hostState, MOUNT_OP_MKDIR, Number(mode) >>> 0, 0n, 0n, 0, encoder.encode(umHit.relPath), 'mkdir', ovPtr, opId, 0, 0, null, false);
+        return;
+      }
       resolveStoredPath(p, false).then(({ path: resolved, entry: existing }) => {
         if (existing) throw Object.assign(new Error('file exists'), { code: 'EEXIST' });
         const entry = { path: resolved, type: 'dir', mode: Number(mode) || 0o755, mtime: Date.now() };
@@ -4623,6 +5054,22 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const src = pathStr(srcPtr, srcLen);
       const dst = pathStr(dstPtr, dstLen);
       const opId = hostState.registerOp(Number(ovPtr));
+      const hitSrc = findUserMount(src);
+      const hitDst = findUserMount(dst);
+      if (hitSrc || hitDst) {
+        if (!hitSrc || !hitDst || hitSrc.server !== hitDst.server) {
+          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEACCES, 0, 0));
+          return;
+        }
+        const oldBytes = encoder.encode(hitSrc.relPath);
+        const newBytes = encoder.encode(hitDst.relPath);
+        const payload = new Uint8Array(4 + oldBytes.length + newBytes.length);
+        new DataView(payload.buffer).setUint32(0, oldBytes.length, true);
+        payload.set(oldBytes, 4);
+        payload.set(newBytes, 4 + oldBytes.length);
+        hitSrc.server.submitRequest(hostState, MOUNT_OP_RENAME, 0, 0n, 0n, 0, payload, 'rename', ovPtr, opId, 0, 0, null, false);
+        return;
+      }
       Promise.all([resolveStoredPath(src, false), resolveStoredPath(dst, false)]).then(([source, destination]) =>
         fs.renameEntry(source.path, destination.path)).then((ok) => {
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, ok === false ? wasiENOENT : 0, 0, 0));
@@ -4751,6 +5198,9 @@ function makeBrowserImports(hostState, fs, params = {}) {
     },
     system_info_wait,
     watch_read,
+    mount_open,
+    mount_read,
+    mount_reply,
 
     // ── Extension & Dynamic Library Hooks ────────────────────────────────────
     dylib_open: (ovPtr, pathPtr, pathLen, flags) => {
@@ -5421,6 +5871,7 @@ async function loadKwemuModule(params = {}) {
 async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, env, cwd, stdio, finishPipeReads }) {
   const childHost = new HostState();
   childHost.parentTerminalHost = parentHost.terminalModeHost();
+  childHost.userMounts = parentHost.userMounts;
   childHost.cwd = cwd;
 
   const closers = [];
