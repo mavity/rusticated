@@ -1,6 +1,7 @@
 package gitcore
 
 import (
+	"context"
 	"io"
 	"io/fs"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -92,27 +94,61 @@ func (t *TreeFS) Message() string {
 //   - 'A' if the directory is new (did not exist in parent)
 //   - 'M' if the directory existed in parent and has any change inside it
 func (t *TreeFS) ChangeStatus(relPath string) byte {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.changes == nil {
-		t.computeChangesLocked()
+	changes, err := t.ComputeChanges(context.Background())
+	if err != nil {
+		return 0
 	}
-	return t.changes[cleanTreeRelPath(relPath)]
+	return changes[cleanTreeRelPath(relPath)]
 }
 
-func (t *TreeFS) computeChangesLocked() {
-	t.changes = make(map[string]byte)
+// ComputeChanges computes (or returns the cached) map of relative path -> change
+// status ('A', 'M', 'R') for the snapshot commit relative to its first parent.
+// It checks ctx for cancellation and does not hold t.mu during tree diffing.
+func (t *TreeFS) ComputeChanges(ctx context.Context) (map[string]byte, error) {
+	t.mu.Lock()
+	if t.changes != nil {
+		cached := t.changes
+		t.mu.Unlock()
+		return cached, nil
+	}
+	commit := t.commit
+	root := t.root
+	repo := t.repo.repo
+	t.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	computed, err := computeTreeChanges(ctx, repo, commit, root)
+	if err != nil {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	if t.changes == nil {
+		t.changes = computed
+	}
+	result := t.changes
+	t.mu.Unlock()
+	return result, nil
+}
+
+func computeTreeChanges(ctx context.Context, repo *git.Repository, commit *object.Commit, root *object.Tree) (map[string]byte, error) {
+	changes := make(map[string]byte)
 
 	var parentTree *object.Tree
-	if len(t.commit.ParentHashes) > 0 {
-		if parent, err := t.repo.repo.CommitObject(t.commit.ParentHashes[0]); err == nil {
+	if len(commit.ParentHashes) > 0 {
+		if parent, err := repo.CommitObject(commit.ParentHashes[0]); err == nil {
 			parentTree, _ = parent.Tree()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	diff, err := object.DiffTree(parentTree, t.root)
+	diff, err := object.DiffTreeWithOptions(ctx, parentTree, root, nil)
 	if err != nil {
-		return
+		return nil, err
 	}
 
 	changedDirs := make(map[string]bool)
@@ -140,6 +176,9 @@ func (t *TreeFS) computeChangesLocked() {
 	}, 0)
 
 	for _, ch := range diff {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		fromName := cleanTreeRelPath(ch.From.Name)
 		toName := cleanTreeRelPath(ch.To.Name)
 		switch {
@@ -153,7 +192,7 @@ func (t *TreeFS) computeChangesLocked() {
 			deletedByHash[ch.From.TreeEntry.Hash] = append(deletedByHash[ch.From.TreeEntry.Hash], fromName)
 			markAncestors(fromName)
 		case fromName != toName:
-			t.changes[toName] = 'R'
+			changes[toName] = 'R'
 			markAncestors(toName)
 			markAncestors(fromName)
 			toDir := path.Dir(toName)
@@ -168,7 +207,7 @@ func (t *TreeFS) computeChangesLocked() {
 				info.fromDirs[fromDir] = true
 			}
 		default:
-			t.changes[toName] = 'M'
+			changes[toName] = 'M'
 			markAncestors(toName)
 		}
 	}
@@ -177,7 +216,7 @@ func (t *TreeFS) computeChangesLocked() {
 		if delPaths := deletedByHash[a.hash]; len(delPaths) > 0 {
 			fromName := delPaths[0]
 			deletedByHash[a.hash] = delPaths[1:]
-			t.changes[a.name] = 'R'
+			changes[a.name] = 'R'
 			toDir := path.Dir(a.name)
 			fromDir := path.Dir(fromName)
 			if toDir != "." && fromDir != "." && toDir != fromDir {
@@ -190,13 +229,16 @@ func (t *TreeFS) computeChangesLocked() {
 				info.fromDirs[fromDir] = true
 			}
 		} else {
-			t.changes[a.name] = 'A'
+			changes[a.name] = 'A'
 		}
 	}
 
 	for dir := range changedDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// If directory does not exist in this commit (deleted dir), skip it.
-		newTree, err := t.root.Tree(dir)
+		newTree, err := root.Tree(dir)
 		if err != nil {
 			continue
 		}
@@ -207,7 +249,7 @@ func (t *TreeFS) computeChangesLocked() {
 			}
 		}
 		if existedInParent {
-			t.changes[dir] = 'M'
+			changes[dir] = 'M'
 			continue
 		}
 		// New directory: check if all files in it came from a single removed directory.
@@ -216,7 +258,7 @@ func (t *TreeFS) computeChangesLocked() {
 			for d := range info.fromDirs {
 				srcDir = d
 			}
-			_, stillExists := t.root.Tree(srcDir)
+			_, stillExists := root.Tree(srcDir)
 			if stillExists != nil {
 				totalFiles := 0
 				_ = newTree.Files().ForEach(func(_ *object.File) error {
@@ -224,13 +266,14 @@ func (t *TreeFS) computeChangesLocked() {
 					return nil
 				})
 				if totalFiles > 0 && totalFiles == info.fileCount {
-					t.changes[dir] = 'R'
+					changes[dir] = 'R'
 					continue
 				}
 			}
 		}
-		t.changes[dir] = 'A'
+		changes[dir] = 'A'
 	}
+	return changes, nil
 }
 
 func cleanTreeRelPath(p string) string {
