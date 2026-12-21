@@ -80,11 +80,16 @@ func CancelFD(fd int) {
 	}
 }
 
+// ErrnoDeadlineCanceled is an internal sentinel returned when a local
+// SetReadDeadline/SetWriteDeadline timer cancels an in-flight host operation.
+// netFD translates it to poll.ErrDeadlineExceeded (os.ErrDeadlineExceeded).
+const ErrnoDeadlineCanceled Errno = 1000
+
 // CancelFDRead stops pending host read operations associated with fd.
 func CancelFDRead(fd int) {
 	for ctx, kind := range fdOverlapped[fd] {
 		if kind == fdOpRead {
-			cancelOverlapped(ctx)
+			cancelOverlappedWithError(ctx, uint32(ErrnoDeadlineCanceled))
 		}
 	}
 }
@@ -93,7 +98,7 @@ func CancelFDRead(fd int) {
 func CancelFDWrite(fd int) {
 	for ctx, kind := range fdOverlapped[fd] {
 		if kind == fdOpWrite {
-			cancelOverlapped(ctx)
+			cancelOverlappedWithError(ctx, uint32(ErrnoDeadlineCanceled))
 		}
 	}
 }

@@ -42,6 +42,7 @@ const writeFlagPositional uint32 = 1 << 25
 
 func awaitOverlapped(ctx *overlappedContext)
 func cancelOverlapped(ctx *overlappedContext)
+func cancelOverlappedWithError(ctx *overlappedContext, errCode uint32)
 
 // ── Type definitions (from original syscall/fs_wasip1.go) ──────────────────
 

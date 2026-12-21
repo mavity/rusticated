@@ -75,12 +75,17 @@ func awaitOverlapped_syscall(ctx *overlappedContext) {
 
 //go:linkname cancelOverlapped_syscall syscall.cancelOverlapped
 func cancelOverlapped_syscall(ctx *overlappedContext) {
+	cancelOverlappedWithError_syscall(ctx, rusticatedECANCELED)
+}
+
+//go:linkname cancelOverlappedWithError_syscall syscall.cancelOverlappedWithError
+func cancelOverlappedWithError_syscall(ctx *overlappedContext, errCode uint32) {
 	if ctx.o.flags&1 != 0 {
 		return
 	}
 	rusticated_cancel(unsafe.Pointer(&ctx.o))
 	ctx.o.flags = 1
-	ctx.o.hostError = rusticatedECANCELED
+	ctx.o.hostError = errCode
 
 	for i := range pendingov {
 		if pendingov[i] != ctx {
