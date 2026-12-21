@@ -1330,6 +1330,151 @@
       pendingMountDirectory = null;
     };
 
+    const userMountedDirs = new Map();
+    const userMountedFids = new Map();
+    let nextMountedDirId = 1;
+    let nextMountedFid = 1;
+
+    const takePendingMountDirectoryId = () => {
+      if (!pendingMountDirectory) return '';
+      const id = 'dir-' + (nextMountedDirId++);
+      userMountedDirs.set(id, pendingMountDirectory);
+      pendingMountDirectory = null;
+      return id;
+    };
+
+    const resolveDirAndName = async (rootHandle, relPath, createDirs) => {
+      const segs = String(relPath || '').split('/').filter((s) => s && s !== '.');
+      if (segs.length === 0) return { dir: rootHandle, name: '' };
+      let cur = rootHandle;
+      for (let i = 0; i < segs.length - 1; i++) {
+        cur = await cur.getDirectoryHandle(segs[i], { create: !!createDirs });
+      }
+      return { dir: cur, name: segs[segs.length - 1] };
+    };
+
+    const mountedDirOp = async (dirId, op, args) => {
+      const root = userMountedDirs.get(dirId);
+      if (!root) return { errno: 8 }; // EBADF
+      const a = args || {};
+      try {
+        switch (op) {
+          case 'stat': {
+            const { dir, name } = await resolveDirAndName(root, a.path, false);
+            if (!name) return { kind: 2, mode: 0o040755, size: 0, mtimeMs: Date.now() };
+            try {
+              const fh = await dir.getFileHandle(name);
+              const f = await fh.getFile();
+              return { kind: 1, mode: 0o100644, size: f.size, mtimeMs: f.lastModified || 0 };
+            } catch (e) {
+              if (e && e.name === 'TypeMismatchError') {
+                await dir.getDirectoryHandle(name);
+                return { kind: 2, mode: 0o040755, size: 0, mtimeMs: Date.now() };
+              }
+              return { errno: 44 }; // ENOENT
+            }
+          }
+          case 'open': {
+            const { dir, name } = await resolveDirAndName(root, a.path, false);
+            const flags = Number(a.flags || 0);
+            const isCreate = (flags & 0x40) !== 0;
+            const fid = nextMountedFid++;
+            if (!name) {
+              userMountedFids.set(fid, { kind: 2, handle: dir });
+              return { fid, kind: 2 };
+            }
+            try {
+              const dh = await dir.getDirectoryHandle(name);
+              userMountedFids.set(fid, { kind: 2, handle: dh });
+              return { fid, kind: 2 };
+            } catch (e) {
+              if (e && e.name !== 'TypeMismatchError' && !isCreate) {
+                return { errno: 44 };
+              }
+            }
+            const fh = await dir.getFileHandle(name, { create: isCreate });
+            userMountedFids.set(fid, { kind: 1, handle: fh });
+            return { fid, kind: 1 };
+          }
+          case 'read': {
+            const ent = userMountedFids.get(Number(a.fid));
+            if (!ent || ent.kind !== 1) return { errno: 8 };
+            const f = await ent.handle.getFile();
+            const off = Number(a.offset || 0);
+            const len = Number(a.maxLen || 0);
+            if (off >= f.size) return { data: '' };
+            const buf = new Uint8Array(await f.slice(off, off + len).arrayBuffer());
+            let bin = '';
+            for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+            return { data: global.btoa(bin) };
+          }
+          case 'write': {
+            const ent = userMountedFids.get(Number(a.fid));
+            if (!ent || ent.kind !== 1) return { errno: 8 };
+            const bin = global.atob(String(a.data || ''));
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const writable = await ent.handle.createWritable({ keepExistingData: true });
+            await writable.write({ type: 'write', position: Number(a.offset || 0), data: bytes });
+            await writable.close();
+            return { written: bytes.length };
+          }
+          case 'readdir': {
+            const ent = userMountedFids.get(Number(a.fid));
+            if (!ent || ent.kind !== 2) return { errno: 54 };
+            const entries = [];
+            for await (const [name, handle] of ent.handle.entries()) {
+              entries.push({ kind: handle.kind === 'directory' ? 2 : 1, name });
+            }
+            entries.sort((x, y) => x.name.localeCompare(y.name));
+            return { entries };
+          }
+          case 'truncate': {
+            const ent = userMountedFids.get(Number(a.fid));
+            if (!ent || ent.kind !== 1) return { errno: 8 };
+            const writable = await ent.handle.createWritable({ keepExistingData: true });
+            await writable.truncate(Number(a.size || 0));
+            await writable.close();
+            return { errno: 0 };
+          }
+          case 'mkdir': {
+            const { dir, name } = await resolveDirAndName(root, a.path, true);
+            if (!name) return { errno: 20 };
+            await dir.getDirectoryHandle(name, { create: true });
+            return { errno: 0 };
+          }
+          case 'remove': {
+            const { dir, name } = await resolveDirAndName(root, a.path, false);
+            if (!name) return { errno: 28 };
+            await dir.removeEntry(name, { recursive: false });
+            return { errno: 0 };
+          }
+          case 'rename': {
+            const oldT = await resolveDirAndName(root, a.oldPath, false);
+            const newT = await resolveDirAndName(root, a.newPath, true);
+            const srcFh = await oldT.dir.getFileHandle(oldT.name);
+            const dstFh = await newT.dir.getFileHandle(newT.name, { create: true });
+            const srcFile = await srcFh.getFile();
+            const w = await dstFh.createWritable();
+            await w.write(await srcFile.arrayBuffer());
+            await w.close();
+            await oldT.dir.removeEntry(oldT.name);
+            return { errno: 0 };
+          }
+          case 'close': {
+            userMountedFids.delete(Number(a.fid));
+            return { errno: 0 };
+          }
+          default:
+            return { errno: 52 }; // ENOSYS
+        }
+      } catch (err) {
+        if (err && err.name === 'NotFoundError') return { errno: 44 };
+        if (err && err.name === 'NotAllowedError') return { errno: 2 };
+        return { errno: 29 }; // EIO
+      }
+    };
+
     const onMountShortcut = () => {
       if (!host || typeof host.pushStdin !== 'function') {
         showMountError(document, new Error('browser terminal is not ready to mount a directory'));
@@ -1623,6 +1768,8 @@
       selectMountDirectory,
       selectedMountDirectoryName,
       mountSelectedDirectory,
+      takePendingMountDirectoryId,
+      mountedDirOp,
       cancelMountSelection,
       dispose
     };
@@ -1776,6 +1923,14 @@
     return mountedBrowserApi('cancelMountSelection').call(global.__kabibiMountedBrowser);
   }
 
+  function takePendingMountDirectoryId() {
+    return mountedBrowserApi('takePendingMountDirectoryId').call(global.__kabibiMountedBrowser);
+  }
+
+  function mountedDirOp(dirId, op, args) {
+    return mountedBrowserApi('mountedDirOp').call(global.__kabibiMountedBrowser, dirId, op, args);
+  }
+
   function configureUI(uiOpts) {
     const mounted = global.__kabibiMountedBrowser;
     if (mounted && typeof mounted.configureUI === 'function') {
@@ -1792,6 +1947,8 @@
     selectMountDirectory,
     selectedMountDirectoryName,
     mountSelectedDirectory,
+    takePendingMountDirectoryId,
+    mountedDirOp,
     cancelMountSelection,
     resolveParent,
     isSuperDemoEnabled,

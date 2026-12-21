@@ -1,6 +1,7 @@
 module github.com/mavity/rusticated/kabibi
 
 // mohabbat:web_default_mounts=zig,go,rust,python,node
+// mohabbat:userland_mounts=true
 
 go 1.27.1
 

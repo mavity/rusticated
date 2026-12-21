@@ -3,6 +3,7 @@ const pal_abi = @import("pal_abi");
 const pal_bridge = @import("pal_bridge.zig");
 const virtual_io = @import("virtual_io.zig");
 const mount_fs = @import("mount_fs.zig");
+const mount_user = @import("mount_user.zig");
 
 pub const StdioKind = enum {
     inherit,
@@ -198,6 +199,32 @@ pub const PlatformPaths = struct {
     }
 };
 
+fn userProbeMemSlice(ptr: *anyopaque) ?[]u8 {
+    const self: *SpawnProbe = @ptrCast(@alignCast(ptr));
+    return &self.user_mem;
+}
+
+fn userProbeWake(_: *anyopaque) void {}
+
+fn userProbeAllocHandle(caller_ptr: *anyopaque, _: *mount_user.UserMountServer, fid: u64, kind: u32) error{OutOfMemory}!u64 {
+    const self: *SpawnProbe = @ptrCast(@alignCast(caller_ptr));
+    if (kind == pal_abi.STAT_KIND_DIR) return error.OutOfMemory;
+    self.user_fid = fid;
+    return fid;
+}
+
+fn userProbeBridge(self: *SpawnProbe) mount_user.GuestBridge {
+    return .{
+        .ptr = self,
+        .mem_slice_fn = userProbeMemSlice,
+        .wake_fn = userProbeWake,
+    };
+}
+
+fn userProbeOv(self: *SpawnProbe) *pal_abi.Overlapped {
+    return @ptrCast(@alignCast(&self.user_mem[0]));
+}
+
 pub const SpawnHooks = struct {
     ptr: *anyopaque,
     mounts: ?*const mount_fs.MountTable = null,
@@ -228,6 +255,8 @@ pub const SpawnHooks = struct {
 const ProbePhase = enum {
     cand_open,
     cand_read,
+    user_open,
+    user_read,
     wait_lazy_mount,
     done,
 };
@@ -254,6 +283,9 @@ pub const SpawnProbe = struct {
     file_handle: u64 = 0,
     has_file: bool = false,
     hdr_buf: [256]u8 = undefined,
+    user_server: ?*mount_user.UserMountServer = null,
+    user_fid: u64 = 0,
+    user_mem: [24 + 256]u8 = @splat(0),
 
     ov: pal_abi.Overlapped = .{},
     phase: ProbePhase = .cand_open,
@@ -421,6 +453,35 @@ pub const SpawnProbe = struct {
 
             if (self.hooks.mounts) |mt| {
                 if (!mt.isEmpty()) {
+                    if (mt.findUserMountForPath(self.alloc, self.cur_cand, self.effective_cwd) catch null) |hit| {
+                        defer self.alloc.free(hit.rel_path);
+                        self.user_server = hit.server;
+                        self.user_fid = 0;
+                        hit.server.addRef();
+                        userProbeOv(self).* = .{};
+                        self.phase = .user_open;
+                        _ = hit.server.submitRequest(
+                            pal_abi.MOUNT_OP_OPEN,
+                            0,
+                            0,
+                            0,
+                            0,
+                            hit.rel_path,
+                            .{
+                                .req_id = 0,
+                                .kind = .open,
+                                .owner = userProbeBridge(self),
+                                .ov_off = 0,
+                                .alloc_open_handle = userProbeAllocHandle,
+                            },
+                        ) catch {
+                            hit.server.releaseRef();
+                            self.user_server = null;
+                            self.fallbackToHost();
+                            return;
+                        };
+                        return;
+                    }
                     if (mt.resolve(self.alloc, self.cur_cand, self.effective_cwd, true) catch null) |res| {
                         switch (res) {
                             .found => |f| {
@@ -546,6 +607,83 @@ pub const SpawnProbe = struct {
                 self.startNextCandidate();
                 continue;
             }
+            if (self.phase == .user_open or self.phase == .user_read) {
+                const uov = userProbeOv(self);
+                if ((@atomicLoad(u32, &uov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) {
+                    return false;
+                }
+                if (self.phase == .user_open) {
+                    const err = uov.@"error";
+                    if (err != 0) {
+                        if (self.user_server) |srv| {
+                            srv.releaseRef();
+                            self.user_server = null;
+                        }
+                        self.startNextCandidate();
+                        continue;
+                    }
+                    self.user_fid = uov.result_ext;
+                    uov.* = .{};
+                    self.phase = .user_read;
+                    if (self.user_server) |srv| {
+                        _ = srv.submitRequest(
+                            pal_abi.MOUNT_OP_READ,
+                            0,
+                            self.user_fid,
+                            0,
+                            256,
+                            &.{},
+                            .{
+                                .req_id = 0,
+                                .kind = .read,
+                                .owner = userProbeBridge(self),
+                                .ov_off = 0,
+                                .out_ptr = 24,
+                                .out_len = 256,
+                            },
+                        ) catch {
+                            srv.sendClose(self.user_fid);
+                            srv.releaseRef();
+                            self.user_server = null;
+                            self.startNextCandidate();
+                            continue;
+                        };
+                    }
+                    continue;
+                } else {
+                    const err = uov.@"error";
+                    const n: usize = @intCast(@min(uov.result_ext, 256));
+                    if (self.user_server) |srv| {
+                        srv.sendClose(self.user_fid);
+                        srv.releaseRef();
+                        self.user_server = null;
+                    }
+                    if (err != 0) {
+                        self.startNextCandidate();
+                        continue;
+                    }
+                    const hdr = self.user_mem[24..][0..n];
+                    if (isArm64ElfHeader(hdr)) {
+                        if (self.hooks.has_kwemu_module_fn(self.hooks.ptr)) {
+                            self.dispatchKwemu();
+                        } else {
+                            self.fallbackToHost();
+                        }
+                        return true;
+                    }
+                    if (self.hop < 4) {
+                        if (parseShebang(hdr)) |sb| {
+                            self.followShebang(sb) catch {
+                                self.fallbackToHost();
+                                return true;
+                            };
+                            continue;
+                        }
+                    }
+                    self.fallbackToHost();
+                    return true;
+                }
+            }
             if ((@atomicLoad(u32, &self.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) {
                 return false;
             }
@@ -592,7 +730,7 @@ pub const SpawnProbe = struct {
                     self.fallbackToHost();
                     return true;
                 },
-                .wait_lazy_mount, .done => return true,
+                .wait_lazy_mount, .user_open, .user_read, .done => return true,
             }
         }
         return true;
