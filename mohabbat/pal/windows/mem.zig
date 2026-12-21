@@ -315,6 +315,7 @@ pub fn utf8ToWideAlloc(s: *PalState, ptr: [*]const u8, len: usize) ?[*:0]u16 {
 pub fn utf8ToWideBuf(s: *PalState, ptr: [*]const u8, len: usize, stack: *[512]u16) ?[*:0]u16 {
     const mb = s.p_mb_to_wide orelse return null;
     if (len == 0 or len > 32767) return null;
+    if (std.mem.indexOfScalar(u8, ptr[0..len], 0) != null) return null;
     if (len < 512) {
         const n = mb(65001, 0, ptr, @intCast(len), stack, 511);
         if (n > 0 and n < 512) {

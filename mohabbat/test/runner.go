@@ -216,7 +216,7 @@ func (r *testRun) buildHost() {
 		Suite:  "Mohabbat WASM test host",
 		Dir:    r.root,
 		Args: []string{
-			"go", "run", ".", "-runner", "-o", r.hostPath,
+			"go", "run", ".", "--runner", "-o", r.hostPath,
 		},
 		Parse: outputEvents("build", "native"),
 	}

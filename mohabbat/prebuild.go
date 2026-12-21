@@ -834,6 +834,31 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 		return fmt.Errorf("failed to write patched os/file.go: %w", err)
 	}
 
+	// Algorithmic patch for src/os/user/lookup_stubs.go so os/user.Current()
+	// uses USERNAME on Windows hosts where $USER is unset.
+	genUserStubs := filepath.Join(genDir, "os/user/lookup_stubs.go")
+	if err := os.MkdirAll(filepath.Dir(genUserStubs), 0755); err != nil {
+		return fmt.Errorf("failed to create gen os/user dir: %w", err)
+	}
+	userStubsSrc := filepath.Join(goroot, "src/os/user/lookup_stubs.go")
+	userStubsContent, err := os.ReadFile(userStubsSrc)
+	if err != nil {
+		return fmt.Errorf("failed to read src/os/user/lookup_stubs.go: %w", err)
+	}
+	userStubsStr := string(userStubsContent)
+	const userOldImport = "\t\"strconv\"\n)"
+	const userNewImport = "\t\"strconv\"\n\t\"syscall\"\n)"
+	const userOldField = "\t\tUsername: os.Getenv(\"USER\"),"
+	const userNewField = "\t\tUsername: func() string {\n\t\t\tif u := os.Getenv(\"USER\"); u != \"\" {\n\t\t\t\treturn u\n\t\t\t}\n\t\t\tif pi := syscall.GetPlatformInfo(); pi != nil && pi.OSKind == 1 {\n\t\t\t\treturn os.Getenv(\"USERNAME\")\n\t\t\t}\n\t\t\treturn \"\"\n\t\t}(),"
+	if strings.Count(userStubsStr, userOldImport) != 1 || strings.Count(userStubsStr, userOldField) != 1 {
+		return fmt.Errorf("could not patch src/os/user/lookup_stubs.go")
+	}
+	userStubsStr = strings.Replace(userStubsStr, userOldImport, userNewImport, 1)
+	userStubsStr = strings.Replace(userStubsStr, userOldField, userNewField, 1)
+	if err := writeFileIfChanged(genUserStubs, []byte(userStubsStr)); err != nil {
+		return fmt.Errorf("failed to write patched os/user/lookup_stubs.go: %w", err)
+	}
+
 	// Algorithmic patch for src/net/net_fake.go.
 	// Replace the socket() function body with a redirect to rusticatedSocket()
 	// defined in our new overlay file rusticated-go/net/net_rusticated.go.
@@ -881,6 +906,10 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 	fdFakeStr, err = patchGoStr(fdFakeStr, []regastPatch{
 		{pat: `(?s)func \(fd \*netFD\) Close\(\) error \{.*?return fd\.pfd\.Close\(\)\n\}`,
 			repl: "func (fd *netFD) Close() error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.Close()\n\t}\n\truntime.SetFinalizer(fd, nil)\n\tclearFDDeadlineTimers(fd.pfd.Sysfd)\n\tsyscall.CancelFD(fd.pfd.Sysfd)\n\treturn fd.pfd.Close()\n}"},
+		{pat: `(?s)func \(fd \*netFD\) Read\(p \[\]byte\) \(n int, err error\) \{.*?return n, wrapSyscallError\(readSyscallName, err\)\n\}`,
+			repl: "func (fd *netFD) Read(p []byte) (n int, err error) {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.Read(p)\n\t}\n\tn, err = fd.pfd.Read(p)\n\truntime.KeepAlive(fd)\n\tif err == syscall.ErrnoDeadlineCanceled {\n\t\treturn n, poll.ErrDeadlineExceeded\n\t}\n\treturn n, wrapSyscallError(readSyscallName, err)\n}"},
+		{pat: `(?s)func \(fd \*netFD\) Write\(p \[\]byte\) \(nn int, err error\) \{.*?return nn, wrapSyscallError\(writeSyscallName, err\)\n\}`,
+			repl: "func (fd *netFD) Write(p []byte) (nn int, err error) {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.Write(p)\n\t}\n\tnn, err = fd.pfd.Write(p)\n\truntime.KeepAlive(fd)\n\tif err == syscall.ErrnoDeadlineCanceled {\n\t\treturn nn, poll.ErrDeadlineExceeded\n\t}\n\treturn nn, wrapSyscallError(writeSyscallName, err)\n}"},
 		{pat: `(?s)func \(fd \*netFD\) SetDeadline\(t time\.Time\) error \{.*?return fd\.pfd\.SetDeadline\(t\)\n\}`,
 			repl: "func (fd *netFD) SetDeadline(t time.Time) error {\n\tif fd.fakeNetFD != nil {\n\t\treturn fd.fakeNetFD.SetDeadline(t)\n\t}\n\tif err := fd.pfd.SetDeadline(t); err != nil {\n\t\treturn err\n\t}\n\tscheduleFDDeadlineCancel(fd.pfd.Sysfd, true, t)\n\tscheduleFDDeadlineCancel(fd.pfd.Sysfd, false, t)\n\treturn nil\n}"},
 		{pat: `(?s)func \(fd \*netFD\) SetReadDeadline\(t time\.Time\) error \{.*?return fd\.pfd\.SetReadDeadline\(t\)\n\}`,
@@ -892,8 +921,9 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 		return fmt.Errorf("patch fd_fake.go: %w", err)
 	}
 	fdFakeStr += "\nvar (\n\tfdDeadlineMu     sync.Mutex\n\tfdReadTimers     = map[int]*time.Timer{}\n\tfdWriteTimers    = map[int]*time.Timer{}\n)\n\nfunc clearFDDeadlineTimers(sysfd int) {\n\tfdDeadlineMu.Lock()\n\tif t := fdReadTimers[sysfd]; t != nil {\n\t\tt.Stop()\n\t\tdelete(fdReadTimers, sysfd)\n\t}\n\tif t := fdWriteTimers[sysfd]; t != nil {\n\t\tt.Stop()\n\t\tdelete(fdWriteTimers, sysfd)\n\t}\n\tfdDeadlineMu.Unlock()\n}\n\nfunc scheduleFDDeadlineCancel(sysfd int, isRead bool, deadline time.Time) {\n\tfdDeadlineMu.Lock()\n\ttimers := fdWriteTimers\n\tcancelFn := syscall.CancelFDWrite\n\tif isRead {\n\t\ttimers = fdReadTimers\n\t\tcancelFn = syscall.CancelFDRead\n\t}\n\tif prev := timers[sysfd]; prev != nil {\n\t\tprev.Stop()\n\t\tdelete(timers, sysfd)\n\t}\n\tif deadline.IsZero() {\n\t\tfdDeadlineMu.Unlock()\n\t\treturn\n\t}\n\td := time.Until(deadline)\n\tif d <= 0 {\n\t\tfdDeadlineMu.Unlock()\n\t\tcancelFn(sysfd)\n\t\treturn\n\t}\n\ttimers[sysfd] = time.AfterFunc(d, func() {\n\t\tfdDeadlineMu.Lock()\n\t\tdelete(timers, sysfd)\n\t\tfdDeadlineMu.Unlock()\n\t\tcancelFn(sysfd)\n\t})\n\tfdDeadlineMu.Unlock()\n}\n"
-	if !strings.Contains(fdFakeStr, "syscall.CancelFD(fd.pfd.Sysfd)") {
-		return fmt.Errorf("could not patch Close() in fd_fake.go")
+	if !strings.Contains(fdFakeStr, "syscall.CancelFD(fd.pfd.Sysfd)") ||
+		!strings.Contains(fdFakeStr, "if err == syscall.ErrnoDeadlineCanceled") {
+		return fmt.Errorf("could not patch Close()/Read()/Write() in fd_fake.go")
 	}
 	genFdFakeGo := filepath.Join(genDir, "net/fd_fake.go")
 	if err := writeFileIfChanged(genFdFakeGo, []byte(fdFakeStr)); err != nil {
@@ -1038,6 +1068,8 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 		{"src/os/stat_wasip1.go", canon(genStatWasip1)},
 		// os ABI-backed home/temp override (generated patched copy of stdlib source)
 		{"src/os/file.go", canon(genFileGo)},
+		// os/user USERNAME fallback on Windows hosts (generated patched copy)
+		{"src/os/user/lookup_stubs.go", canon(genUserStubs)},
 		// pipe
 		{"src/os/pipe_wasm.go", canon(filepath.Join(overlayDir, "os/pipe_rusticated.go"))},
 		// exec

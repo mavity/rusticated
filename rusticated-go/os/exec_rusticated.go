@@ -102,17 +102,16 @@ func lookExtensions(path, dir string) (string, error) {
 	if path == "" {
 		return "", ErrNotFound
 	}
-	if strings.Contains(path, "/") || strings.Contains(path, "\\") {
-		if isExecutableFile(path) {
-			return path, nil
-		}
-		return "", ErrNotFound
-	}
 	if dir != "" {
 		candidate := joinPath(dir, path)
 		if isExecutableFile(candidate) {
 			return candidate, nil
 		}
+	} else if isExecutableFile(path) {
+		return path, nil
+	}
+	if !isWindowsLikeEnv() && (strings.Contains(path, "/") || strings.Contains(path, "\\")) {
+		return "", ErrNotFound
 	}
 	pathext := expandWindowsEnvVars(os.Getenv("PATHEXT"))
 	if pathext == "" {
@@ -145,6 +144,9 @@ func lookPath(file string) (string, error) {
 	if strings.Contains(file, "/") || strings.Contains(file, "\\") {
 		if isExecutableFile(file) {
 			return file, nil
+		}
+		if isWindowsLikeEnv() {
+			return lookExtensions(file, "")
 		}
 		return "", ErrNotFound
 	}
