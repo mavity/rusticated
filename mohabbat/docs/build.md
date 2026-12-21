@@ -1,6 +1,6 @@
 # Builder, Brot Launchers & Pool Format
 
-Orchestrated by `mohabbat/build/` (`go run . [flags] <target>`, default output `dist/<target>.exe`).
+Orchestrated by `mohabbat/build/` (`go run . [flags] <target>`, default output `release/dist/<target>.exe`).
 
 ## Toolchains & Components
 

@@ -356,3 +356,280 @@ func TestGitNotesPruneRemovesNotesForUnreachableObjects(t *testing.T) {
 		t.Fatalf("notes after prune = %q, want only reachable target %s", list.Output, commits[0])
 	}
 }
+
+func initRewriteTestRepo(t *testing.T) (string, *git.Repository, *git.Worktree) {
+	t.Helper()
+	root := t.TempDir()
+	repo, err := git.PlainInit(root, false)
+	if err != nil {
+		t.Fatalf("initialize repository: %v", err)
+	}
+	cfg, err := repo.Config()
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	cfg.User.Name = "Kabibi Test"
+	cfg.User.Email = "test@example.test"
+	if err := repo.Storer.SetConfig(cfg); err != nil {
+		t.Fatalf("set config: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("open worktree: %v", err)
+	}
+	return root, repo, wt
+}
+
+func commitFile(t *testing.T, root string, wt *git.Worktree, name, content, msg string) plumbing.Hash {
+	t.Helper()
+	path := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if _, err := wt.Add(name); err != nil {
+		t.Fatalf("stage %s: %v", name, err)
+	}
+	hash, err := wt.Commit(msg, &git.CommitOptions{
+		Author: &object.Signature{Name: "Kabibi Test", Email: "test@example.test"},
+	})
+	if err != nil {
+		t.Fatalf("commit %q: %v", msg, err)
+	}
+	return hash
+}
+
+func TestAutosquashTodoLinesReordersFixupAndSquash(t *testing.T) {
+	in := []string{
+		"pick 1111111 first feature",
+		"pick 2222222 second feature",
+		"pick 3333333 fixup! first feature",
+		"pick 4444444 squash! first feature",
+	}
+	got := autosquashTodoLines(in)
+	want := []string{
+		"pick 1111111 first feature",
+		"fixup 3333333 fixup! first feature",
+		"squash 4444444 squash! first feature",
+		"pick 2222222 second feature",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("index %d: got %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestGitRebaseAutosquashAndExec(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	base := commitFile(t, root, wt, "base.txt", "base\n", "base commit")
+	commitFile(t, root, wt, "a.txt", "a1\n", "add a")
+	commitFile(t, root, wt, "b.txt", "b1\n", "add b")
+	commitFile(t, root, wt, "a.txt", "a2\n", "fixup! add a")
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	markerPath := filepath.ToSlash(filepath.Join(root, "exec-count.txt"))
+	res, err := session.RunCommand(
+		context.Background(),
+		"git rebase --autosquash -x 'printf x >> \""+markerPath+"\"' "+base.String(),
+		nil, SourceUserShell, nil,
+	)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("rebase failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	iter, err := repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		t.Fatalf("log: %v", err)
+	}
+	var msgs []string
+	_ = iter.ForEach(func(c *object.Commit) error {
+		msgs = append(msgs, commitSubject(c.Message))
+		return nil
+	})
+	if len(msgs) != 3 || msgs[0] != "add b" || msgs[1] != "add a" || msgs[2] != "base commit" {
+		t.Fatalf("commits after autosquash = %v, want [add b, add a, base commit]", msgs)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "a.txt"))
+	if err != nil || string(data) != "a2\n" {
+		t.Fatalf("a.txt = %q (err %v), want %q", string(data), err, "a2\n")
+	}
+	execCount, err := os.ReadFile(filepath.Join(root, "exec-count.txt"))
+	if err != nil || string(execCount) != "xxx" {
+		t.Fatalf("exec-count.txt = %q (err %v), want %q (one exec per todo commit)", string(execCount), err, "xxx")
+	}
+}
+
+func TestGitRebaseInteractiveDropWithSequenceEditor(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	base := commitFile(t, root, wt, "base.txt", "base\n", "base commit")
+	commitFile(t, root, wt, "keep.txt", "keep\n", "keep me")
+	commitFile(t, root, wt, "drop.txt", "drop\n", "drop me")
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	scriptPath := filepath.ToSlash(filepath.Join(t.TempDir(), "seq-editor.sh"))
+	script := "sed 's/^pick \\(.*drop me\\)/drop \\1/' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n"
+	if err := os.WriteFile(filepath.FromSlash(scriptPath), []byte(script), 0o755); err != nil {
+		t.Fatalf("write sequence editor script: %v", err)
+	}
+	res, err := session.RunCommand(
+		context.Background(),
+		"GIT_SEQUENCE_EDITOR='sh \""+scriptPath+"\"' git rebase -i "+base.String(),
+		nil, SourceUserShell, nil,
+	)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("interactive rebase failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	iter, err := repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		t.Fatalf("log: %v", err)
+	}
+	var msgs []string
+	_ = iter.ForEach(func(c *object.Commit) error {
+		msgs = append(msgs, commitSubject(c.Message))
+		return nil
+	})
+	if len(msgs) != 2 || msgs[0] != "keep me" || msgs[1] != "base commit" {
+		t.Fatalf("commits after drop = %v, want [keep me, base commit]", msgs)
+	}
+	if _, err := os.Stat(filepath.Join(root, "drop.txt")); !os.IsNotExist(err) {
+		t.Fatalf("drop.txt still exists after drop")
+	}
+}
+
+func TestGitFilterBranchEnvMsgTreeAndPruneEmpty(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	commitFile(t, root, wt, "secret.txt", "password\n", "add secret")
+	commitFile(t, root, wt, "keep.txt", "hello\n", "add keep")
+	origHead, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read orig HEAD: %v", err)
+	}
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	cmd := "git filter-branch " +
+		`--env-filter 'GIT_AUTHOR_NAME="Rewritten"; GIT_AUTHOR_EMAIL="rewritten@example.test"' ` +
+		`--msg-filter 'printf "[rw] "; cat' ` +
+		`--tree-filter 'rm -f secret.txt' ` +
+		"--prune-empty HEAD"
+	res, err := session.RunCommand(context.Background(), cmd, nil, SourceUserShell, nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("filter-branch failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+
+	newHead, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read new HEAD: %v", err)
+	}
+	if newHead.Hash() == origHead.Hash() {
+		t.Fatalf("HEAD was not rewritten")
+	}
+	backupRef, err := repo.Reference(plumbing.ReferenceName("refs/original/"+origHead.Name().String()), false)
+	if err != nil || backupRef.Hash() != origHead.Hash() {
+		t.Fatalf("backup ref = %v (err %v), want %s", backupRef, err, origHead.Hash())
+	}
+
+	// Because secret.txt was removed from the root commit, it becomes empty and pruned.
+	iter, err := repo.Log(&git.LogOptions{From: newHead.Hash()})
+	if err != nil {
+		t.Fatalf("log: %v", err)
+	}
+	var commits []*object.Commit
+	_ = iter.ForEach(func(c *object.Commit) error {
+		commits = append(commits, c)
+		return nil
+	})
+	if len(commits) != 1 {
+		t.Fatalf("got %d commits after prune-empty, want 1", len(commits))
+	}
+	c := commits[0]
+	if c.Author.Name != "Rewritten" || c.Author.Email != "rewritten@example.test" {
+		t.Fatalf("rewritten author = %#v", c.Author)
+	}
+	if commitSubject(c.Message) != "[rw] add keep" {
+		t.Fatalf("rewritten message = %q, want %q", c.Message, "[rw] add keep")
+	}
+	if _, err := c.File("secret.txt"); err == nil {
+		t.Fatalf("secret.txt still present in rewritten commit")
+	}
+	if _, err := c.File("keep.txt"); err != nil {
+		t.Fatalf("keep.txt missing from rewritten commit: %v", err)
+	}
+
+	// Refuses to overwrite existing backup without -f.
+	res2, err := session.RunCommand(context.Background(), `git filter-branch --msg-filter 'cat' HEAD`, nil, SourceUserShell, nil)
+	if err == nil && res2.ExitCode == 0 {
+		t.Fatalf("expected second filter-branch without -f to fail due to existing backup")
+	}
+}
+
+func TestGitRebaseInteractiveUsesBuiltinEditorHook(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	base := commitFile(t, root, wt, "base.txt", "base\n", "base commit")
+	commitFile(t, root, wt, "a.txt", "a\n", "original message")
+
+	var opened []string
+	hooks := &DirectPromptHooks{
+		OpenEditor: func(ctx context.Context, path string) error {
+			opened = append(opened, filepath.Base(path))
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			switch filepath.Base(path) {
+			case "git-rebase-todo":
+				updated := strings.Replace(string(data), "pick ", "reword ", 1)
+				return os.WriteFile(path, []byte(updated), 0o600)
+			case "COMMIT_EDITMSG":
+				return os.WriteFile(path, []byte("reworded by kabibi\n"), 0o600)
+			}
+			return nil
+		},
+	}
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	ctx := withDirectPrompt(context.Background(), 4, hooks)
+	res, err := session.RunCommand(ctx, "git rebase -i "+base.String(), nil, SourceUserShell, nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("interactive rebase with built-in editor failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+	if len(opened) != 2 || opened[0] != "git-rebase-todo" || opened[1] != "COMMIT_EDITMSG" {
+		t.Fatalf("opened files = %v, want [git-rebase-todo COMMIT_EDITMSG]", opened)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	c, err := repo.CommitObject(head.Hash())
+	if err != nil {
+		t.Fatalf("load HEAD commit: %v", err)
+	}
+	if commitSubject(c.Message) != "reworded by kabibi" {
+		t.Fatalf("HEAD message = %q, want %q", c.Message, "reworded by kabibi")
+	}
+}

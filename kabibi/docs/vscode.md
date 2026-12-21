@@ -19,7 +19,7 @@ For user setup, settings, and local development launch commands, see [vscode/REA
 | **Web (`vscode.dev`)** | Browser `washmhost` + VFS adapter (`vfs.js`) | Sandboxed virtual workspace at `/workspace` | Embedded `kwemu.wasm` always enabled; opt-in `kabibi.toolchains` (`[]`) mounted in background from `kabibi.toolchainBaseUrl` (`https://assets.kabi.bi/`) |
 
 - **Workspace Trust:** `capabilities.untrustedWorkspaces.supported` is `false`. Kabibi does not execute in untrusted workspaces.
-- **Source-checkout dev loading:** `extension.js` detects `../../dist/kabibi.html` at startup (fallback `kabibi.sh`, `kabibi.exe`, `kabibi.wasm`) and uses it instead of the packaged vegetable.
+- **Source-checkout dev loading:** `extension.js` detects `../../release/dist/kabibi.html` at startup (fallback `kabibi.sh`, `kabibi.exe`, `kabibi.wasm`) and uses it instead of the packaged vegetable.
 
 ## 3. Cancellation, Errors & Packaging
 

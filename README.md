@@ -40,14 +40,27 @@ That custom set of low-level APIs (rusticated platform) can be loosely considere
 Build and run projects from the repository root with the Go builder (`go run . -h` for all flags):
 
 ```bash
-go run . [flags] <target>                      # Build a vegetable (default: dist/<target>.exe)
+go run . [flags] <target>                      # Build a vegetable (default: release/dist/<target>.exe)
 go run . -r [flags] <target> [guest args...]   # Build and run a target (or .wasm file)
 go run . <target> -r [guest args...]           # Build and run a target (post-positional form)
 go run . -t [filters...] [flags]               # Run the unified test launcher
 go run . --runner [-o <out.exe>]               # Build the payload-free Windows WASM runner
-go run ./release                               # Rebuild all vegetables into dist/
+go run ./release                               # Rebuild all vegetables into release/dist/
 ```
 
+<<<<<<< HEAD
+This dumps a built 🍆vegetable into the **dist** directory.
+
+```bash
+go run ./release
+```
+
+This rebuilds all the 🍆vegetables into the **dist** directory.
+
+Those are 3-20Mb in size.
+
+=======
+>>>>>>> 88cfd308 (Docs and iourgin changes.)
 ## Node.js fallback
 
 Every 🍆vegetable also contains a fallback to run on less supported platforms — if Node.js ≥ 18 is found, it is used as a host to run WASM, and Rusticated ABI is then implemented in JavaScript against node APIs.

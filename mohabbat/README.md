@@ -51,8 +51,13 @@ dist/demo-go.exe
 
 The target must be an application under the repository root. On a fresh
 checkout, initialize git submodules first (`git submodule update --init`, which
+<<<<<<< HEAD
 populates `mohabbat/regast` and `u-root`). By default the builder writes
 `dist/<target>.exe`; `-o <path>` selects another output
+=======
+populates `mohabbat/regast` and `u-root`). By default the
+builder writes `release/dist/<target>.exe`; `-o <path>` selects another output
+>>>>>>> 88cfd308 (Docs and iourgin changes.)
 path but does not remove the required target. Building requires Go, Zig
 `0.17.1` (whose `zig build` and bundled `zig ld.lld` handle compilation and linking while Go's `debug/elf` and
 `golang.org/x/arch` handle ELF inspection and validation), and the .NET SDK (`dotnet`).

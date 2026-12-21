@@ -142,6 +142,12 @@ func runGitBuiltin(ctx context.Context, args []string) error {
 		if len(invocation.args) > 1 && invocation.args[1] == "run" {
 			return runGitBisectRun(ctx, hc, invocation)
 		}
+	case "rebase":
+		if handled, err := runGitRebase(ctx, hc, invocation); handled {
+			return err
+		}
+	case "filter-branch":
+		return runGitFilterBranch(ctx, hc, invocation)
 	case gitVersionOptionLong, gitVersionOptionShort:
 		if len(invocation.args) == 1 {
 			version, err := gitcore.LibraryVersion()
