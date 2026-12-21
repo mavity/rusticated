@@ -250,6 +250,6 @@ func buildMountRPCExpr(dirID, op string, args map[string]any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return `JSON.stringify((globalThis.MohabbatBrowser || globalThis.KabibiBrowser).mountedDirOp(` +
-		strconv.Quote(dirID) + `, ` + strconv.Quote(op) + `, ` + string(payload) + `))`, nil
+	return `Promise.resolve((globalThis.MohabbatBrowser || globalThis.KabibiBrowser).mountedDirOp(` +
+		strconv.Quote(dirID) + `, ` + strconv.Quote(op) + `, ` + string(payload) + `)).then(JSON.stringify)`, nil
 }

@@ -302,6 +302,7 @@ func (w *AppWidget) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	browser.CloseMounts()
 	if w.sh != nil {
 		return w.sh.Close()
 	}
