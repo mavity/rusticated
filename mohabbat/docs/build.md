@@ -8,6 +8,15 @@ Orchestrated by `mohabbat/build/` (`go run . [flags] <target>`, default output `
 - **Zig (`0.17.1`)** — builds freestanding `zwasm` runtimes (`x86_64`/`aarch64`, `-O ReleaseFast`), OS PALs (`windows`/`linux`/`darwin` × `x86_64`/`aarch64`), Unix Brot micro-launchers (`linux-{x86_64,aarch64}`, `android-aarch64`, `darwin-{x86_64,aarch64}`, `-O ReleaseSmall`), `zstd.wasm`, `kwemu.wasm`, `dload` workers, and `nodepty`.
 - **.NET SDK (`dotnet`)** — builds AnyCPU `net462` Windows CLR host (`Program.cs`) and payload-free runner (`Runner.cs`).
 
+## JIT Dependency Patching (`mohabbat/patch_go_deps.go`)
+
+`build_go_project.go` calls `applyWasip1DepPatches` before compiling or testing a Go project. It scans the project's `go.mod` for `replace ... => ../mohabbat/rusticated-jit/...` directives, loads each target module from `GOMODCACHE` into memory, applies patches, and flushes only changed files into the gitignored `mohabbat/rusticated-jit/` tree:
+
+- **Generic `wasip1` gate flips (`applyGateFlipsInMemory`):** Broadens Unix-like build tags and emits `_wasip1.go` overlay aliases where needed. Modules that already handle `wasip1` or only need targeted edits (`go-git/v5`, `adrianliechti/go-git`, `go-billy/v5`, `go-isatty`, `mvdan.cc/sh/v3`) are excluded from generic gate flips.
+- **Targeted in-memory patches:** `regast` API rewrites (`u-root`), `filepath-securejoin`, `go-billy/v5`, `go-git/v5` (`worktree_rusticated_wasip1.go`), `adrianliechti/go-git` (`git rm --ignore-unmatch`), `mvdan.cc/sh/v3` (ejection, `kill`, `umask`), `atotto/clipboard`, `go-isatty`, and `termenv`.
+
+On a fresh clone, plain `go test` inside a project whose `go.mod` references `mohabbat/rusticated-jit/` requires a prior build/test run through `mohabbat` to hydrate that directory.
+
 ## `MHBTPOOL` & Polyglot Layout (`mohabbat/build/assemble.go`)
 
 ```text

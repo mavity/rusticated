@@ -428,3 +428,43 @@ func TestAddGoGitWasip1Compatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestPatchAdrianLiechtiGoGitInMemory(t *testing.T) {
+	src := `package git
+
+func (g *gitRun) rm(args []string) error {
+	cached, recursive, force, quiet := false, false, false, false
+	switch a {
+		case "-q", "--quiet":
+			quiet = true
+		case "-rf", "-fr":
+			recursive, force = true, true
+	}
+	if !found {
+			return fatalf("pathspec '%s' did not match any files", paths[i])
+		}
+	return nil
+}
+`
+	files := map[string][]byte{"porcelain.go": []byte(src)}
+	if err := patchAdrianLiechtiGoGitInMemory(files); err != nil {
+		t.Fatalf("patchAdrianLiechtiGoGitInMemory: %v", err)
+	}
+	got := string(files["porcelain.go"])
+	for _, want := range []string{
+		"ignoreUnmatch := false",
+		`case "--ignore-unmatch":`,
+		"ignoreUnmatch = true",
+		"if !found && !ignoreUnmatch {",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("patched porcelain.go missing %q:\n%s", want, got)
+		}
+	}
+	if err := patchAdrianLiechtiGoGitInMemory(map[string][]byte{"porcelain.go": []byte("unexpected")}); err == nil {
+		t.Fatal("expected error for unexpected porcelain.go")
+	}
+	if err := patchAdrianLiechtiGoGitInMemory(map[string][]byte{}); err == nil {
+		t.Fatal("expected error for missing porcelain.go")
+	}
+}

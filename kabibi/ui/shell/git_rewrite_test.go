@@ -697,7 +697,7 @@ func TestGitFilterBranchIndexFilterRestoresIndex(t *testing.T) {
 	}
 	res, err := session.RunCommand(
 		context.Background(),
-		`git filter-branch --index-filter 'git rm --cached secret.txt || true' --prune-empty HEAD`,
+		`git filter-branch --index-filter 'git rm --cached --ignore-unmatch secret.txt' --prune-empty HEAD`,
 		nil, SourceUserShell, nil,
 	)
 	if err != nil || res.ExitCode != 0 {
@@ -814,5 +814,30 @@ func TestGitFilterBranchParentAndCommitAndTagNameFilters(t *testing.T) {
 	})
 	if len(msgs2) != 2 || msgs2[0] != "keep-two" || msgs2[1] != "keep-one" {
 		t.Fatalf("commits after commit-filter = %v, want [keep-two, keep-one]", msgs2)
+	}
+}
+
+func TestGitRmIgnoreUnmatch(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	commitFile(t, root, wt, "existing.txt", "keep\n", "add existing")
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	res, err := session.RunCommand(context.Background(), "git rm --cached --ignore-unmatch missing.txt", nil, SourceUserShell, nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("git rm --ignore-unmatch missing failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+	res, err = session.RunCommand(context.Background(), "git rm --cached --ignore-unmatch missing.txt existing.txt", nil, SourceUserShell, nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("git rm --ignore-unmatch mixed failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+	idx, err := repo.Storer.Index()
+	if err != nil {
+		t.Fatalf("read index: %v", err)
+	}
+	if len(idx.Entries) != 0 {
+		t.Fatalf("expected existing.txt removed from index, got %d entries", len(idx.Entries))
 	}
 }

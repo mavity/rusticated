@@ -151,6 +151,12 @@ func applyWasip1DepPatches(ws, projectDir, goroot string) (*depPatchResult, erro
 			addGoGitWasip1Compatibility(files)
 		}
 
+		if target.module == "github.com/adrianliechti/go-git" {
+			if err := patchAdrianLiechtiGoGitInMemory(files); err != nil {
+				return nil, fmt.Errorf("patch %s: %w", target.module, err)
+			}
+		}
+
 		if target.module == "github.com/go-git/go-billy/v5" {
 			if err := patchGoBillyInMemory(files); err != nil {
 				return nil, fmt.Errorf("patch %s: %w", target.module, err)
@@ -476,6 +482,7 @@ func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
 		// mvdan/sh's !unix implementations work for wasip1; broadening its
 		// Unix-only tags also selects implementations that need Unix syscalls.
 		if target.module != "github.com/go-git/go-git/v5" &&
+			target.module != "github.com/adrianliechti/go-git" &&
 			target.module != "github.com/go-git/go-billy/v5" &&
 			target.module != "github.com/mattn/go-isatty" &&
 			target.module != "mvdan.cc/sh/v3" {
@@ -795,6 +802,44 @@ func removeStaleXSysCPUAliases(jitDir string, files map[string][]byte) error {
 			}
 		}
 	}
+	return nil
+}
+
+func patchAdrianLiechtiGoGitInMemory(files map[string][]byte) error {
+	const sourcePath = "porcelain.go"
+	data, ok := files[sourcePath]
+	if !ok {
+		return fmt.Errorf("%s is missing", sourcePath)
+	}
+	content := string(data)
+	replacements := []struct {
+		old     string
+		patched string
+		label   string
+	}{
+		{
+			old:     "cached, recursive, force, quiet := false, false, false, false",
+			patched: "cached, recursive, force, quiet, ignoreUnmatch := false, false, false, false, false",
+			label:   "git rm flag variables",
+		},
+		{
+			old:     "case \"-q\", \"--quiet\":\n\t\t\tquiet = true\n\t\tcase \"-rf\", \"-fr\":\n\t\t\trecursive, force = true, true",
+			patched: "case \"-q\", \"--quiet\":\n\t\t\tquiet = true\n\t\tcase \"--ignore-unmatch\":\n\t\t\tignoreUnmatch = true\n\t\tcase \"-rf\", \"-fr\":\n\t\t\trecursive, force = true, true",
+			label:   "git rm --ignore-unmatch option",
+		},
+		{
+			old:     "if !found {\n\t\t\treturn fatalf(\"pathspec '%s' did not match any files\", paths[i])\n\t\t}",
+			patched: "if !found && !ignoreUnmatch {\n\t\t\treturn fatalf(\"pathspec '%s' did not match any files\", paths[i])\n\t\t}",
+			label:   "git rm unmatched pathspec guard",
+		},
+	}
+	for _, r := range replacements {
+		if n := strings.Count(content, r.old); n != 1 {
+			return fmt.Errorf("expected exactly one %s in %s, found %d", r.label, sourcePath, n)
+		}
+		content = strings.Replace(content, r.old, r.patched, 1)
+	}
+	files[sourcePath] = []byte(content)
 	return nil
 }
 

@@ -96,6 +96,7 @@ require (
 replace (
 	ai => ../ai
 	dload => ../dload
+	github.com/adrianliechti/go-git => ../mohabbat/rusticated-jit/github.com/adrianliechti/go-git
 	github.com/atotto/clipboard => ../mohabbat/rusticated-jit/github.com/atotto/clipboard
 	github.com/charmbracelet/x/term => ../mohabbat/rusticated-jit/github.com/charmbracelet/x/term
 	github.com/cyphar/filepath-securejoin => ../mohabbat/rusticated-jit/github.com/cyphar/filepath-securejoin
