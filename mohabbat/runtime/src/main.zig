@@ -928,6 +928,15 @@ fn jsonInt(v: std.json.Value) i64 {
     };
 }
 
+fn wasmUsesUserlandMounts(alloc: std.mem.Allocator, wasm: []const u8) bool {
+    const cfg_bytes = readWasmCustomSection(wasm, "mohabbat.config") orelse return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, cfg_bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const val = parsed.value.object.get("userlandMounts") orelse return false;
+    return val == .bool and val.bool;
+}
+
 fn initDefaultShallowMountsFromWasm(g: *RuntimeGlobals, alloc: std.mem.Allocator, wasm: []const u8) void {
     const cfg_bytes = readWasmCustomSection(wasm, "mohabbat.config") orelse return;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, cfg_bytes, .{}) catch return;
@@ -1103,19 +1112,22 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         g.path_sep = if (pinfo.path_separator != 0) pinfo.path_separator else '/';
         g.path_list_sep = if (pinfo.path_list_separator != 0) pinfo.path_list_separator else ':';
 
-        // Parse --mount flags before compiling/starting root guest.
-        var dummy_arg: [1]u8 = undefined;
-        const arg_r = pal_bridge.abi().get_args(&dummy_arg, 0);
-        const arg_needed: usize = @intCast(arg_r & 0xffff_ffff);
-        if (arg_needed > 0) {
-            const raw_args = alloc.alloc(u8, arg_needed) catch panicMsg("zwasm: OOM raw_args");
-            defer alloc.free(raw_args);
-            _ = pal_bridge.abi().get_args(raw_args.ptr, raw_args.len);
-            g.mount_args_parsed = mount_args.parsePackedArgs(alloc, raw_args) catch |err| {
-                var msg: [64]u8 = undefined;
-                const d = std.fmt.bufPrint(&msg, "kabibi: invalid --mount ({s})", .{@errorName(err)}) catch "kabibi: invalid --mount";
-                panicMsg(d);
-            };
+        const use_userland_mounts = wasmUsesUserlandMounts(alloc, wasm_ptr[0..wasm_len]);
+        // Parse --mount flags before compiling/starting root guest (unless guest owns --mount).
+        if (!use_userland_mounts) {
+            var dummy_arg: [1]u8 = undefined;
+            const arg_r = pal_bridge.abi().get_args(&dummy_arg, 0);
+            const arg_needed: usize = @intCast(arg_r & 0xffff_ffff);
+            if (arg_needed > 0) {
+                const raw_args = alloc.alloc(u8, arg_needed) catch panicMsg("zwasm: OOM raw_args");
+                defer alloc.free(raw_args);
+                _ = pal_bridge.abi().get_args(raw_args.ptr, raw_args.len);
+                g.mount_args_parsed = mount_args.parsePackedArgs(alloc, raw_args) catch |err| {
+                    var msg: [64]u8 = undefined;
+                    const d = std.fmt.bufPrint(&msg, "kabibi: invalid --mount ({s})", .{@errorName(err)}) catch "kabibi: invalid --mount";
+                    panicMsg(d);
+                };
+            }
         }
 
         @atomicStore(u32, &hdr.phase, 1, .release);
@@ -1127,7 +1139,9 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         for (g.mount_args_parsed.specs.items) |sp| {
             g.env_specs.append(alloc, sp) catch panicMsg("zwasm: OOM env_specs");
         }
-        initDefaultShallowMountsFromWasm(g, alloc, wasm_ptr[0..wasm_len]);
+        if (!use_userland_mounts) {
+            initDefaultShallowMountsFromWasm(g, alloc, wasm_ptr[0..wasm_len]);
+        }
 
         if (g.mount_args_parsed.specs.items.len > 0) {
             // Ensure explicit rust, python, and node toolchains automatically include crt-musl at /.

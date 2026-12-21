@@ -12,6 +12,29 @@ type AppConfig struct {
 	ShallowMounts    []ShallowMountSpec `json:"shallowMounts,omitempty"`
 	WebDefaultMounts []string           `json:"webDefaultMounts,omitempty"`
 	WebShallowMounts []ShallowMountSpec `json:"webShallowMounts,omitempty"`
+	UserlandMounts   bool               `json:"userlandMounts,omitempty"`
+}
+
+func readAppBoolDirective(targetDir, goPrefix string) bool {
+	if targetDir == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(targetDir, "go.mod"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		comment := strings.TrimSpace(strings.TrimPrefix(trimmed, "//"))
+		if strings.HasPrefix(comment, goPrefix) {
+			val := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(comment, goPrefix)))
+			return val == "true" || val == "1" || val == "yes"
+		}
+	}
+	return false
 }
 
 // readAppDefaultMounts reads optional default_mounts from the target project's
@@ -132,7 +155,8 @@ func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(mounts) == 0 && len(webMounts) == 0 {
+	userlandMounts := readAppBoolDirective(targetDir, "mohabbat:userland_mounts=")
+	if len(mounts) == 0 && len(webMounts) == 0 && !userlandMounts {
 		return "", nil
 	}
 	mounts, shallowSpecs, err := expandShallowMounts(mounts)
@@ -148,6 +172,7 @@ func writeAppConfigIfNeeded(targetDir, outPath string) (string, error) {
 		ShallowMounts:    shallowSpecs,
 		WebDefaultMounts: webMounts,
 		WebShallowMounts: webShallowSpecs,
+		UserlandMounts:   userlandMounts,
 	})
 	if err != nil {
 		return "", err

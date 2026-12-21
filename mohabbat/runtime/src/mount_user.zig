@@ -80,6 +80,7 @@ pub const PendingCaller = struct {
     open_file: ?*OpenUserFile = null,
     open_dir: ?*OpenUserDir = null,
     is_positional: bool = false,
+    alloc_open_handle: ?AllocOpenHandleFn = null,
 };
 
 pub const AllocOpenHandleFn = *const fn (
@@ -397,7 +398,7 @@ pub const UserMountServer = struct {
                 completeOverlapped(ov, 0, 0, 0);
             },
             .open => {
-                const alloc_fn = alloc_open_handle orelse {
+                const alloc_fn = p.alloc_open_handle orelse alloc_open_handle orelse {
                     completeOverlapped(ov, pal_abi.ERROR_IO, 0, 0);
                     p.owner.wake();
                     return 0;

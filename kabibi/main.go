@@ -11,6 +11,7 @@ import (
 
 	"ai"
 	"github.com/charmbracelet/x/term"
+	"github.com/mavity/rusticated/kabibi/mount"
 	"github.com/mavity/rusticated/kabibi/ui/app"
 	"github.com/mavity/rusticated/kabibi/ui/shell"
 	"github.com/spf13/pflag"
@@ -165,8 +166,18 @@ func runCLI(args []string, stdout, stderr io.Writer, verbose bool) int {
 		return 0
 	}
 	if len(opts.mounts) > 0 {
-		fmt.Fprintln(stderr, "kabibi: --mount is only supported when running as a WASM vegetable")
-		return 2
+		mgr := mount.NewManager("", nil)
+		if err := mgr.MountSpecs(opts.mounts); err != nil {
+			fmt.Fprintf(stderr, "kabibi: --mount: %v\n", err)
+			return 2
+		}
+		defer mgr.Close()
+		baseEnv := map[string]string{"PATH": os.Getenv("PATH")}
+		for k, v := range mount.MergeMountEnv(baseEnv, mgr.Specs(), os.PathListSeparator) {
+			if k == "PATH" || os.Getenv(k) == "" {
+				_ = os.Setenv(k, v)
+			}
+		}
 	}
 	if opts.toolServer {
 		if err := shell.RunVSCodeToolServer(context.Background(), os.Stdin, stdout, ""); err != nil {
