@@ -298,3 +298,53 @@ func TestSnapshotChangeIndicatorsAndColors(t *testing.T) {
 		}
 	}
 }
+
+func TestDirModeAsyncGitChangeMarkers(t *testing.T) {
+	dir := t.TempDir()
+	r, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := r.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := wt.Add("tracked.txt"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := wt.Commit("init", &git.CommitOptions{
+		Author: &object.Signature{Name: "Alice", Email: "a@b.c", When: time.Now()},
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("v2-edited\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.txt"), []byte("brand new\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile new: %v", err)
+	}
+
+	pane := NewFilePaneWidget("dir")
+	defer pane.Close()
+	if err := pane.LoadDir(dir); err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if err := pane.WaitGitChanges(context.Background()); err != nil {
+		t.Fatalf("WaitGitChanges: %v", err)
+	}
+
+	got := make(map[string]byte)
+	for _, it := range pane.Items() {
+		got[it.Name()] = it.GitChange()
+	}
+	if got["tracked.txt"] != 'M' {
+		t.Fatalf("tracked.txt GitChange = %q, want 'M'", got["tracked.txt"])
+	}
+	if got["new.txt"] != 'A' {
+		t.Fatalf("new.txt GitChange = %q, want 'A'", got["new.txt"])
+	}
+}

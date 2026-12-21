@@ -1,0 +1,296 @@
+package gitcore
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/index"
+	"github.com/go-git/go-git/v5/plumbing/object"
+)
+
+func TestDirChangeStatusFilesDirsIgnoreAndRename(t *testing.T) {
+	dir := t.TempDir()
+	r, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := r.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	when := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	stage := func(rel string) {
+		t.Helper()
+		if _, err := wt.Add(rel); err != nil {
+			t.Fatalf("Add(%s): %v", rel, err)
+		}
+	}
+
+	writeFile(".gitignore", "ignored.log\nignored_dir/\n")
+	writeFile("clean.txt", "clean\n")
+	writeFile("mod.txt", "v1\n")
+	writeFile("oldname.txt", "unique-rename-payload-12345\n")
+	writeFile("pkg/a.go", "package pkg\n")
+	stage(".gitignore")
+	stage("clean.txt")
+	stage("mod.txt")
+	stage("oldname.txt")
+	stage("pkg/a.go")
+	if _, err := wt.Commit("base", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "t@e.com", When: when},
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Modify tracked file in worktree (bump mtime/size).
+	writeFile("mod.txt", "v2-modified\n")
+	// Modify tracked file inside subdir pkg/.
+	writeFile("pkg/a.go", "package pkg // edited\n")
+	// Stage a new file in a new directory.
+	writeFile("newpkg/b.go", "package newpkg\n")
+	stage("newpkg/b.go")
+	// Stage a rename at root.
+	writeFile("renamed.txt", "unique-rename-payload-12345\n")
+	stage("renamed.txt")
+	if _, err := wt.Remove("oldname.txt"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	// Untracked file & dir, plus ignored file & dir.
+	writeFile("untracked.txt", "new\n")
+	writeFile("untracked_dir/x.txt", "x\n")
+	writeFile("ignored.log", "noise\n")
+	writeFile("ignored_dir/y.txt", "y\n")
+
+	entries := []string{
+		".git", ".gitignore", "clean.txt", "mod.txt", "renamed.txt",
+		"pkg", "newpkg", "untracked.txt", "untracked_dir", "ignored.log", "ignored_dir",
+	}
+	got, err := DirChangeStatus(context.Background(), dir, entries)
+	if err != nil {
+		t.Fatalf("DirChangeStatus: %v", err)
+	}
+
+	want := map[string]byte{
+		"clean.txt":     0,
+		".gitignore":    0,
+		".git":          0,
+		"ignored.log":   0,
+		"ignored_dir":   0,
+		"mod.txt":       'M',
+		"renamed.txt":   'R',
+		"pkg":           'M',
+		"newpkg":        'A',
+		"untracked.txt": 'A',
+		"untracked_dir": 'A',
+	}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("DirChangeStatus[%q] = %q, want %q", name, got[name], w)
+		}
+	}
+
+	// Subdirectory view inside pkg/.
+	subGot, err := DirChangeStatus(context.Background(), filepath.Join(dir, "pkg"), []string{"a.go"})
+	if err != nil {
+		t.Fatalf("DirChangeStatus(pkg): %v", err)
+	}
+	if subGot["a.go"] != 'M' {
+		t.Fatalf("subGot[a.go] = %q, want 'M'", subGot["a.go"])
+	}
+}
+
+func TestDirChangeStatusLinkedWorktree(t *testing.T) {
+	mainDir := t.TempDir()
+	r, err := git.PlainInit(mainDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := r.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDir, "file.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := wt.Add("file.txt"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	h, err := wt.Commit("init", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+	})
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Create a linked worktree directory with .git file + commondir pointing back to mainDir/.git.
+	wtGitDir := filepath.Join(mainDir, ".git", "worktrees", "wt1")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll wtGitDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatalf("write commondir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte(h.String()+"\n"), 0o644); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+	// Copy main index into worktree git dir.
+	idxBytes, err := os.ReadFile(filepath.Join(mainDir, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read main index: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "index"), idxBytes, 0o644); err != nil {
+		t.Fatalf("write wt index: %v", err)
+	}
+
+	wtDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write .git file: %v", err)
+	}
+	// Put modified file.txt and an untracked file in the linked worktree.
+	if err := os.WriteFile(filepath.Join(wtDir, "file.txt"), []byte("hello from worktree\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile wt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "extra.txt"), []byte("extra\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile extra: %v", err)
+	}
+
+	got, err := DirChangeStatus(context.Background(), wtDir, []string{".git", "file.txt", "extra.txt"})
+	if err != nil {
+		t.Fatalf("DirChangeStatus(worktree): %v", err)
+	}
+	if got["file.txt"] != 'M' {
+		t.Errorf("worktree file.txt = %q, want 'M'", got["file.txt"])
+	}
+	if got["extra.txt"] != 'A' {
+		t.Errorf("worktree extra.txt = %q, want 'A'", got["extra.txt"])
+	}
+}
+
+func TestDirChangeStatusSubmodule(t *testing.T) {
+	parentDir := t.TempDir()
+	parentRepo, err := git.PlainInit(parentDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit parent: %v", err)
+	}
+	subDir := filepath.Join(parentDir, "submod")
+	subRepo, err := git.PlainInit(subDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit sub: %v", err)
+	}
+	subWT, err := subRepo.Worktree()
+	if err != nil {
+		t.Fatalf("sub Worktree: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "s.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile sub: %v", err)
+	}
+	if _, err := subWT.Add("s.txt"); err != nil {
+		t.Fatalf("sub Add: %v", err)
+	}
+	subH1, err := subWT.Commit("sub init", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+	})
+	if err != nil {
+		t.Fatalf("sub Commit: %v", err)
+	}
+
+	// Record a 160000 submodule entry pointing to subH1 in parent's HEAD and index.
+	treeObj := &object.Tree{
+		Entries: []object.TreeEntry{{Name: "submod", Mode: filemode.Submodule, Hash: subH1}},
+	}
+	encTree := parentRepo.Storer.NewEncodedObject()
+	if err := treeObj.Encode(encTree); err != nil {
+		t.Fatalf("Encode tree: %v", err)
+	}
+	treeHash, err := parentRepo.Storer.SetEncodedObject(encTree)
+	if err != nil {
+		t.Fatalf("SetEncodedObject tree: %v", err)
+	}
+	commitObj := &object.Commit{
+		Author:    object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+		Committer: object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+		Message:   "add submod",
+		TreeHash:  treeHash,
+	}
+	encCommit := parentRepo.Storer.NewEncodedObject()
+	if err := commitObj.Encode(encCommit); err != nil {
+		t.Fatalf("Encode commit: %v", err)
+	}
+	commitHash, err := parentRepo.Storer.SetEncodedObject(encCommit)
+	if err != nil {
+		t.Fatalf("SetEncodedObject commit: %v", err)
+	}
+	if err := parentRepo.Storer.SetReference(plumbing.NewHashReference(plumbing.Master, commitHash)); err != nil {
+		t.Fatalf("SetReference: %v", err)
+	}
+	idx := &index.Index{
+		Version: 2,
+		Entries: []*index.Entry{{Name: "submod", Mode: filemode.Submodule, Hash: subH1}},
+	}
+	if err := parentRepo.Storer.SetIndex(idx); err != nil {
+		t.Fatalf("SetIndex: %v", err)
+	}
+
+	// 1. Clean submodule matching subH1 -> no marker.
+	got, err := DirChangeStatus(context.Background(), parentDir, []string{"submod"})
+	if err != nil {
+		t.Fatalf("DirChangeStatus(clean submod): %v", err)
+	}
+	if got["submod"] != 0 {
+		t.Fatalf("clean submod = %q, want 0", got["submod"])
+	}
+
+	// 2. Dirty file inside submodule -> 'M'.
+	if err := os.WriteFile(filepath.Join(subDir, "s.txt"), []byte("v2-dirty\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile dirty sub: %v", err)
+	}
+	got, err = DirChangeStatus(context.Background(), parentDir, []string{"submod"})
+	if err != nil {
+		t.Fatalf("DirChangeStatus(dirty submod): %v", err)
+	}
+	if got["submod"] != 'M' {
+		t.Fatalf("dirty submod = %q, want 'M'", got["submod"])
+	}
+
+	// 3. Commit inside submodule (HEAD != subH1) -> still 'M'.
+	if _, err := subWT.Add("s.txt"); err != nil {
+		t.Fatalf("sub Add 2: %v", err)
+	}
+	if _, err := subWT.Commit("sub v2", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+	}); err != nil {
+		t.Fatalf("sub Commit 2: %v", err)
+	}
+	got, err = DirChangeStatus(context.Background(), parentDir, []string{"submod"})
+	if err != nil {
+		t.Fatalf("DirChangeStatus(head mismatch submod): %v", err)
+	}
+	if got["submod"] != 'M' {
+		t.Fatalf("head-mismatch submod = %q, want 'M'", got["submod"])
+	}
+}
+
+func TestDirChangeStatusRespectsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := DirChangeStatus(ctx, t.TempDir(), []string{"a.txt"})
+	if err == nil {
+		t.Fatal("expected context.Canceled error")
+	}
+}

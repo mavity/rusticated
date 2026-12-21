@@ -1,0 +1,487 @@
+package gitcore
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
+	"github.com/go-git/go-git/v5/plumbing/format/index"
+	"github.com/go-git/go-git/v5/plumbing/object"
+)
+
+// DirChangeStatus computes per-entry Git change markers ('A', 'M', 'R') for the
+// immediate entries of dir when dir is inside a Git repository (including linked
+// worktrees and submodules). It uses the repository's HEAD tree, per-worktree
+// index, and stat-cache fast path rather than a full-repo worktree.Status() walk,
+// and honors ctx cancellation throughout.
+//
+// Returns (nil, nil) when dir is outside a Git repository, inside .git/, or bare.
+func DirChangeStatus(ctx context.Context, dir string, entryNames []string) (map[string]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(dir) == "" {
+		return nil, nil
+	}
+
+	repo, err := Open(dir)
+	if err != nil || repo.IsBare() {
+		return nil, nil
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	relDir, err := filepath.Rel(repo.Root(), filepath.Clean(absDir))
+	if err != nil {
+		return nil, nil
+	}
+	relDir = filepath.ToSlash(relDir)
+	if relDir == "." {
+		relDir = ""
+	}
+	if relDir == ".git" || strings.HasPrefix(relDir, ".git/") || strings.HasPrefix(relDir, "../") || relDir == ".." {
+		return nil, nil
+	}
+
+	idx, err := repo.repo.Storer.Index()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var headTree *object.Tree
+	if headRef, err := repo.repo.Head(); err == nil {
+		if c, err := repo.repo.CommitObject(headRef.Hash()); err == nil {
+			headTree, _ = c.Tree()
+		}
+	}
+
+	autocrlf := repoAutoCRLF(repo)
+
+	// Index entries scoped to relDir.
+	prefix := ""
+	if relDir != "" {
+		prefix = relDir + "/"
+	}
+
+	// Build HEAD hashes scoped to relDir (plus full index membership map).
+	allIndexPaths := make(map[string]bool, len(idx.Entries))
+	for _, e := range idx.Entries {
+		allIndexPaths[e.Name] = true
+	}
+
+	headEntries := make(map[string]plumbing.Hash)
+	if headTree != nil {
+		var scopeTree *object.Tree
+		if relDir == "" {
+			scopeTree = headTree
+		} else if sub, err := headTree.Tree(relDir); err == nil {
+			scopeTree = sub
+		}
+		if scopeTree != nil {
+			if err := collectTreeHashes(ctx, scopeTree, relDir, headEntries); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Track immediate children of dir.
+	result := make(map[string]byte)
+	trackedChildren := make(map[string]bool)
+	dirChanged := make(map[string]bool)
+	dirIndexCount := make(map[string]int)
+
+	type addedEntry struct {
+		fullPath string
+		child    string
+		isDirect bool
+		hash     plumbing.Hash
+	}
+	var stagedAdded []addedEntry
+
+	// 1. Walk index entries under relDir: compare against HEAD (staged) and disk (worktree).
+	for _, e := range idx.Entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if prefix != "" && !strings.HasPrefix(e.Name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(e.Name, prefix)
+		if rest == "" {
+			continue
+		}
+		child := rest
+		isDirect := true
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			child = rest[:slash]
+			isDirect = false
+			dirIndexCount[child]++
+		}
+		trackedChildren[child] = true
+
+		headHash, inHead := headEntries[e.Name]
+		stagedStatus := byte(0)
+		if !inHead {
+			stagedStatus = 'A'
+			stagedAdded = append(stagedAdded, addedEntry{
+				fullPath: e.Name,
+				child:    child,
+				isDirect: isDirect,
+				hash:     e.Hash,
+			})
+		} else if headHash != e.Hash {
+			stagedStatus = 'M'
+		}
+
+		// Worktree check (submodule vs. regular file / symlink).
+		worktreeChanged := false
+		if e.Mode == filemode.Submodule {
+			subPath := filepath.Join(repo.Root(), filepath.FromSlash(e.Name))
+			worktreeChanged = submoduleIsDirty(ctx, subPath, e.Hash)
+		} else {
+			fullPath := filepath.Join(repo.Root(), filepath.FromSlash(e.Name))
+			changed, err := indexEntryDiffersFromDisk(fullPath, e, autocrlf)
+			if err == nil && changed {
+				worktreeChanged = true
+			}
+		}
+
+		if stagedStatus != 0 || worktreeChanged {
+			if isDirect {
+				if stagedStatus == 'A' {
+					result[child] = 'A'
+				} else {
+					result[child] = 'M'
+				}
+			} else {
+				dirChanged[child] = true
+			}
+		}
+	}
+
+	// 2. Check HEAD entries under relDir that were deleted from the index.
+	headDeletedByHash := make(map[plumbing.Hash][]string)
+	for hp, hHash := range headEntries {
+		if allIndexPaths[hp] {
+			continue
+		}
+		headDeletedByHash[hHash] = append(headDeletedByHash[hHash], hp)
+		rest := strings.TrimPrefix(hp, prefix)
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			dirChanged[rest[:slash]] = true
+		}
+	}
+
+	// If there are staged additions and relDir != "", also inspect deleted HEAD
+	// entries elsewhere in the repo so cross-directory renames are detected.
+	if len(stagedAdded) > 0 && relDir != "" && headTree != nil {
+		allHead := make(map[string]plumbing.Hash)
+		if err := collectTreeHashes(ctx, headTree, "", allHead); err != nil {
+			return nil, err
+		}
+		for hp, hHash := range allHead {
+			if allIndexPaths[hp] {
+				continue
+			}
+			if _, inScope := headEntries[hp]; inScope {
+				continue
+			}
+			headDeletedByHash[hHash] = append(headDeletedByHash[hHash], hp)
+		}
+	}
+
+	// 3. Upgrade staged additions to 'R' when their blob hash matches a deleted HEAD entry.
+	type dirRenameInfo struct {
+		fileCount int
+		fromDirs  map[string]bool
+	}
+	dirRenames := make(map[string]*dirRenameInfo)
+
+	for _, a := range stagedAdded {
+		delPaths := headDeletedByHash[a.hash]
+		if len(delPaths) == 0 {
+			continue
+		}
+		fromName := delPaths[0]
+		headDeletedByHash[a.hash] = delPaths[1:]
+
+		if a.isDirect {
+			result[a.child] = 'R'
+		} else {
+			childRel := a.child
+			if relDir != "" {
+				childRel = relDir + "/" + a.child
+			}
+			fromDir := path.Dir(fromName)
+			if fromDir != "." && fromDir != childRel {
+				info := dirRenames[a.child]
+				if info == nil {
+					info = &dirRenameInfo{fromDirs: make(map[string]bool)}
+					dirRenames[a.child] = info
+				}
+				info.fileCount++
+				info.fromDirs[fromDir] = true
+			}
+		}
+	}
+
+	// 4. Classify immediate subdirectories that contain changed descendants.
+	for child := range dirChanged {
+		if _, already := result[child]; already {
+			continue
+		}
+		childRel := child
+		if relDir != "" {
+			childRel = relDir + "/" + child
+		}
+		existedInHead := false
+		if headTree != nil {
+			if _, err := headTree.Tree(childRel); err == nil {
+				existedInHead = true
+			}
+		}
+		if existedInHead {
+			result[child] = 'M'
+			continue
+		}
+		if info := dirRenames[child]; info != nil && len(info.fromDirs) == 1 {
+			var srcDir string
+			for d := range info.fromDirs {
+				srcDir = d
+			}
+			srcStillTracked := false
+			srcPrefix := srcDir + "/"
+			for p := range allIndexPaths {
+				if strings.HasPrefix(p, srcPrefix) {
+					srcStillTracked = true
+					break
+				}
+			}
+			if !srcStillTracked && dirIndexCount[child] > 0 && info.fileCount == dirIndexCount[child] {
+				result[child] = 'R'
+				continue
+			}
+		}
+		result[child] = 'A'
+	}
+
+	// 5. Check untracked entries in the current directory (respecting .gitignore and info/exclude).
+	if len(entryNames) > 0 {
+		matcher := loadDirIgnoreMatcher(repo, relDir)
+		for _, name := range entryNames {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if name == ".." || name == ".git" || trackedChildren[name] {
+				continue
+			}
+			if _, set := result[name]; set {
+				continue
+			}
+			full := filepath.Join(absDir, name)
+			info, err := os.Lstat(full)
+			if err != nil {
+				continue
+			}
+			relPath := name
+			if relDir != "" {
+				relPath = relDir + "/" + name
+			}
+			parts := strings.Split(relPath, "/")
+			if matcher != nil && matcher.Match(parts, info.IsDir()) {
+				continue
+			}
+			result[name] = 'A'
+		}
+	}
+
+	return result, nil
+}
+
+func collectTreeHashes(ctx context.Context, tree *object.Tree, prefix string, out map[string]plumbing.Hash) error {
+	for _, entry := range tree.Entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		full := entry.Name
+		if prefix != "" {
+			full = prefix + "/" + entry.Name
+		}
+		if entry.Mode == filemode.Dir {
+			sub, err := tree.Tree(entry.Name)
+			if err != nil {
+				continue
+			}
+			if err := collectTreeHashes(ctx, sub, full, out); err != nil {
+				return err
+			}
+			continue
+		}
+		out[full] = entry.Hash
+	}
+	return nil
+}
+
+func repoAutoCRLF(repo *Repository) bool {
+	val, found, err := repo.ConfigValue("core", "autocrlf")
+	if err != nil || !found {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "true", "input":
+		return true
+	default:
+		return false
+	}
+}
+
+func indexEntryDiffersFromDisk(fullPath string, entry *index.Entry, autocrlf bool) (bool, error) {
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	if info.IsDir() {
+		return true, nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return false, err
+		}
+		h := plumbing.ComputeHash(plumbing.BlobObject, []byte(target))
+		return h != entry.Hash, nil
+	}
+	// Stat-cache fast path: matching size and mtime means clean without reading bytes.
+	if uint32(info.Size()) == entry.Size &&
+		!entry.ModifiedAt.IsZero() &&
+		info.ModTime().Truncate(time.Second).Equal(entry.ModifiedAt.Truncate(time.Second)) {
+		return false, nil
+	}
+
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return false, err
+	}
+	if autocrlf && !isBinary(data) {
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	}
+	h := plumbing.ComputeHash(plumbing.BlobObject, data)
+	return h != entry.Hash, nil
+}
+
+func submoduleIsDirty(ctx context.Context, subPath string, expectedCommit plumbing.Hash) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	subRepo, err := Open(subPath)
+	if err != nil || subRepo.IsBare() {
+		return false
+	}
+	headRef, err := subRepo.repo.Head()
+	if err != nil {
+		return false
+	}
+	if headRef.Hash() != expectedCommit {
+		return true
+	}
+	return repoHasTrackedChanges(ctx, subRepo)
+}
+
+func repoHasTrackedChanges(ctx context.Context, repo *Repository) bool {
+	idx, err := repo.repo.Storer.Index()
+	if err != nil {
+		return false
+	}
+	var headTree *object.Tree
+	if headRef, err := repo.repo.Head(); err == nil {
+		if c, err := repo.repo.CommitObject(headRef.Hash()); err == nil {
+			headTree, _ = c.Tree()
+		}
+	}
+	headEntries := make(map[string]plumbing.Hash)
+	if headTree != nil {
+		if err := collectTreeHashes(ctx, headTree, "", headEntries); err != nil {
+			return false
+		}
+	}
+	if len(idx.Entries) != len(headEntries) {
+		return true
+	}
+	autocrlf := repoAutoCRLF(repo)
+	for _, e := range idx.Entries {
+		if ctx.Err() != nil {
+			return false
+		}
+		if h, ok := headEntries[e.Name]; !ok || h != e.Hash {
+			return true
+		}
+		if e.Mode == filemode.Submodule {
+			continue
+		}
+		full := filepath.Join(repo.Root(), filepath.FromSlash(e.Name))
+		changed, err := indexEntryDiffersFromDisk(full, e, autocrlf)
+		if err == nil && changed {
+			return true
+		}
+	}
+	return false
+}
+
+func loadDirIgnoreMatcher(repo *Repository, relDir string) gitignore.Matcher {
+	var patterns []gitignore.Pattern
+
+	// 1. .git/info/exclude (from common git dir if available).
+	if gitDir, err := repo.gitDir(); err == nil && gitDir != "" {
+		patterns = appendIgnoreFile(patterns, filepath.Join(gitDir, "info", "exclude"), nil)
+	}
+
+	// 2. .gitignore along the ancestor chain from repo root down to relDir.
+	patterns = appendIgnoreFile(patterns, filepath.Join(repo.Root(), ".gitignore"), nil)
+	if relDir != "" {
+		parts := strings.Split(relDir, "/")
+		cur := repo.Root()
+		for i, part := range parts {
+			cur = filepath.Join(cur, part)
+			patterns = appendIgnoreFile(patterns, filepath.Join(cur, ".gitignore"), parts[:i+1])
+		}
+	}
+
+	if len(patterns) == 0 {
+		return nil
+	}
+	return gitignore.NewMatcher(patterns)
+}
+
+func appendIgnoreFile(patterns []gitignore.Pattern, filePath string, domain []string) []gitignore.Pattern {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return patterns
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		patterns = append(patterns, gitignore.ParsePattern(line, domain))
+	}
+	return patterns
+}
