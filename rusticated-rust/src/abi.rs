@@ -253,30 +253,48 @@ pub const WATCH_EVENT_RESCAN: u32 = 1 << 31;
 /// Mount flag restricting a userland mount to read-only operations.
 pub const MOUNT_FLAG_READONLY: u32 = 1 << 0;
 
-/// Userland mount operation codes (`MountRequestHeader.op`).
+/// Userland mount operation code: stat a path.
 pub const MOUNT_OP_STAT: u8 = 1;
+/// Userland mount operation code: open a file or directory.
 pub const MOUNT_OP_OPEN: u8 = 2;
+/// Userland mount operation code: read bytes from an open file handle.
 pub const MOUNT_OP_READ: u8 = 3;
+/// Userland mount operation code: read directory entries from an open directory handle.
 pub const MOUNT_OP_READDIR: u8 = 4;
+/// Userland mount operation code: read a symbolic link target.
 pub const MOUNT_OP_READLINK: u8 = 5;
+/// Userland mount operation code: close an open served handle.
 pub const MOUNT_OP_CLOSE: u8 = 6;
+/// Userland mount operation code: write bytes to an open file handle.
 pub const MOUNT_OP_WRITE: u8 = 7;
+/// Userland mount operation code: truncate an open file handle.
 pub const MOUNT_OP_TRUNCATE: u8 = 8;
+/// Userland mount operation code: create a directory.
 pub const MOUNT_OP_MKDIR: u8 = 9;
+/// Userland mount operation code: remove a file or directory.
 pub const MOUNT_OP_REMOVE: u8 = 10;
+/// Userland mount operation code: rename a path within the mount.
 pub const MOUNT_OP_RENAME: u8 = 11;
 
 /// Fixed 40-byte request frame header delivered by `mount_read`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MountRequestHeader {
+    /// Correlation identifier echoed in the matching `MountReplyHeader`.
     pub req_id: u64,
+    /// Server-assigned handle identifier for handle-based operations.
     pub fid: u64,
+    /// Byte offset, directory cursor, or truncate size depending on `op`.
     pub offset: u64,
+    /// Operation-specific flags (open, stat, remove, or mode bits).
     pub flags: u32,
+    /// Maximum reply payload length accepted by the caller.
     pub max_len: u32,
+    /// Length in bytes of the request payload immediately following this header.
     pub payload_len: u32,
+    /// Operation code (`MOUNT_OP_*`).
     pub op: u8,
+    /// Reserved padding bytes (zero).
     pub _pad: [u8; 3],
 }
 
@@ -284,9 +302,13 @@ pub struct MountRequestHeader {
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MountReplyHeader {
+    /// Correlation identifier matching `MountRequestHeader.req_id`.
     pub req_id: u64,
+    /// Auxiliary result value (handle `fid`, bytes transferred, or next directory cursor).
     pub aux: u64,
+    /// Error code (`0` on success, or Rusticated errno).
     pub error: u32,
+    /// Length in bytes of the reply payload immediately following this header.
     pub payload_len: u32,
 }
 
