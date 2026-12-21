@@ -42,6 +42,7 @@ Verified against `kabibi/main.go`:
 - [Shared Widgets & Modal Dialogs](docs/widgets.md) — `TextInput`, `Checkbox`, `ButtonRow`, `ProgressBar`, recursive `Grid`/`Frame`, and in-place progress collision handling.
 - [`CellBuf` & Terminal Backend](docs/cellbuf.md) — `FromANSI`/`ToANSI`, soft-wrap rules, stateful `Terminal`, LNM, concurrency, and command framing.
 - [File Manager & Editor](docs/filemanager.md) — dual-pane key bindings, footer formatting, Kitty/macOS `Option` handling, and editor bindings.
+- [Git Repository Navigator & Snapshots](docs/git-navigator.md) — `.git` gateway badge, adaptive split commit tree, read-only `gitTreeFS` snapshots, and `usermount` integration.
 - [Shell Classifier, Ejection & Completions](docs/shell.md) — pre-execution classifier, piped mode, `Subshell()` command ejection, and syntax-aware completion.
 - [Embedded `u-root` Reentrancy](docs/uroot.md) — `core.IO` contract, 7 reentrancy rules, platform matrix, and package naming exceptions.
 - [In-Process Git](docs/git.md) — pre-routed `adrianliechti/go-git` middleware, volume-rooted `osFS`, global flags, shell rewriters, and auth/SSH transport.

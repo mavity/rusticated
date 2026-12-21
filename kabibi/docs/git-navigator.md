@@ -1,0 +1,61 @@
+# Git Repository Navigator & Snapshot Mounts
+
+Kabibi integrates an interactive Git commit-graph navigator and read-only commit snapshot browser directly inside either pane of the dual-pane file manager (`kabibi/ui/filemanager/`), backed by `kabibi/gitcore` (`go-git/v5`) and `kabibi/usermount` (`mohabbat/docs/mounts.md`).
+
+## 1. Pane Modes & `.git` Gateway
+
+Each `FilePaneWidget` operates independently in one of three modes:
+
+- **Directory mode (default):** Normal filesystem browsing.
+- **Git Navigator mode:** Adaptive split view of the repository's commit graph and selected commit inspector.
+- **Git Snapshot mode:** Virtual read-only file panel showing the repository tree at a selected commit.
+
+In directory mode, a `.git` entry (both `.git` directories and `.git` files used by worktrees or submodules) acts as a gateway into the repository:
+
+- Renders a muted suffix in a dimmer shade of the directory text color showing minimal repository state: the count of uncommitted entries (when non-zero) and the current branch name (truncated to fit).
+- State is resolved asynchronously via the pane's stat worker so directory loads never block.
+- Pressing `Enter` on `.git` in the file panel opens Git Navigator mode in that pane while keeping the shell's working directory at the repository root. Running `cd .git` in the shell still enters the real `.git/` subdirectory normally and displays its physical entries in the panel.
+
+## 2. Adaptive Split Git Navigator
+
+When horizontal space suffices, the pane splits **vertically** (commit tree on the left, detail/diff inspector on the right); otherwise it splits **horizontally** (commit tree on top, detail/diff inspector on the bottom).
+
+### Primary Pane: Commit Graph
+
+The commit tree uses compact Unicode lane glyphs and temporal grouping powered by a shared incremental `kabibi/gitcore` graph walker:
+
+- **Glyphs:** `┝` regular commit, `╞` merge commit, `╰` root commit, `├─┮` offshoot top below a merge, `├─┶` offshoot bottom rejoining its parent trunk, `├─━` single-commit side branch, and `│` active vertical rail.
+- **Date headers:** First date header flushes at column 0; subsequent headers include a spacer row and active `│ ` rails rendered dim.
+- **Incremental topological walk:** A timestamp-ordered priority-queue walker seeded from `HEAD` and local branch/tag tips paginates history lazily as the user scrolls so large repositories open immediately while preserving deterministic topological ordering (newest → oldest, respecting parent order) and lane-state invariants (independent branch tips never produce fake merge glyphs).
+- **Row content:** Graph prefix, short hash, timestamp, branch/tag badges, and single-line subject. When the working tree is dirty, an optional synthetic top row represents uncommitted changes.
+
+### Secondary Pane: Commit Inspector
+
+Displays metadata and file changes for the highlighted commit (or working tree):
+
+- **Header:** Full commit hash, author and timestamp, parent hashes (for merges), branch/tag refs, and the full multiline commit message.
+- **Body:** Changed files with status markers (`M`, `A`, `D`, `R`).
+
+### Key Bindings
+
+Consistent with the file manager contract, single printable characters always go to the shell prompt:
+
+- `Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End` navigate rows.
+- `Tab` switches between the left and right file manager panels.
+- `Enter` on a commit opens Git Snapshot mode for that commit.
+- `Esc` or activating `..` exits Git Navigator back to the repository root directory with `.git` focused.
+- `Alt` + type performs instant search/filter across visible entries.
+
+## 3. Read-Only Commit Snapshot View
+
+Opening a commit switches the pane into a virtual read-only `FilePaneWidget` backed by `gitTreeFS` over `go-git`'s `*object.Tree` (with zero disk extraction and thread-safe caching for rapid stat/readdir sweeps):
+
+- **Header banner:** An extra compact line below the pane frame identifies the pane as a read-only snapshot (short hash, branch/ref label when present, and `read-only` marker).
+- **Navigation:** Full subdirectory browsing inside the commit tree. Activating `..` at the snapshot root returns to Git Navigator with that exact commit still selected.
+- **Read & copy:** `F4` opens the selected file in the built-in editor in read-only mode (`[RO]` status indicator, mutating edits and saves blocked, full syntax highlighting). `F5` copies selected files or directories out to the opposite pane's real directory using the standard progress dialog.
+- **Mutation guards:** `F2` rename, `F6` move, `F7` mkdir, and `F8` delete are disabled in snapshot mode and report a read-only status message.
+
+## 4. Userland Mounts & Native Parity
+
+- **On Rusticated/WASM hosts:** `gitTreeFS` implements `usermount.FS` and registers via `usermount.Start("/.git/<short-hash>", treeFS, true)` (`FlagReadOnly`, refcounted per `(repoRoot, hash)` so both panels can inspect the same commit cleanly). Because the runtime's mutable overlay `MountTable` is shared between `brain.wasm` and spawned `kwemu.wasm` children, the file panel, `F4` editor, `F5` copy-out, shell commands (`cd` synced to `/.git/<short-hash>/<subdir>`), and child binaries all read snapshot files directly from memory. Leaving snapshot mode restores the shell's working directory to the repository root before calling `Mount.Close()` when the last reference drops.
+- **On native desktop builds (`!wasip1`):** `usermount.Start` returns `ErrHostUnsupported`. `gitTreeFS` additionally implements `filemanager.FSService` and blob streaming so the snapshot file panel, `F4` read-only editor, and `F5` copy-out work with full parity while keeping the shell's working directory at the repository root. Running external OS tools against a snapshot uses explicit `F5` copy-out to a real directory.
