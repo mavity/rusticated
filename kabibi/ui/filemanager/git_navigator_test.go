@@ -1,6 +1,7 @@
 package filemanager
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,9 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 
 	if err := pane.EnterGitNavigator(dir, ""); err != nil {
 		t.Fatalf("EnterGitNavigator: %v", err)
+	}
+	if err := pane.Navigator().WaitDetail(context.Background()); err != nil {
+		t.Fatalf("WaitDetail: %v", err)
 	}
 	if pane.Mode() != GitNavMode {
 		t.Fatalf("Mode = %v, want GitNavMode", pane.Mode())
@@ -205,10 +209,10 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 		t.Fatalf("expected root commit still selected after exiting snapshot, got %+v", row)
 	}
 
-	// Verify synthetic ".." appears at top of Git Navigator and activates exit.
-	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyHome})
+	// Verify Left arrow also jumps to synthetic ".." at top of Git Navigator.
+	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyLeft})
 	if !pane.Navigator().IsParentSelected() {
-		t.Fatal("expected Home to select synthetic '..' row at top of Git Navigator")
+		t.Fatal("expected Left arrow to select synthetic '..' row at top of Git Navigator")
 	}
 	pane.ActivateSelected()
 	if pane.Mode() != DirMode {

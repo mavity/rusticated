@@ -2,6 +2,7 @@ package gitcore
 
 import (
 	"container/heap"
+	"context"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -425,8 +426,17 @@ func (w *GraphWalker) LoadNext(limit int) []GraphRow {
 
 // Detail returns full commit metadata and changed file list for row.
 func (w *GraphWalker) Detail(row GraphRow) (CommitDetail, error) {
+	return w.DetailContext(context.Background(), row)
+}
+
+// DetailContext returns full commit metadata and changed file list for row,
+// respecting ctx cancellation during tree diffing.
+func (w *GraphWalker) DetailContext(ctx context.Context, row GraphRow) (CommitDetail, error) {
 	if w == nil || w.repo == nil {
 		return CommitDetail{}, ErrRepositoryNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return CommitDetail{}, err
 	}
 	if row.IsWorkingTree {
 		entries, err := w.repo.Status()
@@ -483,8 +493,11 @@ func (w *GraphWalker) Detail(row GraphRow) (CommitDetail, error) {
 		}
 	}
 
-	changes, err := object.DiffTree(oldTree, newTree)
+	changes, err := object.DiffTreeWithOptions(ctx, oldTree, newTree, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			return CommitDetail{}, ctx.Err()
+		}
 		return detail, nil
 	}
 	files := make([]CommitFileChange, 0, len(changes))

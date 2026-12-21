@@ -294,6 +294,11 @@ type statBatch struct {
 	complete bool
 }
 
+type snapshotChangeResult struct {
+	gen     uint64
+	changes map[string]byte
+}
+
 // FilePaneWidget is the complete model for a single file-browser pane.
 // It owns navigation state, handles keyboard input, and returns ANSI frames.
 // Title is structural state passed by the parent; operational state (items,
@@ -318,6 +323,10 @@ type FilePaneWidget struct {
 	snapshotCommitHash  string
 	snapshotMountPath   string
 	snapshotTreeFS      *gitcore.TreeFS
+	snapshotChangeGen   uint64
+	snapshotChangeCancel context.CancelFunc
+	snapshotChangeCh    chan snapshotChangeResult
+	snapshotChangeDone  chan struct{}
 	origService         FSService
 
 	dir             string
@@ -362,9 +371,17 @@ func NewFilePaneWidget(title string) *FilePaneWidget {
 	}
 }
 
-// Close stops the background stat worker goroutine, if started.
+// Close stops the background stat worker goroutine, if started, and cancels
+// any in-flight Git navigator or snapshot diff work.
 func (w *FilePaneWidget) Close() {
-	if w == nil || !w.workerStarted || w.closed {
+	if w == nil {
+		return
+	}
+	w.cancelSnapshotChanges()
+	if w.nav != nil {
+		w.nav.Close()
+	}
+	if !w.workerStarted || w.closed {
 		return
 	}
 	w.closed = true
@@ -430,17 +447,12 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 		w.items = append(w.items, fileItem{name: "..", isDir: true})
 	}
 	for _, e := range entries {
-		var gitCh byte
-		if w.mode == GitSnapshotMode && w.snapshotTreeFS != nil {
-			gitCh = w.snapshotTreeFS.ChangeStatus(w.SnapshotRelPath(e.Name))
-		}
 		w.items = append(w.items, fileItem{
-			name:      e.Name,
-			isDir:     e.IsDir,
-			isExec:    e.IsExec,
-			size:      e.Size,
-			mode:      e.Mode,
-			gitChange: gitCh,
+			name:   e.Name,
+			isDir:  e.IsDir,
+			isExec: e.IsExec,
+			size:   e.Size,
+			mode:   e.Mode,
 		})
 	}
 	// Sort: ".." first, then dirs before files, then alphabetically.
@@ -460,6 +472,9 @@ func (w *FilePaneWidget) LoadDirFocus(path string, focusName string) error {
 		w.OnChangeDir(path)
 	}
 	w.startStatSweep(svc)
+	if w.mode == GitSnapshotMode && w.snapshotTreeFS != nil {
+		w.startSnapshotChanges()
+	}
 	return nil
 }
 
@@ -1393,6 +1408,7 @@ func (w *FilePaneWidget) RenderBuf() CellBuf {
 
 func (w *FilePaneWidget) renderBuf(focused bool) CellBuf {
 	w.drainPendingResults()
+	w.drainSnapshotChanges()
 	if w.mode == GitNavMode {
 		return renderGitNavigator(w.Width, w.Height, w.Title, focused, w.nav, w.searching, w.searchText, w.searchPos)
 	}
@@ -1502,14 +1518,94 @@ func (w *FilePaneWidget) snapshotShortHash() string {
 	return w.snapshotCommitHash
 }
 
+func (w *FilePaneWidget) cancelSnapshotChanges() {
+	if w == nil {
+		return
+	}
+	if w.snapshotChangeCancel != nil {
+		w.snapshotChangeCancel()
+		w.snapshotChangeCancel = nil
+	}
+	w.snapshotChangeGen++
+}
+
+func (w *FilePaneWidget) startSnapshotChanges() {
+	if w == nil || w.snapshotTreeFS == nil {
+		return
+	}
+	w.cancelSnapshotChanges()
+	gen := w.snapshotChangeGen
+	if w.snapshotChangeCh == nil {
+		w.snapshotChangeCh = make(chan snapshotChangeResult, 2)
+	}
+	tfs := w.snapshotTreeFS
+	dispatch := w.OnDispatch
+	ch := w.snapshotChangeCh
+	ctx, cancel := context.WithCancel(context.Background())
+	w.snapshotChangeCancel = cancel
+	done := make(chan struct{})
+	w.snapshotChangeDone = done
+
+	go func() {
+		defer close(done)
+		changes, err := tfs.ComputeChanges(ctx)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		res := snapshotChangeResult{gen: gen, changes: changes}
+		if dispatch != nil {
+			dispatch(func() {
+				w.applySnapshotChanges(res)
+			})
+			return
+		}
+		select {
+		case ch <- res:
+		default:
+		}
+	}()
+}
+
+func (w *FilePaneWidget) applySnapshotChanges(res snapshotChangeResult) {
+	if w == nil || res.gen != w.snapshotChangeGen || w.mode != GitSnapshotMode {
+		return
+	}
+	for i := range w.items {
+		if w.items[i].name == ".." {
+			continue
+		}
+		rel := w.SnapshotRelPath(w.items[i].name)
+		w.items[i].gitChange = res.changes[rel]
+	}
+}
+
+func (w *FilePaneWidget) drainSnapshotChanges() {
+	if w == nil || w.snapshotChangeCh == nil {
+		return
+	}
+	for {
+		select {
+		case res := <-w.snapshotChangeCh:
+			w.applySnapshotChanges(res)
+		default:
+			return
+		}
+	}
+}
+
 // EnterGitNavigator switches this pane into GitNavMode for repoPath.
 func (w *FilePaneWidget) EnterGitNavigator(repoPath string, focusHash string) error {
 	nav, err := NewGitNavigator(repoPath)
 	if err != nil {
 		return err
 	}
+	nav.onDispatch = w.OnDispatch
 	if focusHash != "" {
 		nav.SelectByHash(focusHash)
+	}
+	w.cancelSnapshotChanges()
+	if w.nav != nil {
+		w.nav.Close()
 	}
 	w.CloseSearch()
 	w.nav = nav
@@ -1537,9 +1633,13 @@ func (w *FilePaneWidget) ResetToDirMode() {
 	if w == nil || w.mode == DirMode {
 		return
 	}
+	w.cancelSnapshotChanges()
+	if w.nav != nil {
+		w.nav.Close()
+		w.nav = nil
+	}
 	w.CloseSearch()
 	w.mode = DirMode
-	w.nav = nil
 	w.snapshotBanner = ""
 	w.snapshotTitlePrefix = ""
 	w.snapshotTreeFS = nil
@@ -1611,6 +1711,7 @@ func (w *FilePaneWidget) ExitGitSnapshot() {
 	if w == nil || w.mode != GitSnapshotMode {
 		return
 	}
+	w.cancelSnapshotChanges()
 	repoRoot := w.snapshotRepoRoot
 	commitHash := w.snapshotCommitHash
 	w.CloseSearch()
@@ -1743,7 +1844,7 @@ func (w *FilePaneWidget) HandleEvent(e input.Event) bool {
 			step := max(1, w.Height-4)
 			w.nav.Move(step)
 			return true
-		case "home":
+		case "home", "left":
 			w.nav.Select(0)
 			return true
 		case "end":

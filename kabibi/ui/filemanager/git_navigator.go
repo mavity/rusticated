@@ -1,6 +1,7 @@
 package filemanager
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
@@ -26,6 +27,13 @@ const (
 	GitSnapshotMode
 )
 
+type detailResult struct {
+	gen    uint64
+	key    string
+	detail gitcore.CommitDetail
+	err    string
+}
+
 // GitNavigatorState holds the scrollable commit graph and inspector state for
 // a pane in GitNavMode.
 type GitNavigatorState struct {
@@ -36,7 +44,14 @@ type GitNavigatorState struct {
 	scrollOffset  int
 	detail        gitcore.CommitDetail
 	detailForKey  string
+	detailLoading bool
 	detailErr     string
+	detailCache   map[string]gitcore.CommitDetail
+	detailGen     uint64
+	detailCancel  context.CancelFunc
+	detailCh      chan detailResult
+	detailDone    chan struct{}
+	onDispatch    func(func())
 	searchQuery   string
 	filteredIdx   []int // indices into rows when searchQuery != ""
 	pageSize      int
@@ -50,9 +65,11 @@ func NewGitNavigator(repoPath string) (*GitNavigatorState, error) {
 		return nil, err
 	}
 	nav := &GitNavigatorState{
-		walker:   walker,
-		repoRoot: walker.Root(),
-		pageSize: 128,
+		walker:      walker,
+		repoRoot:    walker.Root(),
+		pageSize:    128,
+		detailCache: make(map[string]gitcore.CommitDetail),
+		detailCh:    make(chan detailResult, 4),
 	}
 	nav.loadMoreIfNeeded(0)
 	if len(nav.rows) > 0 {
@@ -60,6 +77,67 @@ func NewGitNavigator(repoPath string) (*GitNavigatorState, error) {
 	}
 	nav.refreshDetail()
 	return nav, nil
+}
+
+// Close cancels any in-flight inspector diff work.
+func (n *GitNavigatorState) Close() {
+	if n == nil {
+		return
+	}
+	if n.detailCancel != nil {
+		n.detailCancel()
+		n.detailCancel = nil
+	}
+}
+
+// WaitDetail blocks until the currently pending detail lookup finishes or ctx expires.
+func (n *GitNavigatorState) WaitDetail(ctx context.Context) error {
+	if n == nil {
+		return nil
+	}
+	n.drainDetail()
+	done := n.detailDone
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		n.drainDetail()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (n *GitNavigatorState) drainDetail() {
+	if n == nil || n.detailCh == nil {
+		return
+	}
+	for {
+		select {
+		case res := <-n.detailCh:
+			n.applyDetailResult(res)
+		default:
+			return
+		}
+	}
+}
+
+func (n *GitNavigatorState) applyDetailResult(res detailResult) {
+	if n == nil || res.gen != n.detailGen {
+		return
+	}
+	n.detailLoading = false
+	if res.err != "" {
+		n.detailErr = res.err
+		return
+	}
+	if n.detailCache == nil {
+		n.detailCache = make(map[string]gitcore.CommitDetail)
+	}
+	n.detailCache[res.key] = res.detail
+	n.detail = res.detail
+	n.detailErr = ""
 }
 
 // Root returns the repository root directory.
@@ -239,9 +317,15 @@ func (n *GitNavigatorState) rowKey(r gitcore.GraphRow) string {
 func (n *GitNavigatorState) refreshDetail() {
 	row, ok := n.SelectedRow()
 	if !ok {
+		if n.detailCancel != nil {
+			n.detailCancel()
+			n.detailCancel = nil
+		}
+		n.detailGen++
 		n.detail = gitcore.CommitDetail{}
 		n.detailForKey = ""
 		n.detailErr = ""
+		n.detailLoading = false
 		return
 	}
 	key := n.rowKey(row)
@@ -249,14 +333,68 @@ func (n *GitNavigatorState) refreshDetail() {
 		return
 	}
 	n.detailForKey = key
-	detail, err := n.walker.Detail(row)
-	if err != nil {
-		n.detail = gitcore.CommitDetail{}
-		n.detailErr = err.Error()
+
+	if n.detailCancel != nil {
+		n.detailCancel()
+		n.detailCancel = nil
+	}
+	n.detailGen++
+	gen := n.detailGen
+
+	// Instant cache hit when stepping back to a commit already inspected.
+	if cached, hit := n.detailCache[key]; hit {
+		n.detail = cached
+		n.detailErr = ""
+		n.detailLoading = false
+		n.detailDone = nil
 		return
 	}
-	n.detail = detail
+
+	// Populate header fields immediately from GraphRow while files diff runs async.
+	n.detail = gitcore.CommitDetail{
+		Hash:          row.Hash,
+		ShortHash:     row.ShortHash,
+		Parents:       append([]string(nil), row.Parents...),
+		AuthorName:    row.AuthorName,
+		AuthorEmail:   row.AuthorEmail,
+		Date:          row.Date,
+		FullMessage:   row.FullMessage,
+		Branches:      append([]string(nil), row.Branches...),
+		Tags:          append([]string(nil), row.Tags...),
+		IsWorkingTree: row.IsWorkingTree,
+	}
 	n.detailErr = ""
+	n.detailLoading = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	n.detailCancel = cancel
+	done := make(chan struct{})
+	n.detailDone = done
+	walker := n.walker
+	dispatch := n.onDispatch
+	ch := n.detailCh
+
+	go func() {
+		defer close(done)
+		detail, err := walker.DetailContext(ctx, row)
+		if ctx.Err() != nil {
+			return
+		}
+		res := detailResult{gen: gen, key: key, detail: detail}
+		if err != nil {
+			res.err = err.Error()
+		}
+		if dispatch != nil {
+			dispatch(func() {
+				n.applyDetailResult(res)
+			})
+			return
+		}
+		select {
+		case ch <- res:
+		default:
+		}
+	}()
 }
 
 // ── Rendering (adaptive vertical / horizontal split) ──────────────────────────
@@ -311,6 +449,9 @@ func buildGraphDisplayLines(nav *GitNavigatorState, startRow, maxRows, maxLines 
 }
 
 func renderGitNavigator(width, height int, title string, focused bool, nav *GitNavigatorState, searching bool, searchText []rune, searchPos int) CellBuf {
+	if nav != nil {
+		nav.drainDetail()
+	}
 	buf := NewCellBuf(width, height)
 	if width <= 0 || height <= 0 {
 		return buf
@@ -557,6 +698,9 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	}
 	if rowY < endY {
 		hdr := fmt.Sprintf("Files (%d)", len(d.Files))
+		if nav.detailLoading {
+			hdr = "Files (loading…)"
+		}
 		drawClippedText(buf, x, rowY, w, hdr, colorYellow, colorBlue, true)
 		rowY++
 	}
