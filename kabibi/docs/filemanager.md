@@ -11,6 +11,7 @@ Toggle visibility with `Ctrl+O`. Because single printable characters go straight
 - **Prompt insertion:** `Ctrl+Enter` inserts the selected filename at the shell prompt cursor; `Ctrl+Shift+Enter` inserts its absolute path; `Ctrl+[` and `Ctrl+]` insert the left and right pane directory paths.
 - **Instant search (`Alt` + type):** Prefix match first, then start-anchored subsequence. `Left`/`Right` edit the query; `Up`/`Down` close search and navigate; clearing the query restores original selection; `Esc` closes search; `Enter` closes and activates the match.
 - **Footer layout:** Bottom border shows entry count (excluding `..`) and combined non-recursive file size (including symlinks) formatted via `platform.SystemLocale()` (fallback commas/ISO; size omitted when there are no files; hidden during instant search). Selected-item line left-aligns name (showing actual parent name for `..`) and right-aligns attributes/timestamp/size (dropping whole chunks in order: attributes, time, size when narrow; muted punctuation, cyan size digits).
+- **Git Repository Navigator & Snapshots:** `.git` entries show muted uncommitted-count and branch badges computed asynchronously; pressing `Enter` on `.git` opens the adaptive split commit-graph navigator and read-only commit snapshot browser inside the pane (`cd .git` in the shell still visits the real `.git/` directory). In snapshot mode, `F2`/`F6`/`F7`/`F8` are disabled. See [git-navigator.md](git-navigator.md).
 
 ### Keyboard Protocol & macOS `Option` Handling
 
@@ -25,4 +26,5 @@ Kabibi enables and restores Kitty keyboard reporting (`KittyDisambiguateEscapeCo
 - **Highlighting:** `chroma/v2` whole-buffer tokenization, cached (skipped for buffers > 400 KB).
 - **Clipboard:** `atotto/clipboard` with an in-app register fallback.
 - **Key bindings:** `F2` or `Ctrl+S` save, `Esc` quit (prompts if unsaved), `Ctrl+C`/`X`/`V` copy/cut/paste, `Ctrl+A` select all, `Arrows` move, `Shift+Arrows` extend selection, `Ctrl+Left`/`Right` word move, `Home`/`End`, `Ctrl+Home`/`End`, `PgUp`/`PgDn`.
+- **Read-only mode:** Supports a read-only mode (`[RO]` status indicator, blocking edits and saves) used when inspecting Git commit snapshots (`F4`).
 - **Note:** Wide runes are treated as one cell for editor cursor math.

@@ -1,6 +1,6 @@
 # In-Process Git Architecture
 
-Kabibi embeds pure-Go Git (`github.com/adrianliechti/go-git` on top of `github.com/go-git/go-git/v5`, wired through `kabibi/gitcore` and `kabibi/ui/shell/git_builtin.go`) so Git works identically on native desktops and Rusticated WASM vegetables without a host `git` binary.
+Kabibi embeds pure-Go Git (`github.com/adrianliechti/go-git` on top of `github.com/go-git/go-git/v5`, wired through `kabibi/gitcore` and `kabibi/ui/shell/git_builtin.go`) so Git works identically on native desktops and Rusticated WASM vegetables without a host `git` binary. For the interactive commit-graph navigator and read-only snapshot browser inside the file manager panels (backed by `kabibi/gitcore`'s incremental graph walker and `gitTreeFS`), see [git-navigator.md](git-navigator.md).
 
 ## 1. Settled Policies
 
