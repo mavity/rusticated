@@ -39,4 +39,33 @@ Repeatable read-only in-memory mounts (`--mount <spec>` on native/Node vegetable
 - Synthesizes intermediate directories (e.g. `/opt`) and merges `readdir` listings without duplicates across host + mounts.
 - Read-only enforcement returns `EROFS`/`EACCES` on write/create/truncate/remove/rename/mkdir/chmod/set_times/link/symlink targeting mounted paths.
 - Follows symlinks up to 40 hops (`ELOOP` on cycles) for `path_open`/`path_stat` (without `NOFOLLOW`); returns raw target for `path_readlink`.
-- Executable resolution (`kwemu_spawn.zig`) checks the mount table alongside the host filesystem so mounted toolchains execute directly from memory.
+- **Executable resolution (`kwemu_spawn.zig`):** checks the mount table alongside the host filesystem so mounted toolchains execute directly from memory.
+
+## 5. Userland-Served Mounts (`mount_open`, `mount_read`, `mount_reply`)
+
+The runtime exposes three record-oriented `"env"` imports across native (`zwasm`), Node, and browser hosts (implemented in `mohabbat/runtime/src/wasm_env.zig`, `mount_fs.zig`, and the JS host adapters, requiring zero `PalAbiTable`, PAL, or Brot changes and keeping the single `run` guest export intact):
+
+| Import | Model | Purpose |
+| --- | --- | --- |
+| `mount_open(ov, path_ptr, path_len, flags)` | Sync / `Overlapped` | Registers a userland mount at the normalized POSIX `path` and returns `mount_handle` in `result_ext` (or errno on invalid/conflicting path). `MOUNT_READONLY` restricts the mount to read-only operations. |
+| `mount_read(ov, mount_handle, buf_ptr, buf_len)` | Async (`Overlapped`) | Delivers **one complete request frame** from any guest process (`brain.wasm` or `kwemu.wasm` child). If `buf_len` is smaller than the queued frame, completes with `EMSGSIZE` and stores the required length in `continued`, leaving the request intact at the head of the queue. |
+| `mount_reply(ov, mount_handle, buf_ptr, buf_len)` | Async / Sync | Submits **one complete reply frame** keyed by `req_id`. The runtime copies results into the waiting caller's guest memory (or allocates a served handle in the caller's `HandleTable` for `OPEN`), completes the caller's `Overlapped`, and wakes it. |
+
+Generic `read` and `write` calls targeting a `mount_handle` fail explicitly with `EINVAL`, ensuring byte-stream helpers (`bufio`, `io.Copy`, `ReadFull`/`write_all`) in Go, Zig, or Rust can never split, coalesce, or misalign mount frames. Multiple concurrent `mount_read` waiters are safe because each call receives an atomic frame.
+
+### Wire Framing & Operations
+
+- **Request frame (`mount_read`):** fixed 40-byte header (`req_id: u64`, `fid: u64`, `offset: u64`, `flags: u32`, `max_len: u32`, `payload_len: u32`, `op: u8`, `_pad: [3]u8`) followed by `payload` (relative path or write data).
+- **Reply frame (`mount_reply`):** fixed 24-byte header (`req_id: u64`, `aux: u64`, `errno: u32`, `payload_len: u32`) followed by `payload` (`AbiStat`, packed `dir_read` entries, file bytes, or symlink target).
+- **Operations (`op`):**
+  - Read-only: `STAT`, `OPEN`, `READ`, `READDIR`, `READLINK`, `CLOSE` (fire-and-forget notification when a served handle is closed).
+  - Read/write (rejected with `EROFS` when `MOUNT_READONLY` is set): `WRITE`, `TRUNCATE`, `MKDIR`, `REMOVE`, `RENAME`.
+
+### Lifecycle, Cancellation & Integration
+
+- **Shared mutable `MountTable`:** `g_mounts` is mutable and refcounted/generation-guarded so dynamic mount and unmount operations are immediately visible to both `brain.wasm` and spawned `kwemu.wasm` children without dangling open handles.
+- **Unmounting (`handle_close`):** Closing `mount_handle` removes the `MountEntry`, completes all still-pending caller `Overlapped`s with `ENOENT`/`EIO`, wakes their owners, and releases server resources.
+- **Caller cancellation (`cancel`):** Canceling a parked caller `Overlapped` removes/abandons its `req_id` entry so a late `mount_reply` is safely ignored without touching reused guest memory.
+- **Windows drive paths:** Drive-qualified paths (`isWindowsDrivePath`) continue to target the host filesystem directly; userland mounts attach under normalized POSIX paths.
+- **Browser `/mount` integration:** Browser `/mount` keeps JavaScript strictly for the File System Access API picker and underlying directory handle access, while Kabibi's Go userland owns the mount lifecycle and serves read/write VFS requests over `mount_open`/`mount_read`/`mount_reply`/`handle_close`.
+- **Dynamic `--mount` / `?mount` integration:** `--mount` and `?mount` sources (toolchains, archives, remote URLs, Git HTTP repositories) integrate through the same `mount_open`/`mount_read`/`mount_reply` userland mount API and shared `MountTable`. Payloads remain **completely dynamic, downloading on the fly into the cache on first access** rather than downloading up front at startup.
