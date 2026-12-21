@@ -633,3 +633,186 @@ func TestGitRebaseInteractiveUsesBuiltinEditorHook(t *testing.T) {
 		t.Fatalf("HEAD message = %q, want %q", c.Message, "reworded by kabibi")
 	}
 }
+
+func TestGitFilterBranchSubdirectoryFilter(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	commitFile(t, root, wt, "other.txt", "ignore\n", "only other")
+	commitFile(t, root, wt, "pkg/a.txt", "one\n", "add pkg/a")
+	commitFile(t, root, wt, "other2.txt", "ignore2\n", "touch other again")
+	commitFile(t, root, wt, "pkg/b.txt", "two\n", "add pkg/b")
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	res, err := session.RunCommand(context.Background(), "git filter-branch --subdirectory-filter pkg --original refs/backup HEAD", nil, SourceUserShell, nil)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("subdirectory-filter failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	if _, err := repo.Reference(plumbing.ReferenceName("refs/backup/"+head.Name().String()), false); err != nil {
+		t.Fatalf("expected custom --original backup ref: %v", err)
+	}
+	iter, err := repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		t.Fatalf("log: %v", err)
+	}
+	var msgs []string
+	var headCommit *object.Commit
+	_ = iter.ForEach(func(c *object.Commit) error {
+		if headCommit == nil {
+			headCommit = c
+		}
+		msgs = append(msgs, commitSubject(c.Message))
+		return nil
+	})
+	if len(msgs) != 2 || msgs[0] != "add pkg/b" || msgs[1] != "add pkg/a" {
+		t.Fatalf("commits = %v, want [add pkg/b, add pkg/a]", msgs)
+	}
+	if _, err := headCommit.File("a.txt"); err != nil {
+		t.Fatalf("expected flattened a.txt: %v", err)
+	}
+	if _, err := headCommit.File("b.txt"); err != nil {
+		t.Fatalf("expected flattened b.txt: %v", err)
+	}
+}
+
+func TestGitFilterBranchIndexFilterRestoresIndex(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	commitFile(t, root, wt, "secret.txt", "pw\n", "add secret")
+	commitFile(t, root, wt, "keep.txt", "ok\n", "add keep")
+
+	indexPath := filepath.Join(root, ".git", "index")
+	origIndex, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatalf("read original index: %v", err)
+	}
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	res, err := session.RunCommand(
+		context.Background(),
+		`git filter-branch --index-filter 'git rm --cached secret.txt || true' --prune-empty HEAD`,
+		nil, SourceUserShell, nil,
+	)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("index-filter failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+
+	afterIndex, err := os.ReadFile(indexPath)
+	if err != nil || !bytes.Equal(origIndex, afterIndex) {
+		t.Fatalf("original .git/index was not restored (err %v)", err)
+	}
+
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	c, err := repo.CommitObject(head.Hash())
+	if err != nil {
+		t.Fatalf("load HEAD commit: %v", err)
+	}
+	if _, err := c.File("secret.txt"); err == nil {
+		t.Fatalf("secret.txt still present after index-filter")
+	}
+	if _, err := c.File("keep.txt"); err != nil {
+		t.Fatalf("keep.txt missing after index-filter: %v", err)
+	}
+	if len(c.ParentHashes) != 0 {
+		t.Fatalf("expected pruned empty root commit, got parents %v", c.ParentHashes)
+	}
+}
+
+func TestGitFilterBranchParentAndCommitAndTagNameFilters(t *testing.T) {
+	root, repo, wt := initRewriteTestRepo(t)
+	commitFile(t, root, wt, "a.txt", "1\n", "first")
+	h2 := commitFile(t, root, wt, "b.txt", "2\n", "second")
+	h3 := commitFile(t, root, wt, "c.txt", "3\n", "third")
+
+	// Lightweight tag on h2, annotated tag on h3.
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewTagReferenceName("v1"), h2)); err != nil {
+		t.Fatalf("create lightweight tag: %v", err)
+	}
+	if _, err := repo.CreateTag("v2", h3, &git.CreateTagOptions{
+		Tagger:  &object.Signature{Name: "Kabibi Test", Email: "test@example.test"},
+		Message: "release v2\n",
+	}); err != nil {
+		t.Fatalf("create annotated tag: %v", err)
+	}
+
+	session, err := NewExecutionSession(root)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	// Parent-filter drops all parents so HEAD becomes a single root commit; tag-name-filter adds prefix.
+	res, err := session.RunCommand(
+		context.Background(),
+		`git filter-branch --parent-filter 'cat >/dev/null' --tag-name-filter 'printf "rw-"; cat' -- --all`,
+		nil, SourceUserShell, nil,
+	)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("parent/tag-name filter failed: (exit %d, err %v, output %q)", res.ExitCode, err, res.Output)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+	hc, err := repo.CommitObject(head.Hash())
+	if err != nil {
+		t.Fatalf("load HEAD: %v", err)
+	}
+	if len(hc.ParentHashes) != 0 {
+		t.Fatalf("expected root commit after parent-filter, got parents %v", hc.ParentHashes)
+	}
+	if _, err := repo.Reference(plumbing.NewTagReferenceName("rw-v1"), false); err != nil {
+		t.Fatalf("expected rewritten lightweight tag rw-v1: %v", err)
+	}
+	annRef, err := repo.Reference(plumbing.NewTagReferenceName("rw-v2"), false)
+	if err != nil {
+		t.Fatalf("expected rewritten annotated tag rw-v2: %v", err)
+	}
+	tagObj, err := repo.TagObject(annRef.Hash())
+	if err != nil {
+		t.Fatalf("expected annotated tag object for rw-v2: %v", err)
+	}
+	if tagObj.Target != head.Hash() || tagObj.Message != "release v2\n" {
+		t.Fatalf("rw-v2 = (target %s, msg %q), want (%s, %q)", tagObj.Target, tagObj.Message, head.Hash(), "release v2\n")
+	}
+
+	// Commit-filter skips the commit whose subject is "skip-me".
+	root2, repo2, wt2 := initRewriteTestRepo(t)
+	commitFile(t, root2, wt2, "f1.txt", "1\n", "keep-one")
+	skipHash := commitFile(t, root2, wt2, "f2.txt", "2\n", "skip-me")
+	commitFile(t, root2, wt2, "f3.txt", "3\n", "keep-two")
+
+	session2, err := NewExecutionSession(root2)
+	if err != nil {
+		t.Fatalf("create session2: %v", err)
+	}
+	cmd := `git filter-branch --commit-filter 'if [ "$GIT_COMMIT" = "` + skipHash.String() + `" ]; then skip_commit "$@"; else git_commit_non_empty_tree "$@"; fi' HEAD`
+	res2, err := session2.RunCommand(context.Background(), cmd, nil, SourceUserShell, nil)
+	if err != nil || res2.ExitCode != 0 {
+		t.Fatalf("commit-filter failed: (exit %d, err %v, output %q)", res2.ExitCode, err, res2.Output)
+	}
+	head2, err := repo2.Head()
+	if err != nil {
+		t.Fatalf("read head2: %v", err)
+	}
+	iter2, err := repo2.Log(&git.LogOptions{From: head2.Hash()})
+	if err != nil {
+		t.Fatalf("log2: %v", err)
+	}
+	var msgs2 []string
+	_ = iter2.ForEach(func(c *object.Commit) error {
+		msgs2 = append(msgs2, commitSubject(c.Message))
+		return nil
+	})
+	if len(msgs2) != 2 || msgs2[0] != "keep-two" || msgs2[1] != "keep-one" {
+		t.Fatalf("commits after commit-filter = %v, want [keep-two, keep-one]", msgs2)
+	}
+}
