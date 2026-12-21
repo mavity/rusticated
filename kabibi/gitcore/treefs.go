@@ -31,6 +31,7 @@ type TreeFS struct {
 	root    *object.Tree
 	modTime time.Time
 	trees   map[string]*object.Tree
+	changes map[string]byte
 	nextFID uint64
 	handles map[uint64]treeHandle
 }
@@ -82,6 +83,154 @@ func (t *TreeFS) ModTime() time.Time {
 // Message returns the snapshot commit's message with trailing newlines trimmed.
 func (t *TreeFS) Message() string {
 	return strings.TrimRight(t.commit.Message, "\r\n")
+}
+
+// ChangeStatus returns 'A' (added), 'M' (modified), 'R' (renamed), or 0 for
+// relPath relative to the commit's first parent (or empty tree for root commits).
+// Directories follow:
+//   - 'R' if the directory is new and all its files came from a single removed directory
+//   - 'A' if the directory is new (did not exist in parent)
+//   - 'M' if the directory existed in parent and has any change inside it
+func (t *TreeFS) ChangeStatus(relPath string) byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.changes == nil {
+		t.computeChangesLocked()
+	}
+	return t.changes[cleanTreeRelPath(relPath)]
+}
+
+func (t *TreeFS) computeChangesLocked() {
+	t.changes = make(map[string]byte)
+
+	var parentTree *object.Tree
+	if len(t.commit.ParentHashes) > 0 {
+		if parent, err := t.repo.repo.CommitObject(t.commit.ParentHashes[0]); err == nil {
+			parentTree, _ = parent.Tree()
+		}
+	}
+
+	diff, err := object.DiffTree(parentTree, t.root)
+	if err != nil {
+		return
+	}
+
+	changedDirs := make(map[string]bool)
+	markAncestors := func(rel string) {
+		dir := path.Dir(rel)
+		for dir != "." && dir != "/" && dir != "" {
+			changedDirs[dir] = true
+			dir = path.Dir(dir)
+		}
+	}
+
+	// Track per-directory file origins for rename detection.
+	type dirRenameInfo struct {
+		fileCount int
+		fromDirs  map[string]bool
+	}
+	dirRenames := make(map[string]*dirRenameInfo)
+
+	// go-git's object.DiffTree emits separate delete/insert pairs without rename
+	// detection; pair exact blob hashes to detect renames cleanly.
+	deletedByHash := make(map[plumbing.Hash][]string)
+	addedList := make([]struct {
+		name string
+		hash plumbing.Hash
+	}, 0)
+
+	for _, ch := range diff {
+		fromName := cleanTreeRelPath(ch.From.Name)
+		toName := cleanTreeRelPath(ch.To.Name)
+		switch {
+		case fromName == "" && toName != "":
+			addedList = append(addedList, struct {
+				name string
+				hash plumbing.Hash
+			}{name: toName, hash: ch.To.TreeEntry.Hash})
+			markAncestors(toName)
+		case fromName != "" && toName == "":
+			deletedByHash[ch.From.TreeEntry.Hash] = append(deletedByHash[ch.From.TreeEntry.Hash], fromName)
+			markAncestors(fromName)
+		case fromName != toName:
+			t.changes[toName] = 'R'
+			markAncestors(toName)
+			markAncestors(fromName)
+			toDir := path.Dir(toName)
+			fromDir := path.Dir(fromName)
+			if toDir != "." && fromDir != "." && toDir != fromDir {
+				info := dirRenames[toDir]
+				if info == nil {
+					info = &dirRenameInfo{fromDirs: make(map[string]bool)}
+					dirRenames[toDir] = info
+				}
+				info.fileCount++
+				info.fromDirs[fromDir] = true
+			}
+		default:
+			t.changes[toName] = 'M'
+			markAncestors(toName)
+		}
+	}
+
+	for _, a := range addedList {
+		if delPaths := deletedByHash[a.hash]; len(delPaths) > 0 {
+			fromName := delPaths[0]
+			deletedByHash[a.hash] = delPaths[1:]
+			t.changes[a.name] = 'R'
+			toDir := path.Dir(a.name)
+			fromDir := path.Dir(fromName)
+			if toDir != "." && fromDir != "." && toDir != fromDir {
+				info := dirRenames[toDir]
+				if info == nil {
+					info = &dirRenameInfo{fromDirs: make(map[string]bool)}
+					dirRenames[toDir] = info
+				}
+				info.fileCount++
+				info.fromDirs[fromDir] = true
+			}
+		} else {
+			t.changes[a.name] = 'A'
+		}
+	}
+
+	for dir := range changedDirs {
+		// If directory does not exist in this commit (deleted dir), skip it.
+		newTree, err := t.root.Tree(dir)
+		if err != nil {
+			continue
+		}
+		existedInParent := false
+		if parentTree != nil {
+			if _, err := parentTree.Tree(dir); err == nil {
+				existedInParent = true
+			}
+		}
+		if existedInParent {
+			t.changes[dir] = 'M'
+			continue
+		}
+		// New directory: check if all files in it came from a single removed directory.
+		if info := dirRenames[dir]; info != nil && len(info.fromDirs) == 1 {
+			var srcDir string
+			for d := range info.fromDirs {
+				srcDir = d
+			}
+			_, stillExists := t.root.Tree(srcDir)
+			if stillExists != nil {
+				totalFiles := 0
+				_ = newTree.Files().ForEach(func(_ *object.File) error {
+					totalFiles++
+					return nil
+				})
+				if totalFiles > 0 && totalFiles == info.fileCount {
+					t.changes[dir] = 'R'
+					continue
+				}
+			}
+		}
+		t.changes[dir] = 'A'
+	}
 }
 
 func cleanTreeRelPath(p string) string {

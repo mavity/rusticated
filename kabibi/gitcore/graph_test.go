@@ -191,3 +191,78 @@ func TestTreeFSUsermountAndNativeHelpers(t *testing.T) {
 		t.Fatalf("ReadFile(sub/a.txt) = %q, err=%v", string(raw), err)
 	}
 }
+
+func TestTreeFSChangeStatusDirsAndFiles(t *testing.T) {
+	dir := t.TempDir()
+	r, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := r.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	when := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	commit := func(msg string) plumbing.Hash {
+		t.Helper()
+		h, err := wt.Commit(msg, &git.CommitOptions{
+			Author: &object.Signature{Name: "Test", Email: "t@e.com", When: when},
+		})
+		if err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		when = when.Add(time.Minute)
+		return h
+	}
+	write := func(rel, data string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(data), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := wt.Add(rel); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+
+	write("existing/keep.txt", "keep\n")
+	write("olddir/moved.txt", "same-exact-content-for-rename-detection\n")
+	commit("base")
+
+	// 1. Modify existing file inside existing dir -> file M, dir M
+	write("existing/keep.txt", "keep-modified\n")
+	// 2. Add new file inside brand new dir -> file A, dir A
+	write("newdir/fresh.txt", "fresh\n")
+	// 3. Rename olddir/moved.txt -> renameddir/moved.txt (olddir removed) -> file R, dir R
+	write("renameddir/moved.txt", "same-exact-content-for-rename-detection\n")
+	if _, err := wt.Remove("olddir/moved.txt"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	h2 := commit("changes")
+
+	repo, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	tfs, err := OpenTreeFS(repo, h2.String())
+	if err != nil {
+		t.Fatalf("OpenTreeFS: %v", err)
+	}
+
+	cases := map[string]byte{
+		"existing/keep.txt":    'M',
+		"existing":             'M',
+		"newdir/fresh.txt":     'A',
+		"newdir":               'A',
+		"renameddir/moved.txt": 'R',
+		"renameddir":           'R',
+	}
+	for p, want := range cases {
+		if got := tfs.ChangeStatus(p); got != want {
+			t.Errorf("ChangeStatus(%q) = %q, want %q", p, got, want)
+		}
+	}
+}

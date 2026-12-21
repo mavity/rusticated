@@ -109,6 +109,47 @@ func (w *AppWidget) openSnapshotEditor(pane *filemanager.FilePaneWidget, tfs *gi
 	w.invalidate()
 }
 
+func (w *AppWidget) syncPaneToShellDir(pane *filemanager.FilePaneWidget, cwd string) {
+	if pane == nil || cwd == "" {
+		return
+	}
+	switch pane.Mode() {
+	case filemanager.GitNavMode:
+		// If the user ran `cd <path>` (including `cd .git`), leave the Git Navigator.
+		if filepath.Clean(cwd) != filepath.Clean(pane.SnapshotRepoRoot()) {
+			pane.ResetToDirMode()
+			_ = pane.LoadDir(cwd)
+		}
+		return
+	case filemanager.GitSnapshotMode:
+		mp := pane.SnapshotMountPath()
+		if mp != "" {
+			cleanCWD := strings.TrimRight(strings.ReplaceAll(cwd, `\`, "/"), "/")
+			cleanMP := strings.TrimRight(strings.ReplaceAll(mp, `\`, "/"), "/")
+			if cleanCWD == cleanMP || strings.HasPrefix(cleanCWD, cleanMP+"/") {
+				if cleanCWD != strings.TrimRight(strings.ReplaceAll(pane.Dir(), `\`, "/"), "/") {
+					_ = pane.LoadDir(cwd)
+				}
+				return
+			}
+		} else if filepath.Clean(cwd) == filepath.Clean(pane.SnapshotRepoRoot()) {
+			return
+		}
+		repoRoot := pane.SnapshotRepoRoot()
+		commitHash := pane.SnapshotCommitHash()
+		pane.ResetToDirMode()
+		_ = w.snapshotMounts.Release(repoRoot, commitHash)
+		_ = pane.LoadDir(cwd)
+		return
+	default:
+		if filepath.Clean(cwd) != filepath.Clean(pane.Dir()) {
+			_ = pane.LoadDir(cwd)
+		} else {
+			_ = pane.Refresh()
+		}
+	}
+}
+
 func (w *AppWidget) guardSnapshotReadOnly(active *filemanager.FilePaneWidget) bool {
 	if active == nil || active.Mode() != filemanager.GitSnapshotMode {
 		return false
