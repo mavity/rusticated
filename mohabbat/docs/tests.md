@@ -30,7 +30,7 @@ Every runner subprocess executes under a stdio idle watchdog (`--stdio-idle-time
 | **Go** | `wasm-mohabbat`, `wasm-node` | Builds Rusticated WASM test binary (`-overlay`, dep patches, `_initialize` → `run`) and runs via `go tool test2json -p <pkg> -t <host> ... -- -test.v=test2json` |
 | **Zig** | `native` (`pal`, `brot/unix`, `runtime`) | `zig test --test-runner <zig_test_runner.zig> [--test-filter <pat>]` iterating `builtin.test_functions` (avoids `std.zig.Server`) |
 | **Rust** | `wasm32-rusticated-unknown-unknown` | `cargo test` against `rusticated-test` and the payload-free runner using a fresh per-run Cargo target directory; parses libtest output |
-| **Node** | `native` (`mohabbat/js/node`, `kabibi/vscode`) | `node --test --test-reporter=tap` |
+| **Node** | `native` (`mohabbat/js/node`, `mohabbat/js/browser`, `mohabbat/build/templates`, `kabibi/vscode`) | `node --test --test-reporter=tap` |
 
 ## 4. ABI Suite & Build Artifact Gates
 

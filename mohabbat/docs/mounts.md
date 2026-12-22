@@ -11,8 +11,8 @@ Repeatable read-only in-memory mounts (`--mount <spec>` on native/Node vegetable
   1. If `<spec>` matches a Windows drive path (`^[A-Za-z]:[\\/]`) or URL scheme (`^[A-Za-z][A-Za-z0-9+.-]*://`), treat the entire string as `<source>` with its default mount path.
   2. Otherwise, if `<spec>` contains `:`, split on the **first `:`**: left = `<mount-path>` (normalized POSIX absolute path; reject empty or traversal escaping `/`), right = `<source>`.
   3. Otherwise, entire string is `<source>` with its default mount path:
-     - Archives: `/opt/<basename>` stripping compound (`.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`) then single (`.tgz`, `.txz`, `.tzst`, `.tbz2`, `.zip`, `.apk`, `.tar`, `.gz`, `.xz`, `.zst`, `.bz2`) extensions.
-     - Git HTTP repos: `/opt/<repo-name>` (last URL segment with `.git` stripped).
+     - Archives & generic Git HTTP repos: `/opt/<name>` (last URL segment with compression/archive or `.git` extensions stripped).
+     - Browser `?mount=` GitHub repos (`github.com/<owner>/<repo>[/tree/<ref>]`): `/home/user/<repo>` so mounted repos appear directly in the browser shell's default home directory (explicit `<mount-path>:<source>` overrides this; native `--mount` continues to use `/opt/<repo>`).
 
 ## 2. Built-in AArch64 Toolchains & Caching
 
@@ -32,6 +32,11 @@ Repeatable read-only in-memory mounts (`--mount <spec>` on native/Node vegetable
 
 - **Archives (`mount_archive.zig`):** Magic-byte detection — ZIP (`50 4B 03 04`/`05 06`), gzip (`1F 8B`), XZ (`FD 37 7A 58 5A 00`), Zstd (`28 B5 2F FD`), bzip2 (`42 5A 68`), raw tar (`ustar` at offset 257). Preserves POSIX executable modes and symlinks; non-toolchain archives mount without stripping top-level directories.
 - **Micro-Git (`mount_git.zig`):** Probes any HTTP(S) URL with `GET <url>/info/refs?service=git-upload-pack` (retrying once with `.git`), parses pkt-line frames for `HEAD` OID + capabilities (`side-band-64k`, `ofs-delta`, `shallow`, `no-progress`), posts `want <head> ... / deepen 1 / 0000 / done`, demultiplexes side-band channel `1`, decodes `PACK` v2 (`OBJ_COMMIT`, `OBJ_TREE`, `OBJ_BLOB`, `OBJ_TAG`, `OBJ_OFS_DELTA`, `OBJ_REF_DELTA`), and checks out the `HEAD` tree into memory.
+- **Browser Lazy GitHub Mount (`browser-mount.js`, `GitHubLazyMount`):** For `github.com/<owner>/<repo>[/tree/<ref>]` URLs in `?mount=`, `bootstrapMounts` uses the GitHub API directly before attempting `git-upload-pack` (avoiding CORS-failing probes on `github.com`):
+  - **Surface-level boot:** Resolves `default_branch` (only when `<ref>` is omitted) and fetches only the non-recursive root tree (`GET /repos/{owner}/{repo}/git/trees/{ref}`), avoiding `?recursive=1` truncation and eager blob downloads.
+  - **Lazy directory loading:** Subdirectories are fetched on demand via `GET /repos/{owner}/{repo}/git/trees/{tree_sha}` (supporting up to 100,000 entries per directory and preserving `100755` executable modes and `120000` symlinks). Loaded directory metadata is cached in memory with in-flight request deduplication; negative `stat` lookups inside already-loaded directories incur zero network requests.
+  - **On-demand file reads:** Metadata entries leave `content` unset; `path_open` / `getEntry` fetches file bytes on demand from `raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}` (not subject to the 60 req/hr unauthenticated `api.github.com` limit) without caching file bytes in `entries`. Symlink targets (`120000`) are resolved lazily on `statEntry` / `readlink`.
+  - **Caveats:** Unauthenticated `api.github.com` directory lookups share GitHub's 60 req/hr per-IP limit (so deep recursive walks across many directories can hit rate limits). In the browser overlay VFS (`createBrowserFilesystem`), `baseFS` (IndexedDB) takes precedence over mounts, so a pre-existing `/home/user/<repo>` entry in IndexedDB shadows the mount.
 
 ## 4. Overlay VFS Semantics (`mount_fs.zig`)
 
