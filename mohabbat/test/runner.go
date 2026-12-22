@@ -790,6 +790,8 @@ var zigTestSources = []zigTestSource{
 
 var nodeTestRoots = []string{
 	"mohabbat/js/node",
+	"mohabbat/js/browser",
+	"mohabbat/build/templates",
 	"kabibi/vscode",
 }
 
@@ -870,7 +872,7 @@ func (r *testRun) discoverNodeTestFiles() ([]string, error) {
 				}
 				return nil
 			}
-			if strings.HasSuffix(name, ".test.js") || strings.HasSuffix(name, ".test.mjs") {
+			if strings.HasSuffix(name, ".test.js") || strings.HasSuffix(name, ".test.mjs") || strings.HasSuffix(name, ".test.cjs") {
 				rel, err := filepath.Rel(r.root, path)
 				if err != nil {
 					return err

@@ -69,6 +69,12 @@
       case 'toolchain_node':
         return '/';
       default: {
+        if (kind === 'url') {
+          const gh = parseGitHubRepoUrl(source);
+          if (gh) {
+            return '/home/user/' + gh.repo;
+          }
+        }
         let s = String(source || '');
         if (kind === 'url') {
           const q = s.indexOf('?');
@@ -826,6 +832,250 @@
     return null;
   }
 
+  class GitHubLazyMount {
+    constructor(mountPoint, opts) {
+      this.mountPoint = normalizePosixMountPath(mountPoint);
+      this.owner = opts.owner;
+      this.repo = opts.repo;
+      this.ref = opts.ref;
+      this.encodedRef = opts.ref.split('/').map((s) => encodeURIComponent(s)).join('/');
+      this.name = opts.name || `github:${this.owner}/${this.repo}@${this.ref}`;
+      this.fetchFn = opts.fetchFn;
+      this.apiHeaders = opts.apiHeaders || { Accept: 'application/vnd.github+json' };
+      this.binDirs = [];
+      this.env = {};
+      this.readOnly = true;
+      this.entries = new Map();
+      this.dirs = new Map();
+      this._loadedDirs = new Set();
+      this._inflightDirs = new Map();
+      this._treeShas = new Map();
+
+      this.entries.set(this.mountPoint, {
+        path: this.mountPoint,
+        type: 'dir',
+        mode: 0o755,
+        size: 0,
+        mtime: Date.now()
+      });
+      this.dirs.set(this.mountPoint, new Set());
+      if (opts.rootTreeSha) {
+        this._treeShas.set(this.mountPoint, opts.rootTreeSha);
+      }
+      if (Array.isArray(opts.rootEntries)) {
+        this._populateDir(this.mountPoint, opts.rootEntries);
+      }
+    }
+
+    _relPath(normPath) {
+      if (normPath === this.mountPoint) return '';
+      if (this.mountPoint === '/') return normPath.slice(1);
+      return normPath.slice(this.mountPoint.length + 1);
+    }
+
+    _joinPath(parentNorm, name) {
+      return parentNorm === '/' ? `/${name}` : `${parentNorm}/${name}`;
+    }
+
+    _rawUrl(relPath) {
+      const encodedPath = relPath.split('/').map((s) => encodeURIComponent(s)).join('/');
+      return `https://raw.githubusercontent.com/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}/${this.encodedRef}/${encodedPath}`;
+    }
+
+    _populateDir(dirNorm, items) {
+      let childSet = this.dirs.get(dirNorm);
+      if (!childSet) {
+        childSet = new Set();
+        this.dirs.set(dirNorm, childSet);
+      }
+      const now = Date.now();
+      for (const item of items) {
+        if (!item || !item.path || item.path.includes('/')) continue;
+        const childPath = normalizePosixMountPath(this._joinPath(dirNorm, item.path));
+        childSet.add(childPath);
+        if (item.type === 'tree') {
+          this.entries.set(childPath, {
+            path: childPath,
+            type: 'dir',
+            mode: 0o755,
+            size: 0,
+            mtime: now
+          });
+          if (!this.dirs.has(childPath)) this.dirs.set(childPath, new Set());
+          if (item.sha) this._treeShas.set(childPath, item.sha);
+        } else if (item.mode === '120000') {
+          this.entries.set(childPath, {
+            path: childPath,
+            type: 'symlink',
+            mode: 0o777,
+            size: Number(item.size || 0),
+            mtime: now,
+            target: null,
+            relPath: this._relPath(childPath)
+          });
+        } else if (item.type === 'blob') {
+          const mode = item.mode === '100755' ? 0o755 : 0o644;
+          this.entries.set(childPath, {
+            path: childPath,
+            type: 'file',
+            mode,
+            size: Number(item.size || 0),
+            mtime: now,
+            relPath: this._relPath(childPath)
+          });
+        }
+      }
+      this._loadedDirs.add(dirNorm);
+    }
+
+    async _ensureDirLoaded(dirNorm) {
+      if (this._loadedDirs.has(dirNorm)) return true;
+      const inflight = this._inflightDirs.get(dirNorm);
+      if (inflight) return inflight;
+      const sha = this._treeShas.get(dirNorm);
+      if (!sha) return false;
+
+      const promise = (async () => {
+        const url = `https://api.github.com/repos/${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}/git/trees/${encodeURIComponent(sha)}`;
+        const resp = await this.fetchFn(url, { headers: this.apiHeaders });
+        if (!resp || !resp.ok) {
+          throw new Error(`GitHub tree fetch failed for ${this.owner}/${this.repo} (${dirNorm}): HTTP ${resp ? resp.status : 'error'}`);
+        }
+        const json = await resp.json();
+        const items = Array.isArray(json && json.tree) ? json.tree : [];
+        this._populateDir(dirNorm, items);
+        return true;
+      })().finally(() => {
+        this._inflightDirs.delete(dirNorm);
+      });
+
+      this._inflightDirs.set(dirNorm, promise);
+      return promise;
+    }
+
+    async _ensureAncestorsLoaded(targetNorm) {
+      if (targetNorm === this.mountPoint) {
+        return this._ensureDirLoaded(this.mountPoint);
+      }
+      const rel = this._relPath(targetNorm);
+      const segs = rel.split('/').filter(Boolean);
+      let cur = this.mountPoint;
+      for (let i = 0; i < segs.length - 1; i++) {
+        const loaded = await this._ensureDirLoaded(cur);
+        if (!loaded) return false;
+        const next = normalizePosixMountPath(this._joinPath(cur, segs[i]));
+        const nextEnt = this.entries.get(next);
+        if (!nextEnt || nextEnt.type !== 'dir') return false;
+        cur = next;
+      }
+      return this._ensureDirLoaded(cur);
+    }
+
+    async _fetchRawBytes(relPath) {
+      const resp = await this.fetchFn(this._rawUrl(relPath));
+      if (!resp || !resp.ok) {
+        throw new Error(`GitHub raw fetch failed for ${relPath}: HTTP ${resp ? resp.status : 'error'}`);
+      }
+      return new Uint8Array(await resp.arrayBuffer());
+    }
+
+    covers(path) {
+      const norm = normalizePosixMountPath(path);
+      return this.mountPoint === '/' || norm === this.mountPoint || norm.startsWith(this.mountPoint + '/');
+    }
+
+    hasExactEntry(path) {
+      return this.entries.has(normalizePosixMountPath(path));
+    }
+
+    async statEntry(path) {
+      const norm = normalizePosixMountPath(path);
+      if (!this.covers(norm)) return null;
+      if (norm !== this.mountPoint) {
+        const ok = await this._ensureAncestorsLoaded(norm);
+        if (!ok) return null;
+      }
+      const ent = this.entries.get(norm);
+      if (!ent) return null;
+      if (ent.type === 'symlink') {
+        if (ent.target === null) {
+          const raw = await this._fetchRawBytes(ent.relPath);
+          ent.target = new TextDecoder().decode(raw);
+          ent.size = raw.byteLength;
+        }
+        return {
+          path: ent.path,
+          type: 'symlink',
+          target: ent.target,
+          mode: ent.mode,
+          size: ent.size,
+          mtime: ent.mtime
+        };
+      }
+      return {
+        path: ent.path,
+        type: ent.type,
+        mode: ent.mode,
+        size: ent.size,
+        mtime: ent.mtime
+      };
+    }
+
+    async readdir(path) {
+      const norm = normalizePosixMountPath(path);
+      if (!this.covers(norm)) return null;
+      if (norm !== this.mountPoint) {
+        const ok = await this._ensureAncestorsLoaded(norm);
+        if (!ok) return null;
+      }
+      const ent = this.entries.get(norm);
+      if (!ent || ent.type !== 'dir') return null;
+      await this._ensureDirLoaded(norm);
+      const children = this.dirs.get(norm);
+      if (!children) return [];
+      const out = [];
+      for (const childPath of children) {
+        const child = this.entries.get(childPath);
+        if (child) {
+          out.push({
+            path: child.path,
+            type: child.type,
+            mode: child.mode,
+            size: child.size,
+            mtime: child.mtime
+          });
+        }
+      }
+      return out;
+    }
+
+    async getEntry(path) {
+      const norm = normalizePosixMountPath(path);
+      if (!this.covers(norm)) return null;
+      if (norm !== this.mountPoint) {
+        const ok = await this._ensureAncestorsLoaded(norm);
+        if (!ok) return null;
+      }
+      const ent = this.entries.get(norm);
+      if (!ent) return null;
+      if (ent.type === 'dir') {
+        return { path: ent.path, type: 'dir', mode: ent.mode, size: 0, mtime: ent.mtime };
+      }
+      if (ent.type === 'symlink') {
+        return this.statEntry(norm);
+      }
+      const bytes = await this._fetchRawBytes(ent.relPath);
+      return {
+        path: ent.path,
+        type: 'file',
+        mode: ent.mode,
+        size: bytes.byteLength,
+        mtime: ent.mtime,
+        content: bytes
+      };
+    }
+  }
+
   async function tryGitHubApiMount(fetchFn, fs, mountPoint, baseUrl) {
     const gh = parseGitHubRepoUrl(baseUrl);
     if (!gh) return null;
@@ -845,7 +1095,7 @@
     }
 
     const treeResp = await fetchFn(
-      `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/git/trees/${encodeURIComponent(ref)}`,
       { headers: apiHeaders }
     );
     if (!treeResp || !treeResp.ok) {
@@ -854,37 +1104,15 @@
     const treeJson = await treeResp.json();
     const entries = Array.isArray(treeJson && treeJson.tree) ? treeJson.tree : [];
 
-    const mount = new MemoryTreeMount(mountPoint, `github:${gh.owner}/${gh.repo}@${ref}`);
-    const blobs = [];
-    for (const item of entries) {
-      if (!item || !item.path) continue;
-      if (item.type === 'tree') {
-        mount.addDir(item.path, 0o755);
-      } else if (item.type === 'blob') {
-        const mode = item.mode === '100755' ? 0o755 : 0o644;
-        blobs.push({ path: item.path, mode });
-      }
-    }
-
-    const encodedRef = ref.split('/').map((s) => encodeURIComponent(s)).join('/');
-    const concurrency = 12;
-    let nextIdx = 0;
-    const worker = async () => {
-      while (nextIdx < blobs.length) {
-        const item = blobs[nextIdx++];
-        const encodedPath = item.path.split('/').map((s) => encodeURIComponent(s)).join('/');
-        const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/${encodedRef}/${encodedPath}`;
-        const blobResp = await fetchFn(rawUrl);
-        if (!blobResp || !blobResp.ok) {
-          throw new Error(`GitHub raw fetch failed for ${item.path}: HTTP ${blobResp ? blobResp.status : 'error'}`);
-        }
-        mount.addFile(item.path, new Uint8Array(await blobResp.arrayBuffer()), item.mode);
-      }
-    };
-    const workers = [];
-    const count = Math.min(concurrency, blobs.length);
-    for (let i = 0; i < count; i++) workers.push(worker());
-    await Promise.all(workers);
+    const mount = new GitHubLazyMount(mountPoint, {
+      owner: gh.owner,
+      repo: gh.repo,
+      ref,
+      fetchFn,
+      apiHeaders,
+      rootTreeSha: treeJson && treeJson.sha ? treeJson.sha : null,
+      rootEntries: entries
+    });
 
     fs.addMount(mount);
     return mount;
@@ -920,14 +1148,16 @@
       if (!fetchFn) throw new Error('fetch unavailable for ?mount=');
       log(`[mount] fetching ${spec.source} -> ${spec.mountPath}...\r\n`);
 
-      const gitMount = await tryGitClone(fetchFn, fs, spec.mountPath, spec.source);
-      if (gitMount) {
-        results.push(spec);
-        continue;
+      if (parseGitHubRepoUrl(spec.source)) {
+        const ghMount = await tryGitHubApiMount(fetchFn, fs, spec.mountPath, spec.source);
+        if (ghMount) {
+          results.push(spec);
+          continue;
+        }
       }
 
-      const ghMount = await tryGitHubApiMount(fetchFn, fs, spec.mountPath, spec.source);
-      if (ghMount) {
+      const gitMount = await tryGitClone(fetchFn, fs, spec.mountPath, spec.source);
+      if (gitMount) {
         results.push(spec);
         continue;
       }
@@ -957,6 +1187,8 @@
     classifySource,
     stripCompressionExtensions,
     MemoryTreeMount,
+    GitHubLazyMount,
+    parseGitHubRepoUrl,
     detectArchiveFormat,
     parseTarIntoMount,
     unpackArchiveToMount,

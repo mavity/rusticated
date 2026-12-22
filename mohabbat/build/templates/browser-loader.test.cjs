@@ -50,8 +50,13 @@ test('parseMountSpec matches native mount_args rules', () => {
     kind: 'toolchain_c'
   });
   assert.deepEqual(MohabbatMount.parseMountSpec('https://github.com/org/myrepo.git'), {
-    mountPath: '/opt/myrepo',
+    mountPath: '/home/user/myrepo',
     source: 'https://github.com/org/myrepo.git',
+    kind: 'url'
+  });
+  assert.deepEqual(MohabbatMount.parseMountSpec('https://github.com/microsoft/typescript/tree/main'), {
+    mountPath: '/home/user/typescript',
+    source: 'https://github.com/microsoft/typescript/tree/main',
     kind: 'url'
   });
   assert.deepEqual(MohabbatMount.parseMountSpec('/work:https://example.com/sdk.tar.gz'), {
@@ -325,15 +330,17 @@ test('downloadLoadedArtifact uses .exe on Windows and .sh on Linux/macOS', () =>
   }
 });
 
-test('bootstrapMounts falls back to GitHub API + raw when git smart-HTTP is blocked by CORS', async () => {
+test('bootstrapMounts mounts GitHub repos lazily at /home/user/<repo> via Git Trees API + raw', async () => {
   const added = [];
   const fakeFS = {
     addMount(m) { added.push(m); }
   };
 
+  const calls = [];
   const mockFetch = async (url) => {
+    calls.push(url);
     if (url.includes('/info/refs?service=git-upload-pack')) {
-      throw new TypeError('Failed to fetch');
+      throw new Error(`Should not probe git-upload-pack for github.com: ${url}`);
     }
     if (url === 'https://api.github.com/repos/mavity/rusticated') {
       return {
@@ -342,16 +349,32 @@ test('bootstrapMounts falls back to GitHub API + raw when git smart-HTTP is bloc
         async json() { return { default_branch: 'main' }; }
       };
     }
-    if (url === 'https://api.github.com/repos/mavity/rusticated/git/trees/main?recursive=1') {
+    if (url === 'https://api.github.com/repos/mavity/rusticated/git/trees/main') {
       return {
         ok: true,
         status: 200,
         async json() {
           return {
+            sha: 'root-sha',
             tree: [
-              { path: 'kabibi', type: 'tree', mode: '040000' },
-              { path: 'README.md', type: 'blob', mode: '100644' },
-              { path: 'kabibi/run.sh', type: 'blob', mode: '100755' }
+              { path: 'kabibi', type: 'tree', mode: '040000', sha: 'kabibi-sha' },
+              { path: 'README.md', type: 'blob', mode: '100644', size: 13 },
+              { path: 'latest', type: 'blob', mode: '120000', size: 9 }
+            ]
+          };
+        }
+      };
+    }
+    if (url === 'https://api.github.com/repos/mavity/rusticated/git/trees/kabibi-sha') {
+      await new Promise((r) => setTimeout(r, 10));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            sha: 'kabibi-sha',
+            tree: [
+              { path: 'run.sh', type: 'blob', mode: '100755', size: 18 }
             ]
           };
         }
@@ -359,6 +382,10 @@ test('bootstrapMounts falls back to GitHub API + raw when git smart-HTTP is bloc
     }
     if (url === 'https://raw.githubusercontent.com/mavity/rusticated/main/README.md') {
       const data = Buffer.from('# Rusticated\n');
+      return { ok: true, status: 200, async arrayBuffer() { return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); } };
+    }
+    if (url === 'https://raw.githubusercontent.com/mavity/rusticated/main/latest') {
+      const data = Buffer.from('README.md');
       return { ok: true, status: 200, async arrayBuffer() { return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); } };
     }
     if (url === 'https://raw.githubusercontent.com/mavity/rusticated/main/kabibi/run.sh') {
@@ -374,13 +401,58 @@ test('bootstrapMounts falls back to GitHub API + raw when git smart-HTTP is bloc
   assert.equal(added.length, 1);
 
   const m = added[0];
-  assert.equal(m.mountPoint, '/opt/rusticated');
-  const readme = await m.getEntry('/opt/rusticated/README.md');
+  assert.equal(m.mountPoint, '/home/user/rusticated');
+  assert.deepEqual(calls, [
+    'https://api.github.com/repos/mavity/rusticated',
+    'https://api.github.com/repos/mavity/rusticated/git/trees/main'
+  ]);
+
+  // Negative stat in already-loaded root dir must not issue any network request.
+  assert.equal(await m.statEntry('/home/user/rusticated/.git'), null);
+  assert.equal(calls.length, 2);
+
+  // readdir on root returns shallow entries without fetching raw files or symlink targets.
+  const rootEntries = await m.readdir('/home/user/rusticated');
+  assert.equal(rootEntries.length, 3);
+  assert.equal(calls.length, 2);
+
+  // statEntry on README.md uses cached root metadata (0 extra requests, no content).
+  const readmeStat = await m.statEntry('/home/user/rusticated/README.md');
+  assert.ok(readmeStat);
+  assert.equal(readmeStat.content, undefined);
+  assert.equal(readmeStat.size, 13);
+  assert.equal(calls.length, 2);
+
+  // statEntry on symlink lazily fetches its target.
+  const linkStat = await m.statEntry('/home/user/rusticated/latest');
+  assert.ok(linkStat);
+  assert.equal(linkStat.type, 'symlink');
+  assert.equal(linkStat.target, 'README.md');
+  assert.equal(calls.length, 3);
+
+  // Concurrent nested lookups deduplicate the subdirectory tree fetch.
+  const [dirList, scriptStat] = await Promise.all([
+    m.readdir('/home/user/rusticated/kabibi'),
+    m.statEntry('/home/user/rusticated/kabibi/run.sh')
+  ]);
+  assert.equal(dirList.length, 1);
+  assert.equal(scriptStat.mode, 0o755);
+  assert.equal(
+    calls.filter((u) => u.endsWith('/git/trees/kabibi-sha')).length,
+    1
+  );
+
+  // getEntry fetches raw bytes on demand without caching content in m.entries.
+  const readme = await m.getEntry('/home/user/rusticated/README.md');
   assert.ok(readme);
   assert.equal(Buffer.from(readme.content).toString('utf8'), '# Rusticated\n');
-  const script = await m.getEntry('/opt/rusticated/kabibi/run.sh');
+  assert.equal(m.entries.get('/home/user/rusticated/README.md').content, undefined);
+
+  const script = await m.getEntry('/home/user/rusticated/kabibi/run.sh');
   assert.ok(script);
   assert.equal(script.mode, 0o755);
+  assert.equal(Buffer.from(script.content).toString('utf8'), '#!/bin/sh\necho ok\n');
+  assert.equal(m.entries.get('/home/user/rusticated/kabibi/run.sh').content, undefined);
 });
 
 test('MohabbatBrowser emits Kitty CSI u for Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+[, and Ctrl+]', async () => {
