@@ -112,16 +112,85 @@ fn pageAlign(n: usize) usize {
 
 // ─── PalAbiTable Implementations ─────────────────────────────────────────────
 
+fn trackAlloc(s: *PalState, ptr: [*]u8, size: usize) void {
+    for (&s.alloc_track_inline) |*e| {
+        if (e.ptr == null) {
+            e.* = .{ .ptr = ptr, .size = size };
+            return;
+        }
+    }
+    var node = s.alloc_track_head;
+    while (node) |n| : (node = n.next) {
+        for (&n.entries) |*e| {
+            if (e.ptr == null) {
+                e.* = .{ .ptr = ptr, .size = size };
+                return;
+            }
+        }
+    }
+    const va = s.p_virtual_alloc orelse return;
+    const raw = va(null, pageAlign(@sizeOf(mem.AllocTrackNode)), 0x3000, 0x04) orelse return;
+    const new_node: *mem.AllocTrackNode = @ptrCast(@alignCast(raw));
+    new_node.* = .{ .next = s.alloc_track_head };
+    new_node.entries[0] = .{ .ptr = ptr, .size = size };
+    s.alloc_track_head = new_node;
+}
+
+fn untrackAlloc(s: *PalState, ptr: [*]u8) void {
+    for (&s.alloc_track_inline) |*e| {
+        if (e.ptr == ptr) {
+            e.* = .{};
+            return;
+        }
+    }
+    var node = s.alloc_track_head;
+    while (node) |n| : (node = n.next) {
+        for (&n.entries) |*e| {
+            if (e.ptr == ptr) {
+                e.* = .{};
+                return;
+            }
+        }
+    }
+}
+
+fn freeAllTrackedAllocs(s: *PalState) void {
+    const vf = s.p_virtual_free orelse return;
+    for (&s.alloc_track_inline) |*e| {
+        if (e.ptr) |p| {
+            _ = vf(p, 0, 0x8000);
+            e.* = .{};
+        }
+    }
+    var node = s.alloc_track_head;
+    while (node) |n| {
+        const next = n.next;
+        for (&n.entries) |*e| {
+            if (e.ptr) |p| {
+                _ = vf(p, 0, 0x8000);
+                e.* = .{};
+            }
+        }
+        _ = vf(@ptrCast(n), 0, 0x8000);
+        node = next;
+    }
+    s.alloc_track_head = null;
+}
+
 fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(win.win_cc) ?[*]u8 {
     const s = statePtr();
     const va = s.p_virtual_alloc orelse return null;
-    if (flags == pal_abi.MEM_RESERVE_ONLY) {
+    const aligned = pageAlign(@max(size, 1));
+    const ptr = if (flags == pal_abi.MEM_RESERVE_ONLY)
         // MEM_RESERVE = 0x2000, PAGE_NOACCESS = 0x01
-        return va(null, pageAlign(@max(size, 1)), 0x2000, 0x01);
-    }
-    const prot: u32 = if (flags == pal_abi.MEM_CODE_EXEC_RX) 0x20 else 0x04;
-    // MEM_COMMIT | MEM_RESERVE = 0x3000
-    return va(null, pageAlign(@max(size, 1)), 0x3000, prot);
+        va(null, aligned, 0x2000, 0x01)
+    else blk: {
+        const prot: u32 = if (flags == pal_abi.MEM_CODE_EXEC_RX) 0x20 else 0x04;
+        // MEM_COMMIT | MEM_RESERVE = 0x3000
+        break :blk va(null, aligned, 0x3000, prot);
+    };
+    if (ptr) |p| trackAlloc(s, p, aligned);
+    return ptr;
 }
 
 fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(win.win_cc) i32 {
@@ -139,6 +208,7 @@ fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(win.win_cc) i32 {
 
 fn abiFreeMem(ptr: [*]u8, _: usize) callconv(win.win_cc) void {
     const s = statePtr();
+    untrackAlloc(s, ptr);
     if (s.p_virtual_free) |vf| {
         _ = vf(ptr, 0, 0x8000); // MEM_RELEASE
     }
@@ -179,8 +249,194 @@ fn prepareProcessExit(s: *PalState, code: i32) i32 {
     return code;
 }
 
-fn abiProcessExit(code: i32) callconv(win.win_cc) noreturn {
+fn stageWindowsReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
+    if (s.reload_pending) return pal_abi.ERROR_INVALID;
+    if (req.pal_len == 0 or req.runtime_len == 0 or req.wasm_len == 0) return pal_abi.ERROR_INVALID;
+    const va = s.p_virtual_alloc orelse return pal_abi.ERROR_UNSUPPORTED;
+    const vf = s.p_virtual_free orelse return pal_abi.ERROR_UNSUPPORTED;
+
+    const pal_code_aligned = pageAlign(req.pal_len);
+    const new_pal_total = pal_abi.PREFIX_ABI_OFFSET + pal_code_aligned;
+    const new_pal_base = va(null, new_pal_total, 0x3000, 0x04) orelse return pal_abi.ERROR_NOMEM;
+    @memcpy((new_pal_base + pal_abi.PREFIX_ABI_OFFSET)[0..req.pal_len], req.pal_ptr[0..req.pal_len]);
+
+    const payload_total_raw = req.runtime_len + req.wasm_len + req.kwemu_len + req.state_len;
+    const payload_total = pageAlign(@max(payload_total_raw, 1));
+    const payload_base = va(null, payload_total, 0x3000, 0x04) orelse {
+        _ = vf(new_pal_base, 0, 0x8000);
+        return pal_abi.ERROR_NOMEM;
+    };
+
+    var off: usize = 0;
+    const rt_dst = payload_base + off;
+    @memcpy(rt_dst[0..req.runtime_len], req.runtime_ptr[0..req.runtime_len]);
+    off += req.runtime_len;
+
+    const wasm_dst = payload_base + off;
+    @memcpy(wasm_dst[0..req.wasm_len], req.wasm_ptr[0..req.wasm_len]);
+    off += req.wasm_len;
+
+    const kwemu_dst: ?[*]const u8 = if (req.kwemu_len > 0 and req.kwemu_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.kwemu_len], req.kwemu_ptr.?[0..req.kwemu_len]);
+        off += req.kwemu_len;
+        break :blk dst;
+    } else null;
+
+    const state_dst: ?[*]const u8 = if (req.state_len > 0 and req.state_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.state_len], req.state_ptr.?[0..req.state_len]);
+        off += req.state_len;
+        break :blk dst;
+    } else null;
+
+    // Populate forwarded WindowsPlatformHost at new_pal_base + 0x0000.
+    var new_host = s.host;
+    new_host.runtime_slice = rt_dst;
+    new_host.runtime_slice_size = req.runtime_len;
+    new_host.wasm_payload = wasm_dst;
+    new_host.wasm_payload_size = req.wasm_len;
+    new_host.kwemu_payload = kwemu_dst;
+    new_host.kwemu_payload_size = req.kwemu_len;
+    const dst_host: *win.WindowsPlatformHost = @ptrCast(@alignCast(new_pal_base));
+    dst_host.* = new_host;
+
+    // Populate ReloadSharedHeader at new_pal_base + RELOAD_HEADER_OFFSET.
+    const r_hdr: *pal_abi.ReloadSharedHeader = @ptrCast(@alignCast(new_pal_base + pal_abi.RELOAD_HEADER_OFFSET));
+    r_hdr.* = .{
+        .magic = pal_abi.RELOAD_MAGIC,
+        .version = 1,
+        .parked_state_ptr = state_dst,
+        .parked_state_len = req.state_len,
+        .prev_pal_base = null,
+        .prev_pal_len = 0,
+        .prev_payload_base = null,
+        .prev_payload_len = 0,
+    };
+
+    s.reload_new_pal_base = new_pal_base;
+    s.reload_new_pal_len = new_pal_total;
+    s.reload_new_pal_code_len = req.pal_len;
+    s.reload_payload_base = payload_base;
+    s.reload_payload_len = payload_total;
+    s.reload_pending = true;
+    return 0;
+}
+
+fn executeWindowsReload(s: *PalState) noreturn {
+    @atomicStore(u32, &s.shutting_down, 1, .release);
+
+    // 1. Force-close all guest-owned non-stdio OS handles to unblock pending I/O.
+    var h = s.active_handles_head;
+    while (h) |he| {
+        const next = he.next;
+        if (he.used and he.token >= 3) {
+            if (he.is_socket) {
+                if (mem.resolveDll(s, &s.ws2_32, "ws2_32.dll", "closesocket")) |p_cs| {
+                    const CloseSockFn = *const fn (usize) callconv(win.win_cc) i32;
+                    const cs: CloseSockFn = @ptrCast(@alignCast(p_cs));
+                    _ = cs(@intFromPtr(he.handle));
+                }
+            } else if (he.is_pty) {
+                if (s.p_close_handle) |ch| {
+                    if (he.pty_read != null) _ = ch(he.pty_read);
+                    if (he.pty_write != null) _ = ch(he.pty_write);
+                }
+            } else if (he.handle != null and he.handle != win.INVALID_HANDLE_VALUE) {
+                if (s.p_close_handle) |ch| _ = ch(he.handle);
+            }
+            if (he.watch_handle != null and he.watch_handle != win.INVALID_HANDLE_VALUE) {
+                if (s.p_close_handle) |ch| _ = ch(he.watch_handle);
+            }
+            if (he.dir_find != win.INVALID_HANDLE_VALUE) {
+                if (s.p_find_close) |fc| _ = fc(he.dir_find);
+            }
+            he.used = false;
+        }
+        h = next;
+    }
+
+    // 2. Unregister any active threadpool waits before freeing ops/state.
+    var op = s.active_ops_head;
+    while (op) |cur| {
+        const next = cur.next;
+        if (cur.used and cur.wait_reg_handle != null) {
+            if (s.p_unregister_wait_ex) |uw| {
+                _ = uw(cur.wait_reg_handle, win.INVALID_HANDLE_VALUE);
+            }
+            cur.wait_reg_handle = null;
+        }
+        op = next;
+    }
+
+    // 3. Stop and join both worker pools and the dedicated stdin thread.
+    if (s.pool_ptr) |p| p.stopAndJoin(2000);
+    if (s.net_pool_ptr) |np| np.stopAndJoin(2000);
+    if (s.stdin_thread != null) {
+        if (s.stdin_req_event != null) {
+            if (s.p_set_event) |se| _ = se(s.stdin_req_event);
+        }
+        if (s.p_wait_single) |ws| _ = ws(s.stdin_thread, 1000);
+        if (s.p_close_handle) |ch| _ = ch(s.stdin_thread);
+        s.stdin_thread = null;
+    }
+    if (s.stdin_req_event != null) {
+        if (s.p_close_handle) |ch| _ = ch(s.stdin_req_event);
+        s.stdin_req_event = null;
+    }
+
+    // 4. Unregister VEH before releasing runtime/PAL code.
+    if (s.veh_handle) |vh| {
+        if (mem.resolveKernel32(s, "RemoveVectoredExceptionHandler")) |p_rveh| {
+            const RemoveVehFn = *const fn (?*anyopaque) callconv(win.win_cc) u32;
+            const rveh: RemoveVehFn = @ptrCast(@alignCast(p_rveh));
+            _ = rveh(vh);
+        }
+        s.veh_handle = null;
+    }
+
+    // 5. Release all runtime/WASM allocations and event loop handles.
+    freeAllTrackedAllocs(s);
+    if (s.rt_mem_base) |rb| {
+        if (s.p_virtual_free) |vf| _ = vf(rb, 0, 0x8000);
+        s.rt_mem_base = null;
+        s.rt_mem_size = 0;
+    }
+    if (s.iocp != null) {
+        if (s.p_close_handle) |ch| _ = ch(s.iocp);
+        s.iocp = null;
+    }
+    if (s.pal_heap != null) {
+        if (mem.resolveKernel32(s, "HeapDestroy")) |p_hd| {
+            const HeapDestroyFn = *const fn (win.HANDLE) callconv(win.win_cc) i32;
+            const hd: HeapDestroyFn = @ptrCast(@alignCast(p_hd));
+            _ = hd(s.pal_heap);
+        }
+        s.pal_heap = null;
+    }
+
+    // 6. Finalize new PAL RX mapping and jump cleanly.
+    const new_pal_base = s.reload_new_pal_base.?;
+    const new_code_ptr = new_pal_base + pal_abi.PREFIX_ABI_OFFSET;
+    const new_code_aligned = pageAlign(s.reload_new_pal_code_len);
+    var old_prot: u32 = 0;
+    if (s.p_virtual_protect) |vp| {
+        _ = vp(new_code_ptr, new_code_aligned, 0x20, &old_prot); // PAGE_EXECUTE_READ
+    }
+    abiFlushIcache(new_code_ptr, s.reload_new_pal_code_len);
+
+    const NewPalEntry = *const fn () callconv(win.win_cc) i32;
+    const new_entry: NewPalEntry = @ptrCast(@alignCast(new_code_ptr));
+    const rc = new_entry();
+    if (s.p_exit_process) |ep| ep(rc);
+    while (true) {}
+}
+
+fn abiProcessExit(code: i32, reload_opt: ?*const pal_abi.ReloadRequest) callconv(win.win_cc) u32 {
     const s = statePtr();
+    if (reload_opt) |req| {
+        return stageWindowsReload(s, req);
+    }
     const exit_code = prepareProcessExit(s, code);
     if (profileHeader()) |prof| {
         if (prof.magic == PROFILE_MAGIC and prof.on_exit_fn != 0) {
@@ -1624,6 +1880,16 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     s.host = hostPtr().*;
     if (!initKernel32(s)) return 10;
 
+    // Pick up optional ReloadSharedHeader if entered via in-process PAL reload.
+    if (!builtin.is_test) {
+        const r_hdr: *pal_abi.ReloadSharedHeader = @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET + pal_abi.RELOAD_HEADER_OFFSET));
+        if (r_hdr.magic == pal_abi.RELOAD_MAGIC and r_hdr.version == 1) {
+            s.reload_state_ptr = @constCast(r_hdr.parked_state_ptr);
+            s.reload_state_len = r_hdr.parked_state_len;
+            r_hdr.magic = 0;
+        }
+    }
+
     const runtime_ptr = s.host.runtime_slice orelse return 11;
     const runtime_len = s.host.runtime_slice_size;
     if (runtime_len == 0 or s.host.wasm_payload == null or s.host.wasm_payload_size == 0) return 12;
@@ -1633,6 +1899,8 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     const code_aligned = pageAlign(runtime_len);
     const total_size = pal_abi.PREFIX_ABI_OFFSET + code_aligned;
     const mem_base = va(null, total_size, 0x3000, 0x04) orelse return 13; // PAGE_READWRITE
+    s.rt_mem_base = mem_base;
+    s.rt_mem_size = total_size;
 
     const table: *pal_abi.PalAbiTable = @ptrCast(@alignCast(mem_base));
     initializeAbiTableWithKwemu(
@@ -1654,7 +1922,8 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     if (mem.resolveKernel32(s, "AddVectoredExceptionHandler")) |p_aveh| {
         const AddVehFn = *const fn (u32, *const fn (*std.os.windows.EXCEPTION_POINTERS) callconv(win.win_cc) c_long) callconv(win.win_cc) ?*anyopaque;
         const aveh: AddVehFn = @ptrCast(@alignCast(p_aveh));
-        if (aveh(1, &guardVehHandler) != null) {
+        if (aveh(1, &guardVehHandler)) |vh| {
+            s.veh_handle = vh;
             rt_hdr.guard_fault_ready = 1;
         }
     }
@@ -1689,6 +1958,7 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
         } else {
             entry();
         }
+        if (s.reload_pending) break;
         if (s.pending_count == 0) break;
 
         // Compute earliest timer / system-info poll deadline
@@ -1872,6 +2142,9 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
                 }
             }
         }
+    }
+    if (s.reload_pending) {
+        executeWindowsReload(s);
     }
     return 0;
 }

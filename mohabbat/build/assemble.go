@@ -2,8 +2,10 @@ package build
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,6 +106,40 @@ type AssemblyAssets struct {
 	NodePtyWin32X64        string
 	NodePtyWin32Arm64      string
 	WindowsHostX64         string
+	Version                string
+	BuildTime              string
+}
+
+const (
+	mohabbatMarkerPrefix = "<!--मोहब्बत:"
+	mohabbatMarkerSuffix = "-->"
+)
+
+func formatMohabbatHeaderMarker(version, buildTime, poolSHA256Hex string) []byte {
+	var parts []string
+	if version != "" {
+		parts = append(parts, "v="+sanitizeMarkerValue(version))
+	}
+	if buildTime != "" {
+		parts = append(parts, "t="+sanitizeMarkerValue(buildTime))
+	}
+	if poolSHA256Hex != "" {
+		parts = append(parts, "p="+sanitizeMarkerValue(poolSHA256Hex))
+	}
+	return []byte(mohabbatMarkerPrefix + strings.Join(parts, ";") + mohabbatMarkerSuffix)
+}
+
+func sanitizeMarkerValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0 || c == '\r' || c == '\n' || c == '<' || c == '>' || c == ';' {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 type poolItem struct {
@@ -463,8 +499,24 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 		return fmt.Errorf("base Windows PE header offset 0x%x is smaller than required 0x%x", peOffset, 0x40+len(htmlMetaNoembed))
 	}
 
+	// Build the shared compressed pool before writing the post-PE marker so
+	// pool_sha256 can be embedded cleanly without self-referential hashing.
+	poolCompressed, err := buildSharedPool(assets)
+	if err != nil {
+		return err
+	}
+	poolSum := sha256.Sum256(poolCompressed)
+	poolSHA256Hex := hex.EncodeToString(poolSum[:])
+
 	bundle := new(bytes.Buffer)
 	if _, err := bundle.Write(winExeBytes); err != nil {
+		return err
+	}
+
+	// Emit the UTF-8 Mohabbat metadata marker immediately after the untouched
+	// Windows PE bytes (still inside the raw <noembed>...</noembed> span and
+	// completely outside Base122h <noembed id=p>).
+	if _, err := bundle.Write(formatMohabbatHeaderMarker(assets.Version, assets.BuildTime, poolSHA256Hex)); err != nil {
 		return err
 	}
 
@@ -574,10 +626,6 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 	}
 
 	// 2. Single shared compressed pool blob encoded as Base122h
-	poolCompressed, err := buildSharedPool(assets)
-	if err != nil {
-		return err
-	}
 	poolEncoded := encodeBase122h(poolCompressed)
 	if _, err := bundle.WriteString("<noembed id=p>"); err != nil {
 		return err

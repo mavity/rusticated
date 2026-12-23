@@ -87,6 +87,7 @@ pub const DarwinWorkerPool = struct {
     mutex: [64]u8 align(8) = @splat(0),
     cond: [48]u8 align(8) = @splat(0),
     stopping: u32 = 0,
+    live_workers: u32 = 0,
     wake_wr_fd: i32 = -1,
     ctx: ?*anyopaque = null,
     exec_fn: ?ExecWorkFn = null,
@@ -239,6 +240,7 @@ pub const DarwinWorkerPool = struct {
             _ = unlock(&self.mutex);
             return;
         }
+        _ = @atomicRmw(u32, &self.live_workers, .Add, 1, .release);
         if (self.p_pthread_detach) |pd| _ = pd(tid);
     }
 
@@ -246,6 +248,7 @@ pub const DarwinWorkerPool = struct {
         const slot: *WorkerSlot = @ptrCast(@alignCast(ctx.?));
         const self: *DarwinWorkerPool = @ptrFromInt(slot.pool_ptr);
         self.workerLoop(slot);
+        _ = @atomicRmw(u32, &self.live_workers, .Sub, 1, .release);
         return null;
     }
 
@@ -271,8 +274,16 @@ pub const DarwinWorkerPool = struct {
                 self.policy.busy_workers += 1;
                 _ = unlock(&self.mutex);
 
+                if (@atomicLoad(u32, &self.stopping, .acquire) != 0) {
+                    _ = lock(&self.mutex);
+                    if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
+                    _ = unlock(&self.mutex);
+                    return;
+                }
                 if (self.exec_fn) |ef| ef(self.ctx.?, node.op);
-                self.pushDoneAndWake(node);
+                if (@atomicLoad(u32, &self.stopping, .acquire) == 0) {
+                    self.pushDoneAndWake(node);
+                }
 
                 _ = lock(&self.mutex);
                 if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
@@ -297,6 +308,34 @@ pub const DarwinWorkerPool = struct {
                 }
             }
             _ = unlock(&self.mutex);
+        }
+    }
+
+    pub fn stopAndJoin(self: *DarwinWorkerPool) void {
+        @atomicStore(u32, &self.stopping, 1, .release);
+        if (self.p_cond_signal) |cs| {
+            var i: usize = 0;
+            while (i < MAX_POOL_WORKERS) : (i += 1) {
+                _ = cs(&self.cond);
+            }
+        }
+        // Bounded barrier wait for detached workers to exit workerEntry.
+        var attempts: usize = 0;
+        while (attempts < 400 and @atomicLoad(u32, &self.live_workers, .acquire) != 0) : (attempts += 1) {
+            if (self.p_cond_timedwait) |tw| {
+                if (self.p_clock_gettime) |cg| {
+                    if (self.p_mutex_lock) |l| _ = l(&self.mutex);
+                    var abs: Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+                    _ = cg(0, &abs);
+                    const total_ns = @as(u64, @intCast(@max(abs.tv_nsec, 0))) + 5_000_000;
+                    abs.tv_sec += @intCast(total_ns / 1_000_000_000);
+                    abs.tv_nsec = @intCast(total_ns % 1_000_000_000);
+                    _ = tw(&self.cond, &self.mutex, &abs);
+                    if (self.p_mutex_unlock) |u| _ = u(&self.mutex);
+                    continue;
+                }
+            }
+            std.atomic.spinLoopHint();
         }
     }
 };

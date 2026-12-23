@@ -172,6 +172,9 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 		w.budapest = newBudapestScene()
 	}
 
+	w.restoreParkedState()
+	w.startBackgroundUpdateCheck()
+
 	return w
 }
 
@@ -1145,6 +1148,17 @@ func (w *AppWidget) dispatchSlashCommand(invocation slashcmd.Invocation) {
 			return
 		}
 		w.openSettingsDialog()
+	case "/update":
+		force := false
+		for _, a := range invocation.Args {
+			if a == "--force" || a == "-f" {
+				force = true
+			} else {
+				w.showSlashError(slashcmd.UsageError(name, "[--force]"))
+				return
+			}
+		}
+		w.startSelfUpdate(force)
 	case "/model":
 		if len(invocation.Args) != 0 {
 			w.showSlashError(slashcmd.UsageError(name, ""))

@@ -104,8 +104,30 @@ const PendingOp = struct {
     deadline_ns: u64 = 0,
 };
 
+const AllocTrackEntry = struct {
+    ptr: ?[*]u8 = null,
+    size: usize = 0,
+};
+
+const AllocTrackNode = struct {
+    next: ?*AllocTrackNode = null,
+    entries: [64]AllocTrackEntry = @splat(.{}),
+};
+
 const PalState = struct {
     host: UnixPlatformHost = undefined,
+    alloc_track_head: ?*AllocTrackNode = null,
+    rt_mem_base: ?[*]u8 = null,
+    rt_mem_size: usize = 0,
+    reload_pending: bool = false,
+    reload_new_pal_base: ?[*]u8 = null,
+    reload_new_pal_len: usize = 0,
+    reload_new_pal_code_len: usize = 0,
+    reload_payload_base: ?[*]u8 = null,
+    reload_payload_len: usize = 0,
+    reload_state_ptr: ?[*]u8 = null,
+    reload_state_len: usize = 0,
+    reload_state_consumed: bool = false,
     next_token: u64 = 3,
     handles: [MAX_HANDLES]HandleEntry = @splat(.{}),
     active_ops_head: ?*PendingOp = null,
@@ -268,16 +290,66 @@ fn monotonicNs() u64 {
 
 // ─── PalAbiTable Implementations ─────────────────────────────────────────────
 
+fn trackAlloc(s: *PalState, ptr: [*]u8, size: usize) void {
+    var node = s.alloc_track_head;
+    while (node) |n| : (node = n.next) {
+        for (&n.entries) |*e| {
+            if (e.ptr == null) {
+                e.* = .{ .ptr = ptr, .size = size };
+                return;
+            }
+        }
+    }
+    const res = sys.sys6(sys.NR.mmap, 0, pageAlign(@sizeOf(AllocTrackNode)), sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    if (sys.isErr(res) != null) return;
+    const new_node: *AllocTrackNode = @ptrFromInt(res);
+    new_node.* = .{ .next = s.alloc_track_head };
+    new_node.entries[0] = .{ .ptr = ptr, .size = size };
+    s.alloc_track_head = new_node;
+}
+
+fn untrackAlloc(s: *PalState, ptr: [*]u8) void {
+    var node = s.alloc_track_head;
+    while (node) |n| : (node = n.next) {
+        for (&n.entries) |*e| {
+            if (e.ptr == ptr) {
+                e.* = .{};
+                return;
+            }
+        }
+    }
+}
+
+fn freeAllTrackedAllocs(s: *PalState) void {
+    var node = s.alloc_track_head;
+    while (node) |n| {
+        const next = n.next;
+        for (&n.entries) |*e| {
+            if (e.ptr) |p| {
+                _ = sys.sys2(sys.NR.munmap, @intFromPtr(p), e.size);
+                e.* = .{};
+            }
+        }
+        _ = sys.sys2(sys.NR.munmap, @intFromPtr(n), pageAlign(@sizeOf(AllocTrackNode)));
+        node = next;
+    }
+    s.alloc_track_head = null;
+}
+
 fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(pal_abi.pal_cc) ?[*]u8 {
+    const s = statePtr();
+    const aligned = pageAlign(@max(size, 1));
     const prot: usize = if (flags == pal_abi.MEM_RESERVE_ONLY)
         0
     else if (flags == pal_abi.MEM_CODE_EXEC_RX)
         sys.PROT_READ | sys.PROT_EXEC
     else
         sys.PROT_READ | sys.PROT_WRITE;
-    const res = sys.sys6(sys.NR.mmap, 0, pageAlign(@max(size, 1)), prot, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    const res = sys.sys6(sys.NR.mmap, 0, aligned, prot, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
     if (sys.isErr(res) != null) return null;
-    return @ptrFromInt(res);
+    const ptr: [*]u8 = @ptrFromInt(res);
+    trackAlloc(s, ptr, aligned);
+    return ptr;
 }
 
 fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(pal_abi.pal_cc) i32 {
@@ -290,6 +362,7 @@ fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(pal_abi.pal_cc) i
 }
 
 fn abiFreeMem(ptr: [*]u8, size: usize) callconv(pal_abi.pal_cc) void {
+    untrackAlloc(statePtr(), ptr);
     _ = sys.sys2(sys.NR.munmap, @intFromPtr(ptr), pageAlign(@max(size, 1)));
 }
 
@@ -345,8 +418,136 @@ fn abiHostPanic(msg: [*]const u8, len: usize) callconv(pal_abi.pal_cc) noreturn 
 
 fn abiRusticatedDebug(_: i32) callconv(pal_abi.pal_cc) void {}
 
-fn abiProcessExit(code: i32) callconv(pal_abi.pal_cc) noreturn {
+fn stageLinuxReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
+    if (s.reload_pending) return pal_abi.ERROR_INVALID;
+    if (req.pal_len == 0 or req.runtime_len == 0 or req.wasm_len == 0) return pal_abi.ERROR_INVALID;
+
+    const pal_code_aligned = pageAlign(req.pal_len);
+    const new_pal_total = pal_abi.PREFIX_ABI_OFFSET + pal_code_aligned;
+    const pal_res = sys.sys6(sys.NR.mmap, 0, new_pal_total, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    if (sys.isErr(pal_res) != null) return pal_abi.ERROR_NOMEM;
+    const new_pal_base: [*]u8 = @ptrFromInt(pal_res);
+    @memcpy((new_pal_base + pal_abi.PREFIX_ABI_OFFSET)[0..req.pal_len], req.pal_ptr[0..req.pal_len]);
+
+    const payload_total = pageAlign(@max(req.runtime_len + req.wasm_len + req.kwemu_len + req.state_len, 1));
+    const pay_res = sys.sys6(sys.NR.mmap, 0, payload_total, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
+    if (sys.isErr(pay_res) != null) {
+        _ = sys.sys2(sys.NR.munmap, @intFromPtr(new_pal_base), new_pal_total);
+        return pal_abi.ERROR_NOMEM;
+    }
+    const payload_base: [*]u8 = @ptrFromInt(pay_res);
+
+    var off: usize = 0;
+    const rt_dst = payload_base + off;
+    @memcpy(rt_dst[0..req.runtime_len], req.runtime_ptr[0..req.runtime_len]);
+    off += req.runtime_len;
+
+    const wasm_dst = payload_base + off;
+    @memcpy(wasm_dst[0..req.wasm_len], req.wasm_ptr[0..req.wasm_len]);
+    off += req.wasm_len;
+
+    const kwemu_dst: ?[*]const u8 = if (req.kwemu_len > 0 and req.kwemu_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.kwemu_len], req.kwemu_ptr.?[0..req.kwemu_len]);
+        off += req.kwemu_len;
+        break :blk dst;
+    } else null;
+
+    const state_dst: ?[*]const u8 = if (req.state_len > 0 and req.state_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.state_len], req.state_ptr.?[0..req.state_len]);
+        off += req.state_len;
+        break :blk dst;
+    } else null;
+
+    var new_host = s.host;
+    new_host.runtime_slice = rt_dst;
+    new_host.runtime_slice_size = req.runtime_len;
+    new_host.wasm_bytes = wasm_dst;
+    new_host.wasm_len = req.wasm_len;
+    new_host.kwemu_bytes = kwemu_dst;
+    new_host.kwemu_len = req.kwemu_len;
+    const dst_host: *UnixPlatformHost = @ptrCast(@alignCast(new_pal_base));
+    dst_host.* = new_host;
+
+    const r_hdr: *pal_abi.ReloadSharedHeader = @ptrCast(@alignCast(new_pal_base + pal_abi.RELOAD_HEADER_OFFSET));
+    r_hdr.* = .{
+        .magic = pal_abi.RELOAD_MAGIC,
+        .version = 1,
+        .parked_state_ptr = state_dst,
+        .parked_state_len = req.state_len,
+    };
+
+    s.reload_new_pal_base = new_pal_base;
+    s.reload_new_pal_len = new_pal_total;
+    s.reload_new_pal_code_len = req.pal_len;
+    s.reload_payload_base = payload_base;
+    s.reload_payload_len = payload_total;
+    s.reload_pending = true;
+    return 0;
+}
+
+fn executeLinuxReload(s: *PalState) noreturn {
+    for (&s.handles) |*h| {
+        if (h.used and h.token >= 3) {
+            if (h.is_pty) {
+                if (h.pty_read_fd >= 0) _ = sys.sys1(sys.NR.close, @intCast(h.pty_read_fd));
+                if (h.pty_write_fd >= 0 and h.pty_write_fd != h.pty_read_fd) _ = sys.sys1(sys.NR.close, @intCast(h.pty_write_fd));
+            } else if (h.fd >= 0) {
+                _ = sys.sys1(sys.NR.close, @intCast(h.fd));
+            }
+            if (h.watch_fd >= 0) _ = sys.sys1(sys.NR.close, @intCast(h.watch_fd));
+            h.used = false;
+        }
+    }
+    if (s.pool_ptr) |pool| {
+        pool.stopAndJoin();
+        _ = sys.sys2(sys.NR.munmap, @intFromPtr(pool), pageAlign(@sizeOf(worker_pool.LinuxWorkerPool)));
+        s.pool_ptr = null;
+    }
+    if (s.uring) |*ring| {
+        ring.deinit();
+        s.uring = null;
+    }
+    if (s.event_fd >= 0) {
+        _ = sys.sys1(sys.NR.close, @intCast(s.event_fd));
+        s.event_fd = -1;
+    }
+    if (s.signal_fd >= 0) {
+        _ = sys.sys1(sys.NR.close, @intCast(s.signal_fd));
+        s.signal_fd = -1;
+    }
+    if (s.poll_pfds) |old_ptr| {
+        if (s.poll_buf_bytes > 0) _ = sys.sys2(sys.NR.munmap, @intFromPtr(old_ptr), s.poll_buf_bytes);
+        s.poll_pfds = null;
+        s.poll_ops = null;
+        s.poll_buf_bytes = 0;
+    }
+    freeAllTrackedAllocs(s);
+    if (s.rt_mem_base) |rb| {
+        _ = sys.sys2(sys.NR.munmap, @intFromPtr(rb), s.rt_mem_size);
+        s.rt_mem_base = null;
+        s.rt_mem_size = 0;
+    }
+
+    const new_pal_base = s.reload_new_pal_base.?;
+    const new_code_ptr = new_pal_base + pal_abi.PREFIX_ABI_OFFSET;
+    const new_code_aligned = pageAlign(s.reload_new_pal_code_len);
+    _ = sys.sys3(sys.NR.mprotect, @intFromPtr(new_code_ptr), new_code_aligned, sys.PROT_READ | sys.PROT_EXEC);
+    abiFlushIcache(new_code_ptr, s.reload_new_pal_code_len);
+
+    const NewPalEntry = *const fn () callconv(.c) i32;
+    const new_entry: NewPalEntry = @ptrCast(@alignCast(new_code_ptr));
+    const rc = new_entry();
+    _ = sys.sys1(sys.NR.exit_group, @as(u32, @bitCast(rc)) & 0xff);
+    while (true) {}
+}
+
+fn abiProcessExit(code: i32, reload_opt: ?*const pal_abi.ReloadRequest) callconv(pal_abi.pal_cc) u32 {
     const s = statePtr();
+    if (reload_opt) |req| {
+        return stageLinuxReload(s, req);
+    }
     if (s.has_saved_termios) {
         _ = sys.sys3(sys.NR.ioctl, 0, sys.TCSETS, @intFromPtr(&s.saved_termios));
     }
@@ -560,6 +761,10 @@ fn abiGetPlatformInfoFull(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
     copyFixed(&info.rusticated_name, "rusticated");
     copyFixed(&info.build_platform, if (builtin.cpu.arch == .x86_64) "linux-amd64" else "linux-arm64");
     const s = statePtr();
+    info.flags |= pal_abi.PLATFORM_FLAG_IN_PROCESS_RELOAD;
+    if (s.reload_state_len > 0 and !s.reload_state_consumed) {
+        info.flags |= pal_abi.PLATFORM_FLAG_RELOADED;
+    }
     if (envLookup(s, "HOME")) |home| {
         copyFixed(&info.user_home_dir, home);
     }
@@ -582,6 +787,18 @@ fn abiGetPlatformInfoFull(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
     const bytes = std.mem.asBytes(&info);
     const write_len = @min(cap, bytes.len);
     @memcpy(out[0..write_len], bytes[0..write_len]);
+
+    if (s.reload_state_len > 0 and !s.reload_state_consumed and cap > bytes.len) {
+        if (s.reload_state_ptr) |sp| {
+            const avail = cap - bytes.len;
+            const copy_n = @min(avail, s.reload_state_len);
+            @memcpy(out[bytes.len..][0..copy_n], sp[0..copy_n]);
+            if (copy_n == s.reload_state_len) {
+                @memset(sp[0..s.reload_state_len], 0);
+                s.reload_state_consumed = true;
+            }
+        }
+    }
     return 0;
 }
 
@@ -2942,6 +3159,15 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     s.* = .{};
     s.host = hostPtr().*;
 
+    if (!builtin.is_test) {
+        const r_hdr: *pal_abi.ReloadSharedHeader = @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET + pal_abi.RELOAD_HEADER_OFFSET));
+        if (r_hdr.magic == pal_abi.RELOAD_MAGIC and r_hdr.version == 1) {
+            s.reload_state_ptr = @constCast(r_hdr.parked_state_ptr);
+            s.reload_state_len = r_hdr.parked_state_len;
+            r_hdr.magic = 0;
+        }
+    }
+
     const efd_res = sys.sys2(sys.NR.eventfd2, 0, sys.EFD_NONBLOCK | sys.EFD_CLOEXEC);
     if (sys.isErr(efd_res) == null) {
         s.event_fd = @intCast(efd_res);
@@ -2965,6 +3191,8 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     const mem_res = sys.sys6(sys.NR.mmap, 0, total_size, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS, @bitCast(@as(isize, -1)), 0);
     if (sys.isErr(mem_res) != null) return 13;
     const mem_base: [*]u8 = @ptrFromInt(mem_res);
+    s.rt_mem_base = mem_base;
+    s.rt_mem_size = total_size;
 
     const table: *pal_abi.PalAbiTable = @ptrCast(@alignCast(mem_base));
     table.* = .{
@@ -3031,6 +3259,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
 
     while (true) {
         entry();
+        if (s.reload_pending) break;
         if (s.pending_count == 0) break;
 
         var stack_pfds: [STACK_POLL_CAP]sys.PollFd = undefined;
@@ -3335,6 +3564,9 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                 }
             }
         }
+    }
+    if (s.reload_pending) {
+        executeLinuxReload(s);
     }
     return 0;
 }

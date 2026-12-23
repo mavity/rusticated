@@ -20,6 +20,7 @@ var commands = []Command{
 	{Name: "/mount", Description: "Mount a browser directory", BrowserOnly: true},
 	{Name: "/panels", Description: "Show or hide the file panels"},
 	{Name: "/settings", Description: "Open settings"},
+	{Name: "/update", Description: "Check and install a newer Kabibi"},
 }
 
 type Invocation struct {

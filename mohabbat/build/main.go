@@ -595,6 +595,7 @@ func Build(opts Options) (string, error) {
 			brotPaths[name] = p
 		}
 
+		meta := mohabbat.GetBuildMetadata(repoRoot)
 		assemblyAssets := AssemblyAssets{
 			BrotLinuxX86_64:        brotPaths["brot-x86_64-unknown-linux-gnu"],
 			BrotLinuxAarch64:       brotPaths["brot-aarch64-unknown-linux-gnu"],
@@ -632,6 +633,8 @@ func Build(opts Options) (string, error) {
 			NodePtyWin32X64:        builtBins["nodepty-win32-x64.node"],
 			NodePtyWin32Arm64:      builtBins["nodepty-win32-arm64.node"],
 			WindowsHostX64:         windowsHostX64Exe,
+			Version:                meta.Version,
+			BuildTime:              meta.Time,
 		}
 
 		if err := assembleVegetable(windowsHostExe, assemblyAssets, templatesDir, outputPath); err != nil {

@@ -19,7 +19,7 @@ Runtime (OS-blind, ISA-specific movable zwasm engine)
 WASM Brain (portable application module)
 ```
 
-- **Brot → PAL** is private, per-OS, and unversioned; Brot passes only bootstrap data the PAL cannot discover itself (arguments, env, PID, pool/WASM slices, macOS `libSystem` entry points).
+- **Brot → PAL** is private and per-OS; Brot passes only bootstrap data the PAL cannot discover itself (arguments, env, PID, pool/WASM slices, macOS `libSystem` entry points). *(Note: for in-process hot reload, `old_pal` forwards this prefix verbatim to `new_pal` without restarting Brot, placing reload handoff metadata in the zero-initialized prefix slack at `+0x0900`.)*
 - **PAL → Runtime** is the canonical 64-bit native ABI (`PalAbiTable`). Calling convention is Win64 (`callconv(.{ .x86_64_win = .{} })`) on `x86_64` across all OSes and AAPCS64 (`callconv(.c)`) on `aarch64`.
 - **Runtime → WASM Brain** validates every `(offset, len)` 32-bit guest span against `guest_mem_len` before translating to 64-bit host pointers. Mohabbat does not implement or depend on WASI.
 
@@ -82,6 +82,8 @@ pub const Overlapped = extern struct {
 | `50` (`0x190`) | `watch_read` | Async | Filesystem watch events (16-byte `AbiWatchEvent`) |
 
 Runtime-only guest `"env"` imports `mount_open`, `mount_read`, and `mount_reply` extend the WASM `"env"` surface to 46 imports without adding `PalAbiTable` slots; see [mounts.md](mounts.md).
+
+*(Planned hot-reload quirks: `process_exit` accepts an optional `*const ReloadRequest` that stages new slices and defers teardown until the runtime unwinds to the PAL event loop; `get_platform_info` carries reload capability/status flags and optional trailing state bytes beyond 1328 B.)*
 
 ## 5. Platform Realizations
 

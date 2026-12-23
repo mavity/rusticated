@@ -51,3 +51,4 @@ Idle workers wait on `futex` with a timeout of $T_{\text{idle}} + (\text{slot} \
 - **Linux:** Workers spawn via raw `clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD)`, park on `futex(FUTEX_WAIT)`, and wake the `io_uring`/`ppoll` owner thread via `eventfd2` (`EFD_NONBLOCK | EFD_CLOEXEC`).
 - **Windows:** Workers post synthetic completions to the PAL's IOCP via `PostQueuedCompletionStatus` without touching guest ABI memory directly.
 - **Cancellation (`cancel`):** Atomically marks the operation canceled; the worker or event loop discards the underlying result and completes `Overlapped` once with `ECANCELED`.
+- **Worker-pool draining (hot-reload quirk):** Because in-process hot reload frees `guest_mem_base` and `PalState` without exiting the OS process, all pools (`WinWorkerPool` ×2 + `stdin_thread`, `LinuxWorkerPool`, and `DarwinWorkerPool`—which must avoid `pthread_detach`) must support deterministic stop-and-join before memory release.
