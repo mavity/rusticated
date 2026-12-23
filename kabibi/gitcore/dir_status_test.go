@@ -396,3 +396,53 @@ func TestDirChangeStatusRusticaRootMatchesCleanMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestRepoBadgeCountsAddedModifiedDeleted(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	for name, content := range map[string]string{
+		"mod.txt":    "v1\n",
+		"del.txt":    "gone\n",
+		".gitignore": "*.ignored\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile %s: %v", name, err)
+		}
+		if _, err := wt.Add(name); err != nil {
+			t.Fatalf("Add %s: %v", name, err)
+		}
+	}
+	if _, err := wt.Commit("init", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "mod.txt"), []byte("v2-edited\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile mod: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "del.txt")); err != nil {
+		t.Fatalf("Remove del: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.txt"), []byte("untracked\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile new: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "skip.ignored"), []byte("ignored\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile skip.ignored: %v", err)
+	}
+
+	info, ok := RepoBadge(filepath.Join(dir, ".git"))
+	if !ok {
+		t.Fatal("RepoBadge returned ok=false")
+	}
+	if info.Added != 1 || info.Modified != 1 || info.Deleted != 1 || info.Uncommitted != 3 {
+		t.Fatalf("RepoBadge = %+v, want Added=1 Modified=1 Deleted=1 Uncommitted=3", info)
+	}
+}

@@ -802,6 +802,11 @@ func (w *FilePaneWidget) runStatWorker() {
 		}
 		if h.refreshSelected && remaining == 0 && h.selectedName != "" {
 			upd := statOneEntry(current.svc, current.dir, h.selectedName, pathext)
+			if upd.name == ".git" && upd.err == nil && upd.gitBadge != "" {
+				if info, ok := gitcore.RepoBadge(upd.path); ok {
+					upd.gitBadge = formatGitBadge(info)
+				}
+			}
 			ok := w.deliverStatBatch(current.dispatch, statBatch{
 				gen:     current.gen,
 				updates: []statUpdate{upd},
@@ -899,6 +904,42 @@ func (w *FilePaneWidget) runStatWorker() {
 		done[idx] = true
 		remaining--
 
+		if upd.name == ".git" && upd.err == nil && upd.gitBadge != "" {
+			// Flush the fast branch + placeholder badge immediately, then compute
+			// full diff counts and send a follow-up update.
+			if len(batch) > 0 {
+				if !flushBatch(false) {
+					finishCurrent()
+					return
+				}
+			}
+			batch = []statUpdate{upd}
+			if !flushBatch(false) {
+				finishCurrent()
+				return
+			}
+			if info, ok := gitcore.RepoBadge(upd.path); ok {
+				upd.gitBadge = formatGitBadge(info)
+				batch = []statUpdate{upd}
+				if !flushBatch(remaining == 0) {
+					finishCurrent()
+					return
+				}
+				if remaining == 0 {
+					finishCurrent()
+				}
+				continue
+			}
+			if remaining == 0 {
+				if !flushBatch(true) {
+					finishCurrent()
+					return
+				}
+				finishCurrent()
+			}
+			continue
+		}
+
 		if isPriority {
 			// Flush Tier 1 immediately so the active entry's details snap to full brightness.
 			if len(batch) > 0 {
@@ -951,12 +992,8 @@ func statOneEntry(svc FSService, dir, name string, pathext []string) statUpdate 
 	badge := ""
 	if name == ".git" {
 		if _, isSnapshot := svc.(*TreeFSService); !isSnapshot {
-			if info, ok := gitcore.RepoBadge(path); ok {
-				if info.Uncommitted > 0 {
-					badge = fmt.Sprintf("%d %s", info.Uncommitted, info.Branch)
-				} else {
-					badge = info.Branch
-				}
+			if branch, ok := gitcore.RepoBranch(path); ok {
+				badge = formatGitBadgePlaceholder(branch)
 			}
 		}
 	}
@@ -1023,7 +1060,11 @@ func (w *FilePaneWidget) applyStatBatch(batch statBatch) {
 		w.items[idx].modTime = upd.modTime
 		w.items[idx].isDir = upd.isDir
 		w.items[idx].isExec = upd.isExec
-		w.items[idx].gitBadge = upd.gitBadge
+		if upd.name == ".git" && isGitBadgePlaceholder(upd.gitBadge) && w.items[idx].gitBadge != "" && !isGitBadgePlaceholder(w.items[idx].gitBadge) {
+			// Keep already-loaded real stats rather than regressing to placeholders on selection refresh.
+		} else {
+			w.items[idx].gitBadge = upd.gitBadge
+		}
 		w.items[idx].metaLoaded = true
 		if upd.isDir != prevIsDir {
 			dirChanged = true
@@ -2134,22 +2175,43 @@ func (w *DualPaneWidget) renderBuf(focused bool) CellBuf {
 						buf.Set(dividerX+1, y, makeCell('─', colorGray, colorBlue, false))
 					}
 					buf.Set(dividerX, y, makeCell('┴', colorGray, colorBlue, false))
-				case w.Height - 3:
-					if dividerX-1 >= 0 {
-						buf.Set(dividerX-1, y, makeCell('─', colorGray, colorBlue, false))
-					}
-					if dividerX+1 < w.Width {
-						buf.Set(dividerX+1, y, makeCell('─', colorGray, colorBlue, false))
-					}
-					buf.Set(dividerX, y, makeCell('┼', colorGray, colorBlue, false))
 				default:
+					leftConnects := false
 					if dividerX-1 >= 0 {
-						buf.Set(dividerX-1, y, makeCell(' ', colorWhite, colorBlue, false))
+						g := buf.Get(dividerX-1, y).Grapheme
+						leftConnects = g == "┤" || g == "─" || g == "┼"
 					}
+					rightConnects := false
 					if dividerX+1 < w.Width {
-						buf.Set(dividerX+1, y, makeCell(' ', colorWhite, colorBlue, false))
+						g := buf.Get(dividerX+1, y).Grapheme
+						rightConnects = g == "├" || g == "─" || g == "┼"
 					}
-					buf.Set(dividerX, y, makeCell('│', colorGray, colorBlue, false))
+					switch {
+					case leftConnects && rightConnects:
+						buf.Set(dividerX-1, y, makeCell('─', colorGray, colorBlue, false))
+						buf.Set(dividerX+1, y, makeCell('─', colorGray, colorBlue, false))
+						buf.Set(dividerX, y, makeCell('┼', colorGray, colorBlue, false))
+					case leftConnects:
+						buf.Set(dividerX-1, y, makeCell('─', colorGray, colorBlue, false))
+						if dividerX+1 < w.Width && buf.Get(dividerX+1, y).Grapheme == "│" {
+							buf.Set(dividerX+1, y, makeCell(' ', colorWhite, colorBlue, false))
+						}
+						buf.Set(dividerX, y, makeCell('┤', colorGray, colorBlue, false))
+					case rightConnects:
+						if dividerX-1 >= 0 && buf.Get(dividerX-1, y).Grapheme == "│" {
+							buf.Set(dividerX-1, y, makeCell(' ', colorWhite, colorBlue, false))
+						}
+						buf.Set(dividerX+1, y, makeCell('─', colorGray, colorBlue, false))
+						buf.Set(dividerX, y, makeCell('├', colorGray, colorBlue, false))
+					default:
+						if dividerX-1 >= 0 && buf.Get(dividerX-1, y).Grapheme == "│" {
+							buf.Set(dividerX-1, y, makeCell(' ', colorWhite, colorBlue, false))
+						}
+						if dividerX+1 < w.Width && buf.Get(dividerX+1, y).Grapheme == "│" {
+							buf.Set(dividerX+1, y, makeCell(' ', colorWhite, colorBlue, false))
+						}
+						buf.Set(dividerX, y, makeCell('│', colorGray, colorBlue, false))
+					}
 				}
 			}
 		}

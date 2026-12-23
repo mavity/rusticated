@@ -12,7 +12,7 @@ Each `FilePaneWidget` operates independently in one of three modes:
 
 In directory mode, a `.git` entry (both `.git` directories and `.git` files used by worktrees or submodules) acts as a gateway into the repository:
 
-- Renders a muted suffix in a dimmer shade of the directory text color showing minimal repository state: the count of uncommitted entries (when non-zero) and the current branch name (truncated to fit).
+- Renders a muted suffix showing minimal repository state: the current branch name in a dimmer shade of the directory text color, followed by non-zero counts for added/untracked (`✚`), modified (`◈`), and deleted (`✕`, non-emoji U+2715) entries in matching dull green, yellow, and red (truncated to fit).
 - State is resolved asynchronously via the pane's stat worker so directory loads never block.
 - Pressing `Enter` on `.git` in the file panel opens Git Navigator mode in that pane while keeping the shell's working directory at the repository root. Running `cd .git` in the shell still enters the real `.git/` subdirectory normally and displays its physical entries in the panel.
 
