@@ -707,32 +707,86 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	if h > 9 && rowY < endY {
 		rowY++
 	}
-	if rowY < endY {
-		hdr := fmt.Sprintf("Files (%d)", len(d.Files))
-		if nav.detailLoading {
-			hdr = "Files (loading…)"
-		}
-		drawClippedText(buf, x, rowY, w, hdr, colorYellow, colorBlue, true)
-		rowY++
+	if rowY >= endY {
+		return
 	}
+	if nav.detailLoading {
+		drawClippedText(buf, x, rowY, w, "Files (loading…)", colorYellow, colorBlue, true)
+		return
+	}
+	if len(d.Files) == 0 {
+		drawClippedText(buf, x, rowY, w, "Files (0)", colorYellow, colorBlue, true)
+		return
+	}
+
+	type fileGroup struct {
+		glyph   rune
+		label   string
+		color   terminal.Color
+		iconCol terminal.Color
+		files   []string
+	}
+	var added, updated, deleted []string
 	for _, f := range d.Files {
-		if rowY >= endY {
-			break
-		}
-		stColor := colorYellow
 		switch f.Status {
 		case 'A':
-			stColor = colorGreen
+			added = append(added, f.Path)
 		case 'D':
-			stColor = colorRed
-		case 'R':
-			stColor = colorCyan
+			deleted = append(deleted, f.Path)
+		default:
+			updated = append(updated, f.Path)
 		}
-		buf.Set(x, rowY, makeCell(rune(f.Status), stColor, colorBlue, true))
-		if w > 2 {
-			drawClippedText(buf, x+2, rowY, w-2, f.Path, colorWhite, colorBlue, false)
+	}
+	var groups []fileGroup
+	if len(added) > 0 {
+		groups = append(groups, fileGroup{glyph: glyphAdded, label: "added", color: colorGreen, iconCol: colorMutedGreen, files: added})
+	}
+	if len(updated) > 0 {
+		groups = append(groups, fileGroup{glyph: glyphModified, label: "updated", color: colorYellow, iconCol: colorMutedYellow, files: updated})
+	}
+	if len(deleted) > 0 {
+		groups = append(groups, fileGroup{glyph: glyphDeleted, label: "deleted", color: colorRed, iconCol: colorMutedRed, files: deleted})
+	}
+
+	numCols := len(groups)
+	availW := w - (numCols - 1)
+	if availW < numCols {
+		return
+	}
+	baseW := availW / numCols
+	remW := availW % numCols
+
+	colX := x
+	for i, g := range groups {
+		colW := baseW
+		if i < remW {
+			colW++
 		}
-		rowY++
+		// Header: "<icon><count> <label>"
+		hdr := fmt.Sprintf("%c%d %s", g.glyph, len(g.files), g.label)
+		if colW > 0 {
+			col := colX
+			for idx, rn := range hdr {
+				rw := runewidth.RuneWidth(rn)
+				if col+rw > colX+colW {
+					break
+				}
+				fg := g.color
+				if idx == 0 {
+					fg = g.iconCol
+				}
+				buf.Set(col, rowY, makeCell(rn, fg, colorBlue, true))
+				col += rw
+			}
+		}
+		for fi, fp := range g.files {
+			fy := rowY + 1 + fi
+			if fy >= endY {
+				break
+			}
+			drawClippedText(buf, colX, fy, colW, fp, colorWhite, colorBlue, false)
+		}
+		colX += colW + 1 // 1-space gap between columns
 	}
 }
 

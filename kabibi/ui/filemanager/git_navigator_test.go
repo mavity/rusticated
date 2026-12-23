@@ -79,8 +79,8 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 		if !strings.Contains(text, topHash[:7]) {
 			t.Fatalf("size %v missing top commit hash %s:\n%s", sz, topHash[:7], text)
 		}
-		if !strings.Contains(text, "Files (1)") {
-			t.Fatalf("size %v missing inspector Files (1):\n%s", sz, text)
+		if !strings.Contains(text, "✚1 added") {
+			t.Fatalf("size %v missing inspector ✚1 added:\n%s", sz, text)
 		}
 		if !strings.Contains(text, "src/sub/main.go") {
 			t.Fatalf("size %v missing changed file src/sub/main.go:\n%s", sz, text)
@@ -415,5 +415,51 @@ func TestFormatGitBadgeAndDullColors(t *testing.T) {
 		if cell.Grapheme != ch.want || cell.Style.Foreground() != ch.fg {
 			t.Fatalf("placeholder x=%d: got (%q, %#x), want (%q, %#x)", ch.x, cell.Grapheme, cell.Style.Foreground(), ch.want, ch.fg)
 		}
+	}
+}
+
+func TestCommitInspectorGroupedColumns(t *testing.T) {
+	nav := &GitNavigatorState{
+		selectedIdx: 1,
+		detail: gitcore.CommitDetail{
+			Hash:        "abc1234",
+			FullMessage: "Test commit",
+			Files: []gitcore.CommitFileChange{
+				{Path: "a.go", Status: 'A'},
+				{Path: "b.go", Status: 'M'},
+				{Path: "c.go", Status: 'D'},
+			},
+		},
+	}
+	buf := NewCellBuf(62, 8)
+	renderCommitInspectorPane(&buf, 0, 0, 62, 8, nav)
+	var rows []string
+	for y := 0; y < buf.Height; y++ {
+		var line strings.Builder
+		for x := 0; x < buf.Width; x++ {
+			g := buf.Get(x, y).Grapheme
+			if g == "" {
+				g = " "
+			}
+			line.WriteString(g)
+		}
+		rows = append(rows, line.String())
+	}
+	full := strings.Join(rows, "\n")
+	for _, want := range []string{"✚1 added", "◈1 updated", "✕1 deleted", "a.go", "b.go", "c.go"} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("inspector missing %q:\n%s", want, full)
+		}
+	}
+	// All three headers should appear on the same row.
+	hdrRow := ""
+	for _, r := range rows {
+		if strings.Contains(r, "✚1 added") {
+			hdrRow = r
+			break
+		}
+	}
+	if !strings.Contains(hdrRow, "◈1 updated") || !strings.Contains(hdrRow, "✕1 deleted") {
+		t.Fatalf("expected all three column headers on one row, got %q", hdrRow)
 	}
 }
