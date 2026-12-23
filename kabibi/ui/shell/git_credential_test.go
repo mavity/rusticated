@@ -3,8 +3,10 @@ package shell
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -143,9 +145,14 @@ func TestRunGitHubDeviceFlowPendingThenComplete(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
 	var out bytes.Buffer
 	term := &ai.StdioTerminalSession{
-		Reader: strings.NewReader(""),
+		Reader: pr,
 		Writer: &out,
 		TTY:    false,
 	}
@@ -158,5 +165,68 @@ func TestRunGitHubDeviceFlowPendingThenComplete(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "ABCD-EFGH") {
 		t.Fatalf("expected user code in output, got %q", out.String())
+	}
+}
+
+func TestRunGitHubLoopbackOAuthFlow(t *testing.T) {
+	var gotClientID, gotClientSecret, gotCode, gotVerifier string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/login/oauth/access_token" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotClientID = r.FormValue("client_id")
+		gotClientSecret = r.FormValue("client_secret")
+		gotCode = r.FormValue("code")
+		gotVerifier = r.FormValue("code_verifier")
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "ghu_loopback_token"})
+	}))
+	t.Cleanup(server.Close)
+
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	var out bytes.Buffer
+	term := &ai.StdioTerminalSession{
+		Reader: pr,
+		Writer: &out,
+		TTY:    false,
+	}
+	tok, err := runGitHubLoopbackOAuthFlow(
+		t.Context(),
+		term,
+		server.URL,
+		"client-id-1",
+		"client-secret-1",
+		server.Client(),
+		func(authURL, redirectURI string) {
+			parsed, parseErr := url.Parse(authURL)
+			if parseErr != nil {
+				t.Errorf("parse authURL: %v", parseErr)
+				return
+			}
+			state := parsed.Query().Get("state")
+			go func() {
+				resp, getErr := http.Get(redirectURI + "?code=code-xyz&state=" + url.QueryEscape(state))
+				if getErr == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+		},
+	)
+	if err != nil {
+		t.Fatalf("runGitHubLoopbackOAuthFlow: %v", err)
+	}
+	if tok != "ghu_loopback_token" {
+		t.Fatalf("tok = %q, want ghu_loopback_token", tok)
+	}
+	if gotClientID != "client-id-1" || gotClientSecret != "client-secret-1" || gotCode != "code-xyz" || gotVerifier == "" {
+		t.Fatalf("unexpected exchange params: id=%q secret=%q code=%q verifier=%q", gotClientID, gotClientSecret, gotCode, gotVerifier)
 	}
 }

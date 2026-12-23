@@ -3,6 +3,8 @@ package shell
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"ai"
 	"github.com/mavity/rusticated/kabibi/credstore"
 	"github.com/mavity/rusticated/kabibi/gitcore"
+	"github.com/mavity/rusticated/platform"
 	"mvdan.cc/sh/v3/interp"
 )
 
@@ -287,7 +290,16 @@ func nonInteractiveGitAuthMessage(host string) string {
 	)
 }
 
-const githubPATCreationURL = "https://github.com/settings/tokens/new?scopes=repo&description=Kabibi"
+const (
+	githubPATCreationURL = "https://github.com/settings/tokens/new?scopes=repo&description=Kabibi"
+
+	// Dedicated Kabi.bi GitHub App credentials (separate from github-copilot).
+	// Per RFC 8252 §8.5, client_secret embedded in a native public client is a
+	// non-confidential app credential, not a user token. Expiring user tokens
+	// are disabled on this app so refresh does not require a secret exchange.
+	defaultGitHubOAuthClientID     = "Iv23liQOJBOYKKQplp3p"
+	defaultGitHubOAuthClientSecret = "00db13b4ad83974cb225774b051bcd86ca70b6e2"
+)
 
 func oauthConfigValue(dir string, configPairs []string, host, option string) string {
 	specificKey := strings.ToLower("credential.https://" + host + "." + option)
@@ -356,14 +368,35 @@ func promptGitCredential(ctx context.Context, hc interp.HandlerContext, target *
 		fmt.Fprintf(hc.Stderr, "git: authentication required for %s.\n", host)
 	}
 
-	// If an OAuth client ID is configured for GitHub (or GitHub Enterprise),
-	// prefer RFC 8628 device flow before falling back to a masked token prompt.
-	if clientID := oauthConfigValue(dir, configPairs, host, "oauthClientId"); clientID != "" && strings.Contains(host, "github") {
+	// On native/Node/Android hosts, default to GitHub loopback OAuth + PKCE
+	// (falling back to RFC 8628 Device Flow for headless/airgapped runs, then
+	// masked PAT input). Browser hosts skip directly to the pre-filled PAT link
+	// because github.com/login/* omits CORS headers.
+	clientID := oauthConfigValue(dir, configPairs, host, "oauthClientId")
+	clientSecret := oauthConfigValue(dir, configPairs, host, "oauthClientSecret")
+	if clientID == "" && host == "github.com" {
+		clientID = defaultGitHubOAuthClientID
+		clientSecret = defaultGitHubOAuthClientSecret
+	}
+	if platform.HostOS() != "browser" && clientID != "" && strings.Contains(host, "github") {
 		scopes := oauthConfigValue(dir, configPairs, host, "oauthScopes")
 		if scopes == "" {
 			scopes = "repo"
 		}
-		token, err := runGitHubDeviceFlow(ctx, term, "https://"+host, clientID, scopes, http.DefaultClient)
+		baseURL := "https://" + host
+		var (
+			token string
+			err   error
+		)
+		if clientSecret != "" {
+			token, err = runGitHubLoopbackOAuthFlow(ctx, term, baseURL, clientID, clientSecret, http.DefaultClient, nil)
+			if err != nil && !errors.Is(err, ai.ErrAuthCancelled) {
+				fmt.Fprintf(hc.Stderr, "git: browser OAuth failed (%v); falling back to device flow.\n", err)
+			}
+		}
+		if token == "" && !errors.Is(err, ai.ErrAuthCancelled) {
+			token, err = runGitHubDeviceFlow(ctx, term, baseURL, clientID, scopes, http.DefaultClient)
+		}
 		if err == nil && token != "" {
 			if _, saveErr := credstore.Modify(ctx, providerID, func(_ *credstore.Credential) (*credstore.Credential, error) {
 				return &credstore.Credential{
@@ -391,6 +424,21 @@ func promptGitCredential(ctx context.Context, hc interp.HandlerContext, target *
 
 	if host == "github.com" {
 		fmt.Fprintf(hc.Stderr, "Create a token at %s\n", ai.FormatClickableURL(githubPATCreationURL))
+		token, err := ai.PromptLine(ctx, term, "", fmt.Sprintf("Token for '%s'", host), true)
+		if err != nil {
+			return gitcore.HTTPCredential{}, false, err
+		}
+		token = strings.TrimSpace(token)
+		if token == "" {
+			return gitcore.HTTPCredential{}, false, nil
+		}
+		if err := saveGitCredstore(ctx, providerID, "x-access-token", token); err != nil {
+			return gitcore.HTTPCredential{}, false, err
+		}
+		if credstore.IsVolatile() {
+			fmt.Fprintln(hc.Stderr, "warning: persistent browser storage unavailable; credential kept in memory for this session only")
+		}
+		return gitcore.HTTPCredential{Username: "x-access-token", Password: token}, true, nil
 	}
 
 	// ai.PromptLine appends ": " automatically, so omit trailing colons here.
@@ -417,6 +465,134 @@ func promptGitCredential(ctx context.Context, hc interp.HandlerContext, target *
 		fmt.Fprintln(hc.Stderr, "warning: persistent browser storage unavailable; credential kept in memory for this session only")
 	}
 	return gitcore.HTTPCredential{Username: username, Password: token}, true, nil
+}
+
+// runGitHubLoopbackOAuthFlow performs GitHub's authorization-code loopback flow
+// (http://127.0.0.1:<port>/) with PKCE S256 and client_secret exchange.
+// onReady, when non-nil, is called with the full authorize URL and redirect URI.
+func runGitHubLoopbackOAuthFlow(
+	ctx context.Context,
+	term ai.TerminalSession,
+	baseURL string,
+	clientID string,
+	clientSecret string,
+	client *http.Client,
+	onReady func(authURL, redirectURI string),
+) (string, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+
+	verifier, challenge, err := ai.GeneratePKCE()
+	if err != nil {
+		return "", err
+	}
+	var stateBytes [16]byte
+	if _, err := rand.Read(stateBytes[:]); err != nil {
+		return "", fmt.Errorf("generate OAuth state: %w", err)
+	}
+	state := hex.EncodeToString(stateBytes[:])
+
+	cb, err := ai.StartLoopbackCallbackServer(ctx, ai.LoopbackCallbackOptions[string]{
+		ProviderName: "GitHub",
+		Host:         "127.0.0.1",
+		Port:         0,
+		Path:         "/",
+		RedirectHost: "127.0.0.1",
+		State:        state,
+		Complete: func(_ *http.Request, code string) (string, error) {
+			return code, nil
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	defer cb.Close()
+
+	params := url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {cb.RedirectURI},
+		"state":                 {state},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	authURL := baseURL + "/login/oauth/authorize?" + params.Encode()
+	if onReady != nil {
+		onReady(authURL, cb.RedirectURI)
+	} else if opener, ok := term.(ai.BrowserURLOpener); ok {
+		_ = opener.OpenURL(authURL)
+	}
+	_, _ = fmt.Fprintf(term, "Authorize in your browser: %s\n", ai.FormatClickableURL(authURL))
+
+	code, err := ai.WaitForCallbackOrManualInput(
+		ctx,
+		term,
+		cb,
+		"Waiting for browser redirect (or paste redirect URL / code)",
+		func(input string) (string, error) {
+			trimmed := strings.TrimSpace(input)
+			if trimmed == "" {
+				return "", errors.New("empty authorization code")
+			}
+			if parsed, parseErr := url.Parse(trimmed); parseErr == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+				if c := parsed.Query().Get("code"); c != "" {
+					if s := parsed.Query().Get("state"); s != "" && s != state {
+						return "", errors.New("OAuth state mismatch")
+					}
+					return c, nil
+				}
+			}
+			return trimmed, nil
+		},
+	)
+	if err != nil {
+		return "", err
+	}
+
+	form := url.Values{
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"code":          {code},
+		"redirect_uri":  {cb.RedirectURI},
+		"code_verifier": {verifier},
+	}
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		baseURL+"/login/oauth/access_token",
+		strings.NewReader(form.Encode()),
+	)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	var tok githubDeviceTokenResponse
+	if err := json.Unmarshal(body, &tok); err != nil {
+		return "", fmt.Errorf("decode OAuth token response: %w", err)
+	}
+	if tok.AccessToken == "" {
+		msg := tok.ErrorDesc
+		if msg == "" {
+			msg = tok.Error
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return "", fmt.Errorf("OAuth token exchange failed: %s", msg)
+	}
+	return tok.AccessToken, nil
 }
 
 type githubDeviceCodeResponse struct {
