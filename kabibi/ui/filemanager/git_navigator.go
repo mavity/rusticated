@@ -426,16 +426,12 @@ func buildGraphDisplayLines(nav *GitNavigatorState, startRow, maxRows, maxLines 
 		}
 		if r.DateHeader != "" && nav.searchQuery == "" {
 			if r.ShowDateSpacer {
-				lines = append(lines, graphDisplayLine{isSpacer: true, text: r.DateHeaderPrefix})
+				lines = append(lines, graphDisplayLine{isSpacer: true, prefix: r.DateHeaderPrefix})
 				if len(lines) >= maxLines {
 					break
 				}
 			}
-			hdr := r.DateHeader
-			if r.DateHeaderPrefix != "" {
-				hdr = r.DateHeaderPrefix + " " + hdr
-			}
-			lines = append(lines, graphDisplayLine{isHeader: true, text: hdr})
+			lines = append(lines, graphDisplayLine{isHeader: true, prefix: r.DateHeaderPrefix, text: r.DateHeader})
 			if len(lines) >= maxLines {
 				break
 			}
@@ -551,7 +547,25 @@ func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, f
 	for dy, dl := range lines {
 		rowY := y + dy
 		if dl.isSpacer || dl.isHeader {
-			drawClippedText(buf, x, rowY, w, dl.text, colorFadedMeta, colorBlue, false)
+			col := x
+			maxX := x + w
+			if dl.prefix != "" {
+				for _, rn := range dl.prefix {
+					rw := runewidth.RuneWidth(rn)
+					if col+rw > maxX {
+						break
+					}
+					buf.Set(col, rowY, makeCell(rn, colorGray, colorBlue, false))
+					col += rw
+				}
+				if dl.isHeader && col < maxX {
+					buf.Set(col, rowY, makeCell(' ', colorFadedMeta, colorBlue, false))
+					col++
+				}
+			}
+			if dl.isHeader && dl.text != "" && col < maxX {
+				drawClippedText(buf, col, rowY, maxX-col, dl.text, colorFadedMeta, colorBlue, false)
+			}
 			continue
 		}
 		if dl.isParent {

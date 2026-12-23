@@ -322,21 +322,6 @@ func (w *GraphWalker) LoadNext(limit int) []GraphRow {
 			}
 		}
 
-		// Date header check using local calendar date.
-		dateKey := c.Author.When.Local().Format("2006-01-02")
-		dateHeader := ""
-		dateHeaderPrefix := ""
-		showDateSpacer := false
-		if dateKey != w.prevDateKey {
-			activePipes := formatActivePipes(w.lanes)
-			dateHeader = c.Author.When.Local().Format("2 Jan 2006")
-			if w.prevDateKey != "" && activePipes != "" {
-				dateHeaderPrefix = activePipes
-				showDateSpacer = true
-			}
-			w.prevDateKey = dateKey
-		}
-
 		// Find lane expecting this commit, or allocate a new one.
 		col := -1
 		for li, l := range w.lanes {
@@ -346,8 +331,35 @@ func (w *GraphWalker) LoadNext(limit int) []GraphRow {
 			}
 		}
 
+		// Date header check using local calendar date.
+		dateKey := c.Author.When.Local().Format("2006-01-02")
+		dateHeader := ""
+		dateHeaderPrefix := ""
+		showDateSpacer := false
+		if dateKey != w.prevDateKey {
+			pipeLimit := col
+			if pipeLimit < 0 {
+				pipeLimit = len(w.lanes)
+				for li, l := range w.lanes {
+					if l == nil {
+						pipeLimit = li
+						break
+					}
+				}
+			}
+			activePipes := formatActivePipes(w.lanes, pipeLimit)
+			dateHeader = c.Author.When.Local().Format("2 Jan 2006")
+			if w.prevDateKey != "" && activePipes != "" {
+				dateHeaderPrefix = activePipes
+				showDateSpacer = true
+			}
+			w.prevDateKey = dateKey
+		}
+
 		isOffshootTop := false
+		isTip := false
 		if col == -1 {
+			isTip = true
 			col = allocLane(&w.lanes, &laneState{
 				expectHash: c.Hash,
 				isOffshoot: len(w.lanes) > 0,
@@ -412,7 +424,7 @@ func (w *GraphWalker) LoadNext(limit int) []GraphRow {
 			w.lanes = w.lanes[:len(w.lanes)-1]
 		}
 
-		glyph, prefix := renderCommitGlyph(col, isRoot, isMerge, isOffshootTop, isOffshootBottom)
+		glyph, prefix := renderCommitGlyph(w.lanes, col, isRoot, isMerge, isTip, isOffshootTop, isOffshootBottom)
 		hashStr := c.Hash.String()
 		shortHash := hashStr
 		if len(shortHash) > 7 {
@@ -569,20 +581,53 @@ func allocLane(lanes *[]*laneState, st *laneState) int {
 	return len(*lanes) - 1
 }
 
-func formatActivePipes(lanes []*laneState) string {
+func formatActivePipes(lanes []*laneState, maxLane int) string {
+	last := -1
+	limit := min(len(lanes)-1, maxLane)
+	for i := 0; i <= limit; i++ {
+		if lanes[i] != nil && !lanes[i].justOpened {
+			last = i
+		}
+	}
+	if last < 0 {
+		return ""
+	}
 	var parts []string
-	for _, l := range lanes {
-		if l != nil {
+	for i := 0; i <= last; i++ {
+		if lanes[i] != nil && !lanes[i].justOpened {
 			parts = append(parts, "│")
+		} else {
+			parts = append(parts, " ")
 		}
 	}
 	return strings.Join(parts, " ")
 }
 
-func renderCommitGlyph(col int, isRoot, isMerge, isOffshootTop, isOffshootBottom bool) (GraphGlyph, string) {
+func formatLeadPipes(lanes []*laneState, count int) string {
+	var b strings.Builder
+	for i := 0; i < count; i++ {
+		if i < len(lanes) && lanes[i] != nil && !lanes[i].justOpened {
+			b.WriteString("│ ")
+		} else {
+			b.WriteString("  ")
+		}
+	}
+	return b.String()
+}
+
+func renderCommitGlyph(lanes []*laneState, col int, isRoot, isMerge, isTip, isOffshootTop, isOffshootBottom bool) (GraphGlyph, string) {
 	if col == 0 {
+		if isRoot && isTip {
+			return GlyphRoot, "─"
+		}
 		if isRoot {
 			return GlyphRoot, "╰"
+		}
+		if isTip {
+			if isMerge {
+				return GlyphMerge, "╒"
+			}
+			return GlyphRegular, "┍"
 		}
 		if isMerge {
 			return GlyphMerge, "╞"
@@ -590,20 +635,29 @@ func renderCommitGlyph(col int, isRoot, isMerge, isOffshootTop, isOffshootBottom
 		return GlyphRegular, "┝"
 	}
 
-	lead := strings.Repeat("│ ", col-1)
-	if isOffshootTop && isOffshootBottom {
-		return GlyphOffshootSingle, lead + "├─━"
+	lead := formatLeadPipes(lanes, col-1)
+	if (isOffshootTop || isTip) && isOffshootBottom {
+		return GlyphOffshootSingle, lead + "┝━━"
 	}
 	if isOffshootTop {
-		return GlyphOffshootTop, lead + "├─┮"
+		return GlyphOffshootTop, lead + "┝━┯"
 	}
 	if isOffshootBottom {
-		return GlyphOffshootBottom, lead + "├─┶"
+		return GlyphOffshootBottom, lead + "┝━┷"
 	}
 
-	leadFull := strings.Repeat("│ ", col)
+	leadFull := formatLeadPipes(lanes, col)
+	if isRoot && isTip {
+		return GlyphRoot, leadFull + "─"
+	}
 	if isRoot {
 		return GlyphRoot, leadFull + "╰"
+	}
+	if isTip {
+		if isMerge {
+			return GlyphMerge, leadFull + "╒"
+		}
+		return GlyphRegular, leadFull + "┍"
 	}
 	if isMerge {
 		return GlyphMerge, leadFull + "╞"
