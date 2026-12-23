@@ -166,6 +166,39 @@ func TestRusticatedABIUserlandMountRoundTrip(t *testing.T) {
 		t.Fatalf("ReadDir = %v, want [hello.txt]", entries)
 	}
 
+	// Verify the userland mount is discoverable from its parent and root directories.
+	if parentInfo, err := os.Stat("/mnt"); err != nil || !parentInfo.IsDir() {
+		t.Fatalf("os.Stat(/mnt) = (%v, %v), want directory", parentInfo, err)
+	}
+	parentEntries, err := os.ReadDir("/mnt")
+	if err != nil {
+		t.Fatalf("os.ReadDir(/mnt): %v", err)
+	}
+	foundMount := false
+	for _, e := range parentEntries {
+		if e.Name() == "abi-userland-test" && e.IsDir() {
+			foundMount = true
+			break
+		}
+	}
+	if !foundMount {
+		t.Fatalf("os.ReadDir(/mnt) = %v, missing abi-userland-test", parentEntries)
+	}
+	rootEntries, err := os.ReadDir("/")
+	if err != nil {
+		t.Fatalf("os.ReadDir(/): %v", err)
+	}
+	foundMnt := false
+	for _, e := range rootEntries {
+		if e.Name() == "mnt" && e.IsDir() {
+			foundMnt = true
+			break
+		}
+	}
+	if !foundMnt {
+		t.Fatalf("os.ReadDir(/) = %v, missing mnt", rootEntries)
+	}
+
 	// Closing mount fd unmounts cleanly and stops the server goroutine.
 	if err := syscall.Close(mfd); err != nil {
 		t.Fatalf("Close(mount_fd): %v", err)

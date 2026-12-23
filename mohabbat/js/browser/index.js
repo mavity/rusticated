@@ -76,12 +76,38 @@ function normalizeGuestPosixForUserMount(raw, cwd) {
 class BrowserUserMountServer {
   constructor(mountPath, readonly) {
     this.mountPath = mountPath;
+    this.mountPoint = mountPath;
+    this.name = `user-mount:${mountPath}`;
+    this.binDirs = [];
+    this.env = {};
+    this.entries = new Map();
+    this.isUserMount = true;
     this.readonly = !!readonly;
     this.closed = false;
     this.nextReqId = 1n;
     this.reqQueue = [];
     this.waiters = [];
     this.pending = new Map();
+    this._mountId = null;
+  }
+
+  hasExactEntry() {
+    return false;
+  }
+
+  async statEntry(path) {
+    if (path === this.mountPoint) {
+      return { path: this.mountPoint, type: 'dir', mode: 0o755, size: 0, mtime: Date.now() };
+    }
+    return null;
+  }
+
+  async getEntry(path) {
+    return this.statEntry(path);
+  }
+
+  async readdir() {
+    return null;
   }
 
   covers(normPath) {
@@ -220,7 +246,7 @@ class BrowserUserMountServer {
             return;
           }
           p.hs.getGuestSlice(p.outPtr, 112).set(payloadCopy.subarray(0, 112));
-          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, 0);
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, 112);
           return;
         }
         case 'open': {
@@ -4032,11 +4058,18 @@ function makeBrowserImports(hostState, fs, params = {}) {
     const readonly = ((Number(flags) >>> 0) & MOUNT_FLAG_READONLY) !== 0;
     const srv = new BrowserUserMountServer(norm, readonly);
     hostState.userMounts.push(srv);
+    if (fs && typeof fs.addMount === 'function') {
+      srv._mountId = fs.addMount(srv);
+    }
     const gh = hostState.allocHandle({
       type: 'mount_server',
       server: srv,
       close: () => {
         srv.close();
+        if (srv._mountId !== null && fs && typeof fs.removeMount === 'function') {
+          fs.removeMount(srv._mountId);
+          srv._mountId = null;
+        }
         const idx = hostState.userMounts.indexOf(srv);
         if (idx >= 0) hostState.userMounts.splice(idx, 1);
       }
@@ -4645,19 +4678,6 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const p = pathStr(pathPtr, pathLen);
       const opId = hostState.registerOp(Number(ovPtr));
 
-      const umHit = findUserMount(p);
-      if (umHit) {
-        const iFlags = Number(flags) >>> 0;
-        const access = iFlags & 3;
-        const isWrite = access !== 0 || (iFlags & (64 | 512 | 1024)) !== 0;
-        if (umHit.server.readonly && isWrite) {
-          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEROFS, 0, 0));
-          return;
-        }
-        umHit.server.submitRequest(hostState, MOUNT_OP_OPEN, iFlags, 0n, 0n, 0, encoder.encode(umHit.relPath), 'open', ovPtr, opId, 0, 0, null, false);
-        return;
-      }
-
       if (p === '/dev/eval' || p === 'dev/eval') {
         const evalProxy = {
           reqChunks: [],
@@ -4725,6 +4745,19 @@ function makeBrowserImports(hostState, fs, params = {}) {
         return;
       }
 
+      const umHit = findUserMount(p);
+      if (umHit) {
+        const iFlags = Number(flags) >>> 0;
+        const access = iFlags & 3;
+        const isWrite = access !== 0 || (iFlags & (64 | 512 | 1024)) !== 0;
+        if (umHit.server.readonly && isWrite) {
+          hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEROFS, 0, 0));
+          return;
+        }
+        umHit.server.submitRequest(hostState, MOUNT_OP_OPEN, iFlags, 0n, 0n, 0, encoder.encode(umHit.relPath), 'open', ovPtr, opId, 0, 0, null, false);
+        return;
+      }
+
       const openFlags = Number(flags);
       const O_CREAT = 64;
       const O_EXCL = 128;
@@ -4782,12 +4815,6 @@ function makeBrowserImports(hostState, fs, params = {}) {
       const p = pathStr(pathPtr, pathLen);
       const opId = hostState.registerOp(Number(ovPtr));
 
-      const umHit = findUserMount(p);
-      if (umHit) {
-        umHit.server.submitRequest(hostState, MOUNT_OP_STAT, Number(flags) >>> 0, 0n, 0n, Number(outLen) >>> 0, encoder.encode(umHit.relPath), 'stat', ovPtr, opId, outPtr, outLen, null, false);
-        return;
-      }
-
       if (p === '/dev/eval' || p === 'dev/eval') {
         if (Number(outLen) < 112) {
           hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiERANGE, 0, 112));
@@ -4796,6 +4823,12 @@ function makeBrowserImports(hostState, fs, params = {}) {
         const statBytes = marshalStat({ path: p, type: 'file', size: 0, mode: 0o666, mtime: Date.now() });
         hostState.getGuestSlice(Number(outPtr), 112).set(statBytes);
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, 0, 0, 112));
+        return;
+      }
+
+      const umHit = findUserMount(p);
+      if (umHit) {
+        umHit.server.submitRequest(hostState, MOUNT_OP_STAT, Number(flags) >>> 0, 0n, 0n, Number(outLen) >>> 0, encoder.encode(umHit.relPath), 'stat', ovPtr, opId, outPtr, outLen, null, false);
         return;
       }
 
