@@ -478,6 +478,8 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 			leftW = min(30, innerW-1)
 		}
 		rightW := innerW - leftW - 1
+		buf.Set(innerX+leftW, 0, makeCell('┬', colorGray, colorBlue, false))
+		buf.Set(innerX+leftW, height-1, makeCell('┴', colorGray, colorBlue, false))
 		for y := 0; y < bodyH; y++ {
 			buf.Set(innerX+leftW, innerY+y, makeCell('│', colorGray, colorBlue, false))
 		}
@@ -486,11 +488,17 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 			renderCommitInspectorPane(&buf, innerX+leftW+1, innerY, rightW, bodyH, nav)
 		}
 	} else {
-		topH := (bodyH * 45) / 100
+		topH := (bodyH * 70) / 100
 		if topH < 4 {
 			topH = min(4, bodyH)
 		}
 		botH := bodyH - topH - 1
+		if botH < 2 && bodyH >= 6 {
+			botH = 2
+			topH = bodyH - botH - 1
+		}
+		buf.Set(0, innerY+topH, makeCell('├', colorGray, colorBlue, false))
+		buf.Set(width-1, innerY+topH, makeCell('┤', colorGray, colorBlue, false))
 		for x := 0; x < innerW; x++ {
 			buf.Set(innerX+x, innerY+topH, makeCell('─', colorGray, colorBlue, false))
 		}
@@ -679,7 +687,7 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 		if h > 9 {
 			rowY++ // blank line before message
 		}
-		msgLines := strings.Split(d.FullMessage, "\n")
+		msgLines := strings.Split(strings.TrimRight(d.FullMessage, "\n"), "\n")
 		maxMsg := (endY - rowY) / 2
 		if maxMsg < 2 {
 			maxMsg = 2
@@ -687,6 +695,9 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 		for i, line := range msgLines {
 			if rowY >= endY || i >= maxMsg {
 				break
+			}
+			if h <= 7 && strings.TrimSpace(line) == "" {
+				continue
 			}
 			drawClippedText(buf, x, rowY, w, line, colorWhite, colorBlue, i == 0)
 			rowY++

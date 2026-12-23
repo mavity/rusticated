@@ -65,7 +65,7 @@ func TestGitNavigatorAndSnapshotModes(t *testing.T) {
 	}
 
 	// Render both wide (vertical split) and narrow (horizontal split).
-	for _, sz := range [][2]int{{100, 20}, {52, 20}} {
+	for _, sz := range [][2]int{{100, 20}, {52, 26}} {
 		pane.Layout(Rect{W: sz[0], H: sz[1]})
 		buf := pane.renderBuf(true)
 		var b strings.Builder
@@ -346,5 +346,74 @@ func TestDirModeAsyncGitChangeMarkers(t *testing.T) {
 	}
 	if got["new.txt"] != 'A' {
 		t.Fatalf("new.txt GitChange = %q, want 'A'", got["new.txt"])
+	}
+}
+
+func TestFormatGitBadgeAndDullColors(t *testing.T) {
+	badge := formatGitBadge(gitcore.RepoBadgeInfo{
+		Branch:   "main",
+		Added:    2,
+		Modified: 3,
+		Deleted:  1,
+	})
+	want := "main ✚2 ◈3 ✕1"
+	if badge != want {
+		t.Fatalf("formatGitBadge() = %q, want %q", badge, want)
+	}
+	if clean := formatGitBadge(gitcore.RepoBadgeInfo{Branch: "main"}); clean != "main" {
+		t.Fatalf("formatGitBadge(clean) = %q, want %q", clean, "main")
+	}
+
+	item := FileItem{
+		name:       ".git",
+		isDir:      true,
+		gitBadge:   badge,
+		metaLoaded: true,
+	}
+	buf := NewCellBuf(30, 3)
+	renderPaneEntry(&buf, 1, 1, 24, 29, item, false)
+	// ".git" is at x=1..4, ' ' at 5, "main" at 6..9, ' ' at 10, "✚2" at 11..12, ' ' at 13, "◈3" at 14..15, ' ' at 16, "✕1" at 17..18.
+	checks := []struct {
+		x    int
+		want string
+		fg   terminal.Color
+	}{
+		{6, "m", colorDimDir},
+		{11, "✚", colorFadedGreen},
+		{12, "2", colorMutedGreen},
+		{14, "◈", colorFadedYellow},
+		{15, "3", colorMutedYellow},
+		{17, "✕", colorFadedRed},
+		{18, "1", colorMutedRed},
+	}
+	for _, ch := range checks {
+		cell := buf.Get(ch.x, 1)
+		if cell.Grapheme != ch.want || cell.Style.Foreground() != ch.fg {
+			t.Fatalf("x=%d: got (%q, %#x), want (%q, %#x)", ch.x, cell.Grapheme, cell.Style.Foreground(), ch.want, ch.fg)
+		}
+	}
+
+	// Verify placeholder badge while stats are loading.
+	placeholder := formatGitBadgePlaceholder("main")
+	if placeholder != "main   ✚   ◈   ✕  " {
+		t.Fatalf("formatGitBadgePlaceholder() = %q, want %q", placeholder, "main   ✚   ◈   ✕  ")
+	}
+	pItem := FileItem{name: ".git", isDir: true, gitBadge: placeholder, metaLoaded: true}
+	pBuf := NewCellBuf(30, 3)
+	renderPaneEntry(&pBuf, 1, 1, 26, 29, pItem, false)
+	for _, ch := range []struct {
+		x    int
+		want string
+		fg   terminal.Color
+	}{
+		{6, "m", colorDimDir},
+		{13, "✚", colorGhostNavy},
+		{17, "◈", colorGhostNavy},
+		{21, "✕", colorGhostNavy},
+	} {
+		cell := pBuf.Get(ch.x, 1)
+		if cell.Grapheme != ch.want || cell.Style.Foreground() != ch.fg {
+			t.Fatalf("placeholder x=%d: got (%q, %#x), want (%q, %#x)", ch.x, cell.Grapheme, cell.Style.Foreground(), ch.want, ch.fg)
+		}
 	}
 }

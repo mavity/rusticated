@@ -529,6 +529,137 @@ func loadDirIgnorePatterns(repo *Repository, relDir string) []gitignore.Pattern 
 	return patterns
 }
 
+// repoChangeCounts computes added (including untracked non-ignored files),
+// modified, and deleted file counts for repo using the HEAD tree, index, and
+// stat-cache fast path (skipping ignored build directories).
+func repoChangeCounts(ctx context.Context, repo *Repository) (added, modified, deleted int) {
+	if repo == nil || repo.IsBare() || ctx.Err() != nil {
+		return 0, 0, 0
+	}
+	idx, err := repo.repo.Storer.Index()
+	if err != nil {
+		return 0, 0, 0
+	}
+	var headTree *object.Tree
+	if headRef, err := repo.repo.Head(); err == nil {
+		if c, err := repo.repo.CommitObject(headRef.Hash()); err == nil {
+			headTree, _ = c.Tree()
+		}
+	}
+	headEntries := make(map[string]plumbing.Hash)
+	if headTree != nil {
+		if err := collectTreeHashes(ctx, headTree, "", headEntries); err != nil {
+			return 0, 0, 0
+		}
+	}
+
+	indexPaths := make(map[string]bool, len(idx.Entries))
+	autocrlf := repoAutoCRLF(repo)
+	for _, e := range idx.Entries {
+		if ctx.Err() != nil {
+			return added, modified, deleted
+		}
+		indexPaths[e.Name] = true
+		headHash, inHead := headEntries[e.Name]
+		full := filepath.Join(repo.Root(), filepath.FromSlash(e.Name))
+		if e.Mode == filemode.Submodule {
+			if !inHead {
+				added++
+			} else if headHash != e.Hash || submoduleIsDirty(ctx, full, e.Hash) {
+				modified++
+			}
+			continue
+		}
+		if _, statErr := os.Lstat(full); os.IsNotExist(statErr) {
+			if inHead {
+				deleted++
+			}
+			continue
+		}
+		if !inHead {
+			added++
+			continue
+		}
+		if headHash != e.Hash {
+			modified++
+			continue
+		}
+		if changed, err := indexEntryDiffersFromDisk(full, e, autocrlf); err == nil && changed {
+			modified++
+		}
+	}
+	for p := range headEntries {
+		if !indexPaths[p] {
+			deleted++
+		}
+	}
+
+	patterns := loadDirIgnorePatterns(repo, "")
+	added += countUntrackedFiles(ctx, repo.Root(), "", indexPaths, patterns)
+	return added, modified, deleted
+}
+
+func countUntrackedFiles(ctx context.Context, absDir, relDir string, indexPaths map[string]bool, inherited []gitignore.Pattern) int {
+	if ctx.Err() != nil {
+		return 0
+	}
+	entries, err := os.ReadDir(absDir)
+	if err != nil || len(entries) == 0 {
+		return 0
+	}
+	patterns := inherited
+	for _, e := range entries {
+		if e.Name() == ".gitignore" && !e.IsDir() {
+			next := make([]gitignore.Pattern, len(inherited))
+			copy(next, inherited)
+			var domain []string
+			if relDir != "" {
+				domain = strings.Split(relDir, "/")
+			}
+			patterns = appendIgnoreFile(next, filepath.Join(absDir, ".gitignore"), domain)
+			break
+		}
+	}
+	var matcher gitignore.Matcher
+	if len(patterns) > 0 {
+		matcher = gitignore.NewMatcher(patterns)
+	}
+	count := 0
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return count
+		}
+		name := e.Name()
+		if name == ".git" {
+			continue
+		}
+		isSymlink := e.Type()&os.ModeSymlink != 0
+		isDir := e.IsDir() && !isSymlink
+		entryRel := name
+		if relDir != "" {
+			entryRel = relDir + "/" + name
+		}
+		if matcher != nil && matcher.Match(strings.Split(entryRel, "/"), isDir) {
+			continue
+		}
+		if !isDir {
+			if !indexPaths[entryRel] {
+				count++
+			}
+			continue
+		}
+		entryAbs := filepath.Join(absDir, name)
+		if _, err := os.Lstat(filepath.Join(entryAbs, ".git")); err == nil {
+			if !indexPaths[entryRel] {
+				count++
+			}
+			continue
+		}
+		count += countUntrackedFiles(ctx, entryAbs, entryRel, indexPaths, patterns)
+	}
+	return count
+}
+
 // dirHasUntrackedContent reports whether an untracked directory contains at
 // least one non-ignored regular file, symlink, or nested Git repository,
 // honoring nested .gitignore files and stopping on the first match.

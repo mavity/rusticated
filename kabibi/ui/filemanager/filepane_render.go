@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/mattn/go-runewidth"
+	"github.com/mavity/rusticated/kabibi/gitcore"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -27,8 +28,13 @@ const (
 	colorGreen       terminal.Color = 0x00FF87
 	colorFadedMeta   terminal.Color = 0x5664A8
 	colorMutedYellow terminal.Color = 0xB89B00
+	colorFadedYellow terminal.Color = 0x7A6612
 	colorMutedGreen  terminal.Color = 0x2E7D5B
+	colorFadedGreen  terminal.Color = 0x1F5640
+	colorMutedRed    terminal.Color = 0xA85858
+	colorFadedRed    terminal.Color = 0x6E3939
 	colorMutedNavy   terminal.Color = 0x4A5580
+	colorGhostNavy   terminal.Color = 0x2F3B6E
 )
 
 const (
@@ -37,6 +43,7 @@ const (
 	glyphAdded    rune = '✚' // U+271A HEAVY GREEK CROSS
 	glyphModified rune = '◈' // U+25C8 WHITE DIAMOND CONTAINING BLACK SMALL DIAMOND
 	glyphRenamed  rune = '⇄' // U+21C4 RIGHTWARDS ARROW OVER LEFTWARDS ARROW
+	glyphDeleted  rune = '✕' // U+2715 MULTIPLICATION X (medium diagonal cross, non-emoji)
 
 	baseDesiredColWidth = 18
 	maxDesiredColWidth  = 32 // 1.8 * baseDesiredColWidth (32.4 floored)
@@ -46,6 +53,42 @@ type paneGrid struct {
 	numCols     int
 	itemsPerCol int
 	colWidth    int
+}
+
+func isGitBadgePlaceholder(badge string) bool {
+	return strings.Contains(badge, fmt.Sprintf("%c  ", glyphAdded)) &&
+		strings.Contains(badge, fmt.Sprintf("%c  ", glyphModified)) &&
+		strings.Contains(badge, fmt.Sprintf("%c  ", glyphDeleted))
+}
+
+func formatGitBadgePlaceholder(branch string) string {
+	var parts []string
+	if branch != "" {
+		parts = append(parts, branch)
+	}
+	parts = append(parts,
+		fmt.Sprintf("  %c  ", glyphAdded),
+		fmt.Sprintf("%c  ", glyphModified),
+		fmt.Sprintf("%c  ", glyphDeleted),
+	)
+	return strings.Join(parts, " ")
+}
+
+func formatGitBadge(info gitcore.RepoBadgeInfo) string {
+	var parts []string
+	if info.Branch != "" {
+		parts = append(parts, info.Branch)
+	}
+	if info.Added > 0 {
+		parts = append(parts, fmt.Sprintf("%c%d", glyphAdded, info.Added))
+	}
+	if info.Modified > 0 {
+		parts = append(parts, fmt.Sprintf("%c%d", glyphModified, info.Modified))
+	}
+	if info.Deleted > 0 {
+		parts = append(parts, fmt.Sprintf("%c%d", glyphDeleted, info.Deleted))
+	}
+	return strings.Join(parts, " ")
 }
 
 func entryIndicators(item fileItem) []rune {
@@ -686,11 +729,46 @@ func renderPaneEntry(buf *CellBuf, x, y, colWidth, maxX int, item fileItem, isSe
 				badgeFG = colorDarkGray
 				badgeBG = colorYellow
 			}
-			for _, rn := range badge {
+			runes := []rune(badge)
+			currentFG := badgeFG
+			for i, rn := range runes {
 				if x+colOff >= maxX {
 					break
 				}
-				buf.Set(x+colOff, y, makeCell(rn, badgeFG, badgeBG, false))
+				cellFG := currentFG
+				if rn == ' ' {
+					currentFG = badgeFG
+					cellFG = badgeFG
+				} else if !isSelected {
+					hasNumber := i+1 < len(runes) && unicode.IsDigit(runes[i+1])
+					switch rn {
+					case glyphAdded:
+						if hasNumber {
+							cellFG = colorFadedGreen
+							currentFG = colorMutedGreen
+						} else {
+							cellFG = colorGhostNavy
+							currentFG = colorGhostNavy
+						}
+					case glyphModified:
+						if hasNumber {
+							cellFG = colorFadedYellow
+							currentFG = colorMutedYellow
+						} else {
+							cellFG = colorGhostNavy
+							currentFG = colorGhostNavy
+						}
+					case glyphDeleted:
+						if hasNumber {
+							cellFG = colorFadedRed
+							currentFG = colorMutedRed
+						} else {
+							cellFG = colorGhostNavy
+							currentFG = colorGhostNavy
+						}
+					}
+				}
+				buf.Set(x+colOff, y, makeCell(rn, cellFG, badgeBG, false))
 				colOff += runewidth.RuneWidth(rn)
 			}
 		}

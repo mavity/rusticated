@@ -76,6 +76,9 @@ type CommitDetail struct {
 type RepoBadgeInfo struct {
 	Branch      string
 	Uncommitted int
+	Added       int
+	Modified    int
+	Deleted     int
 }
 
 func normalizeRepoStartPath(path string) string {
@@ -89,15 +92,17 @@ func normalizeRepoStartPath(path string) string {
 	return clean
 }
 
-// RepoBadge returns compact branch and uncommitted-count state for a repo at path.
-// It accepts either the repository root or the .git directory/file itself.
-// Uncommitted count is kept fast: it never walks large ignored build trees on
-// the stat worker path.
-func RepoBadge(path string) (RepoBadgeInfo, bool) {
+// RepoBranch returns the short current branch name (or short detached HEAD hash)
+// for a repo at path without scanning working-tree or index changes.
+func RepoBranch(path string) (string, bool) {
 	repo, err := Open(normalizeRepoStartPath(path))
 	if err != nil {
-		return RepoBadgeInfo{}, false
+		return "", false
 	}
+	return repoBranchName(repo), true
+}
+
+func repoBranchName(repo *Repository) string {
 	branch, _ := repo.CurrentBranch()
 	if strings.HasPrefix(branch, "detached:") {
 		h := strings.TrimPrefix(branch, "detached:")
@@ -109,8 +114,26 @@ func RepoBadge(path string) (RepoBadgeInfo, bool) {
 	if branch == "" {
 		branch = "HEAD"
 	}
+	return branch
+}
+
+// RepoBadge returns compact branch and uncommitted-count state for a repo at path.
+// It accepts either the repository root or the .git directory/file itself.
+// Uncommitted count is kept fast: it never walks large ignored build trees on
+// the stat worker path.
+func RepoBadge(path string) (RepoBadgeInfo, bool) {
+	repo, err := Open(normalizeRepoStartPath(path))
+	if err != nil {
+		return RepoBadgeInfo{}, false
+	}
+	branch := repoBranchName(repo)
+	added, modified, deleted := repoChangeCounts(context.Background(), repo)
 	return RepoBadgeInfo{
-		Branch: branch,
+		Branch:      branch,
+		Uncommitted: added + modified + deleted,
+		Added:       added,
+		Modified:    modified,
+		Deleted:     deleted,
 	}, true
 }
 
