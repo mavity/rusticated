@@ -109,7 +109,11 @@ func parkunlock_rusticated(gp *g, _ unsafe.Pointer) bool {
 }
 
 //go:wasmimport env process_exit
-func exit(code int32)
+func rusticated_process_exit(code int32, reqPtr unsafe.Pointer) int32
+
+func exit(code int32) {
+	_ = rusticated_process_exit(code, nil)
+}
 
 //go:wasmimport env cancel
 func rusticated_cancel(overlappedPtr unsafe.Pointer)

@@ -43,8 +43,8 @@ func (w *AppWidget) startBackgroundUpdateCheck() {
 			if remote.Version != "" && update.CompareVersions(localVer, remote.Version) < 0 {
 				msg := fmt.Sprintf("Update available: %s -> %s (run /update)\n", localVer, remote.Version)
 				w.dispatch(func() {
-					if w.writeScrollback != nil {
-						w.writeScrollback(msg)
+					if w.sh != nil {
+						w.sh.AddLine(msg)
 					}
 				})
 			}
@@ -82,8 +82,8 @@ func (w *AppWidget) restoreParkedState() {
 	}
 	if st.UpdatedFrom != "" || st.UpdatedTo != "" {
 		msg := fmt.Sprintf("Updated in place: %s -> %s\n", st.UpdatedFrom, st.UpdatedTo)
-		if w.writeScrollback != nil {
-			w.writeScrollback(msg)
+		if w.sh != nil {
+			w.sh.AddLine(msg)
 		}
 	}
 }
@@ -144,8 +144,8 @@ func (w *AppWidget) startSelfUpdate(force bool) {
 	}
 	emit := func(msg string) {
 		w.dispatch(func() {
-			if w.writeScrollback != nil {
-				w.writeScrollback(msg)
+			if w.sh != nil {
+				w.sh.AddLine(msg)
 			}
 		})
 	}

@@ -4258,11 +4258,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
       hostState.cancelOp(Number(ovPtr));
     },
 
-    process_exit: (code) => {
+    process_exit: (code, reqPtr) => {
+      if (Number(reqPtr) !== 0) return 52; // ERROR_UNSUPPORTED in browser host
       hostState.forcedExitCode = Number(code);
+      return 0;
     },
-
-    process_reload: (_reqPtr) => 52, // ERROR_UNSUPPORTED in browser host
 
     host_panic: (ptr, len) => {
       const msg = decoder.decode(hostState.getGuestSlice(Number(ptr), Number(len)));

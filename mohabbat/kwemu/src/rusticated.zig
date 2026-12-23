@@ -161,7 +161,7 @@ pub extern "env" fn set_cwd(path_ptr: [*]const u8, path_len: u32) i32;
 pub extern "env" fn get_platform_info(out_ptr: [*]u8, out_cap: u32) i32;
 pub extern "env" fn handle_close(handle: u64) void;
 pub extern "env" fn process_signal(proc_handle: u64, signum: u32) void;
-pub extern "env" fn process_exit(code: i32) void;
+pub extern "env" fn process_exit(code: i32, req_ptr: usize) i32;
 pub extern "env" fn tty_set_mode(handle: u64, mode: u32) void;
 pub extern "env" fn tty_get_size(handle: u64) i32;
 pub extern "env" fn tty_set_size(handle: u64, cols: u32, rows: u32) i32;
