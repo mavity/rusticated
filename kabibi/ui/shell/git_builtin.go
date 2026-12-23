@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,6 +119,9 @@ func runGitBuiltin(ctx context.Context, args []string) error {
 	if handled, err := runSSHRemoteBuiltin(ctx, hc, invocation); handled {
 		return err
 	}
+	if handled, err := runGitHubRESTRemoteBuiltin(ctx, hc, invocation); handled {
+		return err
+	}
 	if handled, err := runStreamedGitLog(ctx, hc, invocation); handled {
 		return err
 	}
@@ -134,6 +138,8 @@ func runGitBuiltin(ctx context.Context, args []string) error {
 			writeGitHelp(hc)
 			return nil
 		}
+	case "credential":
+		return runGitCredential(ctx, hc, invocation)
 	case "replace":
 		return runGitReplace(hc, invocation)
 	case "notes":
@@ -318,6 +324,17 @@ func runGoGit(ctx context.Context, hc interp.HandlerContext, invocation gitInvoc
 	if env["HOME"] != "" {
 		authEnv["HOME"] = fsys.toOSPath(env["HOME"])
 	}
+	httpClient := gitcore.NewAuthenticatedHTTPClientWithOptions(gitcore.AuthenticatedHTTPClientOptions{
+		Env:              authEnv,
+		CredentialLookup: lookupGitCredstore,
+		OnUnauthorized: func(reqCtx context.Context, target *url.URL, hadCredential bool) (gitcore.HTTPCredential, bool, error) {
+			if !isInteractiveGitAuth(ctx, execSess, hc) {
+				fmt.Fprintln(hc.Stderr, nonInteractiveGitAuthMessage(target.Hostname()))
+				return gitcore.HTTPCredential{}, false, nil
+			}
+			return promptGitCredential(reqCtx, hc, target, invocation.effectiveDir, invocation.config, hadCredential)
+		},
+	})
 	var stderrCapture bytes.Buffer
 	code, runErr := git.Run(ctx, git.Options{
 		Args:       commandArgs,
@@ -327,7 +344,7 @@ func runGoGit(ctx context.Context, hc interp.HandlerContext, invocation gitInvoc
 		Stdout:     hc.Stdout,
 		Stderr:     io.MultiWriter(hc.Stderr, &stderrCapture),
 		FS:         fsys,
-		HTTPClient: gitcore.NewAuthenticatedHTTPClient(authEnv),
+		HTTPClient: httpClient,
 	})
 	if runErr != nil {
 		return runErr
@@ -398,6 +415,7 @@ Usage:
   git replace [options]
   git notes [options]
   git fetch | pull | push | clone | ls-remote
+  git credential fill | approve | reject
   git stash | tag | show | reflog | worktree | submodule
 
 Commands are implemented in-process; host Git is not invoked.`)

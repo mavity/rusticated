@@ -1,6 +1,7 @@
 package gitcore
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -118,5 +120,75 @@ func TestNewSSHAuthMethodLoadsConfiguredKey(t *testing.T) {
 	}
 	if auth == nil {
 		t.Fatal("SSH auth method is nil")
+	}
+}
+
+func TestNormalizeGitCredentialProviderID(t *testing.T) {
+	if got := NormalizeGitCredentialProviderID("GitHub.COM:443"); got != "git:github.com" {
+		t.Fatalf("NormalizeGitCredentialProviderID() = %q, want %q", got, "git:github.com")
+	}
+	if got := NormalizeGitCredentialProviderID("  "); got != "" {
+		t.Fatalf("NormalizeGitCredentialProviderID(blank) = %q, want empty", got)
+	}
+}
+
+func TestAuthenticatedHTTPClientUsesCredentialLookupPrecedence(t *testing.T) {
+	home := t.TempDir()
+	server := newAuthTestServer(t, "store-user", "store-token")
+	if err := os.WriteFile(
+		filepath.Join(home, ".git-credentials"),
+		[]byte(fmt.Sprintf("https://file-user:file-token@%s\n", server.Listener.Addr().String())),
+		0o600,
+	); err != nil {
+		t.Fatalf("write .git-credentials: %v", err)
+	}
+	client := NewAuthenticatedHTTPClientWithOptions(AuthenticatedHTTPClientOptions{
+		Env: map[string]string{"HOME": home},
+		CredentialLookup: func(_ context.Context, _ *url.URL) (HTTPCredential, bool, error) {
+			return HTTPCredential{Username: "store-user", Password: "store-token"}, true, nil
+		},
+	})
+	assertAuthenticatedRequest(t, client, server.URL, "store-user", "store-token")
+}
+
+func TestAuthenticatedHTTPClientRetriesOnceOn401(t *testing.T) {
+	server := newAuthTestServer(t, "x-access-token", "fresh-token")
+	attempts := 0
+	client := NewAuthenticatedHTTPClientWithOptions(AuthenticatedHTTPClientOptions{
+		OnUnauthorized: func(_ context.Context, _ *url.URL, hadCredential bool) (HTTPCredential, bool, error) {
+			attempts++
+			if hadCredential {
+				t.Fatal("expected hadCredential=false on first anonymous 401")
+			}
+			return HTTPCredential{Username: "x-access-token", Password: "fresh-token"}, true, nil
+		},
+	})
+	assertAuthenticatedRequest(t, client, server.URL, "x-access-token", "fresh-token")
+	if attempts != 1 {
+		t.Fatalf("OnUnauthorized calls = %d, want 1", attempts)
+	}
+}
+
+func TestAuthenticatedHTTPClientRetriesOnAnonymous403(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, ok := r.BasicAuth()
+		if !ok || user != "x-access-token" || password != "fresh-token" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	attempts := 0
+	client := NewAuthenticatedHTTPClientWithOptions(AuthenticatedHTTPClientOptions{
+		OnUnauthorized: func(_ context.Context, _ *url.URL, _ bool) (HTTPCredential, bool, error) {
+			attempts++
+			return HTTPCredential{Username: "x-access-token", Password: "fresh-token"}, true, nil
+		},
+	})
+	assertAuthenticatedRequest(t, client, server.URL, "x-access-token", "fresh-token")
+	if attempts != 1 {
+		t.Fatalf("OnUnauthorized calls = %d, want 1", attempts)
 	}
 }

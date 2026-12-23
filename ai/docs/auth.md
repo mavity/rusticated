@@ -28,7 +28,7 @@ Shared reusable helpers (`ai/auth_terminal.go`):
 
 ## 2. Structured Credential Store & Locked Token Refresh
 
-`kabibi/credstore` persists one JSON `Credential` per provider in `ai-credentials.json` (`0600` / Windows protected DACL; browser origin-scoped `localStorage`):
+`kabibi/credstore` persists one JSON `Credential` per provider in `ai-credentials.json` (`0600` / Windows protected DACL; browser origin-scoped `localStorage`, with an in-memory session fallback when `file://` opaque `"null"` origins restrict `localStorage`). Git HTTPS credentials use separate `git:<host>` provider keys (e.g. `git:github.com`) so they never share scope or lifecycle with AI provider tokens.
 
 ```go
 type Credential struct {
@@ -95,6 +95,7 @@ Each provider implements `Login(ctx, term)`, `Refresh(ctx, cred)`, and `PrepareR
   6. Fetch `GET <baseUrl>/models` (`X-GitHub-Api-Version: 2026-06-01`), filter tool-capable models, auto-enable policy models via `POST <baseUrl>/models/<id>/policy` (`{"state": "enabled"}`), and store `availableModelIds` in metadata.
 - **Refresh:** Re-call `/copilot_internal/v2/token` when `cred.Access` is within 5 minutes of expiry (`maxRetries: 0`).
 - **Wire protocol:** Account-derived `baseUrl` with `Authorization: Bearer <session_token>`, Copilot headers, `Openai-Intent: conversation-edits`, `X-Initiator: "user"` or `"agent"`, and `Copilot-Vision-Request: "true"` when images are present. Claude models use `/v1/messages`; GPT/Grok/Gemini use `/chat/completions` or `/responses`.
+- **Separation from Git HTTPS:** The `github-copilot` token (`Iv1.b507a08c87ecfe98`, `read:user`) is not reused for Git remote operations; Git HTTPS authenticates under `git:<host>` via native Device Flow / masked PAT (`PromptLine`) or, in browser HTML vegetables (`https://kabi.bi` and `file://`), via the pre-filled GitHub PAT link (`https://github.com/settings/tokens/new?scopes=repo&description=Kabibi`) paired with `api.github.com` (see `kabibi/docs/git.md`).
 
 ### 3.5 Google Gemini (`gemini`)
 

@@ -78,6 +78,10 @@ func save(entries map[string]string) error {
 	return nil
 }
 
+func isVolatile() bool {
+	return false
+}
+
 func credentialPath() (string, error) {
 	dir, err := config.Directory()
 	if err != nil {
