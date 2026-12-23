@@ -24,6 +24,7 @@ import (
 	"github.com/mavity/rusticated/kabibi/ui/shell"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
 	"github.com/mavity/rusticated/kabibi/ui/widgets"
+	"github.com/mavity/rusticated/kabibi/update"
 	"github.com/mavity/rusticated/platform"
 )
 
@@ -84,6 +85,8 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 		snapshotMounts:  gitcore.NewSnapshotMountManager(),
 	}
 
+	reloadedState, reloaded := update.ReadReloadState()
+
 	w.sh = shell.New(shell.ShellOptions{
 		WriteToScrollback: func(text string) {
 			if w.writeScrollback != nil {
@@ -102,9 +105,10 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 		OnCommandStarted: func() {
 			w.onShellCommandStarted()
 		},
-		WorkingDir: opts.WorkingDir,
-		DisableAI:  opts.DisableAI,
-		Mode:       opts.ShellMode,
+		WorkingDir:  opts.WorkingDir,
+		DisableAI:   opts.DisableAI,
+		Mode:        opts.ShellMode,
+		UpdatedFrom: reloadedState.UpdatedFrom,
 		CompletionProvider: func(value string, cursor int) ([]shell.CompletionCandidate, bool) {
 			return slashCompletionCandidates(value, cursor, browser.Available())
 		},
@@ -172,7 +176,9 @@ func NewWidget(opts AppWidgetOptions) *AppWidget {
 		w.budapest = newBudapestScene()
 	}
 
-	w.restoreParkedState()
+	if reloaded {
+		w.restoreParkedState(reloadedState)
+	}
 	w.startBackgroundUpdateCheck()
 
 	return w
@@ -1158,7 +1164,11 @@ func (w *AppWidget) dispatchSlashCommand(invocation slashcmd.Invocation) {
 				return
 			}
 		}
-		w.startSelfUpdate(force)
+		cmdLine := "/update"
+		if force {
+			cmdLine = "/update --force"
+		}
+		w.startSelfUpdate(cmdLine, force)
 	case "/model":
 		if len(invocation.Args) != 0 {
 			w.showSlashError(slashcmd.UsageError(name, ""))

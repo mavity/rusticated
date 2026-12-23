@@ -373,10 +373,23 @@ fn executeWindowsReload(s: *PalState) noreturn {
     if (s.pool_ptr) |p| p.stopAndJoin(2000);
     if (s.net_pool_ptr) |np| np.stopAndJoin(2000);
     if (s.stdin_thread != null) {
+        @atomicStore(?*mem.PendingOp, &s.stdin_op, null, .release);
         if (s.stdin_req_event != null) {
             if (s.p_set_event) |se| _ = se(s.stdin_req_event);
         }
-        if (s.p_wait_single) |ws| _ = ws(s.stdin_thread, 1000);
+        if (s.p_cancel_sync_io) |cancel| _ = cancel(s.stdin_thread);
+        if (s.p_wait_single) |ws| {
+            // WAIT_TIMEOUT = 258: retry CancelSynchronousIo once if ReadFile had not yet started.
+            var wrc = ws(s.stdin_thread, 250);
+            var tries: usize = 0;
+            while (wrc == 258 and tries < 20) : (tries += 1) {
+                if (s.stdin_req_event != null) {
+                    if (s.p_set_event) |se| _ = se(s.stdin_req_event);
+                }
+                if (s.p_cancel_sync_io) |cancel| _ = cancel(s.stdin_thread);
+                wrc = ws(s.stdin_thread, 250);
+            }
+        }
         if (s.p_close_handle) |ch| _ = ch(s.stdin_thread);
         s.stdin_thread = null;
     }
@@ -415,7 +428,11 @@ fn executeWindowsReload(s: *PalState) noreturn {
         s.pal_heap = null;
     }
 
-    // 6. Finalize new PAL RX mapping and jump cleanly.
+    // 6. Restore original console input mode so new_pal captures cooked state on startup
+    //    and restores the terminal properly when the user later exits.
+    proc_tty.ttySetMode(s, 0, 0);
+
+    // 7. Finalize new PAL RX mapping and jump cleanly.
     const new_pal_base = s.reload_new_pal_base.?;
     const new_code_ptr = new_pal_base + pal_abi.PREFIX_ABI_OFFSET;
     const new_code_aligned = pageAlign(s.reload_new_pal_code_len);
@@ -585,6 +602,7 @@ fn stdHandleReadOnce(s: *PalState, op: *mem.PendingOp, clear_stdin_op: bool) voi
     } else {
         op.win_error = 0;
     }
+    if (@atomicLoad(u32, &s.shutting_down, .acquire) != 0) return;
     if (clear_stdin_op) @atomicStore(?*mem.PendingOp, &s.stdin_op, null, .release);
     _ = pq(s.iocp, n, @intFromPtr(op), &op.win_ov);
 }
@@ -593,8 +611,9 @@ fn stdHandleReadLoop(_: ?*anyopaque) callconv(win.win_cc) u32 {
     const s = statePtr();
     const wait = s.p_wait_single orelse return 0;
     const ev = s.stdin_req_event orelse return 0;
-    while (true) {
+    while (@atomicLoad(u32, &s.shutting_down, .acquire) == 0) {
         if (wait(ev, 0xffff_ffff) != 0) break;
+        if (@atomicLoad(u32, &s.shutting_down, .acquire) != 0) break;
         const op = @atomicLoad(?*mem.PendingOp, &s.stdin_op, .acquire) orelse continue;
         stdHandleReadOnce(s, op, true);
     }

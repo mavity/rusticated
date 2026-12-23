@@ -107,8 +107,16 @@ func formatStartupBanner(sessionErr error) string {
 }
 
 func formatStartupBannerWithAI(sessionErr error, aiEnabled bool) string {
+	return formatStartupBannerWithOptions(sessionErr, aiEnabled, "")
+}
+
+func formatStartupBannerWithOptions(sessionErr error, aiEnabled bool, updatedFrom string) string {
+	title := "🐚︎ K A B I B I : wearable shell v" + getVer()
+	if updatedFrom != "" {
+		title += " -- updated from " + updatedFrom
+	}
 	lines := []string{
-		"🐚︎ K A B I B I : wearable shell v" + getVer(),
+		title,
 		"   - bash + /download",
 		"   - file manager (Escape)",
 	}
@@ -135,6 +143,7 @@ type ShellOptions struct {
 	AIRunner           AIRunner  // Optional AI fallback runner (defaults to LazyAIRunner)
 	Mode               ShellMode // Toggle between ModeStack (default) and ModePlumeHistory
 	Prompt             string    // Optional custom prompt template or fixed prompt (supports PS1 escapes if execSess present)
+	UpdatedFrom        string    // Optional previous version when started via in-process reload
 }
 
 // Shell is a dynamic stack shell widget that implements the ui.Widget interface.
@@ -246,7 +255,7 @@ func New(opts ShellOptions) *Shell {
 	}
 
 	// Add initial pompous retro startup banner as BlockBanner (block 0)
-	bannerText := formatStartupBannerWithAI(sessionErr, !opts.DisableAI)
+	bannerText := formatStartupBannerWithOptions(sessionErr, !opts.DisableAI, opts.UpdatedFrom)
 	var bannerID int
 	var cwd string
 	if execSess != nil {
@@ -2320,6 +2329,110 @@ func (s *Shell) finishBlockWithRecord(
 
 func (s *Shell) finishBlock(blockIdx int, status CommandBlockStatus, exitCode int) {
 	s.finishBlockWithRecord(blockIdx, 0, "", status, exitCode, time.Time{})
+}
+
+// RunCustomCommand executes fn as a normal CommandBlock so the input line is
+// echoed with the prompt, the prompt is hidden while running, and output streams
+// cleanly inside its own block (just like any other shell command).
+func (s *Shell) RunCustomCommand(input string, fn func(ctx context.Context, emit func(string)) int) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return
+	}
+	prompt := s.prompt
+	cwd := ""
+	if s.execSess != nil {
+		cwd = s.execSess.Dir()
+	}
+	startedAt := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	blockIdx := len(s.blocks)
+	s.blocks = append(s.blocks, CommandBlock{
+		Kind:      BlockCommand,
+		Source:    SourceUserShell,
+		Cwd:       cwd,
+		Prompt:    prompt,
+		Input:     input,
+		Status:    StatusActive,
+		StartedAt: startedAt,
+	})
+	s.activeBlock = blockIdx
+	s.activeCancel = cancel
+	s.running = true
+	s.doneCh = doneCh
+	onStart := s.opts.OnCommandStarted
+	s.mu.Unlock()
+
+	if onStart != nil {
+		onStart()
+	}
+	s.invalidate()
+
+	go func() {
+		defer func() {
+			cancel()
+			s.mu.Lock()
+			if blockIdx >= 0 && blockIdx < len(s.blocks) {
+				s.blocks[blockIdx].AnimLine = ""
+				s.blocks[blockIdx].cachePopulated = false
+			}
+			s.activeCancel = nil
+			s.activeBlock = -1
+			s.running = false
+			onDone := s.opts.OnCommandFinished
+			var finalCwd string
+			if s.execSess != nil {
+				finalCwd = s.execSess.Dir()
+			}
+			close(doneCh)
+			s.doneCh = nil
+			s.mu.Unlock()
+			s.refreshPrompt()
+			if onDone != nil {
+				onDone(finalCwd)
+			}
+			s.invalidate()
+		}()
+
+		appendText := func(text string) {
+			if text == "" {
+				return
+			}
+			now := time.Now()
+			s.mu.Lock()
+			if blockIdx >= 0 && blockIdx < len(s.blocks) {
+				if s.blocks[blockIdx].FirstOutputAt.IsZero() {
+					s.blocks[blockIdx].FirstOutputAt = now
+				}
+				s.blocks[blockIdx].Output.WriteString(text)
+			}
+			s.mu.Unlock()
+			s.invalidate()
+		}
+
+		exitCode := fn(ctx, appendText)
+		status := StatusSuccess
+		if exitCode != 0 {
+			status = StatusError
+		}
+		var recID int
+		if s.execSess != nil {
+			s.mu.Lock()
+			var outStr string
+			if blockIdx >= 0 && blockIdx < len(s.blocks) {
+				outStr = s.blocks[blockIdx].Output.String()
+			}
+			s.mu.Unlock()
+			rec := s.execSess.RecordBlock(BlockCommand, SourceUserShell, input, outStr, exitCode, startedAt)
+			recID = rec.ID
+		}
+		s.finishBlockWithRecord(blockIdx, recID, BlockCommand, status, exitCode, startedAt)
+	}()
 }
 
 // AddLine adds output to the last CommandBlock, creating one if needed.
