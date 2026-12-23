@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
+
+	"github.com/mavity/rusticated/platform"
 )
 
 // ResolveTargetPath resolves the installed vegetable path from argv[0].
@@ -59,7 +60,7 @@ func ReplaceBinary(targetPath, tmpPath string, isWindows bool) error {
 
 // ReplaceCurrentBinary calls ReplaceBinary using the current platform semantics.
 func ReplaceCurrentBinary(targetPath, tmpPath string) error {
-	return ReplaceBinary(targetPath, tmpPath, runtime.GOOS == "windows")
+	return ReplaceBinary(targetPath, tmpPath, platform.HostOS() == "windows")
 }
 
 // CleanupOldBinary performs best-effort removal of a leftover .old binary from a prior Windows update.

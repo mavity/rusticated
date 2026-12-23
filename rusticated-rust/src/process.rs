@@ -871,7 +871,10 @@ pub fn exit(code: i32) -> ! {
     {
         use crate::abi::imports;
         // SAFETY: The host import has no preconditions; the guest halts.
-        unsafe { imports::process_exit(code) }
+        unsafe {
+            let _ = imports::process_exit(code, core::ptr::null());
+            loop {}
+        }
     }
 }
 

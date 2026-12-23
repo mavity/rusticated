@@ -917,7 +917,7 @@ fn finishProcess(code: i32) i32 {
     for (&threads) |*t| {
         if (t.state != .free) t.state = .exited;
     }
-    env.process_exit(code);
+    _ = env.process_exit(code, 0);
     return code;
 }
 

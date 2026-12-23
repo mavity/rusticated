@@ -5,10 +5,12 @@ package syscall
 import "unsafe"
 
 //go:wasmimport env process_exit
-func ProcExit(code int32)
+func rusticated_process_exit(code int32, reqPtr unsafe.Pointer) int32
 
-//go:wasmimport env process_reload
-func rusticated_process_reload(reqPtr unsafe.Pointer) int32
+// ProcExit terminates the guest with exit code.
+func ProcExit(code int32) {
+	_ = rusticated_process_exit(code, nil)
+}
 
 type ReloadRequest struct {
 	PalPtr     uint32
@@ -48,7 +50,7 @@ func ProcessReload(pal, rt, wasm, kwemu, state []byte) error {
 		req.StatePtr = uint32(uintptr(unsafe.Pointer(&state[0])))
 		req.StateLen = uint32(len(state))
 	}
-	rc := rusticated_process_reload(unsafe.Pointer(&req))
+	rc := rusticated_process_exit(0, unsafe.Pointer(&req))
 	if rc != 0 {
 		return errnoErr(Errno(rc))
 	}

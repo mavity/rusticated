@@ -3430,9 +3430,11 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
   }
 
   // ── process_exit ─────────────────────────────────────────────────────────────
-  // Signature: (code i32)
-  function process_exit(code) {
+  // Signature: (code i32, reqPtr i32) -> i32
+  function process_exit(code, reqPtr) {
+    if (Number(reqPtr) !== 0) return 52; // ERROR_UNSUPPORTED in Node host
     hs.exitGuest(code);
+    return 0;
   }
 
   // ── tty_set_mode ─────────────────────────────────────────────────────────────
@@ -3606,7 +3608,6 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     process_signal,
     signal_wait,
     process_exit,
-    process_reload: (_reqPtr) => 52, // ERROR_UNSUPPORTED in Node host
     system_info_wait,
     watch_read,
     mount_open,

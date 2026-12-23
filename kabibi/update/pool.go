@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/mavity/rusticated/platform"
 )
 
 const maxPoolBytes = 128 * 1024 * 1024
@@ -223,12 +223,16 @@ func checkRequiredEntries(entries map[string][]byte) error {
 // CurrentComponentNames returns the MHBTPOOL entry names for the running OS/arch.
 func CurrentComponentNames() (platformEntry, runtimeEntry string) {
 	arch := "x86_64"
-	if runtime.GOARCH == "arm64" {
+	switch platform.HostArch() {
+	case "arm64", "aarch64":
 		arch = "aarch64"
 	}
-	osName := runtime.GOOS
-	if osName == "android" {
+	osName := platform.HostOS()
+	switch osName {
+	case "android":
 		osName = "linux"
+	case "win32":
+		osName = "windows"
 	}
 	return fmt.Sprintf("platform-%s-%s", osName, arch), fmt.Sprintf("runtime-%s", arch)
 }

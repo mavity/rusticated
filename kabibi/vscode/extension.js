@@ -1052,7 +1052,11 @@
     const defaultGetSize = host.env.tty_get_size;
     const defaultSetSize = host.env.tty_set_size;
     const defaultSetMode = host.env.tty_set_mode;
-    host.env.process_exit = (code) => host.exitGuest(code);
+    host.env.process_exit = (code, reqPtr) => {
+      if (Number(reqPtr) !== 0) return 52; // ERROR_UNSUPPORTED
+      host.exitGuest(code);
+      return 0;
+    };
     host.env.fd_isatty = (fd) =>
       Number(fd) >= 0 && Number(fd) <= 2 ? 1 : defaultIsatty(fd);
     host.env.tty_get_size = (handle) => {

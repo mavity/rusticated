@@ -411,18 +411,6 @@ fn envRusticatedDebug(_: *zwasm.Caller, val: i32) void {
     pal_bridge.abi().rusticated_debug(val);
 }
 
-fn envProcessExit(caller: *zwasm.Caller, code: i32) !void {
-    const ctx = caller.data(GuestContext);
-    if (ctx.is_root) {
-        _ = pal_bridge.abi().process_exit(code, null);
-        while (true) {}
-    }
-    ctx.forced_exit_code = code;
-    ctx.exit_code = code;
-    ctx.exited = true;
-    return error.GuestExit;
-}
-
 const GuestReloadRequest = extern struct {
     pal_ptr: u32,
     pal_len: u32,
@@ -436,8 +424,19 @@ const GuestReloadRequest = extern struct {
     state_len: u32,
 };
 
-fn envProcessReload(caller: *zwasm.Caller, req_ptr: i32) i32 {
+fn envProcessExit(caller: *zwasm.Caller, code: i32, req_ptr: i32) !i32 {
     const ctx = caller.data(GuestContext);
+    if (req_ptr == 0) {
+        if (ctx.is_root) {
+            _ = pal_bridge.abi().process_exit(code, null);
+            while (true) {}
+        }
+        ctx.forced_exit_code = code;
+        ctx.exit_code = code;
+        ctx.exited = true;
+        return error.GuestExit;
+    }
+
     if (!ctx.is_root) return @intCast(pal_abi.ERROR_PERM);
 
     const raw = guestSlice(caller, req_ptr, @sizeOf(GuestReloadRequest)) orelse
@@ -481,7 +480,7 @@ fn envProcessReload(caller: *zwasm.Caller, req_ptr: i32) i32 {
         .state_len = if (state_slice) |ss| ss.len else 0,
     };
 
-    const rc = pal_bridge.abi().process_exit(0, &req);
+    const rc = pal_bridge.abi().process_exit(code, &req);
     if (rc == 0) {
         g_reload_requested = true;
     }
@@ -2143,7 +2142,6 @@ pub fn registerForContext(linker: *zwasm.Linker, ctx: *GuestContext) !void {
     try regCtx(linker, ctx, "host_panic", envHostPanic);
     try regCtx(linker, ctx, "rusticated_debug", envRusticatedDebug);
     try regCtx(linker, ctx, "process_exit", envProcessExit);
-    try regCtx(linker, ctx, "process_reload", envProcessReload);
     try regCtx(linker, ctx, "get_time", envGetTime);
     try regCtx(linker, ctx, "get_random", envGetRandom);
     try regCtx(linker, ctx, "get_args", envGetArgs);
