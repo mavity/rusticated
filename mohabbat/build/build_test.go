@@ -369,6 +369,107 @@ func TestAssembleRunner(t *testing.T) {
 	}
 }
 
+func TestAssembleRunnerInputDigestStamp(t *testing.T) {
+	workDir := t.TempDir()
+	runnerExe := filepath.Join(workDir, "runner-base.exe")
+	host := make([]byte, 256)
+	host[0], host[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(host[0x3c:0x40], 0x80)
+	copy(host[0x80:], []byte{'P', 'E', 0, 0})
+	if err := os.WriteFile(runnerExe, host, 0o644); err != nil {
+		t.Fatalf("write synthetic runner PE: %v", err)
+	}
+
+	writeAsset := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(workDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write fixture %s: %v", name, err)
+		}
+		return p
+	}
+
+	assets := AssemblyAssets{
+		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64", "win-x64-v1"),
+		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64", "win-a64-v1"),
+		RuntimeX86_64:          writeAsset("runtime-x86_64", "rt-x64-v1"),
+		RuntimeAarch64:         writeAsset("runtime-aarch64", "rt-a64-v1"),
+		KwemuWasm:              writeAsset("kwemu.wasm", "kwemu-v1"),
+	}
+
+	outExe := filepath.Join(workDir, "mohabbat-runner.exe")
+	stampPath := outExe + ".inputs.sha256"
+
+	// First assemble creates both output exe and input-digest stamp.
+	if err := assembleRunner(runnerExe, assets, outExe); err != nil {
+		t.Fatalf("initial assembleRunner failed: %v", err)
+	}
+	stamp1Bytes, err := os.ReadFile(stampPath)
+	if err != nil {
+		t.Fatalf("expected stamp file %s: %v", stampPath, err)
+	}
+	stamp1 := strings.TrimSpace(string(stamp1Bytes))
+	if stamp1 == "" {
+		t.Fatal("stamp file must not be empty")
+	}
+	info1, err := os.Stat(outExe)
+	if err != nil {
+		t.Fatalf("stat output runner: %v", err)
+	}
+
+	// Second assemble with identical inputs must skip rewriting outExe.
+	markerTime := info1.ModTime().Add(-2 * time.Minute)
+	if err := os.Chtimes(outExe, markerTime, markerTime); err != nil {
+		t.Fatalf("set sentinel mtime: %v", err)
+	}
+	if err := assembleRunner(runnerExe, assets, outExe); err != nil {
+		t.Fatalf("second assembleRunner failed: %v", err)
+	}
+	info2, err := os.Stat(outExe)
+	if err != nil {
+		t.Fatalf("stat output runner after skip: %v", err)
+	}
+	if !info2.ModTime().Equal(markerTime) {
+		t.Fatalf("expected assembleRunner to skip rewrite when inputs unchanged (mtime changed %v -> %v)", markerTime, info2.ModTime())
+	}
+
+	// Changing a runner pool input must invalidate the stamp and rebuild.
+	writeAsset("kwemu.wasm", "kwemu-v2")
+	if err := assembleRunner(runnerExe, assets, outExe); err != nil {
+		t.Fatalf("third assembleRunner after kwemu change failed: %v", err)
+	}
+	stamp2Bytes, err := os.ReadFile(stampPath)
+	if err != nil {
+		t.Fatalf("read updated stamp file: %v", err)
+	}
+	stamp2 := strings.TrimSpace(string(stamp2Bytes))
+	if stamp2 == stamp1 {
+		t.Fatalf("expected stamp to change after input edit, stayed %s", stamp1)
+	}
+	assembled, err := os.ReadFile(outExe)
+	if err != nil {
+		t.Fatalf("read rebuilt runner: %v", err)
+	}
+	if _, err := validatePE(assembled); err != nil {
+		t.Fatalf("validate rebuilt runner PE: %v", err)
+	}
+	trailer := assembled[len(assembled)-24:]
+	poolOffset := int(binary.LittleEndian.Uint64(trailer[0:8]))
+	poolLength := int(binary.LittleEndian.Uint64(trailer[8:16]))
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatalf("create zstd reader: %v", err)
+	}
+	defer dec.Close()
+	rawPool, err := dec.DecodeAll(assembled[poolOffset:poolOffset+poolLength], nil)
+	if err != nil {
+		t.Fatalf("decompress rebuilt runner pool: %v", err)
+	}
+	if !bytes.Contains(rawPool, []byte("kwemu-v2")) {
+		t.Fatal("rebuilt runner pool does not contain updated kwemu-v2 payload")
+	}
+}
+
 func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
 	nextDir, err := findMohabbatDir()
 	if err != nil {

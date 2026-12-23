@@ -2910,8 +2910,10 @@ func prepareZwasmOverlay(zigBuildDir string, verbose bool) (string, error) {
 			if verbose {
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
-			}
-			if out, err := cmd.CombinedOutput(); err != nil {
+				if err := cmd.Run(); err != nil {
+					return "", fmt.Errorf("fetch zwasm (%v) into %s: %w", args, upstreamDir, err)
+				}
+			} else if out, err := cmd.CombinedOutput(); err != nil {
 				return "", fmt.Errorf("fetch zwasm (%v) into %s: %w\n%s", args, upstreamDir, err, string(out))
 			}
 		}

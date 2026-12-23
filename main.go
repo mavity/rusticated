@@ -1,3 +1,12 @@
+// Command mohabbat is the root CLI for building vegetables, running targets
+// with -r/--run, and executing the unified test launcher with -t/--test.
+//
+// In -r mode on Windows (default, without --vegetable or --platform=node),
+// the guest project is compiled to a standalone .wasm file while the
+// payload-free runner (target/test-host/mohabbat-runner.exe, shared with -t)
+// is built in parallel. Because the runner embeds only the Windows PAL, zwasm
+// runtimes, and kwemu.wasm (never the guest brain.wasm), editing a project
+// does not invalidate its pool or trigger zstd recompression.
 package main
 
 import (
@@ -8,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -134,21 +144,23 @@ func runTargetCLI(args []string) error {
 		return execAttached(runVegetableCommand(outPath, guestArgs), repoRoot)
 	}
 
-	var wasmPath string
+	var wasmPath, targetDir string
 	if isWasmFile {
 		wasmPath, err = filepath.Abs(target)
 		if err != nil {
 			return err
 		}
 	} else {
-		targetDir := filepath.Join(repoRoot, filepath.FromSlash(target))
+		targetDir = filepath.Join(repoRoot, filepath.FromSlash(target))
 		wasmPath = filepath.Join(repoRoot, "target", "run", filepath.Base(targetDir)+".wasm")
-		if err := build.BuildWasmWithConfig(repoRoot, targetDir, wasmPath, verbose); err != nil {
-			return err
-		}
 	}
 
 	if platform == "node" {
+		if !isWasmFile {
+			if err := build.BuildWasmWithConfig(repoRoot, targetDir, wasmPath, verbose); err != nil {
+				return err
+			}
+		}
 		nodeEntry := filepath.Join(repoRoot, "mohabbat", "js", "node", "index.js")
 		cmdArgs := append([]string{nodeEntry, wasmPath}, guestArgs...)
 		return execAttached(exec.Command("node", cmdArgs...), repoRoot)
@@ -168,13 +180,36 @@ func runTargetCLI(args []string) error {
 		return execAttached(runVegetableCommand(outPath, guestArgs), repoRoot)
 	}
 
+	// Build the guest WASM and payload-free runner concurrently; neither
+	// depends on the other's output (ApplyKwemuOverlay is mutex-guarded).
 	runnerPath := filepath.Join(repoRoot, "target", "test-host", "mohabbat-runner.exe")
-	if _, err := build.Build(build.Options{
-		Verbose:    verbose,
-		RunnerMode: true,
-		OutputPath: runnerPath,
-	}); err != nil {
-		return fmt.Errorf("build payload-free runner: %w", err)
+	var (
+		wg        sync.WaitGroup
+		wasmErr   error
+		runnerErr error
+	)
+	if !isWasmFile {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			wasmErr = build.BuildWasmWithConfig(repoRoot, targetDir, wasmPath, verbose)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, runnerErr = build.Build(build.Options{
+			Verbose:    verbose,
+			RunnerMode: true,
+			OutputPath: runnerPath,
+		})
+	}()
+	wg.Wait()
+	if wasmErr != nil {
+		return wasmErr
+	}
+	if runnerErr != nil {
+		return fmt.Errorf("build payload-free runner: %w", runnerErr)
 	}
 	cmdArgs := append([]string{wasmPath}, guestArgs...)
 	return execAttached(exec.Command(runnerPath, cmdArgs...), repoRoot)

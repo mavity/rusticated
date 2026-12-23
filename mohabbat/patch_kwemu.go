@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const kwemuUpstreamRepo = "https://github.com/pithings/unkernel.git"
 
 var (
+	kwemuOverlayMu   sync.Mutex
 	reZigArrayRepeat = regexp.MustCompile(`\[_\]([A-Za-z0-9_]+)\{\s*([^}]+?)\s*\}\s*\*\*\s*([A-Za-z0-9_]+)`)
 )
 
@@ -19,6 +21,9 @@ var (
 // (when not already cached), applies algorithmic Zig 0.17.1 + wasm32 compatibility
 // edits in memory, and flushes changed files to mohabbat/rusticated-jit/kwemu.
 func ApplyKwemuOverlay(ws string, verbose bool) error {
+	kwemuOverlayMu.Lock()
+	defer kwemuOverlayMu.Unlock()
+
 	upstreamDir := filepath.Join(ws, "target", "kwemu-upstream")
 	if err := ensureKwemuUpstream(upstreamDir, verbose); err != nil {
 		return err
