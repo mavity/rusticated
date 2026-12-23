@@ -298,6 +298,15 @@ func Delete(provider, account string) error {
 	return save(entries)
 }
 
+// IsVolatile reports whether credential writes are currently falling back to
+// an in-memory session store (for example, when browser localStorage is
+// unavailable under an opaque file:// origin).
+func IsVolatile() bool {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	return isVolatile()
+}
+
 // Store implements ai.CredentialStore using kabibi/credstore.
 type Store struct{}
 

@@ -16,13 +16,41 @@ import (
 
 const browserCredentialStorageKey = "kabibi.ai.credentials.v1"
 
+var (
+	browserUseMemory     bool
+	browserMemoryEntries map[string]string
+)
+
+func isVolatile() bool {
+	return browserUseMemory
+}
+
+func cloneEntries(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func ensureBrowserMemoryStore() map[string]string {
+	browserUseMemory = true
+	if browserMemoryEntries == nil {
+		browserMemoryEntries = make(map[string]string)
+	}
+	return browserMemoryEntries
+}
+
 func load() (map[string]string, error) {
 	if assets.HostOS() != "browser" {
 		return loadFileStore()
 	}
+	if browserUseMemory {
+		return cloneEntries(ensureBrowserMemoryStore()), nil
+	}
 	raw, err := ai.EvalJS("JSON.stringify(localStorage.getItem(" + strconv.Quote(browserCredentialStorageKey) + ") || \"\")")
 	if err != nil {
-		return nil, fmt.Errorf("read browser AI credentials from localStorage: %w", err)
+		return cloneEntries(ensureBrowserMemoryStore()), nil
 	}
 	var stored string
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
@@ -45,6 +73,10 @@ func save(entries map[string]string) error {
 	if assets.HostOS() != "browser" {
 		return saveFileStore(entries)
 	}
+	if browserUseMemory {
+		browserMemoryEntries = cloneEntries(entries)
+		return nil
+	}
 	data, err := json.Marshal(entries)
 	if err != nil {
 		return fmt.Errorf("encode browser AI credentials: %w", err)
@@ -55,7 +87,9 @@ func save(entries map[string]string) error {
 	script := "JSON.stringify((localStorage.setItem(" + strconv.Quote(browserCredentialStorageKey) + ", " +
 		strconv.Quote(string(data)) + "), \"ok\"))"
 	if _, err := ai.EvalJS(script); err != nil {
-		return fmt.Errorf("save browser AI credentials to localStorage: %w", err)
+		browserMemoryEntries = cloneEntries(entries)
+		browserUseMemory = true
+		return nil
 	}
 	return nil
 }
