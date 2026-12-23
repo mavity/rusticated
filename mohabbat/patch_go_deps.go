@@ -806,17 +806,28 @@ func removeStaleXSysCPUAliases(jitDir string, files map[string][]byte) error {
 }
 
 func patchAdrianLiechtiGoGitInMemory(files map[string][]byte) error {
-	const sourcePath = "porcelain.go"
-	data, ok := files[sourcePath]
-	if !ok {
-		return fmt.Errorf("%s is missing", sourcePath)
-	}
-	content := string(data)
-	replacements := []struct {
+	type textReplacement struct {
 		old     string
 		patched string
 		label   string
-	}{
+	}
+	applyReplacements := func(sourcePath string, replacements []textReplacement) error {
+		data, ok := files[sourcePath]
+		if !ok {
+			return fmt.Errorf("%s is missing", sourcePath)
+		}
+		content := string(data)
+		for _, r := range replacements {
+			if n := strings.Count(content, r.old); n != 1 {
+				return fmt.Errorf("expected exactly one %s in %s, found %d", r.label, sourcePath, n)
+			}
+			content = strings.Replace(content, r.old, r.patched, 1)
+		}
+		files[sourcePath] = []byte(content)
+		return nil
+	}
+
+	if err := applyReplacements("porcelain.go", []textReplacement{
 		{
 			old:     "cached, recursive, force, quiet := false, false, false, false",
 			patched: "cached, recursive, force, quiet, ignoreUnmatch := false, false, false, false, false",
@@ -832,15 +843,192 @@ func patchAdrianLiechtiGoGitInMemory(files map[string][]byte) error {
 			patched: "if !found && !ignoreUnmatch {\n\t\t\treturn fatalf(\"pathspec '%s' did not match any files\", paths[i])\n\t\t}",
 			label:   "git rm unmatched pathspec guard",
 		},
+	}); err != nil {
+		return err
 	}
-	for _, r := range replacements {
-		if n := strings.Count(content, r.old); n != 1 {
-			return fmt.Errorf("expected exactly one %s in %s, found %d", r.label, sourcePath, n)
+
+	if err := applyReplacements("diff.go", []textReplacement{
+		{
+			old:     "\t\"strings\"\n",
+			patched: "\t\"strings\"\n\t\"time\"\n",
+			label:   "time import",
+		},
+		{
+			old: `// worktreeSide reads the given repository paths from the worktree; missing
+// files are omitted.
+func (r *repo) worktreeSide(paths []string) (side, error) {
+	s := side{}
+	for _, p := range paths {
+		e, ok, err := r.worktreeEntry(p)
+		if err != nil {
+			return nil, err
 		}
-		content = strings.Replace(content, r.old, r.patched, 1)
+		if ok {
+			s[p] = e
+		}
 	}
-	files[sourcePath] = []byte(content)
-	return nil
+	return s, nil
+}
+
+func (r *repo) worktreeEntry(p string) (entry, bool, error) {
+	info, err := r.wt.Stat(p)
+	if err != nil {
+		return entry{}, false, nil
+	}
+	if info.IsDir() {
+		return r.submoduleEntry(p)
+	}
+	full, _ := r.wt.full(p)
+	data, err := fs.ReadFile(r.g.fsys, full)
+	if err != nil {
+		return entry{}, false, err
+	}
+	mode := filemode.Regular
+	if info.Mode().Perm()&0111 != 0 {
+		mode = filemode.Executable
+	}
+	return entry{
+		hash: plumbing.ComputeHash(plumbing.BlobObject, data),
+		mode: mode,
+		data: func() ([]byte, error) { return data, nil },
+	}, true, nil
+}`,
+			patched: `// worktreeSide reads the given repository paths from the worktree; missing
+// files are omitted.
+func (r *repo) worktreeSide(paths []string) (side, error) {
+	return r.worktreeSideCached(paths, nil)
+}
+
+// worktreeSideCached reads the given repository paths from the worktree, reusing
+// index hashes when stat metadata matches and is not racy-clean.
+func (r *repo) worktreeSideCached(paths []string, idx *index.Index) (side, error) {
+	var idxByPath map[string]*index.Entry
+	if idx != nil {
+		idxByPath = make(map[string]*index.Entry, len(idx.Entries))
+		for _, e := range idx.Entries {
+			if e.Stage == stageMerged && (e.Mode == filemode.Regular || e.Mode == filemode.Executable) {
+				idxByPath[e.Name] = e
+			}
+		}
+	}
+	now := time.Now()
+	s := side{}
+	for _, p := range paths {
+		var cached *index.Entry
+		if idxByPath != nil {
+			cached = idxByPath[p]
+		}
+		e, ok, err := r.worktreeEntryCached(p, cached, now)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			s[p] = e
+		}
+	}
+	return s, nil
+}
+
+func (r *repo) worktreeEntry(p string) (entry, bool, error) {
+	return r.worktreeEntryCached(p, nil, time.Time{})
+}
+
+func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time) (entry, bool, error) {
+	info, err := r.wt.Stat(p)
+	if err != nil {
+		return entry{}, false, nil
+	}
+	if info.IsDir() {
+		return r.submoduleEntry(p)
+	}
+	full, _ := r.wt.full(p)
+	mode := filemode.Regular
+	if info.Mode().Perm()&0111 != 0 {
+		mode = filemode.Executable
+	}
+	lazyRead := func() ([]byte, error) {
+		return fs.ReadFile(r.g.fsys, full)
+	}
+	if cached != nil &&
+		cached.Mode == mode &&
+		info.Size() >= 0 && info.Size() < (1<<32) &&
+		uint64(info.Size()) == uint64(cached.Size) &&
+		!cached.ModifiedAt.IsZero() &&
+		info.ModTime().Equal(cached.ModifiedAt) &&
+		now.Sub(info.ModTime()) >= 2*time.Second {
+		return entry{
+			hash: cached.Hash,
+			mode: mode,
+			data: lazyRead,
+		}, true, nil
+	}
+	data, err := fs.ReadFile(r.g.fsys, full)
+	if err != nil {
+		return entry{}, false, err
+	}
+	return entry{
+		hash: plumbing.ComputeHash(plumbing.BlobObject, data),
+		mode: mode,
+		data: lazyRead,
+	}, true, nil
+}`,
+			label:   "worktreeSide stat-cache fast path",
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := applyReplacements("inspect.go", []textReplacement{
+		{
+			old: `		var paths []string
+		for p := range a {
+			paths = append(paths, p)
+		}
+		for p := range indexSide {
+			if _, ok := a[p]; !ok {
+				paths = append(paths, p)
+			}
+		}
+		if b, err = r.worktreeSide(paths); err != nil {
+			return err
+		}`,
+			patched: `		var paths []string
+		for p := range a {
+			if matchAny(specs, p) {
+				paths = append(paths, p)
+			}
+		}
+		for p := range indexSide {
+			if _, ok := a[p]; !ok && matchAny(specs, p) {
+				paths = append(paths, p)
+			}
+		}
+		if b, err = r.worktreeSideCached(paths, idx); err != nil {
+			return err
+		}`,
+			label:   "git diff pathspec pre-filter and stat cache",
+		},
+	}); err != nil {
+		return err
+	}
+
+	return applyReplacements("worktree.go", []textReplacement{
+		{
+			old: `	paths := make([]string, 0, len(indexSide))
+	for p := range indexSide {
+		paths = append(paths, p)
+	}
+	work, err := r.worktreeSide(paths)`,
+			patched: `	paths := make([]string, 0, len(indexSide))
+	for p := range indexSide {
+		if matchAny(specs, p) {
+			paths = append(paths, p)
+		}
+	}
+	work, err := r.worktreeSideCached(paths, idx)`,
+			label:   "git status pathspec pre-filter and stat cache",
+		},
+	})
 }
 
 func patchFilepathSecurejoinInMemory(files map[string][]byte) error {
