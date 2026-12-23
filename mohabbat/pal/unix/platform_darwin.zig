@@ -622,6 +622,10 @@ fn executeDarwinReload(s: *PalState) noreturn {
         s.rt_mem_size = 0;
     }
 
+    if (s.has_saved_termios) {
+        if (s.p_tcsetattr) |ts| _ = ts(0, 0, &s.saved_termios);
+    }
+
     const new_pal_base = s.reload_new_pal_base.?;
     const new_code_ptr = new_pal_base + pal_abi.PREFIX_ABI_OFFSET;
     const new_code_aligned = darwinPageAlign(s.reload_new_pal_code_len);

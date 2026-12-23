@@ -41,7 +41,7 @@ func (w *AppWidget) startBackgroundUpdateCheck() {
 
 			localVer := shell.Version()
 			if remote.Version != "" && update.CompareVersions(localVer, remote.Version) < 0 {
-				msg := fmt.Sprintf("Update available: %s -> %s (run /update)\n", localVer, remote.Version)
+				msg := fmt.Sprintf("\nUpdate available: %s -> %s (run /update)\n", localVer, remote.Version)
 				w.dispatch(func() {
 					if w.sh != nil {
 						w.sh.AddLine(msg)
@@ -52,11 +52,7 @@ func (w *AppWidget) startBackgroundUpdateCheck() {
 	})
 }
 
-func (w *AppWidget) restoreParkedState() {
-	st, ok := update.ReadReloadState()
-	if !ok {
-		return
-	}
+func (w *AppWidget) restoreParkedState(st update.ParkedState) {
 	for k, v := range st.Env {
 		if k != "" {
 			_ = os.Setenv(k, v)
@@ -79,12 +75,6 @@ func (w *AppWidget) restoreParkedState() {
 			w.panels.ToggleActivePane()
 		}
 		w.SetPanelsVisible(st.FileManager.Visible)
-	}
-	if st.UpdatedFrom != "" || st.UpdatedTo != "" {
-		msg := fmt.Sprintf("Updated in place: %s -> %s\n", st.UpdatedFrom, st.UpdatedTo)
-		if w.sh != nil {
-			w.sh.AddLine(msg)
-		}
 	}
 }
 
@@ -133,7 +123,7 @@ func (w *AppWidget) captureParkedState(newVer string) update.ParkedState {
 	}
 }
 
-func (w *AppWidget) startSelfUpdate(force bool) {
+func (w *AppWidget) startSelfUpdate(cmdLine string, force bool) {
 	if browser.Available() {
 		w.showSlashError(fmt.Errorf("refresh the browser page to load the latest Kabibi"))
 		return
@@ -142,27 +132,20 @@ func (w *AppWidget) startSelfUpdate(force bool) {
 		w.showSlashError(fmt.Errorf("save and close the editor before running /update"))
 		return
 	}
-	emit := func(msg string) {
-		w.dispatch(func() {
-			if w.sh != nil {
-				w.sh.AddLine(msg)
-			}
-		})
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	w.sh.RunCustomCommand(cmdLine, func(ctx context.Context, emit func(string)) int {
+		updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 
 		localVer := shell.Version()
 		emit(fmt.Sprintf("Checking %s...\n", update.DefaultURL))
-		remote, err := update.CheckRemote(ctx, nil, update.DefaultURL)
+		remote, err := update.CheckRemote(updateCtx, nil, update.DefaultURL)
 		if err != nil && !force {
 			emit(fmt.Sprintf("Update check failed: %v\n", err))
-			return
+			return 1
 		}
 		if !force && remote.Version != "" && update.CompareVersions(localVer, remote.Version) >= 0 {
 			emit(fmt.Sprintf("Kabibi %s is already up to date (remote %s).\n", localVer, remote.Version))
-			return
+			return 0
 		}
 
 		argv0 := ""
@@ -172,25 +155,25 @@ func (w *AppWidget) startSelfUpdate(force bool) {
 		target, err := update.ResolveTargetPath(argv0)
 		if err != nil {
 			emit(fmt.Sprintf("Update failed (target path): %v\n", err))
-			return
+			return 1
 		}
 		dir := filepath.Dir(target)
 		emit(fmt.Sprintf("Downloading %s...\n", update.DefaultURL))
-		tmpPath, err := update.DownloadToTemp(ctx, nil, update.DefaultURL, dir)
+		tmpPath, err := update.DownloadToTemp(updateCtx, nil, update.DefaultURL, dir)
 		if err != nil {
 			emit(fmt.Sprintf("Download failed: %v\n", err))
-			return
+			return 1
 		}
 		verified, entries, err := update.VerifyVegetableFile(tmpPath, remote.PoolSHA256)
 		if err != nil {
 			_ = os.Remove(tmpPath)
 			emit(fmt.Sprintf("Verification failed: %v\n", err))
-			return
+			return 1
 		}
 		if err := update.ReplaceCurrentBinary(target, tmpPath); err != nil {
 			_ = os.Remove(tmpPath)
 			emit(fmt.Sprintf("Replace failed: %v\n", err))
-			return
+			return 1
 		}
 		newVer := verified.Version
 		if newVer == "" {
@@ -198,19 +181,23 @@ func (w *AppWidget) startSelfUpdate(force bool) {
 		}
 		if !update.CanInProcessReload() {
 			emit(fmt.Sprintf("Updated Kabibi: %s -> %s (restart Kabibi to launch the new version).\n", localVer, newVer))
-			return
+			return 0
 		}
 
 		parked := w.captureParkedState(newVer)
 		stateBytes, err := update.MarshalParkedState(parked)
 		if err != nil {
 			emit(fmt.Sprintf("Updated on disk (%s -> %s), but state marshal failed: %v (restart Kabibi).\n", localVer, newVer, err))
-			return
+			return 1
 		}
+		// Balance Kitty keyboard mode before tearing down old generation so the
+		// reloaded generation starts cleanly and restores the terminal on exit.
+		_, _ = os.Stdout.WriteString("\x1b[<u")
 		if err := update.TriggerInProcessReload(entries, stateBytes); err != nil {
 			emit(fmt.Sprintf("Updated on disk (%s -> %s), but in-place reload failed: %v (restart Kabibi).\n", localVer, newVer, err))
-			return
+			return 1
 		}
-		// Reload staged successfully; yield cleanly so the runtime unwinds to PAL.
-	}()
+		// Reload staged successfully; return so the runtime unwinds cleanly to PAL.
+		return 0
+	})
 }

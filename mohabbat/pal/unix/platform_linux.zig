@@ -530,6 +530,10 @@ fn executeLinuxReload(s: *PalState) noreturn {
         s.rt_mem_size = 0;
     }
 
+    if (s.has_saved_termios) {
+        _ = sys.sys3(sys.NR.ioctl, 0, sys.TCSETS, @intFromPtr(&s.saved_termios));
+    }
+
     const new_pal_base = s.reload_new_pal_base.?;
     const new_code_ptr = new_pal_base + pal_abi.PREFIX_ABI_OFFSET;
     const new_code_aligned = pageAlign(s.reload_new_pal_code_len);
