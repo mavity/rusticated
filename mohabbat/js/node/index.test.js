@@ -1471,6 +1471,7 @@ test('userland mount_open, mount_read (with EMSGSIZE), mount_reply, cancel, and 
     flush();
     assert.equal(view.getUint32(132, true), 0);
     assert.equal(view.getUint32(68, true), 0);
+    assert.equal(Number(view.getBigUint64(80, true)), 112);
     assert.equal(view.getBigUint64(1024 + 16, true), 77n);
 
     // Cancel pending caller op and ensure late reply is ignored
@@ -1486,5 +1487,59 @@ test('userland mount_open, mount_read (with EMSGSIZE), mount_reply, cancel, and 
     flush();
     assert.equal(view.getUint32(68, true), 44);
     assert.equal(host.userMounts.length, 0);
+});
+
+test('userland mounts appear in parent dir_read, synthesize ancestors, and unmount cleanly in Node', async () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const host = new HostState({ listenProcessSignals: false });
+    host.memory = memory;
+    const { env } = makeBrainImports(host, []);
+    const view = new DataView(memory.buffer);
+    const bytes = new Uint8Array(memory.buffer);
+    const dec = new TextDecoder();
+
+    const decodeDirEntries = (ptr, len) => {
+        const out = [];
+        let off = 0;
+        while (off < len) {
+            const kind = bytes[ptr + off++];
+            const nul = bytes.indexOf(0, ptr + off);
+            if (nul < 0) break;
+            out.push({ kind, name: dec.decode(bytes.subarray(ptr + off, nul)) });
+            off = nul + 1 - ptr;
+        }
+        return out;
+    };
+
+    const mpLen = writeString(memory, 256, '/alpha/beta/gamma');
+    env.mount_open(0, 256, mpLen, 0);
+    assert.equal(view.getUint32(4, true), 0);
+    const mountHandle = view.getBigUint64(16, true);
+
+    // /alpha and /alpha/beta are synthesized as directories via the unified MountTable
+    const aLen = writeString(memory, 300, '/alpha');
+    view.setUint32(32, 0, true);
+    env.path_stat(32, 300, aLen, 0, 1024, 112);
+    assert.equal(view.getUint32(36, true), 0);
+    assert.equal(view.getUint32(1024, true), 2); // STAT_KIND_DIR
+
+    const bLen = writeString(memory, 300, '/alpha/beta');
+    view.setUint32(32, 0, true);
+    env.path_open(32, 300, bLen, 0);
+    assert.equal(view.getUint32(36, true), 0);
+    const betaDir = view.getBigUint64(48, true);
+
+    view.setUint32(64, 0, true);
+    env.dir_read(64, betaDir, 2048, 256);
+    assert.equal(view.getUint32(68, true), 0);
+    const n = Number(view.getBigUint64(80, true));
+    assert.deepEqual(decodeDirEntries(2048, n), [{ kind: 2, name: 'gamma' }]);
+    env.handle_close(betaDir);
+
+    // Closing the mount removes it from MountTable so /alpha is no longer synthesized
+    env.handle_close(mountHandle);
+    assert.equal(host.mounts.mounts.length, 0);
+    const res = host.mounts.resolve('/alpha', '/', true);
+    assert.equal(res.found, false);
 });
 

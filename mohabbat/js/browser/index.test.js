@@ -2389,6 +2389,7 @@ test('userland mount_open, mount_read (with EMSGSIZE), mount_reply, cancel, and 
   flush();
   assert.equal(view.getUint32(132, true), 0);
   assert.equal(view.getUint32(68, true), 0);
+  assert.equal(Number(view.getBigUint64(80, true)), 112);
   assert.equal(view.getBigUint64(1024 + 16, true), 99n);
 
   // Cancel pending caller op
@@ -2405,5 +2406,147 @@ test('userland mount_open, mount_read (with EMSGSIZE), mount_reply, cancel, and 
   flush();
   assert.equal(view.getUint32(68, true), 44);
   assert.equal(hostState.userMounts.length, 0);
+});
+
+test('userland mounts appear in parent dir_read, synthesize ancestors, unmount cleanly, and keep /dev/eval accessible', async () => {
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const host = await washmhost({ test: true, memory: mem });
+  const { env, hostState, fs } = host;
+  const view = new DataView(mem.buffer);
+  const bytes = new Uint8Array(mem.buffer);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  const waitFlush = async () => {
+    for (let i = 0; i < 20; i++) {
+      while (hostState.completionQueue.length > 0) hostState.completionQueue.shift()();
+      await Promise.resolve();
+    }
+    while (hostState.completionQueue.length > 0) hostState.completionQueue.shift()();
+  };
+
+  const decodeDirEntries = (ptr, len) => {
+    const out = [];
+    let off = 0;
+    while (off < len) {
+      const kind = bytes[ptr + off++];
+      const nul = bytes.indexOf(0, ptr + off);
+      if (nul < 0) break;
+      out.push({ kind, name: dec.decode(bytes.subarray(ptr + off, nul)) });
+      off = nul + 1 - ptr;
+    }
+    return out;
+  };
+
+  const readDirNames = async (dirPath) => {
+    const pBytes = enc.encode(dirPath);
+    bytes.set(pBytes, 256);
+    view.setUint32(0, 0, true);
+    env.path_open(0, 256, pBytes.length, 0, 0);
+    await waitFlush();
+    const err = view.getUint32(4, true);
+    if (err !== 0) return { err, entries: [] };
+    const dh = view.getBigUint64(16, true);
+    view.setUint32(32, 0, true);
+    env.dir_read(32, dh, 2048, 2048);
+    await waitFlush();
+    const rerr = view.getUint32(36, true);
+    const n = Number(view.getBigUint64(48, true));
+    env.handle_close(dh);
+    return { err: rerr, entries: decodeDirEntries(2048, n) };
+  };
+
+  const statPath = async (p) => {
+    const pBytes = enc.encode(p);
+    bytes.set(pBytes, 256);
+    view.setUint32(64, 0, true);
+    env.path_stat(64, 256, pBytes.length, 0, 1024, 112);
+    await waitFlush();
+    return {
+      err: view.getUint32(68, true),
+      kind: view.getUint32(1024, true),
+      mode: view.getUint32(1024 + 4, true)
+    };
+  };
+
+  // Seed a real file inside /home/user so we verify merging, not replacing.
+  await fs.putEntry({
+    path: '/home/user/existing.txt',
+    type: 'file',
+    content: enc.encode('hi'),
+    size: 2,
+    mode: 0o644,
+    mtime: Date.now()
+  });
+
+  // 1. Mount /home/user/proj and verify it merges into /home/user
+  const projPath = enc.encode('/home/user/proj');
+  bytes.set(projPath, 256);
+  env.mount_open(0, 256, projPath.length, 0);
+  await waitFlush();
+  assert.equal(view.getUint32(4, true), 0);
+  const projHandle = view.getBigUint64(16, true);
+
+  const homeList = await readDirNames('/home/user');
+  assert.equal(homeList.err, 0);
+  assert.ok(homeList.entries.some((e) => e.name === 'existing.txt'));
+  const projEntries = homeList.entries.filter((e) => e.name === 'proj');
+  assert.equal(projEntries.length, 1);
+  assert.equal(projEntries[0].kind, STAT_KIND_DIR);
+
+  // 2. Mount multi-level /alpha/beta/gamma where neither /alpha nor /alpha/beta exist in IndexedDB
+  const deepPath = enc.encode('/alpha/beta/gamma');
+  bytes.set(deepPath, 256);
+  env.mount_open(0, 256, deepPath.length, 0);
+  await waitFlush();
+  assert.equal(view.getUint32(4, true), 0);
+  const deepHandle = view.getBigUint64(16, true);
+
+  const alphaStat = await statPath('/alpha');
+  assert.equal(alphaStat.err, 0);
+  assert.equal(alphaStat.kind, STAT_KIND_DIR);
+
+  const betaStat = await statPath('/alpha/beta');
+  assert.equal(betaStat.err, 0);
+  assert.equal(betaStat.kind, STAT_KIND_DIR);
+
+  const alphaList = await readDirNames('/alpha');
+  assert.equal(alphaList.err, 0);
+  assert.deepEqual(alphaList.entries, [{ kind: STAT_KIND_DIR, name: 'beta' }]);
+
+  const betaList = await readDirNames('/alpha/beta');
+  assert.equal(betaList.err, 0);
+  assert.deepEqual(betaList.entries, [{ kind: STAT_KIND_DIR, name: 'gamma' }]);
+
+  // 3. Unmounting removes entries from parent listings and removes synthetic ancestors
+  env.handle_close(deepHandle);
+  env.handle_close(projHandle);
+  await waitFlush();
+
+  const homeAfter = await readDirNames('/home/user');
+  assert.equal(homeAfter.entries.some((e) => e.name === 'proj'), false);
+  const alphaAfter = await statPath('/alpha');
+  assert.equal(alphaAfter.err, wasiENOENT);
+
+  // 4. Mounting at "/" must not shadow /dev/eval
+  const rootPath = enc.encode('/');
+  bytes.set(rootPath, 256);
+  env.mount_open(0, 256, rootPath.length, 0);
+  await waitFlush();
+  assert.equal(view.getUint32(4, true), 0);
+  const rootHandle = view.getBigUint64(16, true);
+
+  const evalStat = await statPath('/dev/eval');
+  assert.equal(evalStat.err, 0);
+  assert.equal(evalStat.kind, STAT_KIND_FILE);
+
+  const evalPath = enc.encode('/dev/eval');
+  bytes.set(evalPath, 256);
+  view.setUint32(0, 0, true);
+  env.path_open(0, 256, evalPath.length, 2, 0);
+  await waitFlush();
+  assert.equal(view.getUint32(4, true), 0);
+  env.handle_close(view.getBigUint64(16, true));
+  env.handle_close(rootHandle);
 });
 

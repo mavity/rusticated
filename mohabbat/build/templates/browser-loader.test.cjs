@@ -590,3 +590,192 @@ test('MohabbatBrowser emits Kitty CSI u for Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+[
     global.document = prevDocument;
   }
 });
+
+test('MohabbatBrowser takePendingMountDirectoryId and mountedDirOp handle directory RPC lifecycle', async () => {
+  class FakeNode {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.style = {};
+      this.dataset = {};
+      this.attributes = {};
+      this.listeners = new Map();
+    }
+    appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
+    remove() {
+      if (!this.parentElement) return;
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx >= 0) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    addEventListener(name, fn) { this.listeners.set(name, fn); }
+    removeEventListener(name) { this.listeners.delete(name); }
+    contains(target) { return target === this || this.children.some((c) => c.contains(target)); }
+    getBoundingClientRect() { return { width: 800, height: 600, left: 0, top: 0 }; }
+  }
+
+  function makeMemDirHandle(name, initialFiles = {}) {
+    const files = new Map();
+    const dirs = new Map();
+    for (const [k, v] of Object.entries(initialFiles)) {
+      files.set(k, new Uint8Array(Buffer.from(v, 'utf8')));
+    }
+    const makeFileHandle = (fname) => ({
+      kind: 'file',
+      name: fname,
+      async getFile() {
+        const data = files.get(fname) || new Uint8Array(0);
+        return {
+          size: data.byteLength,
+          lastModified: 1700000000000,
+          slice(s, e) {
+            const sub = data.subarray(s, e);
+            return { async arrayBuffer() { return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength); } };
+          },
+          async arrayBuffer() { return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); }
+        };
+      },
+      async createWritable() {
+        let buf = new Uint8Array(files.get(fname) || 0);
+        return {
+          async write(arg) {
+            if (arg && typeof arg === 'object' && arg.type === 'write') {
+              const pos = Number(arg.position || 0);
+              const chunk = new Uint8Array(arg.data);
+              const next = new Uint8Array(Math.max(buf.length, pos + chunk.length));
+              next.set(buf, 0);
+              next.set(chunk, pos);
+              buf = next;
+            } else {
+              buf = new Uint8Array(arg);
+            }
+          },
+          async truncate(sz) { buf = buf.slice(0, sz); },
+          async close() { files.set(fname, buf); }
+        };
+      }
+    });
+    return {
+      kind: 'directory',
+      name,
+      async getDirectoryHandle(dname, opts) {
+        if (files.has(dname)) throw Object.assign(new Error('type mismatch'), { name: 'TypeMismatchError' });
+        if (!dirs.has(dname)) {
+          if (opts && opts.create) dirs.set(dname, makeMemDirHandle(dname));
+          else throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+        }
+        return dirs.get(dname);
+      },
+      async getFileHandle(fname, opts) {
+        if (dirs.has(fname)) throw Object.assign(new Error('type mismatch'), { name: 'TypeMismatchError' });
+        if (!files.has(fname)) {
+          if (opts && opts.create) files.set(fname, new Uint8Array(0));
+          else throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+        }
+        return makeFileHandle(fname);
+      },
+      async removeEntry(entryName) {
+        if (!files.delete(entryName) && !dirs.delete(entryName)) {
+          throw Object.assign(new Error('not found'), { name: 'NotFoundError' });
+        }
+      },
+      async *entries() {
+        for (const [k, d] of dirs.entries()) yield [k, d];
+        for (const k of files.keys()) yield [k, makeFileHandle(k)];
+      }
+    };
+  }
+
+  const fakeDir = makeMemDirHandle('myproj', { 'hello.txt': 'world' });
+  const fakeDoc = {
+    body: new FakeNode('body'),
+    title: '',
+    createElement: (tag) => new FakeNode(tag),
+    getElementById: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  const fakeWin = {
+    document: fakeDoc,
+    navigator: {},
+    location: { href: 'http://localhost/' },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    showDirectoryPicker: async () => fakeDir
+  };
+  class FakeTerminal {
+    constructor() {
+      this.element = new FakeNode('div');
+      this.parser = { registerCsiHandler: () => ({ dispose() {} }) };
+    }
+    loadAddon() {}
+    open(container) { container.appendChild(this.element); }
+    attachCustomKeyEventHandler() {}
+    onData() { return { dispose() {} }; }
+    onResize() { return { dispose() {} }; }
+    write() {}
+    focus() {}
+    dispose() {}
+  }
+  class FakeFitAddon { fit() {} }
+
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  global.window = fakeWin;
+  global.document = fakeDoc;
+  try {
+    const mounted = await MohabbatBrowser.mount({
+      parent: new FakeNode('div'),
+      Terminal: FakeTerminal,
+      FitAddon: FakeFitAddon
+    });
+
+    assert.equal(await mounted.selectMountDirectory(), 'myproj');
+    assert.equal(mounted.selectedMountDirectoryName(), 'myproj');
+    const dirId = mounted.takePendingMountDirectoryId();
+    assert.ok(dirId);
+    assert.equal(mounted.selectedMountDirectoryName(), '');
+
+    const rootStat = await mounted.mountedDirOp(dirId, 'stat', { path: '' });
+    assert.equal(rootStat.kind, 2);
+
+    const fileStat = await mounted.mountedDirOp(dirId, 'stat', { path: 'hello.txt' });
+    assert.equal(fileStat.kind, 1);
+    assert.equal(fileStat.size, 5);
+
+    const rootOpen = await mounted.mountedDirOp(dirId, 'open', { path: '', flags: 0 });
+    assert.equal(rootOpen.kind, 2);
+    const list = await mounted.mountedDirOp(dirId, 'readdir', { fid: rootOpen.fid });
+    assert.deepEqual(list.entries, [{ kind: 1, name: 'hello.txt' }]);
+    await mounted.mountedDirOp(dirId, 'close', { fid: rootOpen.fid });
+
+    const fh = await mounted.mountedDirOp(dirId, 'open', { path: 'hello.txt', flags: 2 });
+    const rd = await mounted.mountedDirOp(dirId, 'read', { fid: fh.fid, offset: 0, maxLen: 16 });
+    assert.equal(Buffer.from(rd.data, 'base64').toString('utf8'), 'world');
+    await mounted.mountedDirOp(dirId, 'write', { fid: fh.fid, offset: 0, data: Buffer.from('abc').toString('base64') });
+    await mounted.mountedDirOp(dirId, 'truncate', { fid: fh.fid, size: 3 });
+    const rd2 = await mounted.mountedDirOp(dirId, 'read', { fid: fh.fid, offset: 0, maxLen: 16 });
+    assert.equal(Buffer.from(rd2.data, 'base64').toString('utf8'), 'abc');
+    await mounted.mountedDirOp(dirId, 'close', { fid: fh.fid });
+
+    await mounted.mountedDirOp(dirId, 'mkdir', { path: 'sub' });
+    assert.equal((await mounted.mountedDirOp(dirId, 'stat', { path: 'sub' })).kind, 2);
+    await mounted.mountedDirOp(dirId, 'rename', { oldPath: 'hello.txt', newPath: 'renamed.txt' });
+    assert.equal((await mounted.mountedDirOp(dirId, 'stat', { path: 'hello.txt' })).errno, 44);
+    assert.equal((await mounted.mountedDirOp(dirId, 'stat', { path: 'renamed.txt' })).kind, 1);
+    await mounted.mountedDirOp(dirId, 'remove', { path: 'renamed.txt' });
+    assert.equal((await mounted.mountedDirOp(dirId, 'stat', { path: 'renamed.txt' })).errno, 44);
+
+    // Cancel clears pending selection without issuing a dirId
+    assert.equal(await mounted.selectMountDirectory(), 'myproj');
+    mounted.cancelMountSelection();
+    assert.equal(mounted.takePendingMountDirectoryId(), '');
+
+    await mounted.dispose();
+  } finally {
+    global.window = prevWindow;
+    global.document = prevDocument;
+  }
+});

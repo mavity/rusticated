@@ -229,7 +229,7 @@ class UserMountServer {
             return;
           }
           p.hs.getGuestSlice(p.outPtr, 112).set(payloadCopy.subarray(0, 112));
-          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, 0);
+          p.hs.completeOp(p.ovPtr, p.opId, 0, 0, 112);
           return;
         }
         case 'open': {
@@ -799,6 +799,9 @@ class HostState {
       if (item.type === 'file')        fs.close(item.fd, () => {});
       else if (item.type === 'mount_server') {
         item.server.close();
+        if (this.mounts && typeof this.mounts.removeUserMount === 'function') {
+          this.mounts.removeUserMount(item.server);
+        }
         const idx = this.userMounts.indexOf(item.server);
         if (idx >= 0) this.userMounts.splice(idx, 1);
       }
@@ -1012,6 +1015,8 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     }
     const readonly = ((Number(flags) >>> 0) & MOUNT_FLAG_READONLY) !== 0;
     const srv = new UserMountServer(norm, readonly);
+    if (!hs.mounts) hs.mounts = new MountTable();
+    hs.mounts.addUserMount(norm, srv);
     hs.userMounts.push(srv);
     const gh = hs.allocHandle({ type: 'mount_server', server: srv });
     writeOverlapped(hs.view, ptr, 0, 0, gh);
@@ -3845,6 +3850,18 @@ export class MountTable {
     return entry;
   }
 
+  addUserMount(mountPath, server) {
+    const entry = MountTable.createMountEntry(mountPath);
+    entry.userServer = server;
+    this.mounts.push(entry);
+    return entry;
+  }
+
+  removeUserMount(server) {
+    const idx = this.mounts.findIndex((m) => m.userServer === server);
+    if (idx !== -1) this.mounts.splice(idx, 1);
+  }
+
   removeMount(target) {
     const idx = this.mounts.indexOf(target);
     if (idx !== -1) this.mounts.splice(idx, 1);
@@ -4042,7 +4059,12 @@ export class MountTable {
   isReadOnlyTarget(rawPath, cwd = '/') {
     if (this.mounts.length === 0) return false;
     const norm = normalizeGuestPosixPath(rawPath, cwd);
-    for (const m of this.mounts) {
+    for (let i = this.mounts.length - 1; i >= 0; i--) {
+      const m = this.mounts[i];
+      if (m.userServer) {
+        if (m.covers(norm)) return !!m.userServer.readonly;
+        continue;
+      }
       if (m.mountPath === '/') {
         const rel = m.relPath(norm);
         if (rel !== null && m.lookupDirect(rel) !== null) return true;
