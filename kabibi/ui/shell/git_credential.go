@@ -329,9 +329,7 @@ func oauthScopesFromConfig(configPairs []string, host string) string {
 
 func resolveGitPromptTerminal(ctx context.Context, hc interp.HandlerContext) ai.TerminalSession {
 	if t := commandTerminalFromContext(ctx); t != nil {
-		if ts, ok := any(t).(ai.TerminalSession); ok {
-			return ts
-		}
+		return newCommandTerminalSession(t, hc.Stderr, true)
 	}
 	return &ai.StdioTerminalSession{
 		Reader: hc.Stdin,
