@@ -278,9 +278,13 @@ func DirChangeStatus(ctx context.Context, dir string, entryNames []string) (map[
 		result[child] = 'A'
 	}
 
-	// 5. Check untracked entries in the current directory (respecting .gitignore and info/exclude).
+	// 5. Check untracked entries in the current directory (respecting .gitignore, info/exclude, and core.excludesFile).
 	if len(entryNames) > 0 {
-		matcher := loadDirIgnoreMatcher(repo, relDir)
+		patterns := loadDirIgnorePatterns(repo, relDir)
+		var matcher gitignore.Matcher
+		if len(patterns) > 0 {
+			matcher = gitignore.NewMatcher(patterns)
+		}
 		for _, name := range entryNames {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -296,13 +300,22 @@ func DirChangeStatus(ctx context.Context, dir string, entryNames []string) (map[
 			if err != nil {
 				continue
 			}
+			isSymlink := info.Mode()&os.ModeSymlink != 0
+			isDir := info.IsDir() && !isSymlink
 			relPath := name
 			if relDir != "" {
 				relPath = relDir + "/" + name
 			}
 			parts := strings.Split(relPath, "/")
-			if matcher != nil && matcher.Match(parts, info.IsDir()) {
+			if matcher != nil && matcher.Match(parts, isDir) {
 				continue
+			}
+			if isDir {
+				if _, err := os.Lstat(filepath.Join(full, ".git")); err != nil {
+					if !dirHasUntrackedContent(ctx, full, relPath, patterns) {
+						continue
+					}
+				}
 			}
 			result[name] = 'A'
 		}
@@ -356,19 +369,26 @@ func indexEntryDiffersFromDisk(fullPath string, entry *index.Entry, autocrlf boo
 		}
 		return false, err
 	}
-	if info.IsDir() {
-		return true, nil
-	}
 	if info.Mode()&os.ModeSymlink != 0 {
+		if entry.Mode != filemode.Symlink {
+			return true, nil
+		}
 		target, err := os.Readlink(fullPath)
 		if err != nil {
 			return false, err
 		}
+		if os.PathSeparator == '\\' {
+			target = filepath.ToSlash(target)
+		}
 		h := plumbing.ComputeHash(plumbing.BlobObject, []byte(target))
 		return h != entry.Hash, nil
 	}
+	if info.IsDir() {
+		return true, nil
+	}
 	// Stat-cache fast path: matching size and mtime means clean without reading bytes.
-	if uint32(info.Size()) == entry.Size &&
+	if info.Size() >= 0 && info.Size() < (1<<32) &&
+		uint64(info.Size()) == uint64(entry.Size) &&
 		!entry.ModifiedAt.IsZero() &&
 		info.ModTime().Truncate(time.Second).Equal(entry.ModifiedAt.Truncate(time.Second)) {
 		return false, nil
@@ -378,7 +398,7 @@ func indexEntryDiffersFromDisk(fullPath string, entry *index.Entry, autocrlf boo
 	if err != nil {
 		return false, err
 	}
-	if autocrlf && !isBinary(data) {
+	if entry.Mode != filemode.Symlink && autocrlf && !isBinary(data) {
 		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	}
 	h := plumbing.ComputeHash(plumbing.BlobObject, data)
@@ -443,15 +463,59 @@ func repoHasTrackedChanges(ctx context.Context, repo *Repository) bool {
 	return false
 }
 
-func loadDirIgnoreMatcher(repo *Repository, relDir string) gitignore.Matcher {
+func commonGitDir(repo *Repository) (string, error) {
+	gitDir, err := repo.gitDir()
+	if err != nil || gitDir == "" {
+		return gitDir, err
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir, nil
+	}
+	rel := strings.TrimSpace(string(data))
+	if rel == "" {
+		return gitDir, nil
+	}
+	if !filepath.IsAbs(rel) {
+		rel = filepath.Join(gitDir, rel)
+	}
+	return filepath.Clean(rel), nil
+}
+
+func resolveExcludesFile(repo *Repository) string {
+	val, found, err := repo.ConfigValue("core", "excludesfile")
+	if err == nil && found && strings.TrimSpace(val) != "" {
+		p := strings.TrimSpace(val)
+		if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+				return filepath.Join(home, p[2:])
+			}
+		}
+		return p
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "git", "ignore")
+	}
+	if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+		return filepath.Join(home, ".config", "git", "ignore")
+	}
+	return ""
+}
+
+func loadDirIgnorePatterns(repo *Repository, relDir string) []gitignore.Pattern {
 	var patterns []gitignore.Pattern
 
-	// 1. .git/info/exclude (from common git dir if available).
-	if gitDir, err := repo.gitDir(); err == nil && gitDir != "" {
+	// 1. core.excludesFile (lowest priority).
+	if ef := resolveExcludesFile(repo); ef != "" {
+		patterns = appendIgnoreFile(patterns, ef, nil)
+	}
+
+	// 2. .git/info/exclude (from common git dir when in a linked worktree).
+	if gitDir, err := commonGitDir(repo); err == nil && gitDir != "" {
 		patterns = appendIgnoreFile(patterns, filepath.Join(gitDir, "info", "exclude"), nil)
 	}
 
-	// 2. .gitignore along the ancestor chain from repo root down to relDir.
+	// 3. .gitignore along the ancestor chain from repo root down to relDir.
 	patterns = appendIgnoreFile(patterns, filepath.Join(repo.Root(), ".gitignore"), nil)
 	if relDir != "" {
 		parts := strings.Split(relDir, "/")
@@ -462,10 +526,70 @@ func loadDirIgnoreMatcher(repo *Repository, relDir string) gitignore.Matcher {
 		}
 	}
 
-	if len(patterns) == 0 {
-		return nil
+	return patterns
+}
+
+// dirHasUntrackedContent reports whether an untracked directory contains at
+// least one non-ignored regular file, symlink, or nested Git repository,
+// honoring nested .gitignore files and stopping on the first match.
+func dirHasUntrackedContent(ctx context.Context, absDir, relDir string, inherited []gitignore.Pattern) bool {
+	if ctx.Err() != nil {
+		return false
 	}
-	return gitignore.NewMatcher(patterns)
+	entries, err := os.ReadDir(absDir)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	patterns := inherited
+	hasGitignore := false
+	for _, e := range entries {
+		if e.Name() == ".gitignore" && !e.IsDir() {
+			hasGitignore = true
+			break
+		}
+	}
+	if hasGitignore {
+		next := make([]gitignore.Pattern, len(inherited))
+		copy(next, inherited)
+		var domain []string
+		if relDir != "" {
+			domain = strings.Split(relDir, "/")
+		}
+		patterns = appendIgnoreFile(next, filepath.Join(absDir, ".gitignore"), domain)
+	}
+	var matcher gitignore.Matcher
+	if len(patterns) > 0 {
+		matcher = gitignore.NewMatcher(patterns)
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return false
+		}
+		name := e.Name()
+		if name == ".git" {
+			continue
+		}
+		isSymlink := e.Type()&os.ModeSymlink != 0
+		isDir := e.IsDir() && !isSymlink
+		entryRel := name
+		if relDir != "" {
+			entryRel = relDir + "/" + name
+		}
+		if matcher != nil && matcher.Match(strings.Split(entryRel, "/"), isDir) {
+			continue
+		}
+		if !isDir {
+			return true
+		}
+		entryAbs := filepath.Join(absDir, name)
+		if _, err := os.Lstat(filepath.Join(entryAbs, ".git")); err == nil {
+			return true
+		}
+		if dirHasUntrackedContent(ctx, entryAbs, entryRel, patterns) {
+			return true
+		}
+	}
+	return false
 }
 
 func appendIgnoreFile(patterns []gitignore.Pattern, filePath string, domain []string) []gitignore.Pattern {
@@ -480,6 +604,9 @@ func appendIgnoreFile(patterns []gitignore.Pattern, filePath string, domain []st
 		line := strings.TrimRight(scanner.Text(), "\r")
 		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if strings.HasPrefix(line, `\#`) || strings.HasPrefix(line, `\!`) {
+			line = line[1:]
 		}
 		patterns = append(patterns, gitignore.ParsePattern(line, domain))
 	}

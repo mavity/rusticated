@@ -294,3 +294,105 @@ func TestDirChangeStatusRespectsCancellation(t *testing.T) {
 		t.Fatal("expected context.Canceled error")
 	}
 }
+
+func TestDirChangeStatusUntrackedDirsAndNestedGitignore(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile tracked: %v", err)
+	}
+	if _, err := wt.Add("tracked.txt"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := wt.Commit("init", &git.CommitOptions{
+		Author: &object.Signature{Name: "Test", Email: "t@e.com", When: time.Now()},
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// 1. Empty untracked directory -> no marker.
+	emptyDir := filepath.Join(dir, "empty-dir")
+	if err := os.Mkdir(emptyDir, 0o755); err != nil {
+		t.Fatalf("Mkdir empty: %v", err)
+	}
+
+	// 2. Self-ignoring directory using "/**/*" (matches .playwright-mcp/.vscode/external).
+	globSelfDir := filepath.Join(dir, "self-glob")
+	if err := os.Mkdir(globSelfDir, 0o755); err != nil {
+		t.Fatalf("Mkdir self-glob: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(globSelfDir, ".gitignore"), []byte("/**/*"), 0o644); err != nil {
+		t.Fatalf("WriteFile self-glob .gitignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(globSelfDir, "ignored.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatalf("WriteFile ignored.json: %v", err)
+	}
+
+	// 3. Self-ignoring directory using "*".
+	starSelfDir := filepath.Join(dir, "self-star")
+	if err := os.Mkdir(starSelfDir, 0o755); err != nil {
+		t.Fatalf("Mkdir self-star: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(starSelfDir, ".gitignore"), []byte("*\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile self-star .gitignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(starSelfDir, "ignored.log"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile ignored.log: %v", err)
+	}
+
+	// 4. Directory with nested .gitignore ignoring *.log but leaving keep.txt -> 'A'.
+	mixedDir := filepath.Join(dir, "mixed")
+	if err := os.Mkdir(mixedDir, 0o755); err != nil {
+		t.Fatalf("Mkdir mixed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mixedDir, ".gitignore"), []byte("*.log\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile mixed .gitignore: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mixedDir, "skip.log"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile skip.log: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mixedDir, "keep.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatalf("WriteFile keep.txt: %v", err)
+	}
+
+	got, err := DirChangeStatus(context.Background(), dir, []string{"tracked.txt", "empty-dir", "self-glob", "self-star", "mixed"})
+	if err != nil {
+		t.Fatalf("DirChangeStatus: %v", err)
+	}
+	for _, clean := range []string{"tracked.txt", "empty-dir", "self-glob", "self-star"} {
+		if got[clean] != 0 {
+			t.Errorf("%s = %q, want 0", clean, got[clean])
+		}
+	}
+	if got["mixed"] != 'A' {
+		t.Errorf("mixed = %q, want 'A'", got["mixed"])
+	}
+}
+
+func TestDirChangeStatusRusticaRootMatchesCleanMarkers(t *testing.T) {
+	rusticaRoot := filepath.Clean(filepath.Join("..", ".."))
+	entries, err := os.ReadDir(rusticaRoot)
+	if err != nil {
+		t.Skipf("cannot read rustica root: %v", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	got, err := DirChangeStatus(context.Background(), rusticaRoot, names)
+	if err != nil {
+		t.Fatalf("DirChangeStatus(rustica): %v", err)
+	}
+	for _, name := range []string{".playwright-mcp", ".vscode", "external", "u-root", "mohab.bat"} {
+		if got[name] != 0 {
+			t.Errorf("rustica/%s = %q, want 0", name, got[name])
+		}
+	}
+}

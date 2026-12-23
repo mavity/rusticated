@@ -1598,7 +1598,7 @@ func (w *FilePaneWidget) startDirChanges(svc FSService) {
 	go func() {
 		defer close(done)
 		changes, err := gitcore.DirChangeStatus(ctx, dir, names)
-		if err != nil || ctx.Err() != nil || len(changes) == 0 {
+		if err != nil || ctx.Err() != nil {
 			return
 		}
 		res := snapshotChangeResult{gen: gen, isDirMode: true, changes: changes}
