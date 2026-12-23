@@ -342,23 +342,8 @@ func TestCommandSubmitAnimationUsesCellPositionsAndPhases(t *testing.T) {
 	first := layout.inputCells[0]
 	last := layout.inputCells[len(layout.inputCells)-1]
 
-	// Step 0: default style with no syntax coloring across command ± 1 cell.
-	normalStep := renderAt(0)
-	for _, x := range []int{first.x - 1, first.x, last.x, last.x + last.width} {
-		st := normalStep.Get(x, 0).Style
-		if !st.HasAttribute(terminal.CharResetForegroundDefault) || !st.HasAttribute(terminal.CharResetBackgroundDefault) {
-			t.Fatalf("step 0 cell (%d,0) did not use default fg/bg: %#x", x, st)
-		}
-		if st.HasAttribute(terminal.CharBold) {
-			t.Fatalf("step 0 cell (%d,0) unexpectedly retained CharBold", x)
-		}
-	}
-	if got := normalStep.Get(0, 0).Style.Background(); got != 0 {
-		t.Fatalf("prompt cell beyond left pad background = #%06X, want default", got)
-	}
-
-	// Step 1 (10ms..210ms): inverted theme default fg/bg with no syntax coloring across command ± 1 cell.
-	inverted := renderAt(10 * time.Millisecond)
+	// At 0ms: immediately inverted theme default fg/bg with no syntax coloring across command ± 1 cell.
+	inverted := renderAt(0)
 	for _, position := range layout.inputCells {
 		if position.width <= 0 {
 			continue
@@ -393,21 +378,41 @@ func TestCommandSubmitAnimationUsesCellPositionsAndPhases(t *testing.T) {
 		t.Fatalf("ANSI output did not reset the background before clearing to end of line: %q", ansi)
 	}
 
-	// Step 2 (110ms..210ms): back to default style with no syntax coloring.
-	secondNormal := renderAt(110 * time.Millisecond)
-	if st := secondNormal.Get(first.x, first.y).Style; !st.HasAttribute(terminal.CharResetForegroundDefault) {
-		t.Fatalf("step 2 cell did not return to default foreground: %#x", st)
+	// Part 1 midpoint (125ms of 250ms): halfway from negative (0.0) to near-grey negative (0.40).
+	negMid := renderAt(submitAnimationNegativeDuration / 2)
+	wantNegMidFG := blendColor(theme.DefaultBackground, theme.DefaultForeground, 0.20)
+	wantNegMidBG := blendColor(theme.DefaultForeground, theme.DefaultBackground, 0.20)
+	for _, x := range []int{first.x - 1, first.x, last.x, last.x + last.width} {
+		st := negMid.Get(x, 0).Style
+		if st.Foreground() != wantNegMidFG || st.Background() != wantNegMidBG {
+			t.Fatalf("negative-phase cell (%d,0) fg/bg = #%06X/#%06X, want #%06X/#%06X",
+				x, st.Foreground(), st.Background(), wantNegMidFG, wantNegMidBG)
+		}
+		if st.HasAttribute(terminal.CharBold) {
+			t.Fatalf("negative-phase cell (%d,0) unexpectedly retained CharBold", x)
+		}
 	}
 
-	// Step 3 (210ms..410ms): inverted again.
-	secondInverted := renderAt(210 * time.Millisecond)
-	if st := secondInverted.Get(first.x, first.y).Style; st.Foreground() != theme.DefaultBackground || st.Background() != theme.DefaultForeground {
-		t.Fatalf("step 3 cell fg/bg = #%06X/#%06X, want #%06X/#%06X",
-			st.Foreground(), st.Background(), theme.DefaultBackground, theme.DefaultForeground)
+	// Part 2 start (250ms): jumps past grey-on-grey to near-grey positive (0.60).
+	posStart := renderAt(submitAnimationNegativeDuration)
+	wantPosStartFG := blendColor(theme.DefaultBackground, theme.DefaultForeground, submitAnimationNearGreyPositive)
+	wantPosStartBG := blendColor(theme.DefaultForeground, theme.DefaultBackground, submitAnimationNearGreyPositive)
+	if st := posStart.Get(first.x, first.y).Style; st.Foreground() != wantPosStartFG || st.Background() != wantPosStartBG {
+		t.Fatalf("positive-start cell fg/bg = #%06X/#%06X, want #%06X/#%06X",
+			st.Foreground(), st.Background(), wantPosStartFG, wantPosStartBG)
 	}
 
-	// After animation ends: original glyphs and syntax styles are preserved.
-	finalFrame := renderAt(submitAnimationDuration + 50*time.Millisecond)
+	// Part 2 midpoint (525ms): halfway from near-grey positive (0.60) to positive (1.0).
+	posMid := renderAt(submitAnimationNegativeDuration + (submitAnimationDuration-submitAnimationNegativeDuration)/2)
+	wantPosMidFG := blendColor(theme.DefaultBackground, theme.DefaultForeground, 0.80)
+	wantPosMidBG := blendColor(theme.DefaultForeground, theme.DefaultBackground, 0.80)
+	if st := posMid.Get(first.x, first.y).Style; st.Foreground() != wantPosMidFG || st.Background() != wantPosMidBG {
+		t.Fatalf("positive-mid cell fg/bg = #%06X/#%06X, want #%06X/#%06X",
+			st.Foreground(), st.Background(), wantPosMidFG, wantPosMidBG)
+	}
+
+	// After animation ends (800ms): original glyphs and syntax styles are preserved.
+	finalFrame := renderAt(submitAnimationDuration)
 	if got := finalFrame.Get(last.x, last.y).Grapheme; got != "好" {
 		t.Fatalf("final glyph = %q, want original input", got)
 	}
@@ -416,5 +421,47 @@ func TestCommandSubmitAnimationUsesCellPositionsAndPhases(t *testing.T) {
 	}
 	if got := finalFrame.Get(0, 0).Style.Background(); got != 0 {
 		t.Fatalf("decorative prompt background after animation = #%06X, want default", got)
+	}
+}
+
+func TestCommandSubmitAnimationUpdatesThemeFromLatestRenderContext(t *testing.T) {
+	sh := New(ShellOptions{Prompt: "$ "})
+	defer sh.Close()
+
+	// Start animation before OSC 10/11 arrives (fallback black background).
+	anim := &commandSubmitAnimation{
+		startedAt: time.Now(),
+		theme: ui.Theme{
+			DefaultForeground: 0xE5E5E5,
+			DefaultBackground: 0x000000,
+		},
+	}
+	sh.mu.Lock()
+	sh.blocks = append(sh.blocks, CommandBlock{
+		Kind:       BlockCommand,
+		Source:     SourceUserShell,
+		Prompt:     "$ ",
+		Input:      "sleep 2",
+		Status:     StatusActive,
+		submitAnim: anim,
+	})
+	sh.mu.Unlock()
+
+	updatedTheme := ui.Theme{
+		DefaultForeground: 0xE2E8F0,
+		DefaultBackground: 0x1E293B,
+		HasDefaultFG:      true,
+		HasDefaultBG:      true,
+	}
+	_ = sh.Render(terminal.Rect{X: 0, Y: 0, W: 40, H: 8}, ui.RenderContext{
+		Focused: true,
+		Theme:   updatedTheme,
+	})
+
+	sh.mu.Lock()
+	gotTheme := sh.blocks[len(sh.blocks)-1].submitAnim.theme
+	sh.mu.Unlock()
+	if gotTheme != updatedTheme {
+		t.Fatalf("submitAnim.theme = %+v, want %+v", gotTheme, updatedTheme)
 	}
 }
