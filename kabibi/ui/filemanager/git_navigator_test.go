@@ -10,6 +10,7 @@ import (
 
 	"github.com/charmbracelet/x/input"
 	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/mavity/rusticated/kabibi/gitcore"
 	"github.com/mavity/rusticated/kabibi/ui/terminal"
@@ -461,5 +462,480 @@ func TestCommitInspectorGroupedColumns(t *testing.T) {
 	}
 	if !strings.Contains(hdrRow, "◈1 updated") || !strings.Contains(hdrRow, "✕1 deleted") {
 		t.Fatalf("expected all three column headers on one row, got %q", hdrRow)
+	}
+}
+
+func TestRenderGraphListPane_ColorsGradientsAndAlignment(t *testing.T) {
+	d1 := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	d2 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	nav := &GitNavigatorState{
+		selectedIdx: 0, // highlight ".." so commit rows render unselected with full colors
+		rows: []gitcore.GraphRow{
+			{
+				Hash:       "aaaaaaa1",
+				ShortHash:  "aaaaaaa",
+				Date:       d1,
+				Subject:    "main tip",
+				Col:        0,
+				ColorIdx:   0,
+				Glyph:      gitcore.GlyphRegular,
+				Prefix:     "┍",
+				PrefixCells: []gitcore.GraphCell{{Rune: '┍', FromColor: 0, ToColor: 0}},
+				DateHeader: "6 Dec 2026",
+			},
+			{
+				Hash:      "bbbbbbb2",
+				ShortHash: "bbbbbbb",
+				Date:      d1.Add(-time.Hour),
+				Subject:   "wide offshoot",
+				Col:       2,
+				ColorIdx:  2,
+				Glyph:     gitcore.GlyphOffshootTop,
+				Prefix:    "┝━━━┯",
+				PrefixCells: []gitcore.GraphCell{
+					{Rune: '┝', FromColor: 0, ToColor: 2, BlendT: 0},
+					{Rune: '━', FromColor: 0, ToColor: 2, BlendT: 0.25},
+					{Rune: '━', FromColor: 0, ToColor: 2, BlendT: 0.5},
+					{Rune: '━', FromColor: 0, ToColor: 2, BlendT: 0.75},
+					{Rune: '┯', FromColor: 0, ToColor: 2, BlendT: 1},
+				},
+			},
+			{
+				Hash:             "ccccccc3",
+				ShortHash:        "ccccccc",
+				Date:             d2,
+				Subject:          "after date",
+				Col:              0,
+				ColorIdx:         0,
+				Glyph:            gitcore.GlyphRegular,
+				Prefix:           "┝",
+				PrefixCells:      []gitcore.GraphCell{{Rune: '┝', FromColor: 0, ToColor: 0}},
+				DateHeader:       "5 Dec 2026",
+				DateHeaderPrefix: "│ │ │",
+				DateHeaderCells: []gitcore.GraphCell{
+					{Rune: '│', FromColor: 0, ToColor: 0},
+					{Rune: ' ', FromColor: 0, ToColor: 0},
+					{Rune: '│', FromColor: 1, ToColor: 1},
+					{Rune: ' ', FromColor: 0, ToColor: 0},
+					{Rune: '│', FromColor: 2, ToColor: 2},
+				},
+				ShowDateSpacer: true,
+			},
+		},
+	}
+
+	buf := NewCellBuf(60, 10)
+	renderGraphListPane(&buf, 0, 0, 60, 10, nav, true)
+
+	// Row 2: main tip — gray glyph, cyan hash sitting tight at col 2.
+	if got := buf.Get(0, 2).Style.Foreground(); got != colorGray {
+		t.Errorf("main tip glyph fg = %#x, want colorGray %#x", got, colorGray)
+	}
+	if got := buf.Get(2, 2).Grapheme; got != "a" {
+		t.Errorf("main tip hash start = %q at col 2, want 'a'", got)
+	}
+	if got := buf.Get(2, 2).Style.Foreground(); got != colorCyan {
+		t.Errorf("main tip hash fg = %#x, want colorCyan %#x", got, colorCyan)
+	}
+
+	// Row 3: wide offshoot bridge — verify gradient stops and tight hash at col 6.
+	wantBlends := []float64{0, 0.25, 0.5, 0.75, 1}
+	for i, wantT := range wantBlends {
+		wantFG := blendColor(colorGray, branchLineColor(2), wantT)
+		if got := buf.Get(i, 3).Style.Foreground(); got != wantFG {
+			t.Errorf("bridge cell %d (%q) fg = %#x, want %#x", i, buf.Get(i, 3).Grapheme, got, wantFG)
+		}
+	}
+	if got := buf.Get(6, 3).Grapheme; got != "b" {
+		t.Errorf("offshoot hash start = %q at col 6, want 'b'", got)
+	}
+	if got := buf.Get(6, 3).Style.Foreground(); got != branchHashColor(2) {
+		t.Errorf("offshoot hash fg = %#x, want %#x", got, branchHashColor(2))
+	}
+
+	// Row 5: date header — colored rails at cols 0, 2, 4; date bumped right to col 6.
+	if got := buf.Get(0, 5).Style.Foreground(); got != colorGray {
+		t.Errorf("date rail 0 fg = %#x, want colorGray", got)
+	}
+	if got := buf.Get(2, 5).Style.Foreground(); got != branchLineColor(1) {
+		t.Errorf("date rail 1 fg = %#x, want %#x", got, branchLineColor(1))
+	}
+	if got := buf.Get(4, 5).Style.Foreground(); got != branchLineColor(2) {
+		t.Errorf("date rail 2 fg = %#x, want %#x", got, branchLineColor(2))
+	}
+	if got := buf.Get(6, 5).Grapheme; got != "5" {
+		t.Errorf("date header start = %q at col 6, want '5'", got)
+	}
+
+	// Selected commit row must override line/hash colors for contrast on yellow.
+	nav.selectedIdx = 2 // "bbbbbbb"
+	bufSel := NewCellBuf(60, 10)
+	renderGraphListPane(&bufSel, 0, 0, 60, 10, nav, true)
+	if got := bufSel.Get(0, 3).Style.Foreground(); got != colorDarkGray {
+		t.Errorf("selected bridge fg = %#x, want colorDarkGray", got)
+	}
+	if got := bufSel.Get(6, 3).Style.Foreground(); got != colorNavy {
+		t.Errorf("selected hash fg = %#x, want colorNavy", got)
+	}
+}
+
+func TestRenderGraphListPane_EndToEndRealRepoVisual(t *testing.T) {
+	dir := t.TempDir()
+	r, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, _ := r.Worktree()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	commit := func(name, data, msg string, when time.Time, parents ...plumbing.Hash) plumbing.Hash {
+		t.Helper()
+		_ = os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644)
+		_, _ = wt.Add(name)
+		h, err := wt.Commit(msg, &git.CommitOptions{
+			Author:    &object.Signature{Name: "T", Email: "t@e.com", When: when},
+			Committer: &object.Signature{Name: "T", Email: "t@e.com", When: when},
+			Parents:   parents,
+		})
+		if err != nil {
+			t.Fatalf("commit %s: %v", msg, err)
+		}
+		return h
+	}
+
+	root := commit("r.txt", "r", "root", base)
+	main1 := commit("m1.txt", "m1", "main1", base.Add(24*time.Hour), root)
+	side1 := commit("s1.txt", "s1", "side1", base.Add(48*time.Hour), root)
+	merge := commit("mg.txt", "mg", "merge", base.Add(72*time.Hour), main1, side1)
+
+	nav, err := NewGitNavigator(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nav.Close()
+	nav.selectedIdx = 0 // select ".." so all commit rows render unselected with full branch colors
+
+	buf := NewCellBuf(72, 16)
+	renderGraphListPane(&buf, 0, 0, 72, 16, nav, true)
+
+	// Find rows by short hash and check exact visual glyph + color + hash alignment.
+	findRow := func(substr string) (int, string) {
+		for y := 0; y < buf.Height; y++ {
+			var b strings.Builder
+			for x := 0; x < buf.Width; x++ {
+				g := buf.Get(x, y).Grapheme
+				if g == "" {
+					g = " "
+				}
+				b.WriteString(g)
+			}
+			line := b.String()
+			if strings.Contains(line, substr) {
+				return y, line
+			}
+		}
+		t.Fatalf("rendered buffer missing %q", substr)
+		return -1, ""
+	}
+
+	mgY, mgLine := findRow(merge.String()[:7])
+	if !strings.HasPrefix(mgLine, "╒ master  "+merge.String()[:7]) {
+		t.Errorf("merge tip line = %q, want prefix '╒ master  %s'", mgLine, merge.String()[:7])
+	}
+	if got := buf.Get(0, mgY).Style.Foreground(); got != colorGray {
+		t.Errorf("merge tip glyph fg = %#x, want colorGray", got)
+	}
+	wantMainBadgeBG := branchBadgeColor(0, false)
+	if got := buf.Get(1, mgY).Style.Background(); got != wantMainBadgeBG {
+		t.Errorf("merge tip badge leading pad bg = %#x, want %#x", got, wantMainBadgeBG)
+	}
+	if got := buf.Get(2, mgY).Style.Foreground(); got != 0x000000 {
+		t.Errorf("merge tip badge fg = %#x, want black 0x000000", got)
+	}
+	if got := buf.Get(8, mgY).Style.Background(); got != wantMainBadgeBG {
+		t.Errorf("merge tip badge trailing pad bg = %#x, want %#x", got, wantMainBadgeBG)
+	}
+	if got := buf.Get(9, mgY).Style.Background(); got != colorBlue {
+		t.Errorf("space after badge bg = %#x, want colorBlue", got)
+	}
+	if got := buf.Get(10, mgY).Style.Foreground(); got != colorCyan {
+		t.Errorf("merge tip hash fg = %#x, want colorCyan", got)
+	}
+
+	s1Y, s1Line := findRow(side1.String()[:7])
+	if !strings.HasPrefix(s1Line, "┝━┯ "+side1.String()[:7]) {
+		t.Errorf("side1 line = %q, want prefix '┝━┯ %s'", s1Line, side1.String()[:7])
+	}
+	wantMid := blendColor(colorGray, branchLineColor(1), 0.5)
+	if got := buf.Get(1, s1Y).Style.Foreground(); got != wantMid {
+		t.Errorf("side1 bridge mid fg = %#x, want blended %#x", got, wantMid)
+	}
+	if got := buf.Get(4, s1Y).Style.Foreground(); got != branchHashColor(1) {
+		t.Errorf("side1 hash fg = %#x, want %#x", got, branchHashColor(1))
+	}
+
+	rootY, rootLine := findRow(root.String()[:7])
+	if !strings.HasPrefix(rootLine, "╰ "+root.String()[:7]) {
+		t.Errorf("root line = %q, want prefix '╰ %s'", rootLine, root.String()[:7])
+	}
+	if got := buf.Get(0, rootY).Style.Foreground(); got != colorGray {
+		t.Errorf("root glyph fg = %#x, want colorGray", got)
+	}
+}
+
+func TestRenderGraphListPane_EndToEndNetworks(t *testing.T) {
+	dir := t.TempDir()
+	r, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := r.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	commit := func(name, data, msg string, when time.Time, parents ...plumbing.Hash) plumbing.Hash {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wt.Add(name); err != nil {
+			t.Fatal(err)
+		}
+		h, err := wt.Commit(msg, &git.CommitOptions{
+			Author:  &object.Signature{Name: "Dev", Email: "dev@example.com", When: when},
+			Parents: parents,
+		})
+		if err != nil {
+			t.Fatalf("commit %s: %v", msg, err)
+		}
+		return h
+	}
+
+	// Trunk: c0 <- c1 <- c2 <- c3 (across separate days)
+	// Single-commit side branch: side1 forks from c0 (2 commits down trunk)
+	// Multi-commit side branch: side2a <- side2b forks from c1
+	c0 := commit("a.txt", "0", "trunk-root", base)
+	c1 := commit("b.txt", "1", "trunk-c1", base.Add(24*time.Hour), c0)
+	side2a := commit("s2a.txt", "a", "side2-base", base.Add(26*time.Hour), c1)
+	side2b := commit("s2b.txt", "b", "side2-tip", base.Add(27*time.Hour), side2a)
+	c2 := commit("c.txt", "2", "trunk-c2", base.Add(48*time.Hour), c1)
+	side1 := commit("s1.txt", "1", "side1-single", base.Add(72*time.Hour), c0)
+	c3 := commit("d.txt", "3", "trunk-tip", base.Add(96*time.Hour), c2)
+
+	if err := r.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("master"), c3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("side1"), side1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("side2"), side2b)); err != nil {
+		t.Fatal(err)
+	}
+
+	nav, err := NewGitNavigator(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nav.Close()
+	nav.Select(0) // select ".." so all commit rows render with full branch colors
+
+	buf := NewCellBuf(72, 24)
+	renderGraphListPane(&buf, 0, 0, 72, 24, nav, true)
+
+	findRow := func(substr string) (int, string) {
+		t.Helper()
+		for y := 0; y < buf.Height; y++ {
+			var sb strings.Builder
+			for x := 0; x < buf.Width; x++ {
+				g := buf.Get(x, y).Grapheme
+				if g == "" {
+					g = " "
+				}
+				sb.WriteString(g)
+			}
+			line := sb.String()
+			if strings.Contains(line, substr) {
+				return y, line
+			}
+		}
+		t.Fatalf("rendered graph missing %q", substr)
+		return -1, ""
+	}
+
+	// 1. Trunk tip has no upward line, flush padded black-on-desaturated-gray ' master ' badge, then space + cyan hash.
+	yC3, lineC3 := findRow("trunk-tip")
+	if !strings.HasPrefix(lineC3, "┍ master  "+c3.String()[:7]) {
+		t.Fatalf("trunk-tip row = %q, want prefix '┍ master  %s'", lineC3, c3.String()[:7])
+	}
+	if got := buf.Get(2, yC3).Style.Foreground(); got != 0x000000 {
+		t.Errorf("trunk-tip badge fg = %#x, want black", got)
+	}
+	if got := buf.Get(1, yC3).Style.Background(); got != branchBadgeColor(0, false) {
+		t.Errorf("trunk-tip badge bg = %#x, want %#x", got, branchBadgeColor(0, false))
+	}
+	if got := buf.Get(10, yC3).Style.Foreground(); got != colorCyan {
+		t.Errorf("trunk-tip hash fg = %#x, want colorCyan", got)
+	}
+
+	// 2. side1 opens honestly as '│ ┍ side1  <hash>' with padded desaturated badge.
+	yS1, lineS1 := findRow("side1-single")
+	if !strings.HasPrefix(lineS1, "│ ┍ side1  "+side1.String()[:7]) {
+		t.Fatalf("side1 row = %q, want prefix '│ ┍ side1  %s'", lineS1, side1.String()[:7])
+	}
+	s1Color := buf.Get(2, yS1).Style.Foreground()
+	if s1Color == colorCyan || s1Color == colorGray {
+		t.Errorf("side1 glyph fg = %#x, want non-main branch palette color", s1Color)
+	}
+	if got := buf.Get(0, yS1).Style.Foreground(); got != colorGray {
+		t.Errorf("side1 lead pipe fg = %#x, want colorGray", got)
+	}
+	if got := buf.Get(4, yS1).Style.Foreground(); got != 0x000000 {
+		t.Errorf("side1 badge fg = %#x, want black", got)
+	}
+	wantS1Badge := blendColor(s1Color, 0xE8E8E8, 0.30)
+	if got := buf.Get(3, yS1).Style.Background(); got != wantS1Badge {
+		t.Errorf("side1 badge bg = %#x, want %#x", got, wantS1Badge)
+	}
+	if got := buf.Get(11, yS1).Style.Foreground(); got != s1Color {
+		t.Errorf("side1 hash fg = %#x, want %#x", got, s1Color)
+	}
+
+	// 3. side2 tip ('│ │ ┍ side2  ') and side2 founding commit ('┝━┿━┷ ' crossing lane 1
+	//    with gradient), while trunk-c1 and trunk-root remain clean '┝' / '╰'.
+	_, lineS2B := findRow("side2-tip")
+	if !strings.HasPrefix(lineS2B, "│ │ ┍ side2  "+side2b.String()[:7]) {
+		t.Fatalf("side2-tip row = %q, want prefix '│ │ ┍ side2  %s'", lineS2B, side2b.String()[:7])
+	}
+	yS2A, lineS2A := findRow("side2-base")
+	if !strings.HasPrefix(lineS2A, "┝━┿━┷ "+side2a.String()[:7]) {
+		t.Fatalf("side2-base row = %q, want prefix '┝━┿━┷ %s'", lineS2A, side2a.String()[:7])
+	}
+	s2Color := buf.Get(6, yS2A).Style.Foreground()
+	if got, want := buf.Get(2, yS2A).Style.Foreground(), blendColor(colorGray, s2Color, 0.5); got != want {
+		t.Errorf("side2-base crossing '┿' fg = %#x, want blended %#x", got, want)
+	}
+
+	_, lineC1 := findRow("trunk-c1")
+	if !strings.HasPrefix(lineC1, "┝ "+c1.String()[:7]) {
+		t.Fatalf("trunk-c1 row = %q, want clean '┝ %s'", lineC1, c1.String()[:7])
+	}
+	yC0, lineC0 := findRow("trunk-root")
+	if !strings.HasPrefix(lineC0, "╰ "+c0.String()[:7]) {
+		t.Fatalf("trunk-root row = %q, want clean '╰ %s'", lineC0, c0.String()[:7])
+	}
+	// Verify the non-selectable join row directly above trunk-root bends side1 into lane 0.
+	if yC0 <= 0 {
+		t.Fatalf("expected join row above trunk-root, got yC0=%d", yC0)
+	}
+	var joinLine strings.Builder
+	for x := 0; x < 5; x++ {
+		g := buf.Get(x, yC0-1).Grapheme
+		if g == "" {
+			g = " "
+		}
+		joinLine.WriteString(g)
+	}
+	if got := strings.TrimRight(joinLine.String(), " "); got != "┝━┙" {
+		t.Fatalf("row above trunk-root = %q, want join row '┝━┙'", got)
+	}
+	if got := buf.Get(0, yC0-1).Style.Foreground(); got != colorGray {
+		t.Errorf("join row '┝' fg = %#x, want colorGray", got)
+	}
+	if got, want := buf.Get(1, yC0-1).Style.Foreground(), blendColor(colorGray, s1Color, 0.5); got != want {
+		t.Errorf("join row '━' fg = %#x, want blended %#x", got, want)
+	}
+	if got := buf.Get(2, yC0-1).Style.Foreground(); got != s1Color {
+		t.Errorf("join row '┙' fg = %#x, want %#x", got, s1Color)
+	}
+}
+
+func TestRenderGraphListPane_InterleavedMultiBadges(t *testing.T) {
+	nav := &GitNavigatorState{
+		selectedIdx: 0,
+		rows: []gitcore.GraphRow{
+			{
+				Hash:        "abc12340",
+				ShortHash:   "abc1234",
+				Subject:     "multi ref commit",
+				Branches:    []string{"main", "release"},
+				Tags:        []string{"v1"},
+				Col:         1,
+				ColorIdx:    1,
+				Prefix:      "│ ┍",
+				PrefixCells: []gitcore.GraphCell{
+					{Rune: '│', FromColor: 0, ToColor: 0},
+					{Rune: ' ', FromColor: 0, ToColor: 0},
+					{Rune: '┍', FromColor: 1, ToColor: 1},
+				},
+			},
+		},
+	}
+	buf := NewCellBuf(60, 4)
+	renderGraphListPane(&buf, 0, 0, 60, 4, nav, true)
+	// Row 1: "│ ┍ main  release  tag:v1  abc1234 multi ref commit"
+	// Badge 0 (" main "): cols 3..8 -> primary desaturated color
+	// Badge 1 (" release "): cols 9..17 -> slightly darker alternating color
+	// Badge 2 (" tag:v1 "): cols 18..25 -> primary desaturated color
+	// Col 26: normal blue separator space; Col 27: 'a' of abc1234
+	bg0 := branchBadgeColor(1, false)
+	bg1 := branchBadgeColor(1, true)
+	if bg0 == bg1 {
+		t.Fatalf("expected alternating badge shades to differ, both %#x", bg0)
+	}
+	if got := buf.Get(3, 1).Style.Background(); got != bg0 {
+		t.Errorf("badge 0 bg = %#x, want %#x", got, bg0)
+	}
+	if got := buf.Get(9, 1).Style.Background(); got != bg1 {
+		t.Errorf("badge 1 bg = %#x, want %#x", got, bg1)
+	}
+	if got := buf.Get(18, 1).Style.Background(); got != bg0 {
+		t.Errorf("badge 2 bg = %#x, want %#x", got, bg0)
+	}
+	wantTagPrefixFG := blendColor(0x000000, bg0, 0.45)
+	for x := 19; x < 23; x++ { // "tag:"
+		if got := buf.Get(x, 1).Style.Foreground(); got != wantTagPrefixFG {
+			t.Errorf("tag prefix cell %d (%q) fg = %#x, want %#x", x, buf.Get(x, 1).Grapheme, got, wantTagPrefixFG)
+		}
+	}
+	if got := buf.Get(23, 1).Style.Foreground(); got != 0x000000 { // 'v' of "v1"
+		t.Errorf("tag name fg = %#x, want black 0x000000", got)
+	}
+	if got := buf.Get(26, 1).Style.Background(); got != colorBlue {
+		t.Errorf("separator space bg = %#x, want colorBlue", got)
+	}
+	if got := buf.Get(27, 1).Grapheme; got != "a" {
+		t.Errorf("hash start = %q at col 27, want 'a'", got)
+	}
+}
+
+func TestRenderGraphListPane_VerticallyStackedSameBranchBadgesAlternate(t *testing.T) {
+	prefix := []gitcore.GraphCell{
+		{Rune: '│', FromColor: 0, ToColor: 0},
+		{Rune: ' ', FromColor: 0, ToColor: 0},
+		{Rune: '┝', FromColor: 1, ToColor: 1},
+	}
+	nav := &GitNavigatorState{
+		selectedIdx: 0,
+		rows: []gitcore.GraphRow{
+			{Hash: "11111110", ShortHash: "1111111", IsHead: true, Subject: "top", Branches: []string{"b1"}, Col: 1, ColorIdx: 1, Prefix: "│ ┝", PrefixCells: prefix},
+			{Hash: "22222220", ShortHash: "2222222", Subject: "mid", Branches: []string{"b2"}, Col: 1, ColorIdx: 1, Prefix: "│ ┝", PrefixCells: prefix},
+			{Hash: "33333330", ShortHash: "3333333", Subject: "bot", Branches: []string{"b3"}, Col: 1, ColorIdx: 1, Prefix: "│ ┝", PrefixCells: prefix},
+		},
+	}
+	buf := NewCellBuf(40, 5)
+	renderGraphListPane(&buf, 0, 0, 40, 5, nav, true)
+	bg0 := branchBadgeColor(1, false)
+	bg1 := branchBadgeColor(1, true)
+	if got := buf.Get(3, 1).Style.Background(); got != bg0 {
+		t.Errorf("row 1 badge bg = %#x, want primary %#x", got, bg0)
+	}
+	if buf.Get(4, 1).Style.HasAttribute(terminal.CharBold) {
+		t.Errorf("HEAD badge should not be bold (avoids terminal bold-is-bright turning black text gray)")
+	}
+	if got := buf.Get(3, 2).Style.Background(); got != bg1 {
+		t.Errorf("row 2 (middle) badge bg = %#x, want darker %#x", got, bg1)
+	}
+	if got := buf.Get(3, 3).Style.Background(); got != bg0 {
+		t.Errorf("row 3 badge bg = %#x, want primary %#x", got, bg0)
 	}
 }
