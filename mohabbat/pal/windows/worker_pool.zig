@@ -300,8 +300,16 @@ pub const WinWorkerPool = struct {
                 self.policy.busy_workers += 1;
                 rel(&self.srw_lock);
 
+                if (@atomicLoad(u32, &self.stopping, .acquire) != 0) {
+                    acq(&self.srw_lock);
+                    if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
+                    rel(&self.srw_lock);
+                    return;
+                }
                 if (self.exec_fn) |ef| ef(self.ctx.?, op_ptr);
-                if (self.post_fn) |pf| pf(self.ctx.?, op_ptr);
+                if (@atomicLoad(u32, &self.stopping, .acquire) == 0) {
+                    if (self.post_fn) |pf| pf(self.ctx.?, op_ptr);
+                }
 
                 acq(&self.srw_lock);
                 if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
@@ -321,6 +329,62 @@ pub const WinWorkerPool = struct {
                 }
                 rel(&self.srw_lock);
             }
+        }
+    }
+
+    pub fn stopAndJoin(self: *WinWorkerPool, timeout_ms: u32) void {
+        @atomicStore(u32, &self.stopping, 1, .release);
+        const acq = self.p_acquire_srw;
+        const rel = self.p_release_srw;
+        var wake_count: i32 = 0;
+        if (acq) |a| a(&self.srw_lock);
+        for (&self.slots) |*slot| {
+            if (slot.thread_h != null) wake_count += 1;
+        }
+        var extra = self.extra_slots_head;
+        while (extra) |slot| : (extra = slot.next) {
+            if (slot.thread_h != null) wake_count += 1;
+        }
+        if (rel) |r| r(&self.srw_lock);
+
+        if (self.semaphore != null and wake_count > 0) {
+            if (self.p_release_sem) |rsem| {
+                _ = rsem(self.semaphore, wake_count, null);
+            }
+        }
+
+        const joinSlot = struct {
+            fn run(pool: *WinWorkerPool, slot: *WorkerSlot, t_ms: u32) void {
+                const th = slot.thread_h orelse return;
+                if (pool.p_wait_single) |ws| {
+                    _ = ws(th, t_ms);
+                }
+                if (pool.p_close_handle) |ch| {
+                    _ = ch(th);
+                }
+                slot.thread_h = null;
+                slot.used = false;
+            }
+        }.run;
+
+        for (&self.slots) |*slot| {
+            joinSlot(self, slot, timeout_ms);
+        }
+        extra = self.extra_slots_head;
+        while (extra) |slot| : (extra = slot.next) {
+            joinSlot(self, slot, timeout_ms);
+        }
+        if (self.dyn_queue) |dq| {
+            if (self.pal_heap != null and self.p_heap_free != null) {
+                _ = self.p_heap_free.?(self.pal_heap, 0, @ptrCast(dq));
+            } else if (self.p_virtual_free) |vf| {
+                _ = vf(@ptrCast(dq), 0, 0x8000);
+            }
+            self.dyn_queue = null;
+        }
+        if (self.semaphore != null) {
+            if (self.p_close_handle) |ch| _ = ch(self.semaphore);
+            self.semaphore = null;
         }
     }
 };

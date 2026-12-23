@@ -120,8 +120,33 @@ pub const PendingOp = struct {
     res_ov: pal_abi.Overlapped = .{},
 };
 
+pub const AllocTrackEntry = struct {
+    ptr: ?[*]u8 = null,
+    size: usize = 0,
+};
+
+pub const AllocTrackNode = struct {
+    next: ?*AllocTrackNode = null,
+    entries: [64]AllocTrackEntry = @splat(.{}),
+};
+
 pub const PalState = struct {
     initialized: bool = false,
+    shutting_down: u32 = 0,
+    veh_handle: ?*anyopaque = null,
+    alloc_track_inline: [64]AllocTrackEntry = @splat(.{}),
+    alloc_track_head: ?*AllocTrackNode = null,
+    rt_mem_base: ?[*]u8 = null,
+    rt_mem_size: usize = 0,
+    reload_pending: bool = false,
+    reload_new_pal_base: ?[*]u8 = null,
+    reload_new_pal_len: usize = 0,
+    reload_new_pal_code_len: usize = 0,
+    reload_payload_base: ?[*]u8 = null,
+    reload_payload_len: usize = 0,
+    reload_state_ptr: ?[*]u8 = null,
+    reload_state_len: usize = 0,
+    reload_state_consumed: bool = false,
     host: win.WindowsPlatformHost = undefined,
     kernel32: ?*anyopaque = null,
     ws2_32: ?*anyopaque = null,

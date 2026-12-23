@@ -158,7 +158,8 @@ fn invokeEntry(ctx: *wasm_env.GuestContext) void {
             };
             if (results1[0] == .i32 and results1[0].i32 >= 0) {
                 if (ctx.is_root) {
-                    pal_bridge.abi().process_exit(results1[0].i32);
+                    _ = pal_bridge.abi().process_exit(results1[0].i32, null);
+                    while (true) {}
                 } else {
                     ctx.exit_code = results1[0].i32;
                     ctx.exited = true;
@@ -1193,7 +1194,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
     }
 
     const alloc = g.alloc();
-    while (true) {
+    while (!wasm_env.isReloadRequested()) {
         var progress = false;
 
         // 1. Poll lazy toolchain jobs, lazy file opens, wrapped PAL ops, sysroot remaps, and spawn probes.
@@ -1258,6 +1259,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         // 2. Step runnable contexts (snapshot count since spawning may append).
         const cur_len = g.contexts.items.len;
         for (0..cur_len) |ci| {
+            if (wasm_env.isReloadRequested()) break;
             const ctx = g.contexts.items[ci];
             if (!ctx.exited and ctx.needs_step) {
                 ctx.needs_step = false;
@@ -1265,6 +1267,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
                 progress = true;
             }
         }
+        if (wasm_env.isReloadRequested()) break;
 
         // 3. Reap exited child contexts (never reap index 0 / root).
         var di: usize = g.contexts.items.len;

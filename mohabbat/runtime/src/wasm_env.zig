@@ -9,6 +9,15 @@ const mount_fs = @import("mount_fs.zig");
 const mount_user = @import("mount_user.zig");
 
 var g_mounts: ?*mount_fs.MountTable = null;
+var g_reload_requested: bool = false;
+
+pub fn isReloadRequested() bool {
+    return g_reload_requested;
+}
+
+pub fn clearReloadRequested() void {
+    g_reload_requested = false;
+}
 
 pub fn setMounts(m: ?*mount_fs.MountTable) void {
     g_mounts = m;
@@ -405,12 +414,78 @@ fn envRusticatedDebug(_: *zwasm.Caller, val: i32) void {
 fn envProcessExit(caller: *zwasm.Caller, code: i32) !void {
     const ctx = caller.data(GuestContext);
     if (ctx.is_root) {
-        pal_bridge.abi().process_exit(code);
+        _ = pal_bridge.abi().process_exit(code, null);
+        while (true) {}
     }
     ctx.forced_exit_code = code;
     ctx.exit_code = code;
     ctx.exited = true;
     return error.GuestExit;
+}
+
+const GuestReloadRequest = extern struct {
+    pal_ptr: u32,
+    pal_len: u32,
+    runtime_ptr: u32,
+    runtime_len: u32,
+    wasm_ptr: u32,
+    wasm_len: u32,
+    kwemu_ptr: u32,
+    kwemu_len: u32,
+    state_ptr: u32,
+    state_len: u32,
+};
+
+fn envProcessReload(caller: *zwasm.Caller, req_ptr: i32) i32 {
+    const ctx = caller.data(GuestContext);
+    if (!ctx.is_root) return @intCast(pal_abi.ERROR_PERM);
+
+    const raw = guestSlice(caller, req_ptr, @sizeOf(GuestReloadRequest)) orelse
+        return @intCast(pal_abi.ERROR_INVALID);
+    var greq: GuestReloadRequest = undefined;
+    @memcpy(std.mem.asBytes(&greq), raw);
+
+    const pal_slice = guestSlice(caller, @bitCast(greq.pal_ptr), @bitCast(greq.pal_len)) orelse
+        return @intCast(pal_abi.ERROR_INVALID);
+    const rt_slice = guestSlice(caller, @bitCast(greq.runtime_ptr), @bitCast(greq.runtime_len)) orelse
+        return @intCast(pal_abi.ERROR_INVALID);
+    const wasm_slice = guestSlice(caller, @bitCast(greq.wasm_ptr), @bitCast(greq.wasm_len)) orelse
+        return @intCast(pal_abi.ERROR_INVALID);
+
+    const kwemu_slice: ?[]u8 = if (greq.kwemu_len > 0)
+        (guestSlice(caller, @bitCast(greq.kwemu_ptr), @bitCast(greq.kwemu_len)) orelse
+            return @intCast(pal_abi.ERROR_INVALID))
+    else
+        null;
+
+    const state_slice: ?[]u8 = if (greq.state_len > 0)
+        (guestSlice(caller, @bitCast(greq.state_ptr), @bitCast(greq.state_len)) orelse
+            return @intCast(pal_abi.ERROR_INVALID))
+    else
+        null;
+
+    if (pal_slice.len == 0 or rt_slice.len == 0 or wasm_slice.len == 0) {
+        return @intCast(pal_abi.ERROR_INVALID);
+    }
+
+    const req: pal_abi.ReloadRequest = .{
+        .pal_ptr = pal_slice.ptr,
+        .pal_len = pal_slice.len,
+        .runtime_ptr = rt_slice.ptr,
+        .runtime_len = rt_slice.len,
+        .wasm_ptr = wasm_slice.ptr,
+        .wasm_len = wasm_slice.len,
+        .kwemu_ptr = if (kwemu_slice) |ks| ks.ptr else null,
+        .kwemu_len = if (kwemu_slice) |ks| ks.len else 0,
+        .state_ptr = if (state_slice) |ss| ss.ptr else null,
+        .state_len = if (state_slice) |ss| ss.len else 0,
+    };
+
+    const rc = pal_bridge.abi().process_exit(0, &req);
+    if (rc == 0) {
+        g_reload_requested = true;
+    }
+    return @intCast(rc);
 }
 
 fn envGetTime(_: *zwasm.Caller) i64 {
@@ -2068,6 +2143,7 @@ pub fn registerForContext(linker: *zwasm.Linker, ctx: *GuestContext) !void {
     try regCtx(linker, ctx, "host_panic", envHostPanic);
     try regCtx(linker, ctx, "rusticated_debug", envRusticatedDebug);
     try regCtx(linker, ctx, "process_exit", envProcessExit);
+    try regCtx(linker, ctx, "process_reload", envProcessReload);
     try regCtx(linker, ctx, "get_time", envGetTime);
     try regCtx(linker, ctx, "get_random", envGetRandom);
     try regCtx(linker, ctx, "get_args", envGetArgs);

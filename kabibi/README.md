@@ -50,5 +50,6 @@ Verified against `kabibi/main.go`:
 - [AI Agent Tools & File Search](docs/agent-tools.md) — 5-tool surface, `search`/`ai find-files`, binary embedding cache, and 4:1 interactive progress scheduler.
 - [CDP Browser Automation](docs/cdp-browser.md) — detached Chrome/Edge management, `DevToolsActivePort`, tab registry, and AX/network delta transactions.
 - [AI Model Onboarding](docs/onboarding.md) — `/model` menu, searchable picker, download consent, and custom endpoints.
+- [Self-Update & In-Process Reload](docs/self-update.md) — update checks against `kabi.bi/kabibi.html`, `--update`/`--force-update`, atomic replacement, and parked-state live reload (planned).
 - [HTML Hosting & WebGL2 Display](docs/web-host.md) — mount contract, naked WebGL2 thick-glass optics, dual pendulum light rig, ray-paraboloid math, and DoF blur.
 - [VS Code Extension Contract](docs/vscode.md) — API target, AI-disabled shell mode, Desktop vs. Web host matrix, and job-registry invariants.

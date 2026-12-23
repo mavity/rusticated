@@ -105,8 +105,31 @@ const PendingOp = struct {
     res_is_dir: bool = false,
 };
 
+const AllocTrackEntry = struct {
+    ptr: ?[*]u8 = null,
+    size: usize = 0,
+    via_host: bool = false,
+};
+
+const AllocTrackNode = struct {
+    next: ?*AllocTrackNode = null,
+    entries: [64]AllocTrackEntry = @splat(.{}),
+};
+
 const PalState = struct {
     host: UnixPlatformHost = undefined,
+    alloc_track_head: ?*AllocTrackNode = null,
+    rt_mem_base: ?[*]u8 = null,
+    rt_mem_size: usize = 0,
+    reload_pending: bool = false,
+    reload_new_pal_base: ?[*]u8 = null,
+    reload_new_pal_len: usize = 0,
+    reload_new_pal_code_len: usize = 0,
+    reload_payload_base: ?[*]u8 = null,
+    reload_payload_len: usize = 0,
+    reload_state_ptr: ?[*]u8 = null,
+    reload_state_len: usize = 0,
+    reload_state_consumed: bool = false,
     libsystem: ?*anyopaque = null,
     kq_fd: i32 = -1,
     wake_rd_fd: i32 = -1,
@@ -366,6 +389,57 @@ fn darwinPageAlign(n: usize) usize {
     return (@max(n, 1) + ps - 1) & ~(ps - 1);
 }
 
+fn trackAlloc(s: *PalState, ptr: [*]u8, size: usize, via_host: bool) void {
+    var node = s.alloc_track_head;
+    while (node) |n| : (node = n.next) {
+        for (&n.entries) |*e| {
+            if (e.ptr == null) {
+                e.* = .{ .ptr = ptr, .size = size, .via_host = via_host };
+                return;
+            }
+        }
+    }
+    const mm = s.p_mmap orelse return;
+    const raw = mm(null, darwinPageAlign(@sizeOf(AllocTrackNode)), 3, 0x1002, -1, 0);
+    if (raw == null or @intFromPtr(raw) == std.math.maxInt(usize)) return;
+    const new_node: *AllocTrackNode = @ptrCast(@alignCast(raw.?));
+    new_node.* = .{ .next = s.alloc_track_head };
+    new_node.entries[0] = .{ .ptr = ptr, .size = size, .via_host = via_host };
+    s.alloc_track_head = new_node;
+}
+
+fn untrackAlloc(s: *PalState, ptr: [*]u8) void {
+    var node = s.alloc_track_head;
+    while (node) |n| : (node = n.next) {
+        for (&n.entries) |*e| {
+            if (e.ptr == ptr) {
+                e.* = .{};
+                return;
+            }
+        }
+    }
+}
+
+fn freeAllTrackedAllocs(s: *PalState) void {
+    var node = s.alloc_track_head;
+    while (node) |n| {
+        const next = n.next;
+        for (&n.entries) |*e| {
+            if (e.ptr) |p| {
+                if (e.via_host) {
+                    if (s.host.free) |f| f(p, e.size);
+                } else if (s.p_munmap) |mu| {
+                    _ = mu(p, e.size);
+                }
+                e.* = .{};
+            }
+        }
+        if (s.p_munmap) |mu| _ = mu(@ptrCast(n), darwinPageAlign(@sizeOf(AllocTrackNode)));
+        node = next;
+    }
+    s.alloc_track_head = null;
+}
+
 fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(pal_abi.pal_cc) ?[*]u8 {
     const s = statePtr();
     const aligned = darwinPageAlign(size);
@@ -374,20 +448,27 @@ fn abiAllocMem(size: usize, _: usize, flags: u32) callconv(pal_abi.pal_cc) ?[*]u
         // PROT_NONE (0), MAP_PRIVATE | MAP_ANON (0x1002)
         const p = mm(null, aligned, 0, 0x1002, -1, 0);
         if (p == null or @intFromPtr(p) == std.math.maxInt(usize)) return null;
-        return @ptrCast(p.?);
+        const ptr: [*]u8 = @ptrCast(p.?);
+        trackAlloc(s, ptr, aligned, false);
+        return ptr;
     }
     if (flags == pal_abi.MEM_READWRITE) {
         const mm = s.p_mmap orelse return null;
         // PROT_READ | PROT_WRITE (3), MAP_PRIVATE | MAP_ANON (0x1002)
         const p = mm(null, aligned, 3, 0x1002, -1, 0);
         if (p == null or @intFromPtr(p) == std.math.maxInt(usize)) return null;
-        return @ptrCast(p.?);
+        const ptr: [*]u8 = @ptrCast(p.?);
+        trackAlloc(s, ptr, aligned, false);
+        return ptr;
     }
     if (flags == pal_abi.MEM_CODE_JIT_RW) {
         if (s.host.set_jit_write_protect) |jp| jp(0);
     }
     const alloc = s.host.alloc orelse return null;
-    return @ptrCast(alloc(aligned));
+    const raw = alloc(aligned) orelse return null;
+    const ptr: [*]u8 = @ptrCast(raw);
+    trackAlloc(s, ptr, aligned, true);
+    return ptr;
 }
 
 fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(pal_abi.pal_cc) i32 {
@@ -407,6 +488,7 @@ fn abiProtectMem(ptr: [*]u8, size: usize, flags: u32) callconv(pal_abi.pal_cc) i
 
 fn abiFreeMem(ptr: [*]u8, size: usize) callconv(pal_abi.pal_cc) void {
     const s = statePtr();
+    untrackAlloc(s, ptr);
     if (s.p_munmap) |mu| {
         _ = mu(ptr, darwinPageAlign(size));
         return;
@@ -431,8 +513,133 @@ fn abiHostPanic(msg: [*]const u8, len: usize) callconv(pal_abi.pal_cc) noreturn 
 
 fn abiRusticatedDebug(_: i32) callconv(pal_abi.pal_cc) void {}
 
-fn abiProcessExit(code: i32) callconv(pal_abi.pal_cc) noreturn {
+fn stageDarwinReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
+    if (s.reload_pending) return pal_abi.ERROR_INVALID;
+    if (req.pal_len == 0 or req.runtime_len == 0 or req.wasm_len == 0) return pal_abi.ERROR_INVALID;
+    const mm = s.p_mmap orelse return pal_abi.ERROR_UNSUPPORTED;
+    const mu = s.p_munmap orelse return pal_abi.ERROR_UNSUPPORTED;
+
+    const pal_code_aligned = darwinPageAlign(req.pal_len);
+    const new_pal_total = pal_abi.PREFIX_ABI_OFFSET + pal_code_aligned;
+    const pal_raw = mm(null, new_pal_total, 3, 0x1002, -1, 0);
+    if (pal_raw == null or @intFromPtr(pal_raw) == std.math.maxInt(usize)) return pal_abi.ERROR_NOMEM;
+    const new_pal_base: [*]u8 = @ptrCast(pal_raw.?);
+    @memcpy((new_pal_base + pal_abi.PREFIX_ABI_OFFSET)[0..req.pal_len], req.pal_ptr[0..req.pal_len]);
+
+    const payload_total = darwinPageAlign(req.runtime_len + req.wasm_len + req.kwemu_len + req.state_len);
+    const pay_raw = mm(null, payload_total, 3, 0x1002, -1, 0);
+    if (pay_raw == null or @intFromPtr(pay_raw) == std.math.maxInt(usize)) {
+        _ = mu(new_pal_base, new_pal_total);
+        return pal_abi.ERROR_NOMEM;
+    }
+    const payload_base: [*]u8 = @ptrCast(pay_raw.?);
+
+    var off: usize = 0;
+    const rt_dst = payload_base + off;
+    @memcpy(rt_dst[0..req.runtime_len], req.runtime_ptr[0..req.runtime_len]);
+    off += req.runtime_len;
+
+    const wasm_dst = payload_base + off;
+    @memcpy(wasm_dst[0..req.wasm_len], req.wasm_ptr[0..req.wasm_len]);
+    off += req.wasm_len;
+
+    const kwemu_dst: ?[*]const u8 = if (req.kwemu_len > 0 and req.kwemu_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.kwemu_len], req.kwemu_ptr.?[0..req.kwemu_len]);
+        off += req.kwemu_len;
+        break :blk dst;
+    } else null;
+
+    const state_dst: ?[*]const u8 = if (req.state_len > 0 and req.state_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.state_len], req.state_ptr.?[0..req.state_len]);
+        off += req.state_len;
+        break :blk dst;
+    } else null;
+
+    var new_host = s.host;
+    new_host.runtime_slice = rt_dst;
+    new_host.runtime_slice_size = req.runtime_len;
+    new_host.wasm_bytes = wasm_dst;
+    new_host.wasm_len = req.wasm_len;
+    new_host.kwemu_bytes = kwemu_dst;
+    new_host.kwemu_len = req.kwemu_len;
+    const dst_host: *UnixPlatformHost = @ptrCast(@alignCast(new_pal_base));
+    dst_host.* = new_host;
+
+    const r_hdr: *pal_abi.ReloadSharedHeader = @ptrCast(@alignCast(new_pal_base + pal_abi.RELOAD_HEADER_OFFSET));
+    r_hdr.* = .{
+        .magic = pal_abi.RELOAD_MAGIC,
+        .version = 1,
+        .parked_state_ptr = state_dst,
+        .parked_state_len = req.state_len,
+    };
+
+    s.reload_new_pal_base = new_pal_base;
+    s.reload_new_pal_len = new_pal_total;
+    s.reload_new_pal_code_len = req.pal_len;
+    s.reload_payload_base = payload_base;
+    s.reload_payload_len = payload_total;
+    s.reload_pending = true;
+    return 0;
+}
+
+fn executeDarwinReload(s: *PalState) noreturn {
+    for (&s.handles) |*h| {
+        if (h.used and h.token >= 3) {
+            if (h.is_pty) {
+                if (s.p_close) |c| {
+                    if (h.pty_read_fd >= 0) _ = c(h.pty_read_fd);
+                    if (h.pty_write_fd >= 0 and h.pty_write_fd != h.pty_read_fd) _ = c(h.pty_write_fd);
+                }
+            } else if (h.fd >= 0) {
+                if (s.p_close) |c| _ = c(h.fd);
+            }
+            if (h.dir_ptr) |dp| {
+                if (s.p_closedir) |cd| _ = cd(dp);
+            }
+            h.used = false;
+        }
+    }
+    if (s.pool_ptr) |pool| {
+        pool.stopAndJoin();
+        if (s.p_munmap) |mu| _ = mu(@ptrCast(pool), darwinPageAlign(@sizeOf(pool_mod.DarwinWorkerPool)));
+        s.pool_ptr = null;
+    }
+    if (s.p_close) |c| {
+        if (s.kq_fd >= 0) _ = c(s.kq_fd);
+        if (s.wake_rd_fd >= 0) _ = c(s.wake_rd_fd);
+        if (s.wake_wr_fd >= 0) _ = c(s.wake_wr_fd);
+    }
+    s.kq_fd = -1;
+    s.wake_rd_fd = -1;
+    s.wake_wr_fd = -1;
+
+    freeAllTrackedAllocs(s);
+    if (s.rt_mem_base) |rb| {
+        if (s.p_munmap) |mu| _ = mu(rb, s.rt_mem_size);
+        s.rt_mem_base = null;
+        s.rt_mem_size = 0;
+    }
+
+    const new_pal_base = s.reload_new_pal_base.?;
+    const new_code_ptr = new_pal_base + pal_abi.PREFIX_ABI_OFFSET;
+    const new_code_aligned = darwinPageAlign(s.reload_new_pal_code_len);
+    if (s.p_mprotect) |mp| _ = mp(new_code_ptr, new_code_aligned, 0x5);
+    if (s.host.flush_cache) |fc| fc(new_code_ptr, s.reload_new_pal_code_len);
+
+    const NewPalEntry = *const fn () callconv(.c) i32;
+    const new_entry: NewPalEntry = @ptrCast(@alignCast(new_code_ptr));
+    const rc = new_entry();
+    if (s.p_exit) |e| e(rc);
+    while (true) {}
+}
+
+fn abiProcessExit(code: i32, reload_opt: ?*const pal_abi.ReloadRequest) callconv(pal_abi.pal_cc) u32 {
     const s = statePtr();
+    if (reload_opt) |req| {
+        return stageDarwinReload(s, req);
+    }
     if (s.has_saved_termios) {
         if (s.p_tcsetattr) |ts| _ = ts(0, 0, &s.saved_termios);
     }
@@ -536,6 +743,10 @@ fn abiGetPlatformInfo(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
     copyFixed(&info.wasm_platform, "mohabbat-next-zig");
     copyFixed(&info.rusticated_name, "rusticated");
     copyFixed(&info.build_platform, if (builtin.cpu.arch == .x86_64) "darwin-amd64" else "darwin-arm64");
+    info.flags |= pal_abi.PLATFORM_FLAG_IN_PROCESS_RELOAD;
+    if (s.reload_state_len > 0 and !s.reload_state_consumed) {
+        info.flags |= pal_abi.PLATFORM_FLAG_RELOADED;
+    }
     copyFixed(&info.temp_dir, envLookup(s, "TMPDIR") orelse "/tmp");
     if (envLookup(s, "HOME")) |home| {
         copyFixed(&info.user_home_dir, home);
@@ -546,6 +757,18 @@ fn abiGetPlatformInfo(out: [*]u8, cap: usize) callconv(pal_abi.pal_cc) u32 {
     const bytes = std.mem.asBytes(&info);
     const write_len = @min(cap, bytes.len);
     @memcpy(out[0..write_len], bytes[0..write_len]);
+
+    if (s.reload_state_len > 0 and !s.reload_state_consumed and cap > bytes.len) {
+        if (s.reload_state_ptr) |sp| {
+            const avail = cap - bytes.len;
+            const copy_n = @min(avail, s.reload_state_len);
+            @memcpy(out[bytes.len..][0..copy_n], sp[0..copy_n]);
+            if (copy_n == s.reload_state_len) {
+                @memset(sp[0..s.reload_state_len], 0);
+                s.reload_state_consumed = true;
+            }
+        }
+    }
     return 0;
 }
 
@@ -2051,6 +2274,15 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     const s = statePtr();
     s.* = .{};
     s.host = hostPtr().*;
+
+    if (!builtin.is_test) {
+        const r_hdr: *pal_abi.ReloadSharedHeader = @ptrCast(@alignCast(sliceOrigin() - pal_abi.PREFIX_ABI_OFFSET + pal_abi.RELOAD_HEADER_OFFSET));
+        if (r_hdr.magic == pal_abi.RELOAD_MAGIC and r_hdr.version == 1) {
+            s.reload_state_ptr = @constCast(r_hdr.parked_state_ptr);
+            s.reload_state_len = r_hdr.parked_state_len;
+            r_hdr.magic = 0;
+        }
+    }
     const ll = s.host.load_library orelse return 10;
     s.libsystem = ll("/usr/lib/libSystem.B.dylib", 1) orelse return 11;
 
@@ -2165,6 +2397,8 @@ pub fn unixPlatformMain() callconv(.c) i32 {
     const mem_raw = mm(null, pal_abi.PREFIX_ABI_OFFSET + runtime_aligned, 3, 0x1002, -1, 0);
     if (mem_raw == null or @intFromPtr(mem_raw) == std.math.maxInt(usize)) return 15;
     const mem_base: [*]u8 = @ptrCast(mem_raw.?);
+    s.rt_mem_base = mem_base;
+    s.rt_mem_size = pal_abi.PREFIX_ABI_OFFSET + runtime_aligned;
 
     const table: *pal_abi.PalAbiTable = @ptrCast(@alignCast(mem_base));
     table.* = .{
@@ -2231,6 +2465,7 @@ pub fn unixPlatformMain() callconv(.c) i32 {
 
     while (true) {
         entry();
+        if (s.reload_pending) break;
         if (s.pending_count == 0) break;
 
         if (s.pool_ptr) |pool| {
@@ -2419,6 +2654,9 @@ pub fn unixPlatformMain() callconv(.c) i32 {
                 }
             }
         }
+    }
+    if (s.reload_pending) {
+        executeDarwinReload(s);
     }
     return 0;
 }

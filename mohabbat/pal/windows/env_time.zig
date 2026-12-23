@@ -298,6 +298,10 @@ pub fn getPlatformInfo(s: *PalState, out: [*]u8, cap: usize) u32 {
     copyFixed(&info.wasm_platform, "mohabbat-next-zig");
     copyFixed(&info.rusticated_name, "rusticated");
     copyFixed(&info.build_platform, if (builtin.cpu.arch == .x86_64) "windows-amd64" else "windows-arm64");
+    info.flags |= pal_abi.PLATFORM_FLAG_IN_PROCESS_RELOAD;
+    if (s.reload_state_len > 0 and !s.reload_state_consumed) {
+        info.flags |= pal_abi.PLATFORM_FLAG_RELOADED;
+    }
 
     // Populate user_home_dir via GetEnvironmentVariableW(L"USERPROFILE")
     if (mem.resolveKernel32(s, "GetEnvironmentVariableW")) |p_gev| {
@@ -337,6 +341,19 @@ pub fn getPlatformInfo(s: *PalState, out: [*]u8, cap: usize) u32 {
     const bytes = std.mem.asBytes(&info);
     const write_len = @min(cap, bytes.len);
     @memcpy(out[0..write_len], bytes[0..write_len]);
+
+    // Optional trailing parked-state payload when cap > @sizeOf(AbiPlatformInfo).
+    if (s.reload_state_len > 0 and !s.reload_state_consumed and cap > bytes.len) {
+        if (s.reload_state_ptr) |sp| {
+            const avail = cap - bytes.len;
+            const copy_n = @min(avail, s.reload_state_len);
+            @memcpy(out[bytes.len..][0..copy_n], sp[0..copy_n]);
+            if (copy_n == s.reload_state_len) {
+                @memset(sp[0..s.reload_state_len], 0);
+                s.reload_state_consumed = true;
+            }
+        }
+    }
     return 0;
 }
 

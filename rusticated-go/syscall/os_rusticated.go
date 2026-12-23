@@ -7,6 +7,54 @@ import "unsafe"
 //go:wasmimport env process_exit
 func ProcExit(code int32)
 
+//go:wasmimport env process_reload
+func rusticated_process_reload(reqPtr unsafe.Pointer) int32
+
+type ReloadRequest struct {
+	PalPtr     uint32
+	PalLen     uint32
+	RuntimePtr uint32
+	RuntimeLen uint32
+	WasmPtr    uint32
+	WasmLen    uint32
+	KwemuPtr   uint32
+	KwemuLen   uint32
+	StatePtr   uint32
+	StateLen   uint32
+}
+
+// ProcessReload requests an in-process PAL->PAL reload with already-decompressed
+// component slices and an opaque parked-state blob. On success it returns nil
+// and the guest should yield immediately so the runtime unwinds cleanly to PAL.
+func ProcessReload(pal, rt, wasm, kwemu, state []byte) error {
+	var req ReloadRequest
+	if len(pal) > 0 {
+		req.PalPtr = uint32(uintptr(unsafe.Pointer(&pal[0])))
+		req.PalLen = uint32(len(pal))
+	}
+	if len(rt) > 0 {
+		req.RuntimePtr = uint32(uintptr(unsafe.Pointer(&rt[0])))
+		req.RuntimeLen = uint32(len(rt))
+	}
+	if len(wasm) > 0 {
+		req.WasmPtr = uint32(uintptr(unsafe.Pointer(&wasm[0])))
+		req.WasmLen = uint32(len(wasm))
+	}
+	if len(kwemu) > 0 {
+		req.KwemuPtr = uint32(uintptr(unsafe.Pointer(&kwemu[0])))
+		req.KwemuLen = uint32(len(kwemu))
+	}
+	if len(state) > 0 {
+		req.StatePtr = uint32(uintptr(unsafe.Pointer(&state[0])))
+		req.StateLen = uint32(len(state))
+	}
+	rc := rusticated_process_reload(unsafe.Pointer(&req))
+	if rc != 0 {
+		return errnoErr(Errno(rc))
+	}
+	return nil
+}
+
 //go:wasmimport env process_spawn
 func rusticated_process_spawn(overlapped unsafe.Pointer, cfgPtr *byte, cfgLen uint32)
 
@@ -33,6 +81,9 @@ const (
 	PlatformInfoPowerSourceOffset          = 1228
 	PlatformInfoHostnameOffset             = 1264
 	PlatformInfoKeyboardLayoutIDSize       = 128
+
+	PlatformFlagInProcessReload uint32 = 1 << 0
+	PlatformFlagReloaded        uint32 = 1 << 1
 
 	MemorySlotCount = 16
 
@@ -163,6 +214,33 @@ func readPlatformInfo() *PlatformInfo {
 	pi.PowerSource = stringFromBuf(buf[PlatformInfoPowerSourceOffset : PlatformInfoPowerSourceOffset+32])
 	pi.Hostname = stringFromBuf(buf[PlatformInfoHostnameOffset : PlatformInfoHostnameOffset+64])
 	return pi
+}
+
+// ReadReloadState reads any trailing parked-state payload appended past
+// PlatformInfoSize when PlatformFlagReloaded is set.
+func ReadReloadState() ([]byte, bool) {
+	pi := GetPlatformInfo()
+	if pi == nil || pi.Flags&PlatformFlagReloaded == 0 {
+		return nil, false
+	}
+	const maxStateBytes = 4 * 1024 * 1024
+	buf := make([]byte, PlatformInfoSize+maxStateBytes)
+	res := rusticated_get_platform_info(unsafe.Pointer(&buf[0]), uint32(len(buf)))
+	if res != 0 {
+		return nil, false
+	}
+	tail := buf[PlatformInfoSize:]
+	// Trim trailing zero padding since the PAL buffer starts zero-initialized.
+	end := len(tail)
+	for end > 0 && tail[end-1] == 0 {
+		end--
+	}
+	if end == 0 {
+		return nil, true
+	}
+	out := make([]byte, end)
+	copy(out, tail[:end])
+	return out, true
 }
 
 // PlatformInfoWait is a one-shot wait for a host system-information change.

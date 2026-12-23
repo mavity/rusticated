@@ -249,8 +249,15 @@ pub const LinuxWorkerPool = struct {
                 self.policy.busy_workers += 1;
                 self.mutex.unlock();
 
+                if (@atomicLoad(u32, &self.stopping, .acquire) != 0) {
+                    self.mutex.lock();
+                    if (self.policy.busy_workers > 0) self.policy.busy_workers -= 1;
+                    slot.retired_pending = true;
+                    self.mutex.unlock();
+                    return;
+                }
                 self.exec_fn(self.ctx, op);
-                if (self.event_fd >= 0) {
+                if (@atomicLoad(u32, &self.stopping, .acquire) == 0 and self.event_fd >= 0) {
                     var inc: u64 = 1;
                     _ = sys.sys3(sys.NR.write, @intCast(self.event_fd), @intFromPtr(&inc), @sizeOf(u64));
                 }
@@ -279,6 +286,27 @@ pub const LinuxWorkerPool = struct {
             }
             self.mutex.unlock();
         }
+        self.mutex.lock();
+        slot.retired_pending = true;
+        self.mutex.unlock();
+    }
+
+    pub fn stopAndJoin(self: *LinuxWorkerPool) void {
+        @atomicStore(u32, &self.stopping, 1, .release);
+        _ = @atomicRmw(u32, &self.wake_seq, .Add, 1, .release);
+        _ = sys.sys3(sys.NR.futex, @intFromPtr(&self.wake_seq), sys.FUTEX_WAKE | sys.FUTEX_PRIVATE_FLAG, 0x7fff_ffff);
+
+        for (&self.slots) |*slot| {
+            if (!slot.used) continue;
+            var spins: usize = 0;
+            while (spins < 2000) : (spins += 1) {
+                const tid = @atomicLoad(i32, &slot.tid, .acquire);
+                if (tid == 0) break;
+                var ts: sys.Timespec = .{ .sec = 0, .nsec = 1_000_000 }; // 1 ms
+                _ = sys.sys4(sys.NR.futex, @intFromPtr(&slot.tid), sys.FUTEX_WAIT | sys.FUTEX_PRIVATE_FLAG, @as(u32, @bitCast(tid)), @intFromPtr(&ts));
+            }
+        }
+        self.reclaimRetired();
     }
 };
 

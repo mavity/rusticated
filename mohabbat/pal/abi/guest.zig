@@ -45,6 +45,36 @@ pub const OS_KIND_WINDOWS: u16 = 1;
 pub const OS_KIND_LINUX: u16 = 2;
 pub const OS_KIND_DARWIN: u16 = 3;
 
+pub const PLATFORM_FLAG_IN_PROCESS_RELOAD: u32 = 1 << 0;
+pub const PLATFORM_FLAG_RELOADED: u32 = 1 << 1;
+
+pub const RELOAD_MAGIC: u32 = 0x444F4C52; // 'RLOD'
+pub const RELOAD_HEADER_OFFSET: usize = 0x0900;
+
+pub const ReloadRequest = extern struct {
+    pal_ptr: [*]const u8,
+    pal_len: usize,
+    runtime_ptr: [*]const u8,
+    runtime_len: usize,
+    wasm_ptr: [*]const u8,
+    wasm_len: usize,
+    kwemu_ptr: ?[*]const u8 = null,
+    kwemu_len: usize = 0,
+    state_ptr: ?[*]const u8 = null,
+    state_len: usize = 0,
+};
+
+pub const ReloadSharedHeader = extern struct {
+    magic: u32 = 0,
+    version: u32 = 1,
+    parked_state_ptr: ?[*]const u8 = null,
+    parked_state_len: usize = 0,
+    prev_pal_base: ?[*]u8 = null,
+    prev_pal_len: usize = 0,
+    prev_payload_base: ?[*]u8 = null,
+    prev_payload_len: usize = 0,
+};
+
 pub const CPU_TYPE_X86_64: u16 = 1;
 pub const CPU_TYPE_AARCH64: u16 = 2;
 
@@ -209,7 +239,7 @@ pub const PalAbiTable = extern struct {
 
     host_panic: *const fn ([*]const u8, usize) callconv(pal_cc) noreturn,
     rusticated_debug: *const fn (i32) callconv(pal_cc) void,
-    process_exit: *const fn (i32) callconv(pal_cc) noreturn,
+    process_exit: *const fn (i32, ?*const ReloadRequest) callconv(pal_cc) u32,
 
     get_time: *const fn () callconv(pal_cc) u64,
     get_random: *const fn ([*]u8, usize) callconv(pal_cc) void,
