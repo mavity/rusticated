@@ -235,6 +235,7 @@ fn writeHostPanicMessage(s: *PalState, msg: [*]const u8, len: usize) void {
 fn abiHostPanic(msg: [*]const u8, len: usize) callconv(win.win_cc) noreturn {
     const s = statePtr();
     proc_tty.ttySetMode(s, 0, 0);
+    proc_tty.restoreVtOutput(s);
     writeHostPanicMessage(s, msg, len);
     if (s.p_exit_process) |ep| ep(HOST_PANIC_EXIT_CODE);
     while (true) {}
@@ -246,6 +247,7 @@ fn abiRusticatedDebug(val: i32) callconv(win.win_cc) void {
 
 fn prepareProcessExit(s: *PalState, code: i32) i32 {
     proc_tty.ttySetMode(s, 0, 0);
+    proc_tty.restoreVtOutput(s);
     return code;
 }
 
@@ -428,9 +430,10 @@ fn executeWindowsReload(s: *PalState) noreturn {
         s.pal_heap = null;
     }
 
-    // 6. Restore original console input mode so new_pal captures cooked state on startup
+    // 6. Restore original console modes so new_pal captures cooked state on startup
     //    and restores the terminal properly when the user later exits.
     proc_tty.ttySetMode(s, 0, 0);
+    proc_tty.restoreVtOutput(s);
 
     // 7. Finalize new PAL RX mapping and jump cleanly.
     const new_pal_base = s.reload_new_pal_base.?;
@@ -1849,6 +1852,7 @@ fn initKernel32(s: *PalState) bool {
     s.stdin_h = gsh(@bitCast(@as(i32, -10)));
     s.stdout_h = gsh(@bitCast(@as(i32, -11)));
     s.stderr_h = gsh(@bitCast(@as(i32, -12)));
+    proc_tty.enableVtOutput(s);
     s.iocp = s.p_create_iocp.?(win.INVALID_HANDLE_VALUE, null, 0, 1);
     if (s.iocp == null) return false;
 
