@@ -816,6 +816,39 @@ pub fn ttySetMode(s: *PalState, handle: u64, raw_mode: u32) void {
     }
 }
 
+const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+pub fn enableVtOutput(s: *PalState) void {
+    const h = s.stdout_h orelse return;
+    const p_get = mem.resolveKernel32(s, "GetConsoleMode") orelse return;
+    const p_set = mem.resolveKernel32(s, "SetConsoleMode") orelse return;
+    const GetModeFn = *const fn (win.HANDLE, *u32) callconv(win.win_cc) i32;
+    const SetModeFn = *const fn (win.HANDLE, u32) callconv(win.win_cc) i32;
+    const get_mode: GetModeFn = @ptrCast(@alignCast(p_get));
+    const set_mode: SetModeFn = @ptrCast(@alignCast(p_set));
+
+    var mode: u32 = 0;
+    if (get_mode(h, &mode) == 0) return;
+    if (!s.has_saved_out_mode) {
+        s.saved_out_mode = mode;
+        s.has_saved_out_mode = true;
+    }
+    const desired = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    if (desired != mode) {
+        _ = set_mode(h, desired);
+    }
+}
+
+pub fn restoreVtOutput(s: *PalState) void {
+    if (!s.has_saved_out_mode) return;
+    const h = s.stdout_h orelse return;
+    const p_set = mem.resolveKernel32(s, "SetConsoleMode") orelse return;
+    const SetModeFn = *const fn (win.HANDLE, u32) callconv(win.win_cc) i32;
+    const set_mode: SetModeFn = @ptrCast(@alignCast(p_set));
+    _ = set_mode(h, s.saved_out_mode);
+}
+
 pub fn ttyGetSize(s: *PalState, handle: u64) u32 {
     const h = if (handle == 1) s.stdout_h else if (handle == 2) s.stderr_h else return (80 << 16) | 24;
     const p_fn = mem.resolveKernel32(s, "GetConsoleScreenBufferInfo") orelse return (80 << 16) | 24;
@@ -1930,6 +1963,32 @@ test "Windows TTY mode records the input mode even if setting raw mode fails" {
     try std.testing.expect(state.has_saved_in_mode);
     try std.testing.expectEqual(@as(u32, 0x21), state.saved_in_mode);
     try std.testing.expectEqual(@as(usize, 1), tty_setmode_calls);
+}
+
+test "Windows VT output enables processed and virtual terminal processing on stdout and restores it" {
+    var state: PalState = .{};
+    resetTtyTest(&state);
+    tty_native_mode = 0x0002;
+    enableVtOutput(&state);
+    try std.testing.expect(state.has_saved_out_mode);
+    try std.testing.expectEqual(@as(u32, 0x0002), state.saved_out_mode);
+    try std.testing.expectEqual(state.stdout_h, tty_last_set_handle);
+    try std.testing.expectEqual(@as(u32, 0x0007), tty_last_set_mode);
+    try std.testing.expectEqual(@as(usize, 1), tty_setmode_calls);
+
+    restoreVtOutput(&state);
+    try std.testing.expectEqual(@as(u32, 0x0002), tty_last_set_mode);
+    try std.testing.expectEqual(@as(usize, 2), tty_setmode_calls);
+}
+
+test "Windows VT output skips SetConsoleMode when VT processing is already enabled" {
+    var state: PalState = .{};
+    resetTtyTest(&state);
+    tty_native_mode = 0x0007;
+    enableVtOutput(&state);
+    try std.testing.expect(state.has_saved_out_mode);
+    try std.testing.expectEqual(@as(u32, 0x0007), state.saved_out_mode);
+    try std.testing.expectEqual(@as(usize, 0), tty_setmode_calls);
 }
 
 test "Windows TTY size uses the safe default for an unsupported descriptor" {
