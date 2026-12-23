@@ -69,17 +69,13 @@ func aiExecPTYFrameSize(width, height int) (cols, rows int) {
 
 var stackSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-var submitAnimationSteps = []struct {
-	duration time.Duration
-	inverted bool
-}{
-	{duration: 10 * time.Millisecond, inverted: false},
-	{duration: 100 * time.Millisecond, inverted: true},
-	{duration: 100 * time.Millisecond, inverted: false},
-	{duration: 200 * time.Millisecond, inverted: true},
-}
-
-const submitAnimationDuration = (10 + 100 + 100 + 200) * time.Millisecond
+const (
+	submitAnimationDuration         = 800 * time.Millisecond
+	submitAnimationNegativeDuration = 250 * time.Millisecond
+	submitAnimationFrameInterval    = 33 * time.Millisecond
+	submitAnimationNearGreyNegative = 0.40
+	submitAnimationNearGreyPositive = 0.60
+)
 
 type commandSubmitAnimation struct {
 	startedAt time.Time
@@ -842,19 +838,12 @@ func renderCommandSubmitAnimation(buf *terminal.CellBuf, layout visualLayout, an
 		return
 	}
 
-	inverted := false
-	var offset time.Duration
-	for _, step := range submitAnimationSteps {
-		offset += step.duration
-		if elapsed < offset {
-			inverted = step.inverted
-			break
-		}
-	}
-	style := terminal.NewStyle(0, 0, terminal.CharResetForegroundDefault|terminal.CharResetBackgroundDefault)
-	if inverted {
-		style = terminal.NewStyle(animation.theme.EffectiveBackground(), animation.theme.EffectiveForeground(), 0)
-	}
+	progress := submitAnimationProgress(elapsed)
+	normalFG := animation.theme.EffectiveForeground()
+	normalBG := animation.theme.EffectiveBackground()
+	fg := blendColor(normalBG, normalFG, progress)
+	bg := blendColor(normalFG, normalBG, progress)
+	style := terminal.NewStyle(fg, bg, 0)
 
 	paintCell := func(x, y int) {
 		if x < 0 || x >= buf.Width || y < 0 || y >= buf.Height {
@@ -877,6 +866,43 @@ func renderCommandSubmitAnimation(buf *terminal.CellBuf, layout visualLayout, an
 	}
 	last := layout.inputCells[lastIdx]
 	paintCell(last.x+last.width, last.y)
+}
+
+func submitAnimationProgress(elapsed time.Duration) float64 {
+	if elapsed < 0 {
+		return 0
+	}
+	if elapsed >= submitAnimationDuration {
+		return 1
+	}
+	if elapsed < submitAnimationNegativeDuration {
+		p := float64(elapsed) / float64(submitAnimationNegativeDuration)
+		return p * submitAnimationNearGreyNegative
+	}
+	p := float64(elapsed-submitAnimationNegativeDuration) / float64(submitAnimationDuration-submitAnimationNegativeDuration)
+	return submitAnimationNearGreyPositive + p*(1-submitAnimationNearGreyPositive)
+}
+
+func blendColor(from, to terminal.Color, t float64) terminal.Color {
+	if t <= 0 {
+		return from
+	}
+	if t >= 1 {
+		return to
+	}
+	fr, fg, fb := float64((from>>16)&0xFF), float64((from>>8)&0xFF), float64(from&0xFF)
+	tr, tg, tb := float64((to>>16)&0xFF), float64((to>>8)&0xFF), float64(to&0xFF)
+	lerpByte := func(a, b float64) uint32 {
+		v := int(a + (b-a)*t + 0.5)
+		if v < 0 {
+			return 0
+		}
+		if v > 255 {
+			return 255
+		}
+		return uint32(v)
+	}
+	return terminal.Color(lerpByte(fr, tr)<<16 | lerpByte(fg, tg)<<8 | lerpByte(fb, tb))
 }
 
 func renderLiveBlock(block *CommandBlock, width int) (terminal.CellBuf, terminal.CursorPos) {
@@ -1221,6 +1247,11 @@ func (s *Shell) Render(rect ui.Rect, ctx ui.RenderContext) string {
 	}
 	widthChanged := s.width != w
 	s.ctx = ctx
+	for i := range s.blocks {
+		if s.blocks[i].submitAnim != nil {
+			s.blocks[i].submitAnim.theme = ctx.Theme
+		}
+	}
 	s.width = w
 	s.height = maxH
 	if widthChanged {
@@ -2076,9 +2107,10 @@ func (s *Shell) submitAndExecuteAsync(animate bool) {
 }
 
 func (s *Shell) runCommandSubmitAnimation(blockIdx int, animation *commandSubmitAnimation) {
-	var offset time.Duration
-	for _, step := range submitAnimationSteps {
-		offset += step.duration
+	for offset := submitAnimationFrameInterval; ; offset += submitAnimationFrameInterval {
+		if offset > submitAnimationDuration {
+			offset = submitAnimationDuration
+		}
 		if wait := offset - time.Since(animation.startedAt); wait > 0 {
 			timer := time.NewTimer(wait)
 			<-timer.C
