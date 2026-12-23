@@ -4262,6 +4262,8 @@ function makeBrowserImports(hostState, fs, params = {}) {
       hostState.forcedExitCode = Number(code);
     },
 
+    process_reload: (_reqPtr) => 52, // ERROR_UNSUPPORTED in browser host
+
     host_panic: (ptr, len) => {
       const msg = decoder.decode(hostState.getGuestSlice(Number(ptr), Number(len)));
       console.error('[HOST PANIC]', msg);
