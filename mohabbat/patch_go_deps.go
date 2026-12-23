@@ -896,12 +896,12 @@ func (r *repo) worktreeEntry(p string) (entry, bool, error) {
 			patched: `// worktreeSide reads the given repository paths from the worktree; missing
 // files are omitted.
 func (r *repo) worktreeSide(paths []string) (side, error) {
-	return r.worktreeSideCached(paths, nil)
+	return r.worktreeSideCached(paths, nil, true)
 }
 
 // worktreeSideCached reads the given repository paths from the worktree, reusing
 // index hashes when stat metadata matches and is not racy-clean.
-func (r *repo) worktreeSideCached(paths []string, idx *index.Index) (side, error) {
+func (r *repo) worktreeSideCached(paths []string, idx *index.Index, withUntracked bool) (side, error) {
 	var idxByPath map[string]*index.Entry
 	if idx != nil {
 		idxByPath = make(map[string]*index.Entry, len(idx.Entries))
@@ -918,7 +918,7 @@ func (r *repo) worktreeSideCached(paths []string, idx *index.Index) (side, error
 		if idxByPath != nil {
 			cached = idxByPath[p]
 		}
-		e, ok, err := r.worktreeEntryCached(p, cached, now)
+		e, ok, err := r.worktreeEntryCached(p, cached, now, withUntracked)
 		if err != nil {
 			return nil, err
 		}
@@ -930,24 +930,21 @@ func (r *repo) worktreeSideCached(paths []string, idx *index.Index) (side, error
 }
 
 func (r *repo) worktreeEntry(p string) (entry, bool, error) {
-	return r.worktreeEntryCached(p, nil, time.Time{})
+	return r.worktreeEntryCached(p, nil, time.Time{}, true)
 }
 
-func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time) (entry, bool, error) {
+func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time, withUntracked bool) (entry, bool, error) {
 	info, err := r.wt.Stat(p)
 	if err != nil {
 		return entry{}, false, nil
 	}
 	if info.IsDir() {
-		return r.submoduleEntry(p)
+		return r.submoduleEntryWithStatus(p, withUntracked)
 	}
 	full, _ := r.wt.full(p)
 	mode := filemode.Regular
 	if info.Mode().Perm()&0111 != 0 {
 		mode = filemode.Executable
-	}
-	lazyRead := func() ([]byte, error) {
-		return fs.ReadFile(r.g.fsys, full)
 	}
 	if cached != nil &&
 		cached.Mode == mode &&
@@ -959,7 +956,7 @@ func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time)
 		return entry{
 			hash: cached.Hash,
 			mode: mode,
-			data: lazyRead,
+			data: func() ([]byte, error) { return fs.ReadFile(r.g.fsys, full) },
 		}, true, nil
 	}
 	data, err := fs.ReadFile(r.g.fsys, full)
@@ -969,10 +966,197 @@ func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time)
 	return entry{
 		hash: plumbing.ComputeHash(plumbing.BlobObject, data),
 		mode: mode,
-		data: lazyRead,
+		data: func() ([]byte, error) { return data, nil },
 	}, true, nil
 }`,
 			label:   "worktreeSide stat-cache fast path",
+		},
+		{
+			old: `func (r *repo) submoduleEntry(p string) (entry, bool, error) {
+	if _, err := r.wt.Stat(path.Join(p, ".git")); err != nil {
+		return entry{mode: filemode.Submodule, unknown: true}, true, nil
+	}
+	sub, err := r.g.openAt2(path.Join(r.top, p))
+	if err != nil {
+		return entry{mode: filemode.Submodule, unknown: true}, true, nil
+	}
+	e := entry{mode: filemode.Submodule, hash: sub.refHash(plumbing.HEAD)}
+	if st, err := sub.computeStatus(nil, false, true); err == nil {
+		e.dirtyModified = st.hasStaged() || st.hasUnstaged() || st.hasUnmerged()
+		e.dirtyUntracked = len(st.untracked) > 0
+	}
+	suffix := ""
+	if e.dirtyModified {
+		suffix = "-dirty"
+	}
+	e.data = gitlinkData(e.hash, suffix)
+	return e, true, nil
+}`,
+			patched: `func (r *repo) submoduleEntry(p string) (entry, bool, error) {
+	return r.submoduleEntryWithStatus(p, true)
+}
+
+func (r *repo) submoduleEntryWithStatus(p string, withUntracked bool) (entry, bool, error) {
+	if _, err := r.wt.Stat(path.Join(p, ".git")); err != nil {
+		return entry{mode: filemode.Submodule, unknown: true}, true, nil
+	}
+	sub, err := r.g.openAt2(path.Join(r.top, p))
+	if err != nil {
+		return entry{mode: filemode.Submodule, unknown: true}, true, nil
+	}
+	e := entry{mode: filemode.Submodule, hash: sub.refHash(plumbing.HEAD)}
+	if st, err := sub.computeStatus(nil, false, withUntracked); err == nil {
+		e.dirtyModified = st.hasStaged() || st.hasUnstaged() || st.hasUnmerged()
+		if withUntracked {
+			e.dirtyUntracked = len(st.untracked) > 0
+		}
+	}
+	suffix := ""
+	if e.dirtyModified {
+		suffix = "-dirty"
+	}
+	e.data = gitlinkData(e.hash, suffix)
+	return e, true, nil
+}`,
+			label:   "submoduleEntry withUntracked flag",
+		},
+		{
+			old: `func computeDiffs(cs []change, noRenames bool) ([]*fileDiff, error) {
+	if !noRenames {
+		var err error
+		if cs, err = detectRenames(cs); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]*fileDiff, 0, len(cs))
+	for _, c := range cs {
+		d, err := computeDiff(c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}`,
+			patched: `func computeDiffs(cs []change, noRenames bool) ([]*fileDiff, error) {
+	if !noRenames {
+		var err error
+		if cs, err = detectRenames(cs); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]*fileDiff, 0, len(cs))
+	for _, c := range cs {
+		d, err := computeDiff(c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func computeDiffsNoContent(cs []change, noRenames bool) ([]*fileDiff, error) {
+	if !noRenames {
+		var err error
+		if cs, err = detectRenames(cs); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]*fileDiff, 0, len(cs))
+	for _, c := range cs {
+		out = append(out, &fileDiff{change: c})
+	}
+	return out, nil
+}`,
+			label:   "computeDiffsNoContent helper",
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := applyReplacements("rename.go", []textReplacement{
+		{
+			old:     "\t\"github.com/go-git/go-git/v5/plumbing/filemode\"\n",
+			patched: "\t\"github.com/go-git/go-git/v5/plumbing\"\n\t\"github.com/go-git/go-git/v5/plumbing/filemode\"\n",
+			label:   "plumbing import in rename.go",
+		},
+		{
+			old: `	// Exact renames, preferring a source with the same basename.
+	for _, d := range dsts {
+		best := -1
+		for _, s := range srcs {
+			if usedSrc[s] || cs[s].from.hash != cs[d].to.hash {
+				continue
+			}
+			if best == -1 || (path.Base(cs[s].path) == path.Base(cs[d].path) && path.Base(cs[best].path) != path.Base(cs[d].path)) {
+				best = s
+			}
+		}
+		if best >= 0 {
+			usedSrc[best] = true
+			pairs[d] = best
+			scores[d] = maxScore
+		}
+	}
+
+	// Inexact renames among the rest.
+	type candidate struct{ dst, src, score, nameScore int }
+	var cands []candidate
+	spans := map[int]map[uint32]int{}
+	spanOf := func(i int, e *entry) (map[uint32]int, int, error) {
+		data, err := e.data()
+		if err != nil {
+			return nil, 0, err
+		}
+		if spans[i] == nil {
+			spans[i] = hashChars(data, !isBinary(data))
+		}
+		return spans[i], len(data), nil
+	}`,
+			patched: `	// Exact renames, indexed by hash and preferring a source with the same basename.
+	srcByHash := make(map[plumbing.Hash][]int, len(srcs))
+	for _, s := range srcs {
+		h := cs[s].from.hash
+		srcByHash[h] = append(srcByHash[h], s)
+	}
+	for _, d := range dsts {
+		dstBase := path.Base(cs[d].path)
+		best := -1
+		for _, s := range srcByHash[cs[d].to.hash] {
+			if usedSrc[s] {
+				continue
+			}
+			if best == -1 || (path.Base(cs[s].path) == dstBase && path.Base(cs[best].path) != dstBase) {
+				best = s
+			}
+		}
+		if best >= 0 {
+			usedSrc[best] = true
+			pairs[d] = best
+			scores[d] = maxScore
+		}
+	}
+
+	// Inexact renames among the rest.
+	type candidate struct{ dst, src, score, nameScore int }
+	var cands []candidate
+	spans := map[int]map[uint32]int{}
+	sizes := map[int]int{}
+	spanOf := func(i int, e *entry) (map[uint32]int, int, error) {
+		if sp := spans[i]; sp != nil {
+			return sp, sizes[i], nil
+		}
+		data, err := e.data()
+		if err != nil {
+			return nil, 0, err
+		}
+		sp := hashChars(data, !isBinary(data))
+		spans[i] = sp
+		sizes[i] = len(data)
+		return sp, len(data), nil
+	}`,
+			label:   "detectRenames hash index and span cache",
 		},
 	}); err != nil {
 		return err
@@ -991,7 +1175,9 @@ func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time)
 		}
 		if b, err = r.worktreeSide(paths); err != nil {
 			return err
-		}`,
+		}
+	}
+	diffs, err := computeDiffs(changes(a, b, specs), noRenames)`,
 			patched: `		var paths []string
 		for p := range a {
 			if matchAny(specs, p) {
@@ -1003,10 +1189,18 @@ func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time)
 				paths = append(paths, p)
 			}
 		}
-		if b, err = r.worktreeSideCached(paths, idx); err != nil {
+		if b, err = r.worktreeSideCached(paths, idx, false); err != nil {
 			return err
-		}`,
-			label:   "git diff pathspec pre-filter and stat cache",
+		}
+	}
+	needContent := !quiet && (stat || numstat || shortstat || (!nameOnly && !nameStat && !summary))
+	var diffs []*fileDiff
+	if needContent {
+		diffs, err = computeDiffs(changes(a, b, specs), noRenames)
+	} else {
+		diffs, err = computeDiffsNoContent(changes(a, b, specs), noRenames)
+	}`,
+			label:   "git diff pathspec pre-filter, stat cache, and no-content fast path",
 		},
 	}); err != nil {
 		return err
@@ -1025,8 +1219,139 @@ func (r *repo) worktreeEntryCached(p string, cached *index.Entry, now time.Time)
 			paths = append(paths, p)
 		}
 	}
-	work, err := r.worktreeSideCached(paths, idx)`,
+	work, err := r.worktreeSideCached(paths, idx, withUntracked)`,
 			label:   "git status pathspec pre-filter and stat cache",
+		},
+		{
+			old: `	// Unmerged paths replace whatever the stage-0 comparison found.
+	for p, stages := range unmergedPaths(idx) {
+		if !matchAny(specs, p) {
+			continue
+		}
+		code, label := unmergedCode(stages)
+		byPath[p] = &fileStatus{path: p, staged: code[0], unstaged: code[1], unmerged: label}
+	}
+	for _, f := range byPath {
+		st.tracked = append(st.tracked, *f)
+	}
+	sort.Slice(st.tracked, func(i, j int) bool { return st.tracked[i].path < st.tracked[j].path })
+	if !withUntracked {
+		return st, nil
+	}
+
+	m, err := r.ignoreMatcher()
+	if err != nil {
+		return nil, err
+	}
+	files, err := r.walkFiles("", m, false)
+	if err != nil {
+		return nil, err
+	}
+	unmerged := unmergedPaths(idx)`,
+			patched: `	// Unmerged paths replace whatever the stage-0 comparison found.
+	unmerged := unmergedPaths(idx)
+	for p, stages := range unmerged {
+		if !matchAny(specs, p) {
+			continue
+		}
+		code, label := unmergedCode(stages)
+		byPath[p] = &fileStatus{path: p, staged: code[0], unstaged: code[1], unmerged: label}
+	}
+	for _, f := range byPath {
+		st.tracked = append(st.tracked, *f)
+	}
+	sort.Slice(st.tracked, func(i, j int) bool { return st.tracked[i].path < st.tracked[j].path })
+	if !withUntracked {
+		return st, nil
+	}
+
+	files, err := r.walkFilesTopDown("", false)
+	if err != nil {
+		return nil, err
+	}`,
+			label:   "git status single-pass ignore walk and unmerged reuse",
+		},
+		{
+			old: `func (r *repo) isNestedRepo(p string) bool {`,
+			patched: `// walkFilesTopDown performs a single top-down walk loading .gitignore files
+// only for directories it actually enters (skipping ignored subtrees).
+func (r *repo) walkFilesTopDown(startDir string, withIgnored bool) ([]wtFile, error) {
+	var basePatterns []gitignore.Pattern
+	if data, err := fs.ReadFile(r.g.fsys, fsName(path.Join(r.commonDir, "info/exclude"))); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+				basePatterns = append(basePatterns, gitignore.ParsePattern(line, nil))
+			}
+		}
+	}
+	var out []wtFile
+	var walk func(dir string, ignored bool, patterns []gitignore.Pattern, m gitignore.Matcher) error
+	walk = func(dir string, ignored bool, patterns []gitignore.Pattern, m gitignore.Matcher) error {
+		infos, err := r.wt.ReadDir(dirOrDot(dir))
+		if err != nil {
+			return err
+		}
+		hasGitignore := false
+		for _, info := range infos {
+			if info.Name() == ".gitignore" && !info.IsDir() {
+				hasGitignore = true
+				break
+			}
+		}
+		if hasGitignore {
+			full := path.Join(dir, ".gitignore")
+			if data, err := fs.ReadFile(r.g.fsys, fsName(path.Join(r.top, full))); err == nil {
+				var domain []string
+				if dir != "" {
+					domain = strings.Split(dir, "/")
+				}
+				next := make([]gitignore.Pattern, len(patterns))
+				copy(next, patterns)
+				for _, line := range strings.Split(string(data), "\n") {
+					if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+						next = append(next, gitignore.ParsePattern(line, domain))
+					}
+				}
+				patterns = next
+				m = gitignore.NewMatcher(patterns)
+			}
+		}
+		for _, info := range infos {
+			name := info.Name()
+			if name == ".git" {
+				continue
+			}
+			p := path.Join(dir, name)
+			ign := ignored
+			if !ign && m != nil {
+				ign = m.Match(strings.Split(p, "/"), info.IsDir())
+			}
+			if info.IsDir() {
+				if ign && !withIgnored {
+					continue
+				}
+				if r.isNestedRepo(p) {
+					out = append(out, wtFile{path: p, ignored: ign, repo: true})
+					continue
+				}
+				if err := walk(p, ign, patterns, m); err != nil {
+					return err
+				}
+			} else if info.Mode().IsRegular() {
+				out = append(out, wtFile{path: p, ignored: ign})
+			}
+		}
+		return nil
+	}
+	var m gitignore.Matcher
+	if len(basePatterns) > 0 {
+		m = gitignore.NewMatcher(basePatterns)
+	}
+	return out, walk(startDir, false, basePatterns, m)
+}
+
+func (r *repo) isNestedRepo(p string) bool {`,
+			label:   "walkFilesTopDown single-pass ignore walker",
 		},
 	})
 }
