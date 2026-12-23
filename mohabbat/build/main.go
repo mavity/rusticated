@@ -51,11 +51,11 @@ func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
 	if verbose {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-	}
-	if output, err := cmd.CombinedOutput(); err != nil && !verbose {
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("zig build in %s: %w", kwemuDir, err)
+		}
+	} else if output, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("zig build in %s: %w\n%s", kwemuDir, err, string(output))
-	} else if err != nil {
-		return "", fmt.Errorf("zig build in %s: %w", kwemuDir, err)
 	}
 	outPath := filepath.Join(kwemuDir, "zig-out", "bin", "kwemu.wasm")
 	info, err := os.Stat(outPath)
@@ -100,15 +100,17 @@ type stepPrinter struct {
 }
 
 func beginStep(verbose bool, format string, args ...any) *stepPrinter {
-	msg := fmt.Sprintf(format, args...)
-	if verbose {
-		fmt.Println(msg)
-	} else {
-		fmt.Print(msg)
+	if !verbose {
+		return &stepPrinter{
+			start:   time.Now(),
+			verbose: false,
+			ended:   true,
+		}
 	}
+	fmt.Println(fmt.Sprintf(format, args...))
 	return &stepPrinter{
 		start:   time.Now(),
-		verbose: verbose,
+		verbose: true,
 	}
 }
 
@@ -217,9 +219,11 @@ func Build(opts Options) (string, error) {
 	outputPath := opts.OutputPath
 
 	totalStart := time.Now()
-	fmt.Println("================================================================================")
-	fmt.Println("🍆  Mohabbat Vegetable Builder (Go)")
-	fmt.Println("================================================================================")
+	if verbose {
+		fmt.Println("================================================================================")
+		fmt.Println("🍆  Mohabbat Vegetable Builder (Go)")
+		fmt.Println("================================================================================")
+	}
 
 	nextDir, err := findMohabbatDir()
 	if err != nil {
@@ -444,11 +448,18 @@ func Build(opts Options) (string, error) {
 		{Name: "nodepty-win32-arm64", ZigTarget: "aarch64-windows", OutFileName: "nodepty-win32-arm64.node"},
 	}
 
+	// Run Zig, kwemu.wasm, and Windows CLR host/runner builds in parallel;
+	// the .NET projects depend only on C# sources and ZstdSharp.
 	var (
-		compileWg sync.WaitGroup
-		zigErr    error
-		kwemuErr  error
-		kwemuWasmPath string
+		compileWg         sync.WaitGroup
+		zigErr            error
+		kwemuErr          error
+		dotnetErr         error
+		dotnetX64Err      error
+		kwemuWasmPath     string
+		windowsRunnerExe  string
+		windowsHostExe    string
+		windowsHostX64Exe string
 	)
 
 	zigStep := ""
@@ -467,6 +478,27 @@ func Build(opts Options) (string, error) {
 		kwemuWasmPath, kwemuErr = buildKwemuWasm(repoRoot, verbose)
 	}()
 
+	if runnerMode {
+		windowsRunnerExe = filepath.Join(workDir, "MohabbatWindowsRunner.exe")
+		compileWg.Add(1)
+		go func() {
+			defer compileWg.Done()
+			dotnetErr = buildWindowsRunnerExe(windowsHostDir, workDir, windowsRunnerExe, "anycpu", verbose)
+		}()
+	} else {
+		windowsHostExe = filepath.Join(workDir, "MohabbatWindowsHost.exe")
+		windowsHostX64Exe = filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
+		compileWg.Add(2)
+		go func() {
+			defer compileWg.Done()
+			dotnetErr = buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose)
+		}()
+		go func() {
+			defer compileWg.Done()
+			dotnetX64Err = buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose)
+		}()
+	}
+
 	compileWg.Wait()
 
 	var errs []error
@@ -475,6 +507,16 @@ func Build(opts Options) (string, error) {
 	}
 	if kwemuErr != nil {
 		errs = append(errs, fmt.Errorf("kwemu.wasm: %w", kwemuErr))
+	}
+	if dotnetErr != nil {
+		if runnerMode {
+			errs = append(errs, fmt.Errorf("building Windows runner: %w", dotnetErr))
+		} else {
+			errs = append(errs, fmt.Errorf("building Windows host: %w", dotnetErr))
+		}
+	}
+	if dotnetX64Err != nil {
+		errs = append(errs, fmt.Errorf("building Windows x64 host: %w", dotnetX64Err))
 	}
 	if len(errs) > 0 {
 		step.fail()
@@ -538,14 +580,6 @@ func Build(opts Options) (string, error) {
 	step.done()
 
 	if runnerMode {
-		step = beginStep(verbose, "🍆  [4/5] Compiling AnyCPU Windows CLR Runner (MohabbatWindowsRunner.exe)...")
-		windowsRunnerExe := filepath.Join(workDir, "MohabbatWindowsRunner.exe")
-		if err := buildWindowsRunnerExe(windowsHostDir, workDir, windowsRunnerExe, "anycpu", verbose); err != nil {
-			step.fail()
-			return "", fmt.Errorf("building Windows runner: %w", err)
-		}
-		step.done()
-
 		step = beginStep(verbose, "🍆  [5/5] Assembling payload-free Windows runner...")
 		runnerAssets := AssemblyAssets{
 			PlatformWindowsX86_64:  builtBins["platform-windows-x86_64"],
@@ -560,20 +594,6 @@ func Build(opts Options) (string, error) {
 		}
 		step.done()
 	} else {
-		// Step 4: Build Windows AnyCPU CLR Host and x64 emulation helper
-		step = beginStep(verbose, "🍆  [4/5] Compiling Windows CLR Hosts (AnyCPU + x64)...")
-		windowsHostExe := filepath.Join(workDir, "MohabbatWindowsHost.exe")
-		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose); err != nil {
-			step.fail()
-			return "", fmt.Errorf("building Windows host: %w", err)
-		}
-		windowsHostX64Exe := filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
-		if err := buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose); err != nil {
-			step.fail()
-			return "", fmt.Errorf("building Windows x64 host: %w", err)
-		}
-		step.done()
-
 		// Step 5: Vegetable Assembly
 		step = beginStep(verbose, "🍆  [5/5] Assembling unified single-file vegetable...")
 
@@ -643,19 +663,21 @@ func Build(opts Options) (string, error) {
 		}
 		step.done()
 	}
-	outputBytes, err := os.ReadFile(outputPath)
-	if err != nil {
-		return "", fmt.Errorf("reading assembled output: %w", err)
-	}
-	hash := sha256.Sum256(outputBytes)
-	hashHex := hex.EncodeToString(hash[:])
+	if verbose {
+		outputBytes, err := os.ReadFile(outputPath)
+		if err != nil {
+			return "", fmt.Errorf("reading assembled output: %w", err)
+		}
+		hash := sha256.Sum256(outputBytes)
+		hashHex := hex.EncodeToString(hash[:])
 
-	duration := time.Since(totalStart).Round(time.Millisecond)
-	fmt.Println("================================================================================")
-	fmt.Printf("🍆  SUCCESS: Assembled unified vegetable: %s\n", outputPath)
-	fmt.Printf("🍆  Size:     %d bytes\n", len(outputBytes))
-	fmt.Printf("🍆  SHA-256:  %s\n", strings.ToUpper(hashHex))
-	fmt.Printf("🍆  Duration: %v\n", duration)
-	fmt.Println("================================================================================")
+		duration := time.Since(totalStart).Round(time.Millisecond)
+		fmt.Println("================================================================================")
+		fmt.Printf("🍆  SUCCESS: Assembled unified vegetable: %s\n", outputPath)
+		fmt.Printf("🍆  Size:     %d bytes\n", len(outputBytes))
+		fmt.Printf("🍆  SHA-256:  %s\n", strings.ToUpper(hashHex))
+		fmt.Printf("🍆  Duration: %v\n", duration)
+		fmt.Println("================================================================================")
+	}
 	return outputPath, nil
 }

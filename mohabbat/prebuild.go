@@ -41,17 +41,39 @@ func runPrebuild(ws string, verbose bool, scope PrebuildScope) error {
 		if err != nil {
 			return fmt.Errorf("resolving GOROOT: %w", err)
 		}
-		if err := generateGoOverlay(ws, goroot, verbose); err != nil {
-			return fmt.Errorf("overlay generation: %w", err)
-		}
 		vlogf(verbose, "🍆  SDK %s at %s\n", rootSource, goroot)
 
-		if err := buildDloadWorkers(ws, verbose); err != nil {
-			return fmt.Errorf("dload workers build: %w", err)
-		}
+		// generateGoOverlay, buildDloadWorkers, and ApplyKwemuOverlay are
+		// independent; run them concurrently.
+		var (
+			wg         sync.WaitGroup
+			overlayErr error
+			dloadErr   error
+			kwemuErr   error
+		)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			overlayErr = generateGoOverlay(ws, goroot, verbose)
+		}()
+		go func() {
+			defer wg.Done()
+			dloadErr = buildDloadWorkers(ws, verbose)
+		}()
+		go func() {
+			defer wg.Done()
+			kwemuErr = ApplyKwemuOverlay(ws, verbose)
+		}()
+		wg.Wait()
 
-		if err := ApplyKwemuOverlay(ws, verbose); err != nil {
-			return fmt.Errorf("kwemu overlay: %w", err)
+		if overlayErr != nil {
+			return fmt.Errorf("overlay generation: %w", overlayErr)
+		}
+		if dloadErr != nil {
+			return fmt.Errorf("dload workers build: %w", dloadErr)
+		}
+		if kwemuErr != nil {
+			return fmt.Errorf("kwemu overlay: %w", kwemuErr)
 		}
 	}
 	vlogf(verbose, "🍆  Prebuild complete.\n")
@@ -1151,65 +1173,29 @@ func patchWasiStatMode(content string) (string, error) {
 	return strings.Replace(content, fallback, replacement, 1), nil
 }
 
+// buildDloadWorkers builds all 8 dload satellite worker flavours in a single
+// `zig build workers` invocation (emitting distinct outputs under
+// dload/zig-out/workers/dload-<flavour>[.exe] so Zig caches and parallelizes
+// them) and stages changed binaries into dload/embedded/.
 func buildDloadWorkers(ws string, verbose bool) error {
 	vlogf(verbose, "🍆  Building dload workers with Zig...\n")
 	elfStubsBaseDir := filepath.Join(ws, "target", "dload-elf-stubs")
 	if err := ensureElfDloadStubs(elfStubsBaseDir); err != nil {
 		return err
 	}
-	gnuAmd64Stubs := filepath.ToSlash(filepath.Join(elfStubsBaseDir, "linux-gnu-amd64"))
-	gnuArm64Stubs := filepath.ToSlash(filepath.Join(elfStubsBaseDir, "linux-gnu-arm64"))
-	gnuArm32Stubs := filepath.ToSlash(filepath.Join(elfStubsBaseDir, "linux-gnu-arm32"))
-	androidArm64Stubs := filepath.ToSlash(filepath.Join(elfStubsBaseDir, "linux-android-arm64"))
-	androidArm32Stubs := filepath.ToSlash(filepath.Join(elfStubsBaseDir, "linux-android-arm32"))
 
-	type workerTarget struct {
-		flavour string
-		args    []string
-		outExt  string
-	}
-
-	targets := []workerTarget{
-		{
-			flavour: "windows-amd64",
-			args:    []string{"build", "-Dtarget=x86_64-windows-gnu", "--release=small"},
-			outExt:  ".exe",
-		},
-		{
-			flavour: "windows-arm64",
-			args:    []string{"build", "-Dtarget=aarch64-windows-gnu", "--release=small"},
-			outExt:  ".exe",
-		},
-		{
-			flavour: "darwin-arm64",
-			args:    []string{"build", "-Dtarget=aarch64-macos-none", "--release=small"},
-			outExt:  "",
-		},
-		{
-			flavour: "linux-gnu-amd64",
-			args:    []string{"build", "-Dtarget=x86_64-linux-musl", "-Dos-kind=2", "-Ddynamic-linker=/lib64/ld-linux-x86-64.so.2", "-Delf-stubs-dir=" + gnuAmd64Stubs, "--release=small"},
-			outExt:  "",
-		},
-		{
-			flavour: "linux-gnu-arm64",
-			args:    []string{"build", "-Dtarget=aarch64-linux-musl", "-Dos-kind=2", "-Ddynamic-linker=/lib/ld-linux-aarch64.so.1", "-Delf-stubs-dir=" + gnuArm64Stubs, "--release=small"},
-			outExt:  "",
-		},
-		{
-			flavour: "linux-gnu-arm32",
-			args:    []string{"build", "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a", "-Dos-kind=2", "-Ddynamic-linker=/lib/ld-linux-armhf.so.3", "-Delf-stubs-dir=" + gnuArm32Stubs, "--release=small"},
-			outExt:  "",
-		},
-		{
-			flavour: "linux-android-arm64",
-			args:    []string{"build", "-Dtarget=aarch64-linux-musl", "-Dos-kind=4", "-Ddynamic-linker=/system/bin/linker64", "-Delf-stubs-dir=" + androidArm64Stubs, "--release=small"},
-			outExt:  "",
-		},
-		{
-			flavour: "linux-android-arm32",
-			args:    []string{"build", "-Dtarget=arm-linux-musleabihf", "-Dcpu=generic+v7a", "-Dos-kind=4", "-Ddynamic-linker=/system/bin/linker", "-Delf-stubs-dir=" + androidArm32Stubs, "--release=small"},
-			outExt:  "",
-		},
+	flavours := []struct {
+		name   string
+		outExt string
+	}{
+		{"windows-amd64", ".exe"},
+		{"windows-arm64", ".exe"},
+		{"darwin-arm64", ""},
+		{"linux-gnu-amd64", ""},
+		{"linux-gnu-arm64", ""},
+		{"linux-gnu-arm32", ""},
+		{"linux-android-arm64", ""},
+		{"linux-android-arm32", ""},
 	}
 
 	dloadDir := filepath.Join(ws, "dload")
@@ -1218,25 +1204,23 @@ func buildDloadWorkers(ws string, verbose bool) error {
 		return err
 	}
 
-	for _, wt := range targets {
-		cmd := exec.Command("zig", wt.args...)
-		cmd.Dir = dloadDir
-		if err := runCmd(cmd, fmt.Sprintf("zig build dload for %s", wt.flavour), verbose); err != nil {
-			return fmt.Errorf("build dload %s: %w", wt.flavour, err)
-		}
+	cmd := exec.Command("zig", "build", "workers", "--release=small", "-Delf-stubs-dir="+filepath.ToSlash(elfStubsBaseDir))
+	cmd.Dir = dloadDir
+	if err := runCmd(cmd, "zig build dload workers", verbose); err != nil {
+		return fmt.Errorf("build dload workers: %w", err)
+	}
 
-		binSrcName := "dload"
-		if strings.HasPrefix(wt.flavour, "windows") {
-			binSrcName += ".exe"
-		}
-		srcPath := filepath.Join(dloadDir, "zig-out", "bin", binSrcName)
+	workersOutDir := filepath.Join(dloadDir, "zig-out", "workers")
+	for _, fl := range flavours {
+		fileName := fmt.Sprintf("dload-%s%s", fl.name, fl.outExt)
+		srcPath := filepath.Join(workersOutDir, fileName)
 		data, err := os.ReadFile(srcPath)
 		if err != nil {
-			return fmt.Errorf("read dload %s: %w", wt.flavour, err)
+			return fmt.Errorf("read dload %s: %w", fl.name, err)
 		}
-		dstPath := filepath.Join(embeddedDir, fmt.Sprintf("dload-%s%s", wt.flavour, wt.outExt))
+		dstPath := filepath.Join(embeddedDir, fileName)
 		if err := writeFileIfChangedMode(dstPath, data, 0o755); err != nil {
-			return fmt.Errorf("write dload embedded %s: %w", wt.flavour, err)
+			return fmt.Errorf("write dload embedded %s: %w", fl.name, err)
 		}
 	}
 	vlogf(verbose, "🍆  dload workers built and embedded.\n")

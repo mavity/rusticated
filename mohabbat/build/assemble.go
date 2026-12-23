@@ -275,7 +275,56 @@ func buildRunnerSharedPool(assets AssemblyAssets) ([]byte, error) {
 	return encodeSharedPool(items)
 }
 
+// computeRunnerInputDigest hashes the 6 payload-free runner inputs so
+// assembleRunner can skip zstd recompression when only a guest project changes.
+func computeRunnerInputDigest(windowsRunnerExe string, assets AssemblyAssets) (string, error) {
+	inputs := []struct {
+		name string
+		path string
+	}{
+		{"MohabbatWindowsRunner.exe", windowsRunnerExe},
+		{"platform-windows-x86_64", assets.PlatformWindowsX86_64},
+		{"platform-windows-aarch64", assets.PlatformWindowsAarch64},
+		{"runtime-x86_64", assets.RuntimeX86_64},
+		{"runtime-aarch64", assets.RuntimeAarch64},
+		{"kwemu.wasm", assets.KwemuWasm},
+	}
+	h := sha256.New()
+	for _, in := range inputs {
+		if in.path == "" {
+			return "", fmt.Errorf("runner input %s is required", in.name)
+		}
+		data, err := os.ReadFile(in.path)
+		if err != nil {
+			return "", fmt.Errorf("read runner input %s (%s): %w", in.name, in.path, err)
+		}
+		var lenBuf [8]byte
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(in.name)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(in.name))
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(data)))
+		h.Write(lenBuf[:])
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// assembleRunner builds the payload-free Windows WASM runner by appending the
+// compressed platform pool (Windows PALs, zwasm runtimes, kwemu.wasm — never
+// guest brain.wasm) to MohabbatWindowsRunner.exe. An input-digest stamp file
+// alongside outputExe skips zstd recompression and round-trip verification when
+// all 6 runner inputs are unchanged.
 func assembleRunner(windowsRunnerExe string, assets AssemblyAssets, outputExe string) error {
+	stampPath := outputExe + ".inputs.sha256"
+	digest, digestErr := computeRunnerInputDigest(windowsRunnerExe, assets)
+	if digestErr == nil {
+		if info, err := os.Stat(outputExe); err == nil && info.Size() > 0 {
+			if existing, err := os.ReadFile(stampPath); err == nil && strings.TrimSpace(string(existing)) == digest {
+				return nil
+			}
+		}
+	}
+
 	winExeBytes, err := os.ReadFile(windowsRunnerExe)
 	if err != nil {
 		return fmt.Errorf("read Windows runner executable %s: %w", windowsRunnerExe, err)
@@ -315,6 +364,11 @@ func assembleRunner(windowsRunnerExe string, assets AssemblyAssets, outputExe st
 
 	if err := writeFileIfChanged(outputExe, completeBytes, 0o755); err != nil {
 		return fmt.Errorf("write output runner %s: %w", outputExe, err)
+	}
+	if digestErr == nil {
+		if err := writeFileIfChanged(stampPath, []byte(digest+"\n"), 0o644); err != nil {
+			return fmt.Errorf("write runner input stamp %s: %w", stampPath, err)
+		}
 	}
 
 	return nil

@@ -106,6 +106,6 @@ Never pass guest Go pointers across `dload`; allocate native out-parameters and 
 
 ## Build & Testing
 
-- `mohabbat/prebuild.go` (`buildDloadWorkers`) builds the Zig flavours into `target/dload-build/` and stages them into `dload/embedded/dload-<flavour>` only when changed.
+- `mohabbat/prebuild.go` (`buildDloadWorkers`) runs `zig build workers` once to build all 8 flavours in parallel into `dload/zig-out/workers/dload-<flavour>[.exe]` and stages them into `dload/embedded/dload-<flavour>[.exe]` only when changed.
 - Native tests: `go -C dload test ./...`; Rusticated WASM tests: `go run . -t dload`.
 - Browser JS evaluation is separate from `dload` and uses `/dev/eval` in the browser host (see [mohabbat/docs/html.md](../mohabbat/docs/html.md)).
