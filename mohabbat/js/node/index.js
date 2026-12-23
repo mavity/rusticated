@@ -3606,6 +3606,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     process_signal,
     signal_wait,
     process_exit,
+    process_reload: (_reqPtr) => 52, // ERROR_UNSUPPORTED in Node host
     system_info_wait,
     watch_read,
     mount_open,
