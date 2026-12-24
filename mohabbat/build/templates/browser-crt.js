@@ -1135,6 +1135,8 @@
     const WebglAddon = dependencies.WebglAddon;
     const document = dependencies.document || global.document;
     const flat = dependencies.flat === true;
+    const drawBackground = typeof dependencies.drawBackground === 'function' ? dependencies.drawBackground : null;
+    const onPowerOn = typeof dependencies.onPowerOn === 'function' ? dependencies.onPowerOn : null;
     const upscaleFactor = 2;
     const scanlinePeriod = 4;
     if (!WebglAddon) {
@@ -1251,9 +1253,10 @@
     let farthestDistance = 1;
     const maxBlurPixels = 8.0;
     const opticalEffects = flat ? 0.0 : 1.0;
-    const terminalBackgroundRgb = parseHexColorLinear(
-      (terminal.options && terminal.options.theme && terminal.options.theme.background) || '#07090e'
-    );
+    const bgFillColor = drawBackground
+      ? '#07090e'
+      : ((terminal.options && terminal.options.theme && terminal.options.theme.background) || '#07090e');
+    const terminalBackgroundRgb = parseHexColorLinear(bgFillColor);
     const screenBackgroundRgb = parseHexColorLinear('#101923');
 
     let dragging = false;
@@ -1425,8 +1428,12 @@
       if (powerStartedAt === null) powerStartedAt = now;
       const progress = calculatePowerProgress(powerMode, now - powerStartedAt);
       if (progress >= 1) {
+        const enteredOn = powerMode === 1;
         powerMode = powerMode === 1 ? 2 : 0;
         powerStartedAt = null;
+        if (enteredOn && onPowerOn) {
+          try { onPowerOn(); } catch (_) {}
+        }
         if (powerMode === 0 && resolvePowerOff) {
           resolvePowerOff();
           resolvePowerOff = null;
@@ -1586,6 +1593,9 @@
     function drawWarmTerminalImage(viewport, targetWidth, targetHeight) {
       textureContext.save();
       textureContext.filter = 'sepia(40%) saturate(1.05)';
+      if (drawBackground) {
+        drawBackground(textureContext, targetWidth, targetHeight);
+      }
       textureContext.drawImage(
         screenCanvas,
         viewport.x,
@@ -1652,7 +1662,7 @@
         textureCanvas.width = targetWidth;
         textureCanvas.height = targetHeight;
       }
-      textureContext.fillStyle = terminal.options.theme.background || '#07090e';
+      textureContext.fillStyle = bgFillColor;
       textureContext.fillRect(0, 0, textureCanvas.width, textureCanvas.height);
       textureContext.imageSmoothingEnabled = false;
       drawWarmTerminalImage(viewport, targetWidth, targetHeight);
@@ -2969,7 +2979,7 @@
       if (!textureContext) {
         throw new Error('A 2D canvas is unavailable for transferring the xterm screen');
       }
-      textureContext.fillStyle = terminal.options.theme.background || '#07090e';
+      textureContext.fillStyle = bgFillColor;
       textureContext.fillRect(0, 0, textureCanvas.width, textureCanvas.height);
       textureContext.imageSmoothingEnabled = false;
       drawWarmTerminalImage(viewport, textureCanvas.width, textureCanvas.height);
@@ -3039,6 +3049,9 @@
       },
       configureUI(uiOpts) {
         keyboard.configureUI(uiOpts);
+      },
+      refresh() {
+        requestFrame(true);
       },
       powerOn,
       powerOff
