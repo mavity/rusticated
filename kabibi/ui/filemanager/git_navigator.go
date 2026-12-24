@@ -354,17 +354,20 @@ func (n *GitNavigatorState) refreshDetail() {
 	// retaining previous files so the pane shows dull stale state instead of flashing.
 	prevFiles := n.detail.Files
 	n.detail = gitcore.CommitDetail{
-		Hash:          row.Hash,
-		ShortHash:     row.ShortHash,
-		Parents:       append([]string(nil), row.Parents...),
-		AuthorName:    row.AuthorName,
-		AuthorEmail:   row.AuthorEmail,
-		Date:          row.Date,
-		FullMessage:   row.FullMessage,
-		Branches:      append([]string(nil), row.Branches...),
-		Tags:          append([]string(nil), row.Tags...),
-		IsWorkingTree: row.IsWorkingTree,
-		Files:         prevFiles,
+		Hash:           row.Hash,
+		ShortHash:      row.ShortHash,
+		Parents:        append([]string(nil), row.Parents...),
+		AuthorName:     row.AuthorName,
+		AuthorEmail:    row.AuthorEmail,
+		Date:           row.Date,
+		CommitterName:  row.CommitterName,
+		CommitterEmail: row.CommitterEmail,
+		CommitterDate:  row.CommitterDate,
+		FullMessage:    row.FullMessage,
+		Branches:       append([]string(nil), row.Branches...),
+		Tags:           append([]string(nil), row.Tags...),
+		IsWorkingTree:  row.IsWorkingTree,
+		Files:          prevFiles,
 	}
 	n.detailErr = ""
 	n.detailLoading = true
@@ -780,12 +783,22 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	endY := y + h
 
 	if !d.IsWorkingTree && d.Hash != "" {
-		drawClippedText(buf, x, rowY, w, "commit "+d.Hash, colorCyan, colorBlue, true)
+		drawClippedText(buf, x, rowY, w, d.Hash, colorCyan, colorBlue, true)
 		rowY++
 		if rowY < endY && d.AuthorName != "" {
-			author := fmt.Sprintf("%s <%s>  %s", d.AuthorName, d.AuthorEmail, d.Date.Local().Format("2006-01-02 15:04"))
-			drawClippedText(buf, x, rowY, w, author, colorGray, colorBlue, false)
-			rowY++
+			committerDiffers := d.CommitterName != "" &&
+				(d.CommitterName != d.AuthorName ||
+					d.CommitterEmail != d.AuthorEmail ||
+					(!d.CommitterDate.IsZero() && !d.CommitterDate.Equal(d.Date)))
+			if committerDiffers && rowY+2 < endY {
+				drawCommitSignatureLine(buf, x, rowY, w, "ᵃ ", d.AuthorName, d.AuthorEmail, d.Date, colorGray)
+				rowY++
+				drawCommitSignatureLine(buf, x, rowY, w, "ᶜ ", d.CommitterName, d.CommitterEmail, d.CommitterDate, colorFadedMeta)
+				rowY++
+			} else {
+				drawCommitSignatureLine(buf, x, rowY, w, "", d.AuthorName, d.AuthorEmail, d.Date, colorGray)
+				rowY++
+			}
 		}
 		if rowY < endY && len(d.Parents) > 1 {
 			shortP := make([]string, len(d.Parents))
@@ -1029,6 +1042,74 @@ func truncateWithEllipsis(s string, maxW int) string {
 	}
 	b.WriteRune('…')
 	return b.String()
+}
+
+func formatCommitTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2006-01-02 15:04:05 -0700")
+}
+
+func drawCommitSignatureLine(buf *CellBuf, x, rowY, w int, prefix, name, email string, ts time.Time, fg terminal.Color) {
+	if w <= 0 {
+		return
+	}
+	col := x
+	maxX := x + w
+	writeStyled := func(s string, attrs terminal.CharAttributes, limitX int) {
+		for _, rn := range s {
+			rw := runewidth.RuneWidth(rn)
+			if col+rw > limitX {
+				return
+			}
+			buf.Set(col, rowY, terminal.Cell{
+				Grapheme: string(rn),
+				Style:    terminal.NewStyle(fg, colorBlue, attrs),
+			})
+			col += rw
+		}
+	}
+
+	if prefix != "" {
+		writeStyled(prefix, 0, maxX)
+	}
+	tsStr := formatCommitTimestamp(ts)
+	tsW := runewidth.StringWidth(tsStr)
+	nameW := runewidth.StringWidth(name)
+	emailW := runewidth.StringWidth(email)
+	sepW := 0
+	if name != "" && email != "" {
+		sepW = 1
+	}
+	leftW := nameW + sepW + emailW
+	availW := maxX - col
+
+	pinTS := false
+	leftLimitX := maxX
+	if tsW > 0 && leftW+1+tsW > availW && availW >= tsW+2 {
+		pinTS = true
+		leftLimitX = maxX - tsW - 1
+	}
+
+	if name != "" {
+		writeStyled(name, 0, leftLimitX)
+	}
+	if sepW > 0 {
+		writeStyled(" ", 0, leftLimitX)
+	}
+	if email != "" {
+		writeStyled(email, terminal.CharUnderline, leftLimitX)
+	}
+	if tsW > 0 {
+		if pinTS {
+			col = maxX - tsW
+			writeStyled(tsStr, 0, maxX)
+		} else {
+			writeStyled(" ", 0, maxX)
+			writeStyled(tsStr, 0, maxX)
+		}
+	}
 }
 
 func drawClippedText(buf *CellBuf, x, y, maxW int, s string, fg, bg terminal.Color, bold bool) {
