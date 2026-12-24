@@ -44,7 +44,7 @@ func oauthHTMLPage(title, heading, message string, isError bool) string {
 
 	hiddenGIF := ""
 	if !isError {
-		hiddenGIF = fmt.Sprintf(`<img id="done-gif" src="%s" alt="" aria-hidden="true" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.01;pointer-events:none;">`, gifDataURI)
+		hiddenGIF = fmt.Sprintf(`<img id="done-gif" src="%s" alt="" aria-hidden="true" style="position:fixed;left:0;top:0;width:320px;height:130px;z-index:-1;pointer-events:none;">`, gifDataURI)
 	}
 
 	return fmt.Sprintf(`<!doctype html>
@@ -172,91 +172,162 @@ func oauthHTMLPage(title, heading, message string, isError bool) string {
     dispose() {}
   }
 
-  const FONT_FAMILY = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+  const FONT_FAMILY = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
 
-  function drawTextScreen() {
+  // Exact terminal cell grid matching MohabbatCRT (72x20 reference grid).
+  function gridMetrics() {
+    const cols = Math.max(20, fakeTerminal.cols || 72);
+    const rows = Math.max(10, fakeTerminal.rows || 20);
     const W = screenCanvas.width;
     const H = screenCanvas.height;
-    sctx.fillStyle = '#07090e';
-    sctx.fillRect(0, 0, W, H);
-
-    // Subtle double-line mark & centered terminal text matching Kabibi's CRT tone.
-    const mark = IS_ERROR ? '!' : '✓';
-    sctx.textAlign = 'center';
-    sctx.textBaseline = 'middle';
-
-    sctx.strokeStyle = ACCENT;
-    sctx.lineWidth = 3;
-    sctx.beginPath();
-    sctx.arc(W / 2, H * 0.34, 40, 0, Math.PI * 2);
-    sctx.stroke();
-
-    sctx.fillStyle = ACCENT;
-    sctx.font = 'bold 44px ' + FONT_FAMILY;
-    sctx.fillText(mark, W / 2, H * 0.34 + 2);
-
-    sctx.font = 'bold 38px ' + FONT_FAMILY;
-    sctx.fillText(HEADING, W / 2, H * 0.50);
-
-    sctx.fillStyle = '#d6d0c4';
-    sctx.font = '24px ' + FONT_FAMILY;
-    wrapCanvasText(MESSAGE, W / 2, H * 0.60, W * 0.78, 34);
-
-    sctx.fillStyle = '#7c8ca0';
-    sctx.font = '20px ' + FONT_FAMILY;
-    sctx.fillText('PRESS ANY KEY TO CLOSE', W / 2, H * 0.78);
+    return {
+      cols,
+      rows,
+      W,
+      H,
+      cellW: W / cols,
+      cellH: H / rows,
+      fontSize: Math.max(12, Math.floor((H / rows) * 0.68))
+    };
   }
 
-  function wrapCanvasText(text, cx, startY, maxW, lineH) {
-    const words = String(text || '').split(/\s+/);
-    let line = '';
-    let y = startY;
+  function drawGridText(m, row, startCol, text, fg, bg, bold) {
+    if (row < 0 || row >= m.rows) return;
+    sctx.font = (bold ? 'bold ' : '') + m.fontSize + 'px ' + FONT_FAMILY;
+    sctx.textAlign = 'center';
+    sctx.textBaseline = 'middle';
+    const y = row * m.cellH;
+    const chars = Array.from(text);
+    if (bg) {
+      sctx.fillStyle = bg;
+      sctx.fillRect(Math.floor(startCol * m.cellW), Math.floor(y), Math.ceil(chars.length * m.cellW), Math.ceil(m.cellH));
+    }
+    sctx.fillStyle = fg;
+    for (let i = 0; i < chars.length; i++) {
+      const c = startCol + i;
+      if (c < 0 || c >= m.cols) continue;
+      sctx.fillText(chars[i], (c + 0.5) * m.cellW, y + m.cellH * 0.5 + 1);
+    }
+  }
+
+  function drawCenteredGridText(m, row, text, fg, bg, bold) {
+    const chars = Array.from(text);
+    const startCol = Math.floor((m.cols - chars.length) / 2);
+    drawGridText(m, row, startCol, text, fg, bg, bold);
+  }
+
+  function wrapGridLines(text, maxCols) {
+    const words = String(text || '').split(/\s+/).filter(Boolean);
+    const lines = [];
+    let cur = '';
     for (const w of words) {
-      const test = line ? line + ' ' + w : w;
-      if (sctx.measureText(test).width > maxW && line) {
-        sctx.fillText(line, cx, y);
-        line = w;
-        y += lineH;
+      const next = cur ? cur + ' ' + w : w;
+      if (next.length > maxCols && cur) {
+        lines.push(cur);
+        cur = w;
       } else {
-        line = test;
+        cur = next;
       }
     }
-    if (line) sctx.fillText(line, cx, y);
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function drawTextScreen() {
+    const m = gridMetrics();
+    sctx.fillStyle = '#07090e';
+    sctx.fillRect(0, 0, m.W, m.H);
+
+    const mark = IS_ERROR ? '[!]' : '[✓]';
+    const mid = Math.floor(m.rows / 2);
+    drawCenteredGridText(m, mid - 4, mark, ACCENT, null, true);
+    drawCenteredGridText(m, mid - 2, HEADING, ACCENT, null, true);
+
+    const msgLines = wrapGridLines(MESSAGE, Math.max(20, m.cols - 8));
+    for (let i = 0; i < msgLines.length; i++) {
+      drawCenteredGridText(m, mid + i, msgLines[i], '#d6d0c4', null, false);
+    }
+    drawCenteredGridText(m, mid + msgLines.length + 2, 'Press any key to close', '#7c8ca0', null, false);
+  }
+
+  // Decode GIF frames explicitly with ImageDecoder so playback never freezes in Chromium.
+  let decodedFrames = null;
+  let gifTotalDurationMs = 4400;
+  let gifStartTime = 0;
+  let decodingStarted = false;
+
+  async function ensureGifDecoded() {
+    if (decodingStarted || IS_ERROR || !doneGif) return;
+    decodingStarted = true;
+    if (typeof globalThis.ImageDecoder !== 'function') return;
+    try {
+      const resp = await fetch(doneGif.getAttribute('src'));
+      const buf = await resp.arrayBuffer();
+      const decoder = new ImageDecoder({ data: buf, type: 'image/gif' });
+      await decoder.tracks.ready;
+      const track = decoder.tracks.selectedTrack;
+      const count = track ? track.frameCount : 0;
+      const frames = [];
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const res = await decoder.decode({ frameIndex: i });
+        const durMs = Math.max(20, Math.round((res.image.duration || 80000) / 1000));
+        const fc = document.createElement('canvas');
+        fc.width = res.image.displayWidth;
+        fc.height = res.image.displayHeight;
+        fc.getContext('2d').drawImage(res.image, 0, 0);
+        res.image.close();
+        frames.push({ canvas: fc, startMs: total, durMs });
+        total += durMs;
+      }
+      if (frames.length > 0) {
+        decodedFrames = frames;
+        gifTotalDurationMs = Math.max(100, total);
+      }
+    } catch (_) {
+      decodedFrames = null;
+    }
+  }
+
+  function currentGifSource() {
+    if (decodedFrames && decodedFrames.length > 0) {
+      const elapsed = ((performance.now() - gifStartTime) %% gifTotalDurationMs + gifTotalDurationMs) %% gifTotalDurationMs;
+      for (let i = decodedFrames.length - 1; i >= 0; i--) {
+        if (elapsed >= decodedFrames[i].startMs) {
+          return decodedFrames[i].canvas;
+        }
+      }
+      return decodedFrames[0].canvas;
+    }
+    if (doneGif && doneGif.complete && doneGif.naturalWidth > 0) {
+      return doneGif;
+    }
+    return null;
   }
 
   function drawGifScreen() {
-    const W = screenCanvas.width;
-    const H = screenCanvas.height;
+    const m = gridMetrics();
     sctx.fillStyle = '#07090e';
-    sctx.fillRect(0, 0, W, H);
+    sctx.fillRect(0, 0, m.W, m.H);
 
-    if (doneGif && doneGif.complete && doneGif.naturalWidth > 0) {
-      const iw = doneGif.naturalWidth;
-      const ih = doneGif.naturalHeight;
-      const scale = Math.min(W / iw, H / ih);
-      const dw = Math.round(iw * scale);
-      const dh = Math.round(ih * scale);
-      const dx = Math.round((W - dw) / 2);
-      const dy = Math.round((H - dh) / 2);
-      sctx.imageSmoothingEnabled = false;
-      sctx.drawImage(doneGif, dx, dy, dw, dh);
+    const src = currentGifSource();
+    if (src) {
+      const iw = src.width || src.naturalWidth;
+      const ih = src.height || src.naturalHeight;
+      if (iw > 0 && ih > 0) {
+        const scale = Math.min(m.W / iw, m.H / ih);
+        const dw = Math.round(iw * scale);
+        const dh = Math.round(ih * scale);
+        const dx = Math.round((m.W - dw) / 2);
+        const dy = Math.round((m.H - dh) / 2);
+        sctx.imageSmoothingEnabled = false;
+        sctx.drawImage(src, dx, dy, dw, dh);
+      }
     }
 
-    // Terminal subtitle row on the bottom row inside the WebGL texture plane:
-    // gold yellow (#ffd700) on classic blue (#0000a8), one line high, 2 spaces padding each side.
-    const rowH = Math.round(H / 20);
-    const fontSize = Math.round(rowH * 0.68);
-    sctx.font = fontSize + 'px ' + FONT_FAMILY;
-    sctx.textAlign = 'center';
-    sctx.textBaseline = 'middle';
-    const text = '  ' + subtitle + '  ';
-    const tw = Math.ceil(sctx.measureText(text).width);
-    const bx = Math.round((W - tw) / 2);
-    const by = H - rowH - Math.round(rowH * 0.4);
-    sctx.fillStyle = '#0000a8';
-    sctx.fillRect(bx, by, tw, rowH);
-    sctx.fillStyle = '#ffd700';
-    sctx.fillText(text, W / 2, by + rowH / 2 + 1);
+    // Exact terminal subtitle row on the bottom row inside the WebGL texture plane:
+    // gold yellow (#ffd700) on classic blue (#0000a8), one cell high, 2 spaces each side.
+    drawCenteredGridText(m, m.rows - 1, '  ' + subtitle + '  ', '#ffd700', '#0000a8', false);
   }
 
   function drawFlickerOverlay() {
@@ -328,6 +399,7 @@ func oauthHTMLPage(title, heading, message string, isError bool) string {
 
   if (IS_ERROR || !doneGif) return;
 
+  ensureGifDecoded();
   const gifSrc = doneGif.getAttribute('src');
   function scheduleGif(delayMs) {
     later(function () {
@@ -336,8 +408,11 @@ func oauthHTMLPage(title, heading, message string, isError bool) string {
         if (shuttingDown) return;
         mode = 'gif';
         subtitle = "So it's done?";
-        doneGif.setAttribute('src', '');
-        doneGif.setAttribute('src', gifSrc);
+        gifStartTime = performance.now();
+        if (!decodedFrames) {
+          doneGif.setAttribute('src', '');
+          doneGif.setAttribute('src', gifSrc);
+        }
         if (!gifRaf) runGifLoop();
       });
       later(function () {
