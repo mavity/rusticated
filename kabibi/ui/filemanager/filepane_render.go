@@ -912,13 +912,19 @@ func renderPaneSelectedDetails(buf *CellBuf, s paneRenderState) {
 			nameWidth = 0
 		}
 	}
+	nameFG := colorCyan
+	if item.isDir {
+		nameFG = colorWhite
+	} else if displayExec {
+		nameFG = colorGreen
+	}
 	name := truncateStringToWidth(displayName, nameWidth)
 	col := 1
 	for _, rn := range name {
 		if col >= s.Width-1 {
 			break
 		}
-		buf.Set(col, detailY, makeCell(rn, colorWhite, colorBlue, false))
+		buf.Set(col, detailY, makeCell(rn, nameFG, colorBlue, false))
 		col += runewidth.RuneWidth(rn)
 	}
 	col = suffixX
