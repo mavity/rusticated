@@ -292,23 +292,73 @@ func Build(opts Options) (string, error) {
 		step.done()
 	}
 
-	// Step 2: Build Zig flat components and Brot micro-launchers in parallel
+	// Step 2: Build Zig flat components, kwemu.wasm, and Windows CLR host/runner
+	// in parallel. Only runZigBuild depends on prepareZwasmOverlay, so start
+	// kwemu.wasm and dotnet build immediately without waiting for it.
 	step = beginStep(verbose, "🍆  [2/5] Compiling Zig flat components and Unix Brot launchers in parallel...")
 
 	darwinStubTbd := filepath.Join(nextDir, "brot", "unix", "darwin-stubs", "libSystem.tbd")
 	palAbiPath := filepath.Join(nextDir, "pal", "abi", "guest.zig")
-	zwasmRootPath, err := prepareZwasmOverlay(zigBuildDir, verbose)
-	if err != nil {
-		step.fail()
-		return "", fmt.Errorf("preparing zwasm source overlay: %w", err)
-	}
 	zwasmOptsPath := filepath.Join(nextDir, "runtime", "src", "build_options.zig")
 	runtimeDir := filepath.Join(nextDir, "runtime")
+
+	var (
+		compileWg         sync.WaitGroup
+		zigErr            error
+		kwemuErr          error
+		dotnetErr         error
+		dotnetX64Err      error
+		kwemuWasmPath     string
+		windowsRunnerExe  string
+		windowsHostExe    string
+		windowsHostX64Exe string
+	)
+
+	zigStep := ""
+	if runnerMode {
+		zigStep = "runner"
+	}
+	compileWg.Add(1)
+	go func() {
+		defer compileWg.Done()
+		zwasmRootPath, err := prepareZwasmOverlay(zigBuildDir, verbose)
+		if err != nil {
+			zigErr = fmt.Errorf("preparing zwasm source overlay: %w", err)
+			return
+		}
+		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
+	}()
+
+	compileWg.Add(1)
+	go func() {
+		defer compileWg.Done()
+		kwemuWasmPath, kwemuErr = buildKwemuWasm(repoRoot, verbose)
+	}()
+
+	if runnerMode {
+		windowsRunnerExe = filepath.Join(workDir, "MohabbatWindowsRunner.exe")
+		compileWg.Add(1)
+		go func() {
+			defer compileWg.Done()
+			dotnetErr = buildWindowsRunnerExe(windowsHostDir, workDir, windowsRunnerExe, "anycpu", verbose)
+		}()
+	} else {
+		windowsHostExe = filepath.Join(workDir, "MohabbatWindowsHost.exe")
+		windowsHostX64Exe = filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
+		compileWg.Add(2)
+		go func() {
+			defer compileWg.Done()
+			dotnetErr = buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose)
+		}()
+		go func() {
+			defer compileWg.Done()
+			dotnetX64Err = buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose)
+		}()
+	}
 
 	palAbiDep := ZigDep{Name: "pal_abi", Path: palAbiPath}
 	zwasmDep := ZigDep{
 		Name: "zwasm",
-		Path: zwasmRootPath,
 		Deps: []ZigDep{{Name: "build_options", Path: zwasmOptsPath}},
 	}
 
@@ -446,57 +496,6 @@ func Build(opts Options) (string, error) {
 		{Name: "nodepty-darwin-arm64", ZigTarget: "aarch64-macos", DarwinStub: darwinStubTbd, OutFileName: "nodepty-darwin-arm64.node"},
 		{Name: "nodepty-win32-x64", ZigTarget: "x86_64-windows", OutFileName: "nodepty-win32-x64.node"},
 		{Name: "nodepty-win32-arm64", ZigTarget: "aarch64-windows", OutFileName: "nodepty-win32-arm64.node"},
-	}
-
-	// Run Zig, kwemu.wasm, and Windows CLR host/runner builds in parallel;
-	// the .NET projects depend only on C# sources and ZstdSharp.
-	var (
-		compileWg         sync.WaitGroup
-		zigErr            error
-		kwemuErr          error
-		dotnetErr         error
-		dotnetX64Err      error
-		kwemuWasmPath     string
-		windowsRunnerExe  string
-		windowsHostExe    string
-		windowsHostX64Exe string
-	)
-
-	zigStep := ""
-	if runnerMode {
-		zigStep = "runner"
-	}
-	compileWg.Add(1)
-	go func() {
-		defer compileWg.Done()
-		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
-	}()
-
-	compileWg.Add(1)
-	go func() {
-		defer compileWg.Done()
-		kwemuWasmPath, kwemuErr = buildKwemuWasm(repoRoot, verbose)
-	}()
-
-	if runnerMode {
-		windowsRunnerExe = filepath.Join(workDir, "MohabbatWindowsRunner.exe")
-		compileWg.Add(1)
-		go func() {
-			defer compileWg.Done()
-			dotnetErr = buildWindowsRunnerExe(windowsHostDir, workDir, windowsRunnerExe, "anycpu", verbose)
-		}()
-	} else {
-		windowsHostExe = filepath.Join(workDir, "MohabbatWindowsHost.exe")
-		windowsHostX64Exe = filepath.Join(workDir, "MohabbatWindowsHost-x64.exe")
-		compileWg.Add(2)
-		go func() {
-			defer compileWg.Done()
-			dotnetErr = buildWindowsHostExe(windowsHostDir, workDir, windowsHostExe, "anycpu", verbose)
-		}()
-		go func() {
-			defer compileWg.Done()
-			dotnetX64Err = buildWindowsHostExe(windowsHostDir, workDir, windowsHostX64Exe, "x64", verbose)
-		}()
 	}
 
 	compileWg.Wait()
