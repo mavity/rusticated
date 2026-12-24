@@ -59,6 +59,8 @@ type editorVisualCell struct {
 	match       bool
 	activeMatch bool
 	cont        bool
+	diffKind    diffLineKind
+	diffIntra   bool
 }
 
 type wrappedRowRef struct {
@@ -299,7 +301,15 @@ func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 		return
 	}
 
-	statusStyle := terminal.NewStyle(colorStatusFg, colorStatusBg, 0)
+	statusBg := colorStatusBg
+	diffAvail := e.DiffAvailable()
+	diffActive := e.DiffMode()
+	if diffActive {
+		statusBg = colorStatusDiffActiveBg
+	} else if diffAvail {
+		statusBg = colorStatusDiffAvailBg
+	}
+	statusStyle := terminal.NewStyle(colorStatusFg, statusBg, 0)
 	out.Fill(terminal.Rect{X: 0, Y: y, W: e.width, H: 1}, terminal.Cell{Grapheme: " ", Style: statusStyle})
 
 	pos := e.statusLeftPos()
@@ -314,16 +324,35 @@ func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 		lang = e.lexer.Config().Name
 	}
 
-	// Build right segments: encoding (bright gold if non-UTF8), size, syntax language.
+	// Build right segments: diff badge (when available/active), encoding (bright gold if non-UTF8), size, syntax language.
 	type seg struct {
 		text  string
 		style terminal.Style
 	}
 	encStyle := statusStyle
 	if !e.encoding.IsPlainUTF8() {
-		encStyle = terminal.NewStyle(colorStatusGold, colorStatusBg, terminal.CharBold)
+		encStyle = terminal.NewStyle(colorStatusGold, statusBg, terminal.CharBold)
 	}
 	var rightSegs []seg
+	if diffActive {
+		layoutTag := "UNI"
+		if e.useSideBySideDiff() {
+			layoutTag = "SBS"
+		}
+		diffTag := fmt.Sprintf("DIFF +%d -%d %s", e.diffCache.added, e.diffCache.deleted, layoutTag)
+		if e.diffLabel != "" {
+			diffTag = fmt.Sprintf("DIFF(%s) +%d -%d %s", e.diffLabel, e.diffCache.added, e.diffCache.deleted, layoutTag)
+		}
+		rightSegs = append(rightSegs, seg{
+			text:  diffTag + " · ",
+			style: terminal.NewStyle(colorStatusGold, statusBg, terminal.CharBold),
+		})
+	} else if diffAvail {
+		rightSegs = append(rightSegs, seg{
+			text:  fmt.Sprintf("F6:Diff +%d -%d · ", e.diffCache.added, e.diffCache.deleted),
+			style: terminal.NewStyle(colorStatusGold, statusBg, terminal.CharBold),
+		})
+	}
 	rightSegs = append(rightSegs, seg{text: encName, style: encStyle})
 	rightSegs = append(rightSegs, seg{text: " · " + sizeText, style: statusStyle})
 	if lang != "" {
@@ -336,11 +365,16 @@ func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 		rightW += stringDisplayWidth(s.text)
 	}
 	if rightW > e.width/2 && lang != "" {
-		// Compact if terminal is narrow: drop language first.
-		rightSegs = []seg{
-			{text: encName, style: encStyle},
-			{text: " · " + sizeText + " ", style: statusStyle},
+		// Compact if terminal is narrow: drop language first while keeping any diff badge.
+		var compact []seg
+		if diffActive || diffAvail {
+			compact = append(compact, rightSegs[0])
 		}
+		compact = append(compact,
+			seg{text: encName, style: encStyle},
+			seg{text: " · " + sizeText + " ", style: statusStyle},
+		)
+		rightSegs = compact
 		rightW = 0
 		for _, s := range rightSegs {
 			rightW += stringDisplayWidth(s.text)
@@ -642,7 +676,7 @@ func editorCellStyle(cell editorVisualCell, cursor bool) terminal.Style {
 		sid = sidDefault
 	}
 	fg := editorForeground[sid]
-	bg := editorBgColor
+	bg := diffLineBg(cell.diffKind, cell.diffIntra)
 	attrs := terminal.CharAttributes(0)
 	if sid == sidComment {
 		attrs |= terminal.CharItalic

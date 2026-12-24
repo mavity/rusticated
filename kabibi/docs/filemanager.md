@@ -23,8 +23,4 @@ Kabibi enables and restores Kitty keyboard reporting (`KittyDisambiguateEscapeCo
 
 ## 2. Built-in Text Editor (`kabibi/ui/editor/`)
 
-- **Highlighting:** `chroma/v2` whole-buffer tokenization, cached (skipped for buffers > 400 KB).
-- **Clipboard:** `atotto/clipboard` with an in-app register fallback.
-- **Key bindings:** `F2` or `Ctrl+S` save, `Esc` quit (prompts if unsaved), `Ctrl+C`/`X`/`V` copy/cut/paste, `Ctrl+A` select all, `Arrows` move, `Shift+Arrows` extend selection, `Ctrl+Left`/`Right` word move, `Home`/`End`, `Ctrl+Home`/`End`, `PgUp`/`PgDn`.
-- **Read-only mode:** Supports a read-only mode (`[RO]` status indicator, blocking edits and saves) used when inspecting Git commit snapshots (`F4`).
-- **Note:** Wide runes are treated as one cell for editor cursor math.
+Kabibi's full-screen syntax-highlighted editor supports Text, Hex (`F4`/`Ctrl+H`), and VS Code-style Git Diff (`F6`/`Alt+D`) modes, encoding detection/conversion (`F8`/`Alt+E`), find/replace & instant search, Go To (`Ctrl+G`), and red status-bar read-only unlock (`edit` + `Enter`). See [editor.md](editor.md).

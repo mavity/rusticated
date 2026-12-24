@@ -153,6 +153,9 @@ func (e *editorModel) handleKeyEvent(ev input.KeyPressEvent) {
 	case (ev.Code == input.KeyF4 && !hasCtrl && !hasAlt && !isCmd) || (hasCtrl && !hasAlt && !isCmd && ch == 'h'):
 		e.toggleHexMode()
 		return
+	case (ev.Code == input.KeyF6 && !hasCtrl && !hasAlt && !hasShift && !isCmd) || (hasAlt && !hasCtrl && !hasShift && !isCmd && ch == 'd'):
+		e.toggleDiffMode()
+		return
 	case ev.Code == input.KeyF8 || (hasAlt && !hasCtrl && !isCmd && ch == 'e'):
 		e.openEncodingModal()
 		return
@@ -179,6 +182,8 @@ func (e *editorModel) handleKeyEvent(ev input.KeyPressEvent) {
 	case hasAlt && !hasCtrl && !isCmd && ch == 'z':
 		e.wrapMode = !e.wrapMode
 		e.left = 0
+		e.diffLeft = 0
+		e.diffTop = 0
 		if e.wrapMode {
 			e.status = "Word wrap: ON"
 		} else {
@@ -189,6 +194,11 @@ func (e *editorModel) handleKeyEvent(ev input.KeyPressEvent) {
 
 	if e.hexMode {
 		e.handleHexKey(ev)
+		return
+	}
+
+	if e.diffMode {
+		e.handleDiffKey(ev)
 		return
 	}
 

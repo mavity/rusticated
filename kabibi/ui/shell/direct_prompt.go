@@ -24,10 +24,11 @@ type DirectFileOpRequest struct {
 // DirectPromptHooks connects direct-prompt shell builtins (cp, mv, rm, mkdir, edit)
 // to the interactive TUI host without coupling shell to app/dialog packages.
 type DirectPromptHooks struct {
-	PromptIncomplete func(ctx context.Context, cmd string, args []string) error
-	RunFileOp        func(ctx context.Context, op DirectFileOpRequest) error
-	RefreshPanels    func()
-	OpenEditor       func(ctx context.Context, path string) error
+	PromptIncomplete      func(ctx context.Context, cmd string, args []string) error
+	RunFileOp             func(ctx context.Context, op DirectFileOpRequest) error
+	RefreshPanels         func()
+	OpenEditor            func(ctx context.Context, path string) error
+	OpenEditorWithOptions func(ctx context.Context, path string, diffMode *bool, diffPath string) error
 }
 
 type directPromptContextKey struct{}
@@ -96,6 +97,61 @@ func isDirectPanelExemptCommand(file *syntax.File) bool {
 	return false
 }
 
+func parseDiffBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "on", "1", "yes":
+		return true, true
+	case "false", "off", "0", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func parseEditArgs(args []string) (files []string, diffMode *bool, diffPath string, err error) {
+	endOfFlags := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !endOfFlags && arg == "--" {
+			endOfFlags = true
+			continue
+		}
+		if !endOfFlags && arg == "--diff" {
+			val := true
+			if i+1 < len(args) && args[i+1] != "--" {
+				if parsed, ok := parseDiffBool(args[i+1]); ok {
+					val = parsed
+					diffPath = ""
+					i++
+				} else if len(files) > 0 && !strings.HasPrefix(args[i+1], "-") {
+					diffPath = args[i+1]
+					i++
+				}
+			}
+			v := val
+			diffMode = &v
+			continue
+		}
+		if !endOfFlags && strings.HasPrefix(arg, "--diff=") {
+			rawVal := strings.TrimPrefix(arg, "--diff=")
+			if parsed, ok := parseDiffBool(rawVal); ok {
+				v := parsed
+				diffMode = &v
+				diffPath = ""
+			} else if rawVal == "" {
+				return nil, nil, "", fmt.Errorf("invalid empty --diff= value")
+			} else {
+				v := true
+				diffMode = &v
+				diffPath = rawVal
+			}
+			continue
+		}
+		files = append(files, arg)
+	}
+	return files, diffMode, diffPath, nil
+}
+
 func editBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	return func(ctx context.Context, args []string) error {
 		if len(args) == 0 || args[0] != "edit" {
@@ -108,30 +164,53 @@ func editBuiltinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 			hooks = session.DirectPromptHooks()
 		}
 
-		if len(args) == 1 {
-			if dp, ok := directPromptFromContext(ctx); ok && dp.rawArgCount == 0 && dp.hooks.PromptIncomplete != nil {
-				if err := dp.hooks.PromptIncomplete(ctx, "edit", nil); err != nil {
-					fmt.Fprintf(hc.Stderr, "edit: %v\n", err)
-					return interp.ExitStatus(1)
+		files, diffMode, diffPath, parseErr := parseEditArgs(args[1:])
+		if parseErr != nil {
+			fmt.Fprintf(hc.Stderr, "edit: %v\n", parseErr)
+			return interp.ExitStatus(1)
+		}
+
+		if len(files) == 0 {
+			if diffMode == nil && diffPath == "" {
+				if dp, ok := directPromptFromContext(ctx); ok && dp.rawArgCount == 0 && dp.hooks.PromptIncomplete != nil {
+					if err := dp.hooks.PromptIncomplete(ctx, "edit", nil); err != nil {
+						fmt.Fprintf(hc.Stderr, "edit: %v\n", err)
+						return interp.ExitStatus(1)
+					}
+					return nil
 				}
-				return nil
 			}
 			fmt.Fprintln(hc.Stderr, "edit: missing file operand")
 			return interp.ExitStatus(1)
 		}
 
-		if hooks == nil || hooks.OpenEditor == nil {
+		if hooks == nil || (hooks.OpenEditorWithOptions == nil && hooks.OpenEditor == nil) {
 			fmt.Fprintln(hc.Stderr, "edit: interactive terminal required")
 			return interp.ExitStatus(1)
 		}
 
-		for _, raw := range args[1:] {
+		resolvedDiffPath := ""
+		if diffPath != "" {
+			resolvedDiffPath = diffPath
+			if !filepath.IsAbs(resolvedDiffPath) {
+				resolvedDiffPath = filepath.Join(hc.Dir, resolvedDiffPath)
+			}
+			resolvedDiffPath = filepath.Clean(resolvedDiffPath)
+		}
+
+		for _, raw := range files {
 			path := raw
 			if !filepath.IsAbs(path) {
 				path = filepath.Join(hc.Dir, path)
 			}
 			path = filepath.Clean(path)
-			if err := hooks.OpenEditor(ctx, path); err != nil {
+			var err error
+			if hooks.OpenEditorWithOptions != nil {
+				err = hooks.OpenEditorWithOptions(ctx, path, diffMode, resolvedDiffPath)
+			} else {
+				err = hooks.OpenEditor(ctx, path)
+			}
+			if err != nil {
 				fmt.Fprintf(hc.Stderr, "edit: %v\n", err)
 				return interp.ExitStatus(1)
 			}

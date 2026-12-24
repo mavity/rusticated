@@ -275,6 +275,9 @@ func (w *AppWidget) OpenEditor(path string, exitOnClose bool) error {
 	if err != nil {
 		return err
 	}
+	if headBlob, ok := gitcore.HeadBlobForFile(path); ok {
+		ed.SetDiffBase(headBlob, "HEAD")
+	}
 	ed.SaveOnExit = exitOnClose
 	ed.OnCloseFunc = func() {
 		w.mu.Lock()
@@ -1761,10 +1764,11 @@ func (w *AppWidget) openEditorOnSelected() {
 
 func (w *AppWidget) directPromptHooks() *shell.DirectPromptHooks {
 	return &shell.DirectPromptHooks{
-		PromptIncomplete: w.handleDirectPromptIncomplete,
-		RunFileOp:        w.handleDirectPromptFileOp,
-		RefreshPanels:    w.refreshPanels,
-		OpenEditor:       w.openEditorAndWait,
+		PromptIncomplete:      w.handleDirectPromptIncomplete,
+		RunFileOp:             w.handleDirectPromptFileOp,
+		RefreshPanels:         w.refreshPanels,
+		OpenEditor:            w.openEditorAndWait,
+		OpenEditorWithOptions: w.openEditorAndWaitWithOptions,
 	}
 }
 
@@ -1825,11 +1829,37 @@ func (w *AppWidget) handleDirectPromptIncomplete(ctx context.Context, cmd string
 }
 
 func (w *AppWidget) openEditorAndWait(ctx context.Context, path string) error {
+	return w.openEditorAndWaitWithOptions(ctx, path, nil, "")
+}
+
+func (w *AppWidget) openEditorAndWaitWithOptions(ctx context.Context, path string, diffMode *bool, diffPath string) error {
+	var diffBase []byte
+	diffLabel := ""
+	if diffPath != "" {
+		b, err := os.ReadFile(diffPath)
+		if err != nil {
+			return fmt.Errorf("diff file %q: %w", diffPath, err)
+		}
+		diffBase = b
+		diffLabel = filepath.Base(diffPath)
+	}
 	if err := w.OpenEditor(path, false); err != nil {
 		return err
 	}
 	w.mu.Lock()
 	ed := w.editor
+	if ed != nil {
+		if diffPath != "" {
+			ed.SetDiffBase(diffBase, diffLabel)
+			ed.EnterDiffMode()
+		} else if diffMode != nil {
+			if *diffMode {
+				ed.EnterDiffMode()
+			} else {
+				ed.ExitDiffMode()
+			}
+		}
+	}
 	if ed == nil {
 		w.mu.Unlock()
 		return nil
