@@ -18,23 +18,31 @@ In directory mode, a `.git` entry (both `.git` directories and `.git` files used
 
 ## 2. Adaptive Split Git Navigator
 
-When horizontal space suffices, the pane splits **vertically** (commit tree on the left, detail/diff inspector on the right); otherwise it splits **horizontally** (commit tree on top, detail/diff inspector on the bottom).
+When horizontal space suffices, the pane splits **vertically** (commit tree on the left, detail/diff inspector on the right, joined by `┬`/`┴`); otherwise it splits **horizontally** (~70% commit tree on top, ~30% detail/diff inspector on the bottom, joined by `├`/`┤`).
 
 ### Primary Pane: Commit Graph
 
-The commit tree uses compact Unicode lane glyphs and temporal grouping powered by a shared incremental `kabibi/gitcore` graph walker:
+The commit tree uses compact Unicode lane glyphs, per-branch colors, and temporal grouping powered by a streaming `kabibi/gitcore` graph walker:
 
-- **Glyphs:** `┝` regular commit, `╞` merge commit, `╰` root commit, `├─┮` offshoot top below a merge, `├─┶` offshoot bottom rejoining its parent trunk, `├─━` single-commit side branch, and `│` active vertical rail.
-- **Date headers:** First date header flushes at column 0; subsequent headers include a spacer row and active `│ ` rails rendered dim.
-- **Incremental topological walk:** A timestamp-ordered priority-queue walker seeded from `HEAD` and local branch/tag tips paginates history lazily as the user scrolls so large repositories open immediately while preserving deterministic topological ordering (newest → oldest, respecting parent order) and lane-state invariants (independent branch tips never produce fake merge glyphs).
-- **Row content:** Graph prefix, short hash, timestamp, branch/tag badges, and single-line subject. When the working tree is dirty, an optional synthetic top row represents uncommitted changes.
+- **Streaming startup & `O(K · (log F + L))` walk:** A timestamp-ordered priority-queue walker reads only commit objects on demand via `go-git/v5` (never trees, blobs, or full history) and paginates lazily as the user scrolls. Startup seeds `HEAD` and local branch tips immediately, while tag ref peeling is bounded/deferred on repositories with large tag sets so the first page renders without stalling.
+- **Single-pass lane topology (`before → after`):** Each commit row computes its transition from the active frontier (`O(L)` per row):
+  - Lanes track their expected parent hash, a stable color index (`0` for the main trunk in lane `0`, positive indices for side branches), and the originating `parentCol` when opened from a merge.
+  - Fork rendering always happens on the **founding commit** of the side branch above its parent commit; the parent commit on the trunk is never modified by fork connectors. To detect forks whose parent lies a few commits further down an earlier active lane, `GraphWalker` checks a short, breadth-first, memoized first-parent lookahead (`maxForkLookahead = 4`) on earlier lanes—keeping per-commit cost `O(1)` amortized while letting distant branches form their own vertical rails and letting nearby forks draw `┝━━` / `┝━┷` on their own founding commit.
+  - Vertical continuity (`hasUp`, `hasDown`) and horizontal bridges (`bridgeFrom → col`) are derived directly from the `before` and `after` lane snapshots.
+- **Structured `[]GraphCell` output & glyphs:** `gitcore` emits flat `[]GraphCell` slices (`Rune`, `FromColor`, `ToColor`, `BlendT`) for both commit prefixes and date rails so the UI renders them in a single pass without re-parsing strings:
+  - Without a left bridge: `─` (single-commit root tip), `╰` (root), `┍` / `╒` (regular / merge branch tip without an upward extension), `┝` / `╞` (regular / merge continuing commit), and `│` (active vertical rail).
+  - With a horizontal offshoot bridge (`bridgeFrom → col`): `┝` at the takeoff lane, heavy `━` across intermediate columns (`┿` when crossing an active vertical rail), and `━` (single/tip-closing), `┯` (offshoot top), or `┷` (offshoot bottom) at `col`.
+  - When one or more active lanes `li > col` converge onto a commit `c` at `col`, a non-selectable join row is inserted immediately above `c` bending each converging lane into `col` (`┝━…━┙`, with `┷` for intermediate converging lanes, `┿` when crossing continuing rails, and `│` for outer continuing rails), keeping `c`'s hash tight next to `col`.
+- **Branch colors & gradients:** The main trunk (`colorIdx == 0`) uses gray rails and cyan hashes; non-main branches use a distinct palette for their vertical rails, commit glyphs, and commit hashes. Multi-cell horizontal bridges interpolate linearly in RGB between the parent lane's color and the branch's color across intermediate `━` cells.
+- **Date headers & alignment:** First date header flushes at column 0; subsequent headers include a spacer row and draw all active non-`justOpened` rails in their branch colors, bumping the dim date label to the right of active rails. On commit rows, hashes sit tight immediately after each commit's own glyph.
+- **Row content:** Graph prefix, optional branch/tag badges rendered as black text padded with one space on each side on a bright desaturated shade of the branch line's color (alternating slightly darker for adjacent labels) flush against the commit glyph followed by one space, then short hash, timestamp, and single-line subject. When the working tree is dirty, an optional synthetic top row represents uncommitted changes.
 
 ### Secondary Pane: Commit Inspector
 
 Displays metadata and file changes for the highlighted commit (or working tree):
 
 - **Header:** Full commit hash, author and timestamp, parent hashes (for merges), branch/tag refs, and the full multiline commit message.
-- **Body:** Changed files with status markers (`M`, `A`, `D`, `R`).
+- **Body:** Changed files grouped into side-by-side columns (`✚<n> added`, `◈<n> updated`, `✕<n> deleted`) separated by a single space.
 
 ### Key Bindings
 

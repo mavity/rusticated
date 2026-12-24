@@ -399,13 +399,59 @@ func (n *GitNavigatorState) refreshDetail() {
 
 // ── Rendering (adaptive vertical / horizontal split) ──────────────────────────
 
+var branchPalette = []terminal.Color{
+	0x4CE896, // mint
+	0xFFAE57, // amber
+	0xC792EA, // orchid
+	0xFF7B9C, // coral
+	0x82AAFF, // sky
+	0xC3E88D, // lime
+}
+
+func branchLineColor(idx int) terminal.Color {
+	if idx <= 0 {
+		return colorGray
+	}
+	return branchPalette[(idx-1)%len(branchPalette)]
+}
+
+func branchHashColor(idx int) terminal.Color {
+	if idx <= 0 {
+		return colorCyan
+	}
+	return branchPalette[(idx-1)%len(branchPalette)]
+}
+
+func branchBadgeColor(idx int, alt bool) terminal.Color {
+	base := blendColor(branchLineColor(idx), 0xE8E8E8, 0.30)
+	if alt {
+		return blendColor(base, 0x000000, 0.14)
+	}
+	return base
+}
+
+func blendColor(c1, c2 terminal.Color, t float64) terminal.Color {
+	if t <= 0 {
+		return c1
+	}
+	if t >= 1 {
+		return c2
+	}
+	r1, g1, b1 := float64((c1>>16)&0xFF), float64((c1>>8)&0xFF), float64(c1&0xFF)
+	r2, g2, b2 := float64((c2>>16)&0xFF), float64((c2>>8)&0xFF), float64(c2&0xFF)
+	r := uint32(r1 + (r2-r1)*t + 0.5)
+	g := uint32(g1 + (g2-g1)*t + 0.5)
+	b := uint32(b1 + (b2-b1)*t + 0.5)
+	return terminal.Color((r << 16) | (g << 8) | b)
+}
+
 type graphDisplayLine struct {
-	isHeader bool
-	isSpacer bool
-	isParent bool
-	rowIdx   int // visible row index for commit lines
-	text     string
-	prefix   string
+	isHeader    bool
+	isSpacer    bool
+	isParent    bool
+	rowIdx      int // visible row index for commit lines
+	text        string
+	prefixCells []gitcore.GraphCell
 }
 
 func buildGraphDisplayLines(nav *GitNavigatorState, startRow, maxRows, maxLines int) ([]graphDisplayLine, int) {
@@ -426,12 +472,18 @@ func buildGraphDisplayLines(nav *GitNavigatorState, startRow, maxRows, maxLines 
 		}
 		if r.DateHeader != "" && nav.searchQuery == "" {
 			if r.ShowDateSpacer {
-				lines = append(lines, graphDisplayLine{isSpacer: true, prefix: r.DateHeaderPrefix})
+				lines = append(lines, graphDisplayLine{isSpacer: true, prefixCells: r.DateHeaderCells})
 				if len(lines) >= maxLines {
 					break
 				}
 			}
-			lines = append(lines, graphDisplayLine{isHeader: true, prefix: r.DateHeaderPrefix, text: r.DateHeader})
+			lines = append(lines, graphDisplayLine{isHeader: true, prefixCells: r.DateHeaderCells, text: r.DateHeader})
+			if len(lines) >= maxLines {
+				break
+			}
+		}
+		if len(r.JoinRowCells) > 0 && nav.searchQuery == "" {
+			lines = append(lines, graphDisplayLine{isSpacer: true, prefixCells: r.JoinRowCells})
 			if len(lines) >= maxLines {
 				break
 			}
@@ -544,31 +596,26 @@ func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, f
 	}
 
 	lines, _ := buildGraphDisplayLines(nav, nav.scrollOffset, h+4, h)
+	prevBadgeColorIdx := -1
+	prevBadgeAlt := false
 	for dy, dl := range lines {
 		rowY := y + dy
 		if dl.isSpacer || dl.isHeader {
-			col := x
-			maxX := x + w
-			if dl.prefix != "" {
-				for _, rn := range dl.prefix {
-					rw := runewidth.RuneWidth(rn)
-					if col+rw > maxX {
-						break
-					}
-					buf.Set(col, rowY, makeCell(rn, colorGray, colorBlue, false))
-					col += rw
-				}
-				if dl.isHeader && col < maxX {
-					buf.Set(col, rowY, makeCell(' ', colorFadedMeta, colorBlue, false))
-					col++
-				}
+			prevBadgeColorIdx = -1
+			prevBadgeAlt = false
+			col := renderGraphCells(buf, x, rowY, x+w, dl.prefixCells, colorBlue, false, 0)
+			if len(dl.prefixCells) > 0 && dl.isHeader && col < x+w {
+				buf.Set(col, rowY, makeCell(' ', colorFadedMeta, colorBlue, false))
+				col++
 			}
-			if dl.isHeader && dl.text != "" && col < maxX {
-				drawClippedText(buf, col, rowY, maxX-col, dl.text, colorFadedMeta, colorBlue, false)
+			if dl.isHeader && dl.text != "" && col < x+w {
+				drawClippedText(buf, col, rowY, x+w-col, dl.text, colorFadedMeta, colorBlue, false)
 			}
 			continue
 		}
 		if dl.isParent {
+			prevBadgeColorIdx = -1
+			prevBadgeAlt = false
 			isSel := dl.rowIdx == nav.selectedIdx && focused
 			bg := colorBlue
 			fg := colorWhite
@@ -619,33 +666,90 @@ func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, f
 		}
 
 		graphFG := colorGray
-		hashFG := colorCyan
+		hashFG := branchHashColor(r.ColorIdx)
 		timeFG := colorFadedMeta
-		refFG := colorGreen
 		subjFG := colorWhite
 		if isSel {
 			graphFG = colorDarkGray
 			hashFG = colorNavy
 			timeFG = colorDarkGray
-			refFG = colorMutedGreen
 			subjFG = colorNavy
 		}
 
-		writeSeg(r.Prefix+" ", graphFG, false)
+		col = renderGraphCells(buf, col, rowY, maxX, r.PrefixCells, bg, isSel, graphFG)
+		if len(r.Branches) > 0 || len(r.Tags) > 0 {
+			type refLabel struct {
+				prefix string
+				name   string
+			}
+			labels := make([]refLabel, 0, len(r.Branches)+len(r.Tags))
+			for _, br := range r.Branches {
+				labels = append(labels, refLabel{name: br})
+			}
+			for _, tag := range r.Tags {
+				labels = append(labels, refLabel{prefix: "tag:", name: tag})
+			}
+			rowAlt := false
+			if prevBadgeColorIdx == r.ColorIdx {
+				rowAlt = !prevBadgeAlt
+			}
+			prevBadgeColorIdx = r.ColorIdx
+			prevBadgeAlt = rowAlt
+			for li, lbl := range labels {
+				alt := rowAlt != (li%2 == 1)
+				badgeBG := branchBadgeColor(r.ColorIdx, alt)
+				prefixFG := blendColor(0x000000, badgeBG, 0.45)
+				writeBadge := func(s string, fg terminal.Color) {
+					for _, rn := range s {
+						rw := runewidth.RuneWidth(rn)
+						if col+rw > maxX {
+							return
+						}
+						buf.Set(col, rowY, makeCell(rn, fg, badgeBG, false))
+						col += rw
+					}
+				}
+				writeBadge(" ", 0x000000)
+				if lbl.prefix != "" {
+					writeBadge(lbl.prefix, prefixFG)
+				}
+				writeBadge(lbl.name+" ", 0x000000)
+			}
+		} else {
+			prevBadgeColorIdx = -1
+			prevBadgeAlt = false
+		}
+		if col < maxX {
+			buf.Set(col, rowY, makeCell(' ', graphFG, bg, false))
+			col++
+		}
 		writeSeg(r.ShortHash+" ", hashFG, r.IsHead)
 		if !r.Date.IsZero() {
 			writeSeg(r.Date.Local().Format("15:04")+" ", timeFG, false)
 		}
-		if len(r.Branches) > 0 || len(r.Tags) > 0 {
-			var labels []string
-			labels = append(labels, r.Branches...)
-			for _, tag := range r.Tags {
-				labels = append(labels, "tag:"+tag)
-			}
-			writeSeg("("+strings.Join(labels, ",") + ") ", refFG, r.IsHead)
-		}
 		writeSeg(r.Subject, subjFG, isSel || r.IsHead)
 	}
+}
+
+func renderGraphCells(buf *CellBuf, x, rowY, maxX int, cells []gitcore.GraphCell, bg terminal.Color, override bool, overrideFG terminal.Color) int {
+	col := x
+	for _, c := range cells {
+		rw := runewidth.RuneWidth(c.Rune)
+		if col+rw > maxX {
+			break
+		}
+		fg := overrideFG
+		if !override {
+			if c.FromColor == c.ToColor {
+				fg = branchLineColor(c.FromColor)
+			} else {
+				fg = blendColor(branchLineColor(c.FromColor), branchLineColor(c.ToColor), c.BlendT)
+			}
+		}
+		buf.Set(col, rowY, makeCell(c.Rune, fg, bg, false))
+		col += rw
+	}
+	return col
 }
 
 func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState) {
