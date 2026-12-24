@@ -154,11 +154,11 @@ internal static class Program
 
         try
         {
-            string[] rawCmd = Environment.GetCommandLineArgs();
             string[] guestArgs = new string[args.Length + 1];
-            guestArgs[0] = !string.IsNullOrEmpty(s_poolHostPath)
-                ? s_poolHostPath
-                : (rawCmd.Length > 0 ? rawCmd[0] : AppDomain.CurrentDomain.FriendlyName);
+            string exePath = GetExePath();
+            guestArgs[0] = !string.IsNullOrEmpty(exePath)
+                ? exePath
+                : AppDomain.CurrentDomain.FriendlyName;
             Array.Copy(args, 0, guestArgs, 1, args.Length);
             argumentVector = AllocateArgumentVector(guestArgs, out argumentCount);
 

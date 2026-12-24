@@ -21,7 +21,7 @@ func ResolveTargetPath(argv0 string) (string, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return abs, nil
+		return "", fmt.Errorf("resolve executable %q: %w", argv0, err)
 	}
 	return resolved, nil
 }
