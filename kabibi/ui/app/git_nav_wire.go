@@ -97,6 +97,12 @@ func (w *AppWidget) openSnapshotEditor(pane *filemanager.FilePaneWidget, tfs *gi
 		}
 		ed = editor.NewReadOnlyContentEditor(displayPath, data)
 	}
+	if parentBlob, label, changed := tfs.ParentBlob(relPath); changed {
+		ed.SetDiffBase(parentBlob, label)
+		if tfs.ChangeStatus(relPath) == 'M' {
+			ed.EnterDiffMode()
+		}
+	}
 	ed.OnCloseFunc = func() {
 		w.mu.Lock()
 		w.editor = nil

@@ -104,6 +104,20 @@ type editorModel struct {
 	hlValid       bool
 	numberPrinter *message.Printer
 
+	diffHasBase      bool
+	diffBaseRaw      []byte
+	diffBaseLines    []string
+	diffBaseHL       [][]styledSpan
+	diffLabel        string
+	diffDirty        bool
+	diffCache        diffComputed
+	diffMode         bool
+	diffSideBySide   bool
+	diffLayoutChosen bool
+	diffRow          int
+	diffTop          int
+	diffLeft         int
+
 	OnCloseFunc func()
 
 	// SaveOnExit saves dirty changes instead of showing the interactive
@@ -156,6 +170,7 @@ func NewReadOnlyContentEditor(displayPath string, data []byte) *editorModel {
 		readOnly:      true,
 		isBinary:      isBinary,
 		hexReadOnly:   true,
+		wrapMode:      true,
 		numberPrinter: numberPrinterFromEnv(),
 	}
 	if isBinary {
@@ -203,6 +218,7 @@ func newEditor(path string) (*editorModel, error) {
 		readOnly:      fileReadOnly,
 		isBinary:      isBinary,
 		hexReadOnly:   true,
+		wrapMode:      true,
 		numberPrinter: numberPrinterFromEnv(),
 	}
 	if isBinary {
@@ -240,10 +256,281 @@ func (e *editorModel) save() error {
 func (e *editorModel) invalidate() {
 	e.dirty = true
 	e.hlValid = false
+	e.diffDirty = true
 	e.confirmQuit = false
 	if e.search.query != "" {
 		e.recomputeMatches()
 	}
+}
+
+// SetDiffBase attaches a Git comparison base (e.g. HEAD or parent commit blob)
+// to the editor. Diff mode becomes available whenever the buffer differs from
+// this base in Text mode.
+func (e *editorModel) SetDiffBase(base []byte, label string) {
+	if e == nil {
+		return
+	}
+	e.diffHasBase = true
+	e.diffBaseRaw = append([]byte(nil), base...)
+	e.diffLabel = label
+	e.decodeDiffBase()
+	e.diffDirty = true
+	e.ensureDiff()
+}
+
+func (e *editorModel) decodeDiffBase() {
+	if !e.diffHasBase {
+		e.diffBaseLines = nil
+		e.diffBaseHL = nil
+		return
+	}
+	if len(e.diffBaseRaw) == 0 {
+		e.diffBaseLines = nil
+		e.diffBaseHL = nil
+		return
+	}
+	content := decodeBytes(e.diffBaseRaw, e.encoding)
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	e.diffBaseLines = strings.Split(content, "\n")
+	e.diffBaseHL = tokenizeLines(e.lexer, e.diffBaseLines)
+}
+
+func (e *editorModel) ensureDiff() {
+	if !e.diffHasBase {
+		e.diffCache = diffComputed{}
+		e.diffDirty = false
+		return
+	}
+	if !e.diffDirty {
+		return
+	}
+	e.diffCache = computeDiff(e.diffBaseLines, e.lines)
+	e.diffDirty = false
+}
+
+// DiffAvailable reports whether Git diff view can be toggled for the current buffer.
+func (e *editorModel) DiffAvailable() bool {
+	if e == nil || e.hexMode || e.isBinary || !e.diffHasBase {
+		return false
+	}
+	e.ensureDiff()
+	return e.diffCache.hasDiff
+}
+
+// DiffMode reports whether the editor is currently displaying the Git diff view.
+func (e *editorModel) DiffMode() bool {
+	return e != nil && e.diffMode && !e.hexMode
+}
+
+// EnterDiffMode activates Diff mode when Git diff data is available in Text mode.
+func (e *editorModel) EnterDiffMode() bool {
+	if e == nil || e.hexMode || e.isBinary || !e.diffHasBase {
+		return false
+	}
+	e.ensureDiff()
+	if !e.diffCache.hasDiff {
+		return false
+	}
+	if !e.diffMode {
+		e.diffMode = true
+		e.diffLeft = 0
+		e.diffTop = 0
+		e.syncDiffRowFromCursor()
+		e.status = ""
+	}
+	return true
+}
+
+// ExitDiffMode leaves Diff mode and restores the cursor line in Text mode.
+func (e *editorModel) ExitDiffMode() {
+	if e == nil || !e.diffMode {
+		return
+	}
+	e.syncCursorFromDiffRow()
+	e.diffMode = false
+	e.status = ""
+}
+
+func (e *editorModel) useSideBySideDiff() bool {
+	if e.diffLayoutChosen {
+		return e.diffSideBySide
+	}
+	return e.width >= 100
+}
+
+func (e *editorModel) diffRowCount() int {
+	if e.useSideBySideDiff() {
+		return len(e.diffCache.sideBySide)
+	}
+	return len(e.diffCache.unified)
+}
+
+func (e *editorModel) syncDiffRowFromCursor() {
+	if e.useSideBySideDiff() {
+		for i, r := range e.diffCache.sideBySide {
+			if r.rightLine == e.cy {
+				e.diffRow = i
+				return
+			}
+		}
+		for i, r := range e.diffCache.sideBySide {
+			if r.rightLine >= e.cy {
+				e.diffRow = i
+				return
+			}
+		}
+	} else {
+		for i, r := range e.diffCache.unified {
+			if r.newLine == e.cy {
+				e.diffRow = i
+				return
+			}
+		}
+		for i, r := range e.diffCache.unified {
+			if r.newLine >= e.cy {
+				e.diffRow = i
+				return
+			}
+		}
+	}
+	e.diffRow = 0
+}
+
+func (e *editorModel) syncCursorFromDiffRow() {
+	if len(e.lines) == 0 {
+		return
+	}
+	target := -1
+	if e.useSideBySideDiff() {
+		rows := e.diffCache.sideBySide
+		if len(rows) > 0 {
+			idx := clampInt(e.diffRow, 0, len(rows)-1)
+			if rows[idx].rightLine >= 0 {
+				target = rows[idx].rightLine
+			} else {
+				for d := 1; idx-d >= 0 || idx+d < len(rows); d++ {
+					if idx+d < len(rows) && rows[idx+d].rightLine >= 0 {
+						target = rows[idx+d].rightLine
+						break
+					}
+					if idx-d >= 0 && rows[idx-d].rightLine >= 0 {
+						target = rows[idx-d].rightLine
+						break
+					}
+				}
+			}
+		}
+	} else {
+		rows := e.diffCache.unified
+		if len(rows) > 0 {
+			idx := clampInt(e.diffRow, 0, len(rows)-1)
+			if rows[idx].newLine >= 0 {
+				target = rows[idx].newLine
+			} else {
+				for d := 1; idx-d >= 0 || idx+d < len(rows); d++ {
+					if idx+d < len(rows) && rows[idx+d].newLine >= 0 {
+						target = rows[idx+d].newLine
+						break
+					}
+					if idx-d >= 0 && rows[idx-d].newLine >= 0 {
+						target = rows[idx-d].newLine
+						break
+					}
+				}
+			}
+		}
+	}
+	if target >= 0 {
+		e.cy = clampInt(target, 0, len(e.lines)-1)
+		e.clampCursor()
+	}
+}
+
+func (e *editorModel) toggleDiffMode() {
+	if e.hexMode || e.isBinary {
+		e.status = "Diff mode is not available in Hex mode"
+		return
+	}
+	if !e.diffHasBase {
+		e.status = "No Git diff available"
+		return
+	}
+	e.ensureDiff()
+	if !e.diffMode {
+		if !e.diffCache.hasDiff {
+			e.status = "No Git changes to diff"
+			return
+		}
+		e.diffMode = true
+		e.diffLeft = 0
+		e.diffTop = 0
+		e.syncDiffRowFromCursor()
+		e.status = ""
+		return
+	}
+	e.syncCursorFromDiffRow()
+	e.diffMode = false
+	e.status = ""
+}
+
+func (e *editorModel) toggleDiffLayout() {
+	if !e.diffMode {
+		return
+	}
+	e.syncCursorFromDiffRow()
+	cur := e.useSideBySideDiff()
+	e.diffLayoutChosen = true
+	e.diffSideBySide = !cur
+	e.diffLeft = 0
+	e.diffTop = 0
+	e.syncDiffRowFromCursor()
+	if e.diffSideBySide {
+		e.status = "Diff layout: Side-by-Side"
+	} else {
+		e.status = "Diff layout: Unified"
+	}
+}
+
+func (e *editorModel) jumpDiffHunk(dir int) {
+	if !e.diffMode {
+		return
+	}
+	e.ensureDiff()
+	hunks := e.diffCache.hunksUni
+	if e.useSideBySideDiff() {
+		hunks = e.diffCache.hunksSBS
+	}
+	if len(hunks) == 0 {
+		return
+	}
+	target := hunks[0]
+	if dir >= 0 {
+		found := false
+		for _, h := range hunks {
+			if h > e.diffRow {
+				target = h
+				found = true
+				break
+			}
+		}
+		if !found {
+			target = hunks[0]
+		}
+	} else {
+		found := false
+		for i := len(hunks) - 1; i >= 0; i-- {
+			if hunks[i] < e.diffRow {
+				target = hunks[i]
+				found = true
+				break
+			}
+		}
+		if !found {
+			target = hunks[len(hunks)-1]
+		}
+	}
+	e.diffRow = target
+	e.syncCursorFromDiffRow()
 }
 
 func chromaStyleID(tt chroma.TokenType) int {
@@ -273,56 +560,13 @@ func (e *editorModel) ensureHighlight() {
 	if e.hlValid {
 		return
 	}
-	e.hl = make([][]styledSpan, len(e.lines))
-	content := strings.Join(e.lines, "\n")
-
-	// Skip highlighting very large buffers to stay responsive.
-	if e.lexer == nil || len(content) > 400_000 {
-		e.hlValid = true
-		return
-	}
-
-	it, err := e.lexer.Tokenise(nil, content)
-	if err != nil {
-		e.hlValid = true
-		return
-	}
-
-	lineIdx := 0
-	for _, tok := range it.Tokens() {
-		sid := chromaStyleID(tok.Type)
-		parts := strings.Split(tok.Value, "\n")
-		for pi, part := range parts {
-			if pi > 0 {
-				lineIdx++
-			}
-			if lineIdx >= len(e.hl) {
-				break
-			}
-			if part != "" {
-				e.hl[lineIdx] = append(e.hl[lineIdx], styledSpan{text: part, sid: sid})
-			}
-		}
-	}
+	e.hl = tokenizeLines(e.lexer, e.lines)
 	e.hlValid = true
 }
 
 // styleIDsForLine returns a per-rune style-id slice for the given line.
 func (e *editorModel) styleIDsForLine(y int) []int {
-	runes := []rune(e.lines[y])
-	ids := make([]int, len(runes))
-	col := 0
-	if y < len(e.hl) {
-		for _, sp := range e.hl[y] {
-			for range sp.text {
-				if col < len(ids) {
-					ids[col] = sp.sid
-				}
-				col++
-			}
-		}
-	}
-	return ids
+	return styleIDsForHL(e.lines, e.hl, y)
 }
 
 // ---- selection helpers ----
@@ -711,6 +955,10 @@ func (e *editorModel) Render(r terminal.Rect, ctx ui.RenderContext) string {
 
 	if e.hexMode {
 		cursor = e.renderHex(&out, contentRows, docFocused)
+	} else if e.diffMode {
+		e.ensureHighlight()
+		e.ensureDiff()
+		cursor = e.renderDiff(&out, contentRows, docFocused)
 	} else {
 		e.ensureHighlight()
 		gutterW, textW, contentRows, curVis := e.prepareView()
@@ -787,7 +1035,7 @@ func (e *editorModel) HandleEvent(ev input.Event) bool {
 		if !e.ensureWritable() {
 			return true
 		}
-		if e.hexMode {
+		if e.hexMode || e.diffMode {
 			return true
 		}
 		e.deleteSelectionIfAny()

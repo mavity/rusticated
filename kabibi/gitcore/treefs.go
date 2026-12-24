@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -683,4 +684,100 @@ func (m *SnapshotMountManager) Release(repoRoot, commitHash string) error {
 		return entry.mount.Close()
 	}
 	return nil
+}
+
+// ParentBlob returns the file content from the snapshot commit's first parent
+// whenever relPath changed in this commit. For newly added files or root
+// commits, data is empty and changed is true so the entire file diffs as added.
+func (t *TreeFS) ParentBlob(relPath string) (data []byte, label string, changed bool) {
+	if t == nil || t.commit == nil || t.repo == nil || t.repo.repo == nil {
+		return nil, "", false
+	}
+	clean := cleanTreeRelPath(relPath)
+	if clean == "" {
+		return nil, "", false
+	}
+	if t.ChangeStatus(clean) == 0 {
+		return nil, "", false
+	}
+	if len(t.commit.ParentHashes) == 0 {
+		return []byte{}, "root", true
+	}
+	parentHash := t.commit.ParentHashes[0]
+	label = parentHash.String()
+	if len(label) > 7 {
+		label = label[:7]
+	}
+	parentCommit, err := t.repo.repo.CommitObject(parentHash)
+	if err != nil {
+		return []byte{}, label, true
+	}
+	parentTree, err := parentCommit.Tree()
+	if err != nil {
+		return []byte{}, label, true
+	}
+	f, err := parentTree.File(clean)
+	if err != nil {
+		return []byte{}, label, true
+	}
+	r, err := f.Reader()
+	if err != nil {
+		return []byte{}, label, true
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return []byte{}, label, true
+	}
+	return b, label, true
+}
+
+// HeadBlobForFile returns the HEAD commit's blob bytes for absPath if absPath
+// is a tracked file inside a Git repository.
+func HeadBlobForFile(absPath string) ([]byte, bool) {
+	if absPath == "" {
+		return nil, false
+	}
+	cleanAbs, err := filepath.Abs(absPath)
+	if err != nil {
+		return nil, false
+	}
+	repo, err := Open(filepath.Dir(cleanAbs))
+	if err != nil || repo == nil || repo.repo == nil {
+		return nil, false
+	}
+	rel, err := filepath.Rel(repo.Root(), cleanAbs)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return nil, false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+		return nil, false
+	}
+	headRef, err := repo.repo.Head()
+	if err != nil {
+		return nil, false
+	}
+	headCommit, err := repo.repo.CommitObject(headRef.Hash())
+	if err != nil {
+		return nil, false
+	}
+	headTree, err := headCommit.Tree()
+	if err != nil {
+		return nil, false
+	}
+	f, err := headTree.File(relSlash)
+	if err != nil {
+		return nil, false
+	}
+	r, err := f.Reader()
+	if err != nil {
+		return nil, false
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }

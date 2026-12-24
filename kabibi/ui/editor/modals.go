@@ -467,7 +467,8 @@ func (e *editorModel) openHelpModal() {
 		"Clipboard:    Ctrl+C (Copy), Ctrl+X (Cut), Ctrl+V (Paste)",
 		"Search:       F7 / Ctrl+F (Find), Shift+F7 / Ctrl+R (Replace), F3 / Shift+F3 (Next/Prev)",
 		"Instant Find: Lonely Alt or F7/Ctrl+F inside Find popup (type in status bar)",
-		"Modes:        F4 / Ctrl+H (Hex/Text), Alt+Z (Word Wrap), F8 / Alt+E (Encoding)",
+		"Modes:        F4 / Ctrl+H (Hex/Text), F6 / Alt+D (Diff), Alt+Z (Word Wrap), F8 / Alt+E (Encoding)",
+		"Diff Mode:    Alt+S (Side-by-Side/Unified), Alt+Down/Up or Alt+N/P (Next/Prev Hunk)",
 		"File:         F2 / Ctrl+S (Save), Esc / Ctrl+W / Ctrl+Q / F10 / Alt+X (Close)",
 	}
 	closeAction := func() { e.closeModal() }
@@ -720,6 +721,10 @@ func (e *editorModel) reopenWithEncoding(spec EncodingSpec) {
 	}
 	e.encoding = spec
 	e.syncTextFromRaw()
+	if e.diffHasBase {
+		e.decodeDiffBase()
+		e.diffDirty = true
+	}
 	e.status = "Reopened as " + spec.ShortName
 }
 

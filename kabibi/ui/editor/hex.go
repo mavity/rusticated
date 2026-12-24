@@ -121,6 +121,7 @@ func (e *editorModel) toggleHexMode() {
 		e.syncRawFromText()
 	}
 	e.hexMode = true
+	e.diffMode = false
 	e.hexReadOnly = true
 	e.hexNibble = 0
 	e.clampHexCursor()
