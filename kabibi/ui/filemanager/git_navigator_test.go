@@ -1062,3 +1062,26 @@ func TestCommitInspectorLoadingStates(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderGitNavigator_DividerDoesNotOverwriteTitle(t *testing.T) {
+	nav := &GitNavigatorState{
+		selectedIdx: 1,
+		rows: []gitcore.GraphRow{
+			{Hash: "aaaaaaa1", ShortHash: "aaaaaaa", Subject: "head", Col: 0, Prefix: "─"},
+		},
+	}
+	// At width 90, innerW=88 (vertical split at divX=52), title spans across divX.
+	title := "git: rustica"
+	buf := renderGitNavigator(90, 20, title, true, nav, false, nil, 0)
+	var row0 strings.Builder
+	for x := 0; x < buf.Width; x++ {
+		g := buf.Get(x, 0).Grapheme
+		if g == "" {
+			g = " "
+		}
+		row0.WriteString(g)
+	}
+	if !strings.Contains(row0.String(), " "+title+" ") {
+		t.Fatalf("vertical divider overwrote panel title on row 0: %q", row0.String())
+	}
+}

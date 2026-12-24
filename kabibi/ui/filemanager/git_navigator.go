@@ -529,10 +529,15 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 			leftW = min(30, innerW-1)
 		}
 		rightW := innerW - leftW - 1
-		buf.Set(innerX+leftW, 0, makeCell('┬', colorGray, colorBlue, false))
-		buf.Set(innerX+leftW, height-1, makeCell('┴', colorGray, colorBlue, false))
+		divX := innerX + leftW
+		if buf.Get(divX, 0).Grapheme == "─" {
+			buf.Set(divX, 0, makeCell('┬', colorGray, colorBlue, false))
+		}
+		if buf.Get(divX, height-1).Grapheme == "─" {
+			buf.Set(divX, height-1, makeCell('┴', colorGray, colorBlue, false))
+		}
 		for y := 0; y < bodyH; y++ {
-			buf.Set(innerX+leftW, innerY+y, makeCell('│', colorGray, colorBlue, false))
+			buf.Set(divX, innerY+y, makeCell('│', colorGray, colorBlue, false))
 		}
 		renderGraphListPane(&buf, innerX, innerY, leftW, bodyH, nav, focused)
 		if rightW > 0 {
