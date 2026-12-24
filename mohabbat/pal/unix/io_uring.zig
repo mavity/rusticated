@@ -152,10 +152,77 @@ pub const IoUring = struct {
 
     poll_gen: u32 = 0,
 
+    const SIGSYS: usize = 31;
+    const SA_SIGINFO: usize = 4;
+    const SA_RESTORER: usize = 0x0400_0000;
+    const ENOSYS_NEG: u64 = @bitCast(@as(i64, -38));
+
+    const KernelSigAction = extern struct {
+        handler: usize = 0,
+        flags: usize = 0,
+        restorer: usize = 0,
+        mask: u64 = 0,
+    };
+
+    fn x86SigRestorer() callconv(.naked) void {
+        if (@import("builtin").cpu.arch == .x86_64) {
+            asm volatile (
+                \\movq $15, %%rax
+                \\syscall
+            );
+        }
+    }
+
+    fn sigsysTrapHandler(_: c_int, _: ?*anyopaque, uctx_opt: ?*anyopaque) callconv(.c) void {
+        const uctx = uctx_opt orelse return;
+        const base: [*]u8 = @ptrCast(uctx);
+        // Rewrite the blocked syscall's return register to -ENOSYS so callers
+        // fall through to normal error handling (ppoll) instead of dying on
+        // SECCOMP_RET_TRAP (Android 12+, custom Androids, restricted sandboxes).
+        switch (@import("builtin").cpu.arch) {
+            .aarch64 => {
+                // ucontext_t -> uc_mcontext (offset 176) -> regs[0] (offset +8 = 184)
+                const x0_ptr: *align(1) u64 = @ptrCast(base + 184);
+                x0_ptr.* = ENOSYS_NEG;
+            },
+            .x86_64 => {
+                // ucontext_t -> uc_mcontext.gregs (offset 40) -> REG_RAX (13 * 8 = +104 = 144)
+                const rax_ptr: *align(1) u64 = @ptrCast(base + 144);
+                rax_ptr.* = ENOSYS_NEG;
+            },
+            else => {},
+        }
+    }
+
+    fn installSigsysGuard(old_sa: *KernelSigAction) bool {
+        var sa: KernelSigAction = .{
+            .handler = @intFromPtr(&sigsysTrapHandler),
+            .flags = SA_SIGINFO,
+            .restorer = 0,
+            .mask = 0,
+        };
+        if (@import("builtin").cpu.arch == .x86_64) {
+            sa.flags |= SA_RESTORER;
+            sa.restorer = @intFromPtr(&x86SigRestorer);
+        }
+        const res = sys.sys4(sys.NR.rt_sigaction, SIGSYS, @intFromPtr(&sa), @intFromPtr(old_sa), 8);
+        return sys.isErr(res) == null;
+    }
+
+    fn restoreSigsysGuard(old_sa: *const KernelSigAction) void {
+        _ = sys.sys4(sys.NR.rt_sigaction, SIGSYS, @intFromPtr(old_sa), 0, 8);
+    }
+
     /// Probes kernel support for io_uring and runs a NOP round-trip check to ensure
     /// both io_uring_setup and io_uring_enter are permitted and functional.
-    /// Returns null on legacy kernels, disabled sysctl, or restricted seccomp policies.
+    /// Installs a scoped SIGSYS handler for the duration of the probe so
+    /// SECCOMP_RET_TRAP policies (Android 12+, custom Androids, sandboxes) turn
+    /// into -ENOSYS and cleanly fall back to ppoll instead of killing the process.
     pub fn init(entries: u32) ?IoUring {
+        var old_sa: KernelSigAction = .{};
+        const guarded = installSigsysGuard(&old_sa);
+        defer if (guarded) restoreSigsysGuard(&old_sa);
+
         var params: Params = .{};
         const fd_res = sys.sys2(sys.NR.io_uring_setup, entries, @intFromPtr(&params));
         if (sys.isErr(fd_res) != null) return null;

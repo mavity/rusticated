@@ -133,7 +133,6 @@ func TestAssembleVegetableBashHandoff(t *testing.T) {
 	assets := AssemblyAssets{
 		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
 		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
-		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
 		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
 		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
 		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
@@ -497,7 +496,6 @@ func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
 	assets := AssemblyAssets{
 		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
 		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
-		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
 		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
 		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
 		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
@@ -695,7 +693,6 @@ func TestPolyglotHtmlTokenizer(t *testing.T) {
 	assets := AssemblyAssets{
 		BrotLinuxX86_64:        writeAsset("brot-linux-x86_64"),
 		BrotLinuxAarch64:       writeAsset("brot-linux-aarch64"),
-		BrotAndroidAarch64:     writeAsset("brot-android-aarch64"),
 		BrotDarwinX86_64:       writeAsset("brot-darwin-x86_64"),
 		BrotDarwinAarch64:      writeAsset("brot-darwin-aarch64"),
 		PlatformWindowsX86_64:  writeAsset("platform-windows-x86_64"),
@@ -825,7 +822,6 @@ func TestZstdWasmNodeAndBrowserHtmlE2E(t *testing.T) {
 	assets := AssemblyAssets{
 		BrotLinuxX86_64:         writeAsset("brot-linux-x86_64"),
 		BrotLinuxAarch64:        writeAsset("brot-linux-aarch64"),
-		BrotAndroidAarch64:      writeAsset("brot-android-aarch64"),
 		BrotDarwinX86_64:        writeAsset("brot-darwin-x86_64"),
 		BrotDarwinAarch64:       writeAsset("brot-darwin-aarch64"),
 		PlatformWindowsX86_64:   writeAsset("platform-windows-x86_64"),
