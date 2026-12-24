@@ -118,12 +118,11 @@ run() {
 }
 
 case "$TARGET" in
-    linux/x86_64)    run {{.BrotLinuxX86_64Offset}} {{.BrotLinuxX86_64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
-    linux/aarch64)   run {{.BrotLinuxAarch64Offset}} {{.BrotLinuxAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
-    android/aarch64) run {{.BrotAndroidAarch64Offset}} {{.BrotAndroidAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
-    darwin/x86_64)   run {{.BrotDarwinX86_64Offset}} {{.BrotDarwinX86_64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
-    darwin/aarch64)  run {{.BrotDarwinAarch64Offset}} {{.BrotDarwinAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
-    node)            run_node {{.PoolOffset}} {{.PoolLength}} {{.NodeStarterOffset}} {{.NodeStarterLength}} {{.NodeZstdWasmOffset}} {{.NodeZstdWasmLength}} "$@" ;;
+    linux/x86_64)                    run {{.BrotLinuxX86_64Offset}} {{.BrotLinuxX86_64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
+    linux/aarch64|android/aarch64)   run {{.BrotLinuxAarch64Offset}} {{.BrotLinuxAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
+    darwin/x86_64)                   run {{.BrotDarwinX86_64Offset}} {{.BrotDarwinX86_64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
+    darwin/aarch64)                  run {{.BrotDarwinAarch64Offset}} {{.BrotDarwinAarch64Length}} {{.PoolOffset}} {{.PoolLength}} "$@" ;;
+    node)                            run_node {{.PoolOffset}} {{.PoolLength}} {{.NodeStarterOffset}} {{.NodeStarterLength}} {{.NodeZstdWasmOffset}} {{.NodeZstdWasmLength}} "$@" ;;
     *)
         if [ -z "$PLATFORM_OVERRIDE" ]; then
             run_node {{.PoolOffset}} {{.PoolLength}} {{.NodeStarterOffset}} {{.NodeStarterLength}} {{.NodeZstdWasmOffset}} {{.NodeZstdWasmLength}} "$@"

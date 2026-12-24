@@ -198,7 +198,6 @@ pub fn build(b: *std.Build) void {
     const brot_specs = [_]BrotSpec{
         .{ .out_name = "brot-x86_64-unknown-linux-gnu", .arch = .x86_64, .os_tag = .linux },
         .{ .out_name = "brot-aarch64-unknown-linux-gnu", .arch = .aarch64, .os_tag = .linux },
-        .{ .out_name = "brot-aarch64-linux-android", .arch = .aarch64, .os_tag = .linux },
         .{ .out_name = "brot-x86_64-apple-darwin", .arch = .x86_64, .os_tag = .macos, .darwin_stub = true },
         .{ .out_name = "brot-aarch64-apple-darwin", .arch = .aarch64, .os_tag = .macos, .darwin_stub = true },
     };

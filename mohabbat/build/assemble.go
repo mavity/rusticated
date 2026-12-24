@@ -72,7 +72,6 @@ func validatePE(data []byte) (int, error) {
 type AssemblyAssets struct {
 	BrotLinuxX86_64        string
 	BrotLinuxAarch64       string
-	BrotAndroidAarch64     string
 	BrotDarwinX86_64       string
 	BrotDarwinAarch64      string
 	PlatformWindowsX86_64  string
@@ -630,10 +629,6 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 	if err != nil {
 		return err
 	}
-	brotAndroidAarch64, err := addAsset(assets.BrotAndroidAarch64, false)
-	if err != nil {
-		return err
-	}
 	brotDarwinX86_64, err := addAsset(assets.BrotDarwinX86_64, false)
 	if err != nil {
 		return err
@@ -715,41 +710,37 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 
 	// 4. Render bootstrap.sh.in
 	type BootstrapData struct {
-		BrotLinuxX86_64Offset    int64
-		BrotLinuxX86_64Length    int64
-		BrotLinuxAarch64Offset   int64
-		BrotLinuxAarch64Length   int64
-		BrotAndroidAarch64Offset int64
-		BrotAndroidAarch64Length int64
-		BrotDarwinX86_64Offset   int64
-		BrotDarwinX86_64Length   int64
-		BrotDarwinAarch64Offset  int64
-		BrotDarwinAarch64Length  int64
-		NodeStarterOffset        int64
-		NodeStarterLength        int64
-		NodeZstdWasmOffset       int64
-		NodeZstdWasmLength       int64
-		PoolOffset               int64
-		PoolLength               int64
+		BrotLinuxX86_64Offset   int64
+		BrotLinuxX86_64Length   int64
+		BrotLinuxAarch64Offset  int64
+		BrotLinuxAarch64Length  int64
+		BrotDarwinX86_64Offset  int64
+		BrotDarwinX86_64Length  int64
+		BrotDarwinAarch64Offset int64
+		BrotDarwinAarch64Length int64
+		NodeStarterOffset       int64
+		NodeStarterLength       int64
+		NodeZstdWasmOffset      int64
+		NodeZstdWasmLength      int64
+		PoolOffset              int64
+		PoolLength              int64
 	}
 
 	bData := BootstrapData{
-		BrotLinuxX86_64Offset:    brotLinuxX86_64.Offset,
-		BrotLinuxX86_64Length:    brotLinuxX86_64.Length,
-		BrotLinuxAarch64Offset:   brotLinuxAarch64.Offset,
-		BrotLinuxAarch64Length:   brotLinuxAarch64.Length,
-		BrotAndroidAarch64Offset: brotAndroidAarch64.Offset,
-		BrotAndroidAarch64Length: brotAndroidAarch64.Length,
-		BrotDarwinX86_64Offset:   brotDarwinX86_64.Offset,
-		BrotDarwinX86_64Length:   brotDarwinX86_64.Length,
-		BrotDarwinAarch64Offset:  brotDarwinAarch64.Offset,
-		BrotDarwinAarch64Length:  brotDarwinAarch64.Length,
-		NodeStarterOffset:        nodeStarterRange.Offset,
-		NodeStarterLength:        nodeStarterRange.Length,
-		NodeZstdWasmOffset:       nodeZstdRange.Offset,
-		NodeZstdWasmLength:       nodeZstdRange.Length,
-		PoolOffset:               poolOffset,
-		PoolLength:               poolLength,
+		BrotLinuxX86_64Offset:   brotLinuxX86_64.Offset,
+		BrotLinuxX86_64Length:   brotLinuxX86_64.Length,
+		BrotLinuxAarch64Offset:  brotLinuxAarch64.Offset,
+		BrotLinuxAarch64Length:  brotLinuxAarch64.Length,
+		BrotDarwinX86_64Offset:  brotDarwinX86_64.Offset,
+		BrotDarwinX86_64Length:  brotDarwinX86_64.Length,
+		BrotDarwinAarch64Offset: brotDarwinAarch64.Offset,
+		BrotDarwinAarch64Length: brotDarwinAarch64.Length,
+		NodeStarterOffset:       nodeStarterRange.Offset,
+		NodeStarterLength:       nodeStarterRange.Length,
+		NodeZstdWasmOffset:      nodeZstdRange.Offset,
+		NodeZstdWasmLength:      nodeZstdRange.Length,
+		PoolOffset:              poolOffset,
+		PoolLength:              poolLength,
 	}
 
 	bootTmplPath := filepath.Join(templatesDir, "bootstrap.sh.in")

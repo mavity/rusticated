@@ -471,11 +471,6 @@ func Build(opts Options) (string, error) {
 			OutFileName: "brot-aarch64-unknown-linux-gnu",
 		},
 		{
-			Name:        "brot-aarch64-android",
-			ZigTarget:   "aarch64-linux",
-			OutFileName: "brot-aarch64-linux-android",
-		},
-		{
 			Name:        "brot-x86_64-darwin",
 			ZigTarget:   "x86_64-macos",
 			DarwinStub:  darwinStubTbd,
@@ -599,7 +594,6 @@ func Build(opts Options) (string, error) {
 		brotNames := []string{
 			"brot-x86_64-unknown-linux-gnu",
 			"brot-aarch64-unknown-linux-gnu",
-			"brot-aarch64-linux-android",
 			"brot-x86_64-apple-darwin",
 			"brot-aarch64-apple-darwin",
 		}
@@ -618,7 +612,6 @@ func Build(opts Options) (string, error) {
 		assemblyAssets := AssemblyAssets{
 			BrotLinuxX86_64:        brotPaths["brot-x86_64-unknown-linux-gnu"],
 			BrotLinuxAarch64:       brotPaths["brot-aarch64-unknown-linux-gnu"],
-			BrotAndroidAarch64:     brotPaths["brot-aarch64-linux-android"],
 			BrotDarwinX86_64:       brotPaths["brot-x86_64-apple-darwin"],
 			BrotDarwinAarch64:      brotPaths["brot-aarch64-apple-darwin"],
 			PlatformWindowsX86_64:  builtBins["platform-windows-x86_64"],
