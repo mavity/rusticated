@@ -698,7 +698,7 @@ func renderGraphListPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, f
 			for li, lbl := range labels {
 				alt := rowAlt != (li%2 == 1)
 				badgeBG := branchBadgeColor(r.ColorIdx, alt)
-				prefixFG := blendColor(0x000000, badgeBG, 0.45)
+				prefixFG := blendColor(0x000000, badgeBG, 0.58)
 				writeBadge := func(s string, fg terminal.Color) {
 					for _, rn := range s {
 						rw := runewidth.RuneWidth(rn)
@@ -805,19 +805,26 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 		if h > 9 {
 			rowY++ // blank line before message
 		}
-		msgLines := strings.Split(strings.TrimRight(d.FullMessage, "\n"), "\n")
-		maxMsg := (endY - rowY) / 2
-		if maxMsg < 2 {
-			maxMsg = 2
+		maxMsg := h / 2
+		if maxMsg < 1 {
+			maxMsg = 1
 		}
-		for i, line := range msgLines {
-			if rowY >= endY || i >= maxMsg {
+		avail := endY - rowY
+		if len(d.Files) > 0 && avail >= 3 && maxMsg > avail-2 {
+			maxMsg = avail - 2
+		} else if maxMsg > avail {
+			maxMsg = avail
+		}
+		wrapped, truncated := wrapCommitMessage(d.FullMessage, w, maxMsg, h <= 7)
+		for i, wl := range wrapped {
+			if rowY >= endY {
 				break
 			}
-			if h <= 7 && strings.TrimSpace(line) == "" {
-				continue
+			line := wl.text
+			if truncated && i == len(wrapped)-1 {
+				line = truncateWithEllipsis(line, w)
 			}
-			drawClippedText(buf, x, rowY, w, line, colorWhite, colorBlue, i == 0)
+			drawClippedText(buf, x, rowY, w, line, colorWhite, colorBlue, wl.bold)
 			rowY++
 		}
 	}
@@ -906,6 +913,95 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 		}
 		colX += colW + 1 // 1-space gap between columns
 	}
+}
+
+type wrappedMsgLine struct {
+	text string
+	bold bool
+}
+
+func wrapCommitMessage(msg string, width, maxLines int, skipBlank bool) ([]wrappedMsgLine, bool) {
+	if width <= 0 || maxLines <= 0 {
+		return nil, false
+	}
+	rawLines := strings.Split(strings.TrimRight(msg, "\r\n"), "\n")
+	var out []wrappedMsgLine
+	for i, raw := range rawLines {
+		raw = strings.TrimRight(raw, "\r")
+		if skipBlank && strings.TrimSpace(raw) == "" {
+			continue
+		}
+		bold := i == 0
+		if raw == "" {
+			if len(out) >= maxLines {
+				return out, true
+			}
+			out = append(out, wrappedMsgLine{text: "", bold: bold})
+			continue
+		}
+		rest := raw
+		for rest != "" {
+			chunk, rem := takeWrappedLine(rest, width)
+			if len(out) >= maxLines {
+				return out, true
+			}
+			out = append(out, wrappedMsgLine{text: chunk, bold: bold})
+			rest = rem
+		}
+	}
+	return out, false
+}
+
+func takeWrappedLine(s string, maxW int) (string, string) {
+	if runewidth.StringWidth(s) <= maxW {
+		return s, ""
+	}
+	runes := []rune(s)
+	col := 0
+	lastSpace := -1
+	cut := 0
+	for i, rn := range runes {
+		rw := runewidth.RuneWidth(rn)
+		if col+rw > maxW {
+			break
+		}
+		if rn == ' ' || rn == '\t' {
+			lastSpace = i
+		}
+		col += rw
+		cut = i + 1
+	}
+	if cut == 0 {
+		return string(runes[0]), string(runes[1:])
+	}
+	if lastSpace > 0 && lastSpace < cut {
+		return strings.TrimRight(string(runes[:lastSpace]), " \t"), strings.TrimLeft(string(runes[lastSpace+1:]), " \t")
+	}
+	return string(runes[:cut]), strings.TrimLeft(string(runes[cut:]), " \t")
+}
+
+func truncateWithEllipsis(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if maxW == 1 {
+		return "…"
+	}
+	if runewidth.StringWidth(s) < maxW {
+		return s + "…"
+	}
+	var b strings.Builder
+	col := 0
+	for _, rn := range s {
+		rw := runewidth.RuneWidth(rn)
+		if col+rw > maxW-1 {
+			break
+		}
+		b.WriteRune(rn)
+		col += rw
+	}
+	b.WriteRune('…')
+	return b.String()
 }
 
 func drawClippedText(buf *CellBuf, x, y, maxW int, s string, fg, bg terminal.Color, bold bool) {
