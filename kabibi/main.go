@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"strings"
 
 	"ai"
@@ -57,8 +58,8 @@ Flags:
   -h, --help             Show this help
       --version          Show the Kabibi version
       --check-update     Check whether a newer Kabibi is available on kabi.bi
-      --update           Download and replace Kabibi if a newer version is available
-      --force-update     Download and replace Kabibi even if versions match
+      --update           Check for a newer Kabibi, update if available, then launch
+      --force-update     Download and replace Kabibi even if versions match, then launch
 
 A single positional file path runs that file as a shell script. Other positional
 arguments are joined with spaces and sent directly to the AI as a one-shot prompt.
@@ -182,7 +183,13 @@ func runCLI(args []string, stdout, stderr io.Writer, verbose bool) int {
 		}
 	}
 	if opts.checkUpdate || opts.doUpdate || opts.forceUpdate {
-		return runSelfUpdateCLI(opts, stdout, stderr)
+		updated, target, code := runSelfUpdateCLI(opts, stdout, stderr)
+		if code != 0 || (opts.checkUpdate && !opts.doUpdate && !opts.forceUpdate) {
+			return code
+		}
+		if updated && target != "" {
+			return runUpdatedBinary(target, stripUpdateFlags(args), stdout, stderr)
+		}
 	}
 	if len(opts.mounts) > 0 {
 		mgr := mount.NewManager("", nil)
@@ -414,38 +421,65 @@ func runOneShotLine(line string, verbose bool, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
-func runSelfUpdateCLI(opts cliOptions, stdout, stderr io.Writer) int {
+func stripUpdateFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--update" || a == "--force-update" || a == "--check-update" {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func runUpdatedBinary(target string, args []string, stdout, stderr io.Writer) int {
+	cmd := exec.Command(target, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		fmt.Fprintf(stderr, "kabibi: relaunch failed: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runSelfUpdateCLI(opts cliOptions, stdout, stderr io.Writer) (updated bool, target string, exitCode int) {
 	ctx := context.Background()
 	localVer := shell.Version()
 	remote, err := update.CheckRemote(ctx, nil, update.DefaultURL)
 	if err != nil && !opts.forceUpdate {
 		fmt.Fprintf(stderr, "kabibi: update check failed: %v\n", err)
-		return 1
+		return false, "", 1
 	}
 	if opts.checkUpdate && !opts.doUpdate && !opts.forceUpdate {
 		if remote.Version == "" {
 			fmt.Fprintf(stderr, "kabibi: remote version metadata unavailable\n")
-			return 1
+			return false, "", 1
 		}
 		if update.CompareVersions(localVer, remote.Version) < 0 {
 			fmt.Fprintf(stdout, "Update available: %s -> %s\n", localVer, remote.Version)
-			return 10
+			return false, "", 10
 		}
 		fmt.Fprintf(stdout, "Kabibi %s is up to date (remote %s)\n", localVer, remote.Version)
-		return 0
+		return false, "", 0
 	}
 	if !opts.forceUpdate && remote.Version != "" && update.CompareVersions(localVer, remote.Version) >= 0 {
 		fmt.Fprintf(stdout, "Kabibi %s is already up to date (remote %s)\n", localVer, remote.Version)
-		return 0
+		return false, "", 0
 	}
 	argv0 := ""
 	if len(os.Args) > 0 {
 		argv0 = os.Args[0]
 	}
-	target, err := update.ResolveTargetPath(argv0)
+	target, err = update.ResolveTargetPath(argv0)
 	if err != nil {
 		fmt.Fprintf(stderr, "kabibi: resolve target path: %v\n", err)
-		return 1
+		return false, "", 1
 	}
 	dir := target
 	if i := strings.LastIndexAny(target, `/\`); i >= 0 {
@@ -455,23 +489,23 @@ func runSelfUpdateCLI(opts cliOptions, stdout, stderr io.Writer) int {
 	tmpPath, err := update.DownloadToTemp(ctx, nil, update.DefaultURL, dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "kabibi: download failed: %v\n", err)
-		return 1
+		return false, "", 1
 	}
 	verified, _, err := update.VerifyVegetableFile(tmpPath, remote.PoolSHA256)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		fmt.Fprintf(stderr, "kabibi: verify failed: %v\n", err)
-		return 1
+		return false, "", 1
 	}
 	if err := update.ReplaceCurrentBinary(target, tmpPath); err != nil {
 		_ = os.Remove(tmpPath)
 		fmt.Fprintf(stderr, "kabibi: replace failed: %v\n", err)
-		return 1
+		return false, "", 1
 	}
 	newVer := verified.Version
 	if newVer == "" {
 		newVer = remote.Version
 	}
 	fmt.Fprintf(stdout, "Updated Kabibi: %s -> %s (%s)\n", localVer, newVer, target)
-	return 0
+	return true, target, 0
 }

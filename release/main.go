@@ -36,7 +36,7 @@ type BuiltArtifact struct {
 
 var allTargets = []Target{
 	{ProjectDir: ".", OutputName: "mohab.html", Language: "Go", Desc: "Self-hosting Mohabbat compiler and vegetable orchestrator"},
-	{ProjectDir: "kabibi", OutputName: "kabibi.html", Language: "Go", Desc: "Flagship interactive shell with built-in AI assistant"},
+	{ProjectDir: "kabibi", OutputName: "index.html", Language: "Go", Desc: "Flagship interactive shell with built-in AI assistant"},
 	{ProjectDir: "demo", OutputName: "demo.html", Language: "Rust", Desc: "Rust asynchronous I/O, terminal control, and cancellation demo"},
 	{ProjectDir: "demo/loch", OutputName: "loch.html", Language: "Rust", Desc: "Dual-panel terminal file manager built on Ratatui"},
 	{ProjectDir: "kabibi-rust", OutputName: "kabibi-rust.html", Language: "Rust", Desc: "Rust prototype of the interactive shell and side-panel interface"},
@@ -201,7 +201,7 @@ func main() {
 
 	// Step 3: Stage website bundle into dist
 	fmt.Println("\n--------------------------------------------------------------------------------")
-	fmt.Println("🍆  [Website Bundle] Staging index.html with embedded icons, README.md, port-proxy, and .nojekyll")
+	fmt.Println("🍆  [Website Bundle] Staging README.md, port-proxy, and .nojekyll (Kabibi is dist/index.html)")
 	fmt.Println("--------------------------------------------------------------------------------")
 
 	siteAssets := []struct {
@@ -211,7 +211,7 @@ func main() {
 		{src: filepath.Join(ws, "README.md"), dst: filepath.Join(distDir, "README.md")},
 		{src: filepath.Join(ws, "release", "site", "port-proxy", "sw.js"), dst: filepath.Join(distDir, "port-proxy", "sw.js")},
 		{src: filepath.Join(ws, "release", "site", "port-proxy", "shell.html"), dst: filepath.Join(distDir, "port-proxy", "shell.html")},
-		{src: filepath.Join(distDir, "kabibi.html"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.html")},
+		{src: filepath.Join(distDir, "index.html"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.html")},
 	}
 
 	for _, sa := range siteAssets {
@@ -225,6 +225,7 @@ func main() {
 		}
 	}
 	staleAssets := []string{
+		filepath.Join(distDir, "kabibi.html"),
 		filepath.Join(distDir, "mount_fs.js"),
 		filepath.Join(distDir, "washmhost.js"),
 		filepath.Join(distDir, "net-bridge.js"),
@@ -262,11 +263,6 @@ func main() {
 	}
 	if err := os.WriteFile(filepath.Join(ws, "kabibi", "vscode", "icon.png"), extensionIcon, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "\n🍆  FAILED: stage VS Code extension icon: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := stageWebsiteIndex(ws, distDir); err != nil {
-		fmt.Fprintf(os.Stderr, "\n🍆  FAILED: stage index.html with embedded icons: %v\n", err)
 		os.Exit(1)
 	}
 

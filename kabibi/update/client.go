@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	// DefaultURL is the canonical published Kabibi vegetable URL.
-	DefaultURL = "https://kabi.bi/kabibi.html"
+	// DefaultURL is the canonical published Kabibi vegetable URL (dist/index.html served at kabi.bi).
+	DefaultURL = "https://kabi.bi/"
 	// DefaultCheckInterval throttles automatic background update checks.
 	DefaultCheckInterval = 24 * time.Hour
 )

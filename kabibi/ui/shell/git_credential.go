@@ -293,12 +293,14 @@ func nonInteractiveGitAuthMessage(host string) string {
 const (
 	githubPATCreationURL = "https://github.com/settings/tokens/new?scopes=repo&description=Kabibi"
 
-	// Dedicated Kabi.bi GitHub App credentials (separate from github-copilot).
+	// Dedicated Kabibi GitHub OAuth App credentials (separate from github-copilot).
+	// Using a classic OAuth App with scope=repo lets users authorize once for all
+	// accessible repos without per-account/per-org GitHub App installations.
 	// Per RFC 8252 §8.5, client_secret embedded in a native public client is a
 	// non-confidential app credential, not a user token. Expiring user tokens
 	// are disabled on this app so refresh does not require a secret exchange.
-	defaultGitHubOAuthClientID     = "Iv23liQOJBOYKKQplp3p"
-	defaultGitHubOAuthClientSecret = "00db13b4ad83974cb225774b051bcd86ca70b6e2"
+	defaultGitHubOAuthClientID     = "Ov23liuh1e0fr3LZKwWQ"
+	defaultGitHubOAuthClientSecret = "04c10df7994a7c9752a56aae46e139a0ee793225"
 )
 
 func oauthConfigValue(dir string, configPairs []string, host, option string) string {
@@ -389,7 +391,7 @@ func promptGitCredential(ctx context.Context, hc interp.HandlerContext, target *
 			err   error
 		)
 		if clientSecret != "" {
-			token, err = runGitHubLoopbackOAuthFlow(ctx, term, baseURL, clientID, clientSecret, http.DefaultClient, nil)
+			token, err = runGitHubLoopbackOAuthFlow(ctx, term, baseURL, clientID, clientSecret, scopes, http.DefaultClient, nil)
 			if err != nil && !errors.Is(err, ai.ErrAuthCancelled) {
 				fmt.Fprintf(hc.Stderr, "git: browser OAuth failed (%v); falling back to device flow.\n", err)
 			}
@@ -476,6 +478,7 @@ func runGitHubLoopbackOAuthFlow(
 	baseURL string,
 	clientID string,
 	clientSecret string,
+	scopes string,
 	client *http.Client,
 	onReady func(authURL, redirectURI string),
 ) (string, error) {
@@ -510,9 +513,13 @@ func runGitHubLoopbackOAuthFlow(
 	}
 	defer cb.Close()
 
+	if scopes == "" {
+		scopes = "repo"
+	}
 	params := url.Values{
 		"client_id":             {clientID},
 		"redirect_uri":          {cb.RedirectURI},
+		"scope":                 {scopes},
 		"state":                 {state},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},

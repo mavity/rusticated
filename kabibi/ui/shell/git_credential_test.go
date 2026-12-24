@@ -204,12 +204,16 @@ func TestRunGitHubLoopbackOAuthFlow(t *testing.T) {
 		server.URL,
 		"client-id-1",
 		"client-secret-1",
+		"repo",
 		server.Client(),
 		func(authURL, redirectURI string) {
 			parsed, parseErr := url.Parse(authURL)
 			if parseErr != nil {
 				t.Errorf("parse authURL: %v", parseErr)
 				return
+			}
+			if gotScope := parsed.Query().Get("scope"); gotScope != "repo" {
+				t.Errorf("authURL scope = %q, want %q", gotScope, "repo")
 			}
 			state := parsed.Query().Get("state")
 			go func() {
