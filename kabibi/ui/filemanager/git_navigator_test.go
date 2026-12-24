@@ -891,7 +891,7 @@ func TestRenderGraphListPane_InterleavedMultiBadges(t *testing.T) {
 	if got := buf.Get(18, 1).Style.Background(); got != bg0 {
 		t.Errorf("badge 2 bg = %#x, want %#x", got, bg0)
 	}
-	wantTagPrefixFG := blendColor(0x000000, bg0, 0.45)
+	wantTagPrefixFG := blendColor(0x000000, bg0, 0.58)
 	for x := 19; x < 23; x++ { // "tag:"
 		if got := buf.Get(x, 1).Style.Foreground(); got != wantTagPrefixFG {
 			t.Errorf("tag prefix cell %d (%q) fg = %#x, want %#x", x, buf.Get(x, 1).Grapheme, got, wantTagPrefixFG)
@@ -937,5 +937,43 @@ func TestRenderGraphListPane_VerticallyStackedSameBranchBadgesAlternate(t *testi
 	}
 	if got := buf.Get(3, 3).Style.Background(); got != bg0 {
 		t.Errorf("row 3 badge bg = %#x, want primary %#x", got, bg0)
+	}
+}
+
+func TestCommitInspectorWrapsAndCapsMessageAtHalfHeight(t *testing.T) {
+	longSubject := "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda"
+	body := strings.Repeat("word ", 40)
+	nav := &GitNavigatorState{
+		selectedIdx: 1,
+		detail: gitcore.CommitDetail{
+			Hash:        "abc1234",
+			FullMessage: longSubject + "\n\n" + body,
+			Files:       []gitcore.CommitFileChange{{Path: "x.go", Status: 'M'}},
+		},
+	}
+	// Width 28 forces wrapping; height 10 caps message to 5 lines (h/2).
+	buf := NewCellBuf(28, 10)
+	renderCommitInspectorPane(&buf, 0, 0, 28, 10, nav)
+	var rows []string
+	for y := 0; y < buf.Height; y++ {
+		var line strings.Builder
+		for x := 0; x < buf.Width; x++ {
+			g := buf.Get(x, y).Grapheme
+			if g == "" {
+				g = " "
+			}
+			line.WriteString(g)
+		}
+		rows = append(rows, line.String())
+	}
+	full := strings.Join(rows, "\n")
+	if !strings.Contains(full, "gamma") || !strings.Contains(full, "delta") {
+		t.Fatalf("expected long commit subject to wrap and show later words:\n%s", full)
+	}
+	if !strings.Contains(full, "…") {
+		t.Fatalf("expected excessive wrapped message to be truncated with '…':\n%s", full)
+	}
+	if !strings.Contains(full, "◈1 updated") || !strings.Contains(full, "x.go") {
+		t.Fatalf("expected files section to remain visible below capped message:\n%s", full)
 	}
 }
