@@ -977,3 +977,88 @@ func TestCommitInspectorWrapsAndCapsMessageAtHalfHeight(t *testing.T) {
 		t.Fatalf("expected files section to remain visible below capped message:\n%s", full)
 	}
 }
+
+func TestCommitInspectorLoadingStates(t *testing.T) {
+	t.Run("first_load_shows_ghost_icons", func(t *testing.T) {
+		nav := &GitNavigatorState{
+			selectedIdx:   1,
+			detailLoading: true,
+			detail: gitcore.CommitDetail{
+				Hash:        "abc1234",
+				FullMessage: "Initial",
+			},
+		}
+		buf := NewCellBuf(40, 8)
+		renderCommitInspectorPane(&buf, 0, 0, 40, 8, nav)
+		var lines []string
+		for y := 0; y < buf.Height; y++ {
+			var b strings.Builder
+			for x := 0; x < buf.Width; x++ {
+				g := buf.Get(x, y).Grapheme
+				if g == "" {
+					g = " "
+				}
+				b.WriteString(g)
+			}
+			lines = append(lines, b.String())
+		}
+		full := strings.Join(lines, "\n")
+		if strings.Contains(full, "loading") {
+			t.Fatalf("must not show 'loading' placeholder:\n%s", full)
+		}
+		wantPlaceholder := "✚   ◈   ✕"
+		foundY := -1
+		for y, l := range lines {
+			if strings.Contains(l, wantPlaceholder) {
+				foundY = y
+				break
+			}
+		}
+		if foundY < 0 {
+			t.Fatalf("expected ghost icons %q:\n%s", wantPlaceholder, full)
+		}
+		if got := buf.Get(0, foundY).Style.Foreground(); got != colorGhostNavy {
+			t.Errorf("ghost icon fg = %#x, want colorGhostNavy %#x", got, colorGhostNavy)
+		}
+	})
+
+	t.Run("switching_retains_previous_files_duller", func(t *testing.T) {
+		nav := &GitNavigatorState{
+			selectedIdx:   1,
+			detailLoading: true,
+			detail: gitcore.CommitDetail{
+				Hash:        "def5678",
+				FullMessage: "Next commit",
+				Files: []gitcore.CommitFileChange{
+					{Path: "a.go", Status: 'A'},
+					{Path: "m.go", Status: 'M'},
+					{Path: "d.go", Status: 'D'},
+				},
+			},
+		}
+		buf := NewCellBuf(60, 8)
+		renderCommitInspectorPane(&buf, 0, 0, 60, 8, nav)
+		hdrY := -1
+		for y := 0; y < buf.Height; y++ {
+			if buf.Get(0, y).Grapheme == string(glyphAdded) {
+				hdrY = y
+				break
+			}
+		}
+		if hdrY < 0 {
+			t.Fatal("expected retained '✚1 added' header row while loading")
+		}
+		if got := buf.Get(0, hdrY).Style.Foreground(); got != colorGhostNavy {
+			t.Errorf("stale icon fg = %#x, want colorGhostNavy %#x", got, colorGhostNavy)
+		}
+		if got := buf.Get(1, hdrY).Style.Foreground(); got != colorFadedGreen {
+			t.Errorf("stale added header fg = %#x, want colorFadedGreen %#x", got, colorFadedGreen)
+		}
+		if buf.Get(1, hdrY).Style.HasAttribute(terminal.CharBold) {
+			t.Errorf("stale header should not be bold")
+		}
+		if got := buf.Get(0, hdrY+1).Style.Foreground(); got != colorFadedMeta {
+			t.Errorf("stale file path fg = %#x, want colorFadedMeta %#x", got, colorFadedMeta)
+		}
+	})
+}

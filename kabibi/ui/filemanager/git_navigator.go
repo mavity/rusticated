@@ -350,7 +350,9 @@ func (n *GitNavigatorState) refreshDetail() {
 		return
 	}
 
-	// Populate header fields immediately from GraphRow while files diff runs async.
+	// Populate header fields immediately from GraphRow while files diff runs async,
+	// retaining previous files so the pane shows dull stale state instead of flashing.
+	prevFiles := n.detail.Files
 	n.detail = gitcore.CommitDetail{
 		Hash:          row.Hash,
 		ShortHash:     row.ShortHash,
@@ -362,6 +364,7 @@ func (n *GitNavigatorState) refreshDetail() {
 		Branches:      append([]string(nil), row.Branches...),
 		Tags:          append([]string(nil), row.Tags...),
 		IsWorkingTree: row.IsWorkingTree,
+		Files:         prevFiles,
 	}
 	n.detailErr = ""
 	n.detailLoading = true
@@ -835,11 +838,13 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	if rowY >= endY {
 		return
 	}
-	if nav.detailLoading {
-		drawClippedText(buf, x, rowY, w, "Files (loading…)", colorYellow, colorBlue, true)
-		return
-	}
+	stale := nav.detailLoading
 	if len(d.Files) == 0 {
+		if stale {
+			placeholder := fmt.Sprintf("%c   %c   %c  ", glyphAdded, glyphModified, glyphDeleted)
+			drawClippedText(buf, x, rowY, w, placeholder, colorGhostNavy, colorBlue, false)
+			return
+		}
 		drawClippedText(buf, x, rowY, w, "Files (0)", colorYellow, colorBlue, true)
 		return
 	}
@@ -864,13 +869,30 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	}
 	var groups []fileGroup
 	if len(added) > 0 {
-		groups = append(groups, fileGroup{glyph: glyphAdded, label: "added", color: colorGreen, iconCol: colorMutedGreen, files: added})
+		fg, iconFG := colorGreen, colorMutedGreen
+		if stale {
+			fg, iconFG = colorFadedGreen, colorGhostNavy
+		}
+		groups = append(groups, fileGroup{glyph: glyphAdded, label: "added", color: fg, iconCol: iconFG, files: added})
 	}
 	if len(updated) > 0 {
-		groups = append(groups, fileGroup{glyph: glyphModified, label: "updated", color: colorYellow, iconCol: colorMutedYellow, files: updated})
+		fg, iconFG := colorYellow, colorMutedYellow
+		if stale {
+			fg, iconFG = colorFadedYellow, colorGhostNavy
+		}
+		groups = append(groups, fileGroup{glyph: glyphModified, label: "updated", color: fg, iconCol: iconFG, files: updated})
 	}
 	if len(deleted) > 0 {
-		groups = append(groups, fileGroup{glyph: glyphDeleted, label: "deleted", color: colorRed, iconCol: colorMutedRed, files: deleted})
+		fg, iconFG := colorRed, colorMutedRed
+		if stale {
+			fg, iconFG = colorFadedRed, colorGhostNavy
+		}
+		groups = append(groups, fileGroup{glyph: glyphDeleted, label: "deleted", color: fg, iconCol: iconFG, files: deleted})
+	}
+
+	fileFG := colorWhite
+	if stale {
+		fileFG = colorFadedMeta
 	}
 
 	numCols := len(groups)
@@ -900,7 +922,7 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 				if idx == 0 {
 					fg = g.iconCol
 				}
-				buf.Set(col, rowY, makeCell(rn, fg, colorBlue, true))
+				buf.Set(col, rowY, makeCell(rn, fg, colorBlue, !stale))
 				col += rw
 			}
 		}
@@ -909,7 +931,7 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 			if fy >= endY {
 				break
 			}
-			drawClippedText(buf, colX, fy, colW, fp, colorWhite, colorBlue, false)
+			drawClippedText(buf, colX, fy, colW, fp, fileFG, colorBlue, false)
 		}
 		colX += colW + 1 // 1-space gap between columns
 	}
