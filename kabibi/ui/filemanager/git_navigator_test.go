@@ -1085,3 +1085,87 @@ func TestRenderGitNavigator_DividerDoesNotOverwriteTitle(t *testing.T) {
 		t.Fatalf("vertical divider overwrote panel title on row 0: %q", row0.String())
 	}
 }
+
+func TestCommitInspectorCompactHeaderAndTimestamps(t *testing.T) {
+	tz := time.FixedZone("JST", 9*3600)
+	t1 := time.Date(2026, 12, 6, 7, 35, 12, 0, tz)
+	t2 := time.Date(2026, 12, 6, 8, 10, 45, 0, time.UTC)
+
+	readRow := func(buf CellBuf, y int) string {
+		var b strings.Builder
+		for x := 0; x < buf.Width; x++ {
+			g := buf.Get(x, y).Grapheme
+			if g == "" {
+				g = " "
+			}
+			b.WriteString(g)
+		}
+		return b.String()
+	}
+
+	t.Run("matching_author_committer_single_line", func(t *testing.T) {
+		hash := "034a0ea96e90998ff513fd1006692be50d05417a"
+		nav := &GitNavigatorState{
+			selectedIdx: 1,
+			detail: gitcore.CommitDetail{
+				Hash:           hash,
+				AuthorName:     "Alice",
+				AuthorEmail:    "alice@example.com",
+				Date:           t1,
+				CommitterName:  "Alice",
+				CommitterEmail: "alice@example.com",
+				CommitterDate:  t1,
+				FullMessage:    "Msg",
+			},
+		}
+		buf := NewCellBuf(60, 6)
+		renderCommitInspectorPane(&buf, 0, 0, 60, 6, nav)
+		row0 := readRow(buf, 0)
+		if !strings.HasPrefix(row0, hash) || strings.Contains(row0, "commit ") {
+			t.Fatalf("row 0 = %q, want bare full hash %q", row0, hash)
+		}
+		row1 := readRow(buf, 1)
+		if strings.Contains(row1, "ᵃ") || strings.Contains(row1, "ᶜ") || strings.Contains(row1, "<") || strings.Contains(row1, ">") {
+			t.Fatalf("row 1 = %q, expected no ᵃ/ᶜ or <> when author==committer", row1)
+		}
+		if !strings.Contains(row1, "alice@example.com") || !strings.Contains(row1, "2026-12-06 07:35:12 +0900") {
+			t.Fatalf("row 1 = %q, missing email or full timestamp with tz", row1)
+		}
+		emailX := strings.Index(row1, "alice@example.com")
+		if !buf.Get(emailX, 1).Style.HasAttribute(terminal.CharUnderline) {
+			t.Errorf("expected email cell at x=%d to be underlined", emailX)
+		}
+	})
+
+	t.Run("differing_committer_shows_markers_and_pins_timestamp", func(t *testing.T) {
+		nav := &GitNavigatorState{
+			selectedIdx: 1,
+			detail: gitcore.CommitDetail{
+				Hash:           "034a0ea96e90998ff513fd1006692be50d05417a",
+				AuthorName:     "Junji Takakura",
+				AuthorEmail:    "j.takakura@gmail.com",
+				Date:           t1,
+				CommitterName:  "Junji Takakura",
+				CommitterEmail: "j.takakura@gmail.com",
+				CommitterDate:  t2,
+				FullMessage:    "Msg",
+			},
+		}
+		buf := NewCellBuf(48, 8)
+		renderCommitInspectorPane(&buf, 0, 0, 48, 8, nav)
+		row1 := readRow(buf, 1)
+		row2 := readRow(buf, 2)
+		if !strings.HasPrefix(row1, "ᵃ ") || !strings.HasSuffix(row1, "2026-12-06 07:35:12 +0900") {
+			t.Fatalf("author row = %q, want 'ᵃ ' prefix and pinned timestamp", row1)
+		}
+		if !strings.HasPrefix(row2, "ᶜ ") || !strings.HasSuffix(row2, "2026-12-06 08:10:45 +0000") {
+			t.Fatalf("committer row = %q, want 'ᶜ ' prefix and pinned timestamp", row2)
+		}
+		if got := buf.Get(0, 1).Style.Foreground(); got != colorGray {
+			t.Errorf("author fg = %#x, want colorGray", got)
+		}
+		if got := buf.Get(0, 2).Style.Foreground(); got != colorFadedMeta {
+			t.Errorf("committer fg = %#x, want colorFadedMeta", got)
+		}
+	})
+}

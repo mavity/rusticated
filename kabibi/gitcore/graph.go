@@ -62,6 +62,9 @@ type GraphRow struct {
 	AuthorName        string
 	AuthorEmail       string
 	Date              time.Time
+	CommitterName     string
+	CommitterEmail    string
+	CommitterDate     time.Time
 	Subject           string
 	FullMessage       string
 	Branches          []string
@@ -97,6 +100,9 @@ type CommitDetail struct {
 	AuthorName    string
 	AuthorEmail   string
 	Date          time.Time
+	CommitterName  string
+	CommitterEmail string
+	CommitterDate  time.Time
 	FullMessage   string
 	Branches      []string
 	Tags          []string
@@ -584,6 +590,9 @@ func (w *GraphWalker) LoadNext(limit int) []GraphRow {
 			AuthorName:        c.Author.Name,
 			AuthorEmail:       c.Author.Email,
 			Date:              c.Author.When,
+			CommitterName:     c.Committer.Name,
+			CommitterEmail:    c.Committer.Email,
+			CommitterDate:     c.Committer.When,
 			Subject:           firstCommitLine(c.Message),
 			FullMessage:       strings.TrimRight(c.Message, "\r\n"),
 			Branches:          append([]string(nil), w.branchesByHash[c.Hash]...),
@@ -657,9 +666,12 @@ func (w *GraphWalker) DetailContext(ctx context.Context, row GraphRow) (CommitDe
 		Hash:        row.Hash,
 		ShortHash:   row.ShortHash,
 		Parents:     append([]string(nil), row.Parents...),
-		AuthorName:  c.Author.Name,
-		AuthorEmail: c.Author.Email,
-		Date:        c.Author.When,
+		AuthorName:     c.Author.Name,
+		AuthorEmail:    c.Author.Email,
+		Date:           c.Author.When,
+		CommitterName:  c.Committer.Name,
+		CommitterEmail: c.Committer.Email,
+		CommitterDate:  c.Committer.When,
 		FullMessage: strings.TrimRight(c.Message, "\r\n"),
 		Branches:    append([]string(nil), row.Branches...),
 		Tags:        append([]string(nil), row.Tags...),
