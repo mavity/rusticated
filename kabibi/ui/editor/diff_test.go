@@ -213,20 +213,16 @@ func TestDiffUnifiedAndSideBySideWrapAndHunks(t *testing.T) {
 		t.Fatalf("expected SBS badge on wide terminal, got %q", diffRowText(buf, 13))
 	}
 
-	// Word wrap is enabled by default; verify Alt+Z toggles it off and back on.
+	// Word wrap is enabled by default; verify Alt+Z toggles it off and back on,
+	// and continuation rows leave the line-number gutter blank without "↪" markers.
 	if !ed.wrapMode {
 		t.Fatal("expected wrapMode to be enabled by default")
 	}
 	buf = renderToBuf(t, ed, 110, 14)
-	sawWrapMarker := false
 	for y := 1; y < 13; y++ {
 		if strings.Contains(diffRowText(buf, y), "↪") {
-			sawWrapMarker = true
-			break
+			t.Fatalf("unexpected ↪ wrap marker in Side-by-Side diff row %d: %q", y, diffRowText(buf, y))
 		}
-	}
-	if !sawWrapMarker {
-		t.Fatal("expected ↪ wrap continuation marker in Side-by-Side wrapped diff")
 	}
 	ed.HandleEvent(input.KeyPressEvent{Code: 'z', Mod: input.ModAlt})
 	if ed.wrapMode {
@@ -243,15 +239,10 @@ func TestDiffUnifiedAndSideBySideWrapAndHunks(t *testing.T) {
 	if !strings.Contains(diffRowText(buf, 13), "UNI") {
 		t.Fatalf("expected UNI badge after Alt+S, got %q", diffRowText(buf, 13))
 	}
-	sawWrapMarker = false
 	for y := 1; y < 13; y++ {
 		if strings.Contains(diffRowText(buf, y), "↪") {
-			sawWrapMarker = true
-			break
+			t.Fatalf("unexpected ↪ wrap marker in Unified diff row %d: %q", y, diffRowText(buf, y))
 		}
-	}
-	if !sawWrapMarker {
-		t.Fatal("expected ↪ wrap continuation marker in Unified wrapped diff")
 	}
 
 	// Hunk navigation with Alt+Down / Alt+Up.

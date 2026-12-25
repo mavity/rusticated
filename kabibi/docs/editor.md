@@ -18,7 +18,7 @@ The editor occupies the full terminal rectangle and consists of three vertical r
    - **Line-number gutter** (`#00004E` background, `#94A3B8` numbers, `#FFD700` for the current line) in Text mode, or **8-digit hex address column** (`%08X: `) in Hex mode.
    - **Syntax-highlighted text** via `chroma/v2` whole-buffer tokenization (cached, skipped for buffers > 400 KB) with 24-bit RGB foreground colors.
    - **Grapheme-cluster cursor math** so combining marks and wide runes snap cleanly to grapheme boundaries.
-   - **Word wrap (`Alt+Z`, on by default):** toggles line wrapping on/off in Text mode and in both Unified and Side-by-Side Diff modes. When enabled, horizontal scrolling resets to column 0, long lines wrap at the viewport width without splitting multi-column grapheme clusters, and continuation rows in Diff mode display a `↪` gutter marker while keeping left/right sides aligned in Side-by-Side mode.
+   - **Word wrap (`Alt+Z`, on by default):** toggles line wrapping on/off in Text mode and in both Unified and Side-by-Side Diff modes. When enabled, horizontal scrolling resets to column 0, long lines wrap at the viewport width without splitting multi-column grapheme clusters, and continuation rows leave the line-number gutter blank while keeping left/right sides aligned in Side-by-Side mode.
    - **Right-edge scrollbar** column and **clipboard** integration via `atotto/clipboard` with an in-app register fallback.
 3. **Status bar (row `H-1`)** — 1-row footer that adapts its color and content to the active state:
    - **Left:** cursor coordinates formatted with locale-aware grouping as `line:col - charOff[byteOff]`, followed by instant-search input or transient status messages.

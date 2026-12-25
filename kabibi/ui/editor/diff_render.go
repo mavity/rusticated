@@ -282,8 +282,6 @@ func (e *editorModel) renderDiffUnified(out *terminal.CellBuf, contentRows int, 
 						drawEditorText(out, signX, y, "-", 1, delSignStyle)
 					}
 				}
-			} else if gutterW >= 2 {
-				drawEditorText(out, gutterW-2, y, "↪", 1, gutterBgStyle)
 			}
 
 			drawDiffCellSlice(out, gutterW, y, textW, cells, startCol, r.kind)
@@ -447,8 +445,6 @@ func (e *editorModel) renderDiffSideBySide(out *terminal.CellBuf, contentRows in
 				if r.leftKind == diffDeleted && leftGutterW >= 2 {
 					drawEditorText(out, leftGutterW-2, y, "-", 1, delSignStyle)
 				}
-			} else if r.leftLine >= 0 && leftGutterW >= 2 {
-				drawEditorText(out, leftGutterW-2, y, "↪", 1, gutterBgStyle)
 			}
 			drawDiffCellSlice(out, leftGutterW, y, leftTextW, lc, startCol, lk)
 
@@ -461,8 +457,6 @@ func (e *editorModel) renderDiffSideBySide(out *terminal.CellBuf, contentRows in
 				if r.rightKind == diffAdded && rightGutterW >= 2 {
 					drawEditorText(out, rightX+rightGutterW-2, y, "+", 1, addSignStyle)
 				}
-			} else if r.rightLine >= 0 && rightGutterW >= 2 {
-				drawEditorText(out, rightX+rightGutterW-2, y, "↪", 1, gutterBgStyle)
 			}
 			drawDiffCellSlice(out, rightX+rightGutterW, y, rightTextW, rc, startCol, rk)
 		}
