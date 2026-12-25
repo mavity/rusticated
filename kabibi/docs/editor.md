@@ -79,9 +79,10 @@ Pressing `F4` or `Ctrl+H` toggles between **Text** and **Hex** views, synchroniz
 - **`F3`** / **`Shift+F3`** jump to the next / previous match (wrapping around the buffer).
 - In Hex mode, queries prefixed with `0x` (e.g. `0x4D5A` or `0x4D 5A`) search raw hex byte sequences; all other queries search literal byte strings.
 
-### Instant Search (Lonely `Alt`)
-- Pressing a lonely `Alt` key—or pressing `F7` / `Ctrl+F` while the Find modal is already open—switches to incremental search right inside the status bar (`Find: <query>`).
+### Instant Search
+- Pressing `F7` / `Ctrl+F` while the Find modal is already open switches to incremental search right inside the status bar (`Find: <query>`). (Lonely `Alt` is intentionally left unbound so it does not conflict with macOS `Option` Unicode input or other shortcuts.)
 - Each keystroke updates the match from the starting position; `Enter`, `F3`, or `Down` advances to the next match; `Shift+F3` or `Up` moves to the previous match; `Esc` cancels and restores the original cursor (or hex byte) position.
+- When `F3` / `Shift+F3` scrolls a match into view, the viewport keeps a directional margin of roughly 1/4 of the screen height from the edge (clamped at the very start or end of the file).
 
 ---
 
@@ -156,8 +157,7 @@ Both the base file and the current buffer are tokenized independently with Chrom
 | `Alt+Down` / `Alt+Up` (`Alt+N` / `Alt+P`) | Jump to next / previous diff hunk (in Diff mode) |
 | `F7` / `Ctrl+F` | Find modal (press again inside modal for instant search) |
 | `Shift+F7` / `Ctrl+R` | Find & Replace modal |
-| `F3` / `Shift+F3` | Find next / previous match |
-| Lonely `Alt` | Instant incremental search in status bar |
+| `F3` / `Shift+F3` | Find next / previous match (scrolls with ~1/4 screen directional margin) |
 | `Ctrl+G` | Go To (`line`, `line:col`, `@char`, `0xhex`, `b<byte>`) |
 | `F8` / `Alt+E` | Encoding picker (Reopen / Save As) |
 | `Alt+Z` | Toggle word wrap |

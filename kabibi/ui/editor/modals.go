@@ -466,7 +466,7 @@ func (e *editorModel) openHelpModal() {
 		"Selection:    Shift+Arrows/Home/End/PgUp/PgDn, Ctrl+A (All)",
 		"Clipboard:    Ctrl+C (Copy), Ctrl+X (Cut), Ctrl+V (Paste)",
 		"Search:       F7 / Ctrl+F (Find), Shift+F7 / Ctrl+R (Replace), F3 / Shift+F3 (Next/Prev)",
-		"Instant Find: Lonely Alt or F7/Ctrl+F inside Find popup (type in status bar)",
+		"Instant Find: F7 / Ctrl+F inside Find popup (type in status bar)",
 		"Modes:        F4 / Ctrl+H (Hex/Text), F6 / Alt+D (Diff), Alt+Z (Word Wrap), F8 / Alt+E (Encoding)",
 		"Diff Mode:    Alt+S (Side-by-Side/Unified), Alt+Down/Up or Alt+N/P (Next/Prev Hunk)",
 		"File:         F2 / Ctrl+S (Save), Esc / Ctrl+W / Ctrl+Q / F10 / Alt+X (Close)",

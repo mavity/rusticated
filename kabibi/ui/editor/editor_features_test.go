@@ -508,12 +508,11 @@ func TestEditorStatusBarLayoutGutterF1AndInstantSearch(t *testing.T) {
 		t.Fatal("Escape did not close instant search")
 	}
 
-	// Lonely Alt also triggers instant search
+	// Lonely Alt must NOT hijack editing into instant search (e.g. macOS Option).
 	editorKey(ed, input.KeyLeftAlt, 0, "")
-	if !ed.instantSearch {
-		t.Fatal("lonely KeyLeftAlt did not activate instant search")
+	if ed.instantSearch {
+		t.Fatal("lonely KeyLeftAlt should not activate instant search")
 	}
-	editorKey(ed, input.KeyEscape, 0, "")
 
 	// Ctrl+H toggles Hex mode
 	editorKey(ed, 'h', input.ModCtrl, "")
@@ -523,6 +522,62 @@ func TestEditorStatusBarLayoutGutterF1AndInstantSearch(t *testing.T) {
 	editorKey(ed, 'h', input.ModCtrl, "")
 	if ed.hexMode {
 		t.Fatal("Ctrl+H did not toggle hex mode off")
+	}
+}
+
+func TestFindNextDirectionalScrollMargin(t *testing.T) {
+	lines := make([]string, 100)
+	for i := range lines {
+		lines[i] = "filler line"
+	}
+	lines[2] = "needle near start"
+	lines[50] = "needle in middle"
+	lines[97] = "needle near end"
+
+	ed := NewReadOnlyContentEditor("scroll.txt", []byte(strings.Join(lines, "\n")))
+	ed.wrapMode = false
+	ed.width = 80
+	ed.height = 22 // contentRows = 20 -> margin = 5 (1/4 of screen)
+	ed.top = 0
+	ed.cy = 0
+	ed.cx = 0
+	ed.search.query = "needle"
+
+	// Forward jump to line 50: should appear ~1/4 from bottom edge, not pinned to row 19.
+	if !ed.findNext(1) {
+		t.Fatal("findNext(1) to line 2 failed")
+	}
+	ed.Render(ui.Rect{W: 80, H: 22}, ui.RenderContext{Focused: true})
+	if !ed.findNext(1) {
+		t.Fatal("findNext(1) to line 50 failed")
+	}
+	ed.Render(ui.Rect{W: 80, H: 22}, ui.RenderContext{Focused: true})
+	screenRow := ed.cy - ed.top
+	if screenRow != 14 {
+		t.Fatalf("forward find screenRow = %d (top=%d, cy=%d), want 14 (5 rows from bottom)", screenRow, ed.top, ed.cy)
+	}
+
+	// Backward jump from line 97 back to line 50: should appear ~1/4 from top edge.
+	ed.cy = 97
+	ed.cx = 0
+	ed.top = 80
+	if !ed.findNext(-1) {
+		t.Fatal("findNext(-1) to line 50 failed")
+	}
+	ed.Render(ui.Rect{W: 80, H: 22}, ui.RenderContext{Focused: true})
+	screenRow = ed.cy - ed.top
+	if screenRow != 5 {
+		t.Fatalf("backward find screenRow = %d (top=%d, cy=%d), want 5 (5 rows from top)", screenRow, ed.top, ed.cy)
+	}
+
+	// Near start of file: clamps cleanly at top = 0.
+	ed.cx = 0
+	if !ed.findNext(-1) {
+		t.Fatal("findNext(-1) to line 2 failed")
+	}
+	ed.Render(ui.Rect{W: 80, H: 22}, ui.RenderContext{Focused: true})
+	if ed.top != 0 {
+		t.Fatalf("near start find top = %d, want 0", ed.top)
 	}
 }
 

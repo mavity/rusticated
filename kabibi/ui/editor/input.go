@@ -120,12 +120,6 @@ func (e *editorModel) handleKeyEvent(ev input.KeyPressEvent) {
 	isCmd := ev.Mod.Contains(input.ModSuper) || ev.Mod.Contains(input.ModMeta)
 	ch := unicode.ToLower(ev.Code)
 
-	// Lonely Alt key opens instant-search-as-you-type in the status bar.
-	if (ev.Code == input.KeyLeftAlt || ev.Code == input.KeyRightAlt) && !hasCtrl && !hasShift && !isCmd {
-		e.beginInstantSearch()
-		return
-	}
-
 	// Global editor shortcuts (work in both Text and Hex modes).
 	switch {
 	case ev.Code == input.KeyF1 && !hasCtrl && !hasAlt && !hasShift && !isCmd:
