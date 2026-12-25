@@ -41,17 +41,20 @@ The commit tree uses compact Unicode lane glyphs, per-branch colors, and tempora
 
 Displays metadata and file changes for the highlighted commit (or working tree):
 
-- **Header:** Full commit hash, author and timestamp, parent hashes (for merges), branch/tag refs, and the full multiline commit message.
+- **Header:** Full commit hash, author/committer (`ᵃ`/`ᶜ` when they differ) with underlined email and pinned full timestamp, parent hashes (for merges), branch/tag refs, and the wrapped multiline commit message.
 - **Body:** Changed files grouped into side-by-side columns (`✚<n> added`, `◈<n> updated`, `✕<n> deleted`) separated by a single space.
+- **Right-split focus (`Right` / `Left`):** When the inspector sits on the **right** (vertical split), pressing `Right` moves focus from the commit graph into the inspector panel and `Left` (or `Esc`) returns focus to the graph. When the inspector sits on the **bottom** (horizontal split), `Left`/`Right` do not enter it. While focused in the inspector, `Up`/`Down` move across interactive rows (commit metadata + changed files): `Enter` on a changed file opens it in the built-in editor (in Diff mode by default for modified files), and `Enter` on metadata or `F4` opens the full-screen **Git Metadata Editor**.
 
 ### Key Bindings
 
 Consistent with the file manager contract, single printable characters always go to the shell prompt:
 
-- `Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End` navigate rows; `Left` and `Home` jump to the synthetic `..` row at index `0`.
+- `Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End` navigate rows; `Left` and `Home` jump to the synthetic `..` row at index `0` (when focused in the graph list).
+- `Right` enters the commit inspector when the split is vertical (inspector on the right); `Left` returns to the graph list.
+- `F4` on a commit opens the full-screen **Git Metadata Editor** for that commit.
 - `Tab` switches between the left and right file manager panels.
 - `Enter` on a commit opens Git Snapshot mode for that commit; `Enter` on `..` exits back to the repository root with `.git` focused.
-- `Esc` exits Git Navigator back to the repository root directory with `.git` focused. Running `cd <path>` in the shell exits Git Navigator or Git Snapshot mode cleanly (releasing any snapshot mount) and loads the target directory.
+- `Esc` exits Git Navigator back to the repository root directory with `.git` focused (or returns focus from the right-hand inspector to the graph list first). Running `cd <path>` in the shell exits Git Navigator or Git Snapshot mode cleanly (releasing any snapshot mount) and loads the target directory.
 - `Alt` + type performs instant search/filter across visible entries.
 
 ## 3. Read-Only Commit Snapshot View
@@ -59,11 +62,19 @@ Consistent with the file manager contract, single printable characters always go
 Opening a commit switches the pane into a virtual read-only `FilePaneWidget` backed by `gitTreeFS` over `go-git`'s `*object.Tree` (with zero disk extraction and thread-safe caching for rapid stat/readdir sweeps):
 
 - **Panel title:** Displays `<timestamp> <hash>` at the snapshot root, `<timestamp> <hash>/<dir>` one level deep, and `<timestamp> <hash>/.../<dir>` when deeper than one level below the root. When the panel is active/focused, the yellow highlight covers only `<hash>...`, leaving `<timestamp>` unhighlighted on the blue border background.
-- **Header banner:** One to three wrapped rows directly below the pane frame showing only the commit message (truncated with `…` if longer than three rows).
+- **Selectable 2–3 line commit header:** Directly below the pane frame, displays a 2–3 row commit summary (commit message preview plus compact author/timestamp/refs line). Pressing `Up` above `..` selects this header; pressing `Enter` or `F4` while selected opens the full-screen **Git Metadata Editor** for the commit.
 - **Change markers:** Files changed in the commit (relative to its first parent) display non-emoji 1-cell indicators separated by one space (matching the `✓` checkbox): `✚` added (bright green), `◈` modified (bright yellow), and `⇄` renamed (bright cyan). Directories follow the same rules: `⇄` if the directory is new and all of its files came from a single removed directory, `✚` if the directory is new, and `◈` if the directory existed in the parent and contains any change.
 - **Navigation:** Full subdirectory browsing inside the commit tree. Activating `..` at the snapshot root returns to Git Navigator with that exact commit still selected.
-- **Read & copy:** `F4` opens the selected file in the built-in editor in read-only mode (`[RO]` status indicator, mutating edits and saves blocked, full syntax highlighting). `F5` copies selected files or directories out to the opposite pane's real directory using the standard progress dialog.
+- **Read & copy:** `F4` (or `Enter`) opens the selected file in the built-in editor in read-only mode (`[RO]` status indicator, full syntax highlighting; modified files open directly in Diff mode). `F5` copies selected files or directories out to the opposite pane's real directory using the standard progress dialog.
 - **Mutation guards:** `F2` rename, `F6` move, `F7` mkdir, and `F8` delete are disabled in snapshot mode and report a read-only status message.
+
+## 4. Full-Screen Git Metadata Editor
+
+Opened via `F4` on a commit in Git Navigator mode, `Enter`/`F4` on the selectable commit header in Git Snapshot mode, or `Enter` on the metadata row inside the right-hand Commit Inspector.
+
+- **Editable fields:** multiline commit **Message** (subject + body), **Branches & Tags** (add/delete local branches and tags on that commit), **Author** (name, email, timestamp), and **Committer** (name, email, timestamp, with optional sync-with-author toggle).
+- **Read-only context:** full commit hash, parent hashes, safety indicator (`HEAD` / `rewrites N commits` / `on remote`), and the changed-files list (`Enter` opens any changed file in the diff editor; per-commit file editing is deferred until merge/rebase integration).
+- **Save semantics (`F2` / `Ctrl+S`):** ref-only edits (adding/deleting branches or tags) apply directly without changing commit hashes; metadata edits on `HEAD` amend in place; metadata edits on older commits show a confirmation summarizing affected descendant commits/branches before rewriting. `Esc` / `F10` closes (prompting if unsaved).
 
 ## 4. Userland Mounts & Native Parity
 

@@ -122,11 +122,16 @@ Diff mode is available whenever the editor has a Git comparison base that differ
 
 When a file has no Git changes (or is in Hex mode), diff mode is unavailable and the status bar remains neutral `#3A3A3A`.
 
-### Status-Bar Affordance & Controls
-- **Diff available (off):** the status bar shifts to **deep teal-green (`#1B4332`)** and displays a compact diff summary and toggle hint (`F6: Diff +A -D`).
-- **Diff mode active:** the status bar shifts to **active green-teal (`#14532D`)** and displays `DIFF (+A -D)` alongside the active layout badge (`SBS` or `UNI`).
+### Diff Comparison Bar & Status-Bar Affordance
+- **Diff comparison bar (row `1`, directly below the title bar, shown when Diff mode is active):** clearly states what is being compared against what using human-readable labels rather than Git jargon (`HEAD`, `parent`, `ours`, `theirs`):
+  - Working-tree file: e.g. `main: "Fix graph join rows"  ↔  uncommitted` (or `<short-hash> "<subject>"  ↔  uncommitted` on detached HEAD).
+  - Commit snapshot file: e.g. `<old-hash> "<old subject>"  ↔  <new-hash> "<new subject>"` (or `(new file)` on the left when newly added).
+  - Explicit file diff (`edit a.go --diff b.go`): e.g. `b.go  ↔  a.go`.
+  - In Side-by-Side layout, the left and right labels align above their respective panes separated by `│`; in Unified layout, both labels appear together across the bar.
+- **Diff available (off):** the status bar shifts to **deep teal-green (`#1B4332`)** and displays a compact diff summary and toggle hint (`F6:Diff +A -D`).
+- **Diff mode active:** the status bar shifts to **active green-teal (`#14532D`)** and displays `DIFF +A -D` alongside the active layout badge (`SBS` or `UNI`).
 - **Toggle:** **`F6`** or **`Alt+D`** enters/exits diff mode (`F5` is intentionally avoided because browsers bind it to page refresh).
-- **Shell `edit` flag:** `edit --diff <file>` opens directly in Diff mode over Git `HEAD`; accepts boolean values (`--diff=true|false|on|off|1|0|yes|no` or `--diff true|false|on|off|1|0|yes|no`). Passing any other value (e.g. `edit <file> --diff <other>` or `edit <file> --diff=<other>`) diffs `<file>` against `<other>`, returning an error if `<other>` is not found.
+- **Shell `edit` flag:** `edit --diff <file>` opens directly in Diff mode over the current branch/commit; accepts boolean values (`--diff=true|false|on|off|1|0|yes|no` or `--diff true|false|on|off|1|0|yes|no`). Passing any other value (e.g. `edit <file> --diff <other>` or `edit <file> --diff=<other>`) diffs `<file>` against `<other>`, returning an error if `<other>` is not found.
 - **Layout switch:** **`Alt+S`** toggles between **Side-by-Side** (`SBS`) and **Unified** (`UNI`). Wide terminals default to Side-by-Side; narrow terminals default to Unified.
 - **Hunk navigation:** **`Alt+Down`** / **`Alt+Up`** (and **`Alt+N`** / **`Alt+P`**) jump to the next / previous change hunk.
 

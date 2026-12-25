@@ -312,14 +312,18 @@ type FilePaneWidget struct {
 	OnDispatch         func(func())
 	OnEnterGit         func(repoPath string)
 	OnOpenCommit       func(repoRoot, commitHash string, branches []string)
+	OnEditCommit       func(repoRoot, commitHash string)
+	OnOpenCommitFile   func(repoRoot, commitHash, relPath string, status byte)
 	OnExitGit          func(repoRoot string)
 	OnExitSnapshot     func(repoRoot, commitHash string)
 	OnSnapshotOpenFile func(treeFS *gitcore.TreeFS, relPath, displayPath string)
 
 	mode                PaneMode
 	nav                 *GitNavigatorState
-	snapshotBanner      string
-	snapshotTitlePrefix string
+	snapshotBanner         string
+	snapshotMetaLine       string
+	snapshotHeaderSelected bool
+	snapshotTitlePrefix    string
 	snapshotRepoRoot    string
 	snapshotCommitHash  string
 	snapshotMountPath   string
@@ -1462,11 +1466,13 @@ func (w *FilePaneWidget) renderBuf(focused bool) CellBuf {
 		titlePrefix = w.snapshotTitlePrefix
 	}
 	return renderFilePane(paneRenderState{
-		Title:           w.Title,
-		TitlePrefix:     titlePrefix,
-		Dir:             w.dir,
-		SnapshotBanner:  w.snapshotBanner,
-		Width:           w.Width,
+		Title:                  w.Title,
+		TitlePrefix:            titlePrefix,
+		Dir:                    w.dir,
+		SnapshotBanner:         w.snapshotBanner,
+		SnapshotMetaLine:       w.snapshotMetaLine,
+		SnapshotHeaderSelected: w.mode == GitSnapshotMode && w.snapshotHeaderSelected,
+		Width:                  w.Width,
 		Height:          w.Height,
 		Focused:         focused,
 		Items:           w.items,
@@ -1535,6 +1541,11 @@ func (w *FilePaneWidget) SnapshotCommitHash() string {
 		return ""
 	}
 	return w.snapshotCommitHash
+}
+
+// SnapshotHeaderSelected reports whether the selectable commit header is currently highlighted.
+func (w *FilePaneWidget) SnapshotHeaderSelected() bool {
+	return w != nil && w.mode == GitSnapshotMode && w.snapshotHeaderSelected
 }
 
 // SnapshotRelPath converts an item name in the current snapshot directory to a repo-relative slash path.
@@ -1766,6 +1777,8 @@ func (w *FilePaneWidget) ResetToDirMode() {
 	w.CloseSearch()
 	w.mode = DirMode
 	w.snapshotBanner = ""
+	w.snapshotMetaLine = ""
+	w.snapshotHeaderSelected = false
 	w.snapshotTitlePrefix = ""
 	w.snapshotTreeFS = nil
 	w.snapshotMountPath = ""
@@ -1811,11 +1824,19 @@ func (w *FilePaneWidget) EnterGitSnapshot(repoRoot, commitHash string, branches 
 	}
 	msg := ""
 	ts := ""
+	metaParts := make([]string, 0, 3)
 	if treeFS != nil {
 		msg = treeFS.Message()
+		if author := treeFS.AuthorName(); author != "" {
+			metaParts = append(metaParts, author)
+		}
 		if !treeFS.ModTime().IsZero() {
 			ts = treeFS.ModTime().Local().Format("2006-01-02 15:04")
+			metaParts = append(metaParts, ts)
 		}
+	}
+	if len(branches) > 0 {
+		metaParts = append(metaParts, strings.Join(branches, ", "))
 	}
 
 	w.CloseSearch()
@@ -1825,6 +1846,8 @@ func (w *FilePaneWidget) EnterGitSnapshot(repoRoot, commitHash string, branches 
 	w.snapshotMountPath = mountPath
 	w.snapshotTreeFS = treeFS
 	w.snapshotBanner = msg
+	w.snapshotMetaLine = strings.Join(metaParts, " · ")
+	w.snapshotHeaderSelected = false
 	w.snapshotTitlePrefix = ts
 	w.service = &TreeFSService{TreeFS: treeFS, Prefix: rootVirtual}
 	w.dir = rootVirtual
@@ -1841,6 +1864,8 @@ func (w *FilePaneWidget) ExitGitSnapshot() {
 	commitHash := w.snapshotCommitHash
 	w.CloseSearch()
 	w.snapshotBanner = ""
+	w.snapshotMetaLine = ""
+	w.snapshotHeaderSelected = false
 	w.snapshotTitlePrefix = ""
 	w.snapshotTreeFS = nil
 	w.snapshotMountPath = ""
@@ -1954,6 +1979,40 @@ func (w *FilePaneWidget) HandleEvent(e input.Event) bool {
 	}
 
 	if w.mode == GitNavMode && w.nav != nil {
+		if w.nav.InspectorFocused() {
+			switch ev.String() {
+			case "left", "esc":
+				w.nav.SetInspectorFocused(false)
+				return true
+			case "up":
+				w.nav.MoveInspector(-1)
+				return true
+			case "down":
+				w.nav.MoveInspector(1)
+				return true
+			case "enter":
+				row, ok := w.nav.SelectedRow()
+				if !ok || row.IsWorkingTree || row.Hash == "" {
+					return true
+				}
+				if f, isFile := w.nav.SelectedInspectorFile(); isFile {
+					if w.OnOpenCommitFile != nil {
+						w.OnOpenCommitFile(w.nav.Root(), row.Hash, f.Path, f.Status)
+					}
+					return true
+				}
+				if w.OnEditCommit != nil {
+					w.OnEditCommit(w.nav.Root(), row.Hash)
+				}
+				return true
+			case "f4":
+				if row, ok := w.nav.SelectedRow(); ok && !row.IsWorkingTree && row.Hash != "" && w.OnEditCommit != nil {
+					w.OnEditCommit(w.nav.Root(), row.Hash)
+				}
+				return true
+			}
+			return false
+		}
 		switch ev.String() {
 		case "up":
 			w.nav.Move(-1)
@@ -1961,6 +2020,20 @@ func (w *FilePaneWidget) HandleEvent(e input.Event) bool {
 		case "down":
 			w.nav.Move(1)
 			return true
+		case "right":
+			if w.nav.IsRightSplit() {
+				if row, ok := w.nav.SelectedRow(); ok && !row.IsWorkingTree && row.Hash != "" {
+					w.nav.SetInspectorFocused(true)
+					return true
+				}
+			}
+			return false
+		case "f4":
+			if row, ok := w.nav.SelectedRow(); ok && !row.IsWorkingTree && row.Hash != "" && w.OnEditCommit != nil {
+				w.OnEditCommit(w.nav.Root(), row.Hash)
+				return true
+			}
+			return false
 		case "pgup":
 			step := max(1, w.Height-4)
 			w.nav.Move(-step)
@@ -1986,6 +2059,29 @@ func (w *FilePaneWidget) HandleEvent(e input.Event) bool {
 			return true
 		}
 		return false
+	}
+
+	if w.mode == GitSnapshotMode && w.snapshotBanner != "" {
+		if w.snapshotHeaderSelected {
+			switch ev.String() {
+			case "down":
+				w.snapshotHeaderSelected = false
+				w.selectIndex(0)
+				return true
+			case "enter", "f4":
+				if w.OnEditCommit != nil {
+					w.OnEditCommit(w.snapshotRepoRoot, w.snapshotCommitHash)
+				}
+				return true
+			case "up":
+				return true
+			case "left", "right", "home", "end", "pgup", "pgdown":
+				w.snapshotHeaderSelected = false
+			}
+		} else if ev.String() == "up" && w.selectedIdx == 0 {
+			w.snapshotHeaderSelected = true
+			return true
+		}
 	}
 
 	switch ev.String() {
