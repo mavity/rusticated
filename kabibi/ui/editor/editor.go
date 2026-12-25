@@ -94,8 +94,9 @@ type editorModel struct {
 	sel    bool
 	ax, ay int // selection anchor
 
-	search searchState
-	modal  *editorModal
+	search        searchState
+	scrollFindDir int // +1 forward, -1 backward pending scroll margin for findNext
+	modal         *editorModal
 
 	ctx ui.RenderContext
 

@@ -477,15 +477,8 @@ func (e *editorModel) prepareView() (gutterW, textW, contentRows, curVis int) {
 		textW = 1
 	}
 	if !e.wrapMode {
-		if e.cy < e.top {
-			e.top = e.cy
-		}
-		if contentRows > 0 && e.cy >= e.top+contentRows {
-			e.top = e.cy - contentRows + 1
-		}
-		if e.top < 0 {
-			e.top = 0
-		}
+		e.top = scrollTopWithFindMargin(e.top, e.cy, len(e.lines), contentRows, e.scrollFindDir)
+		e.scrollFindDir = 0
 		curVis = visualColumnForLine(e.lines[e.cy], e.cx)
 		if curVis < e.left {
 			e.left = curVis
@@ -589,15 +582,8 @@ func (e *editorModel) buildWrappedRows(textW int) ([]wrappedRowRef, [][]editorVi
 
 func (e *editorModel) renderWrappedText(out *terminal.CellBuf, gutterW, textW, contentRows int, focused bool) ui.CursorPos {
 	rows, lineCells, curRow, curCol := e.buildWrappedRows(textW)
-	if curRow < e.top {
-		e.top = curRow
-	}
-	if contentRows > 0 && curRow >= e.top+contentRows {
-		e.top = curRow - contentRows + 1
-	}
-	if e.top < 0 {
-		e.top = 0
-	}
+	e.top = scrollTopWithFindMargin(e.top, curRow, len(rows), contentRows, e.scrollFindDir)
+	e.scrollFindDir = 0
 
 	gutterBgStyle := terminal.NewStyle(colorGutterFg, colorGutterBg, 0)
 	gutterCurStyle := terminal.NewStyle(colorGutterCurFg, colorGutterBg, terminal.CharBold)

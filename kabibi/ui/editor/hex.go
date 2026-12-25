@@ -371,15 +371,8 @@ func (e *editorModel) renderHex(out *terminal.CellBuf, contentRows int, focused 
 		totalRows = 1
 	}
 	curRow := e.hexCursor / bpr
-	if curRow < e.hexTopRow {
-		e.hexTopRow = curRow
-	}
-	if contentRows > 0 && curRow >= e.hexTopRow+contentRows {
-		e.hexTopRow = curRow - contentRows + 1
-	}
-	if e.hexTopRow < 0 {
-		e.hexTopRow = 0
-	}
+	e.hexTopRow = scrollTopWithFindMargin(e.hexTopRow, curRow, totalRows, contentRows, e.scrollFindDir)
+	e.scrollFindDir = 0
 
 	addrStyle := terminal.NewStyle(colorGutterFg, colorGutterBg, 0)
 	sepStyle := terminal.NewStyle(colorHexSepFg, editorBgColor, 0)

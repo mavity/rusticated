@@ -157,6 +157,11 @@ func (e *editorModel) findNext(dir int) bool {
 	e.ay, e.ax = m.line, m.startRune
 	e.cy, e.cx = m.line, m.endRune
 	e.prefCol = visualColumnForLine(e.lines[e.cy], e.cx)
+	if dir >= 0 {
+		e.scrollFindDir = 1
+	} else {
+		e.scrollFindDir = -1
+	}
 	e.status = fmt.Sprintf("Match %s/%s", e.formatNumber(idx+1), e.formatNumber(len(e.search.matches)))
 	return true
 }
@@ -166,6 +171,10 @@ func (e *editorModel) findNextHex(dir int) bool {
 	if len(needle) == 0 || len(e.rawBytes) == 0 {
 		return false
 	}
+	scrollDir := 1
+	if dir < 0 {
+		scrollDir = -1
+	}
 	var pos int
 	if dir >= 0 {
 		start := e.hexCursor + 1
@@ -174,6 +183,7 @@ func (e *editorModel) findNextHex(dir int) bool {
 				pos = start + idx
 				e.hexCursor = pos
 				e.hexNibble = 0
+				e.scrollFindDir = scrollDir
 				e.status = fmt.Sprintf("Found at 0x%X", pos)
 				return true
 			}
@@ -181,6 +191,7 @@ func (e *editorModel) findNextHex(dir int) bool {
 		if idx := bytes.Index(e.rawBytes, needle); idx >= 0 {
 			e.hexCursor = idx
 			e.hexNibble = 0
+			e.scrollFindDir = scrollDir
 			e.status = fmt.Sprintf("Found at 0x%X (wrapped)", idx)
 			return true
 		}
@@ -189,6 +200,7 @@ func (e *editorModel) findNextHex(dir int) bool {
 			if idx := bytes.LastIndex(e.rawBytes[:e.hexCursor], needle); idx >= 0 {
 				e.hexCursor = idx
 				e.hexNibble = 0
+				e.scrollFindDir = scrollDir
 				e.status = fmt.Sprintf("Found at 0x%X", idx)
 				return true
 			}
@@ -196,12 +208,43 @@ func (e *editorModel) findNextHex(dir int) bool {
 		if idx := bytes.LastIndex(e.rawBytes, needle); idx >= 0 {
 			e.hexCursor = idx
 			e.hexNibble = 0
+			e.scrollFindDir = scrollDir
 			e.status = fmt.Sprintf("Found at 0x%X (wrapped)", idx)
 			return true
 		}
 	}
 	e.status = fmt.Sprintf("Not found: %q", e.search.query)
 	return false
+}
+
+func scrollTopWithFindMargin(top, curRow, totalRows, contentRows, dir int) int {
+	if contentRows <= 0 {
+		return max(0, top)
+	}
+	if dir != 0 {
+		margin := contentRows / 4
+		if margin < 1 && contentRows >= 4 {
+			margin = 1
+		}
+		if dir > 0 && curRow >= top+contentRows-margin {
+			top = curRow - (contentRows - 1 - margin)
+		} else if dir < 0 && curRow < top+margin {
+			top = curRow - margin
+		}
+	}
+	if curRow < top {
+		top = curRow
+	}
+	if curRow >= top+contentRows {
+		top = curRow - contentRows + 1
+	}
+	if maxTop := max(0, totalRows-contentRows); top > maxTop {
+		top = maxTop
+	}
+	if top < 0 {
+		top = 0
+	}
+	return top
 }
 
 func parseHexOrTextNeedle(q string) []byte {
