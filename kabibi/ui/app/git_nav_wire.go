@@ -74,6 +74,92 @@ func (w *AppWidget) wireGitPaneCallbacks(pane *filemanager.FilePaneWidget, side 
 	pane.OnSnapshotOpenFile = func(tfs *gitcore.TreeFS, relPath, displayPath string) {
 		w.openSnapshotEditor(pane, tfs, relPath, displayPath)
 	}
+	pane.OnEditCommit = func(repoRoot, commitHash string) {
+		w.openCommitMetadataEditor(pane, repoRoot, commitHash)
+	}
+	pane.OnOpenCommitFile = func(repoRoot, commitHash, relPath string, status byte) {
+		w.openCommitFileDiff(repoRoot, commitHash, relPath, status)
+	}
+}
+
+func (w *AppWidget) openCommitMetadataEditor(pane *filemanager.FilePaneWidget, repoRoot, commitHash string) {
+	var repo *gitcore.Repository
+	if pane != nil && pane.Navigator() != nil {
+		repo = pane.Navigator().Repository()
+	}
+	ced, err := filemanager.NewGitCommitEditor(repo, repoRoot, commitHash)
+	if err != nil {
+		w.showSlashError(fmt.Errorf("open commit metadata editor: %w", err))
+		return
+	}
+	ced.OnOpenFile = func(root, hash, relPath string, status byte) {
+		w.openCommitFileDiff(root, hash, relPath, status)
+	}
+	ced.OnSaved = func(newHash string) {
+		if pane == nil {
+			return
+		}
+		switch pane.Mode() {
+		case filemanager.GitNavMode:
+			_ = pane.EnterGitNavigator(repoRoot, newHash)
+		case filemanager.GitSnapshotMode:
+			if r, err := gitcore.Open(repoRoot); err == nil {
+				if tfs, mp, err := w.snapshotMounts.Acquire(r, newHash); err == nil {
+					_ = pane.EnterGitSnapshot(repoRoot, newHash, nil, tfs, mp)
+				}
+			}
+		}
+		w.invalidate()
+	}
+	ced.OnClose = func() {
+		w.mu.Lock()
+		w.commitEditor = nil
+		w.mu.Unlock()
+		w.invalidate()
+	}
+	w.mu.Lock()
+	w.commitEditor = ced
+	w.mu.Unlock()
+	w.invalidate()
+}
+
+func (w *AppWidget) openCommitFileDiff(repoRoot, commitHash, relPath string, status byte) {
+	repo, err := gitcore.Open(repoRoot)
+	if err != nil {
+		w.showSlashError(fmt.Errorf("open repository: %w", err))
+		return
+	}
+	tfs, err := gitcore.OpenTreeFS(repo, commitHash)
+	if err != nil {
+		w.showSlashError(fmt.Errorf("open commit tree: %w", err))
+		return
+	}
+	var data []byte
+	if status != 'D' {
+		data, err = tfs.ReadFile(relPath)
+		if err != nil {
+			w.showSlashError(fmt.Errorf("read %q: %w", relPath, err))
+			return
+		}
+	}
+	shortHash := tfs.ShortHash()
+	ed := editor.NewReadOnlyContentEditor(shortHash+":"+relPath, data)
+	if parentBlob, leftLabel, rightLabel, changed := tfs.DiffBase(relPath); changed {
+		ed.SetDiffSides(parentBlob, leftLabel, rightLabel)
+		if status == 'M' || status == 'D' {
+			ed.EnterDiffMode()
+		}
+	}
+	ed.OnCloseFunc = func() {
+		w.mu.Lock()
+		w.editor = nil
+		w.mu.Unlock()
+		w.invalidate()
+	}
+	w.mu.Lock()
+	w.editor = ed
+	w.mu.Unlock()
+	w.invalidate()
 }
 
 func (w *AppWidget) openSnapshotEditor(pane *filemanager.FilePaneWidget, tfs *gitcore.TreeFS, relPath, displayPath string) {
@@ -97,8 +183,8 @@ func (w *AppWidget) openSnapshotEditor(pane *filemanager.FilePaneWidget, tfs *gi
 		}
 		ed = editor.NewReadOnlyContentEditor(displayPath, data)
 	}
-	if parentBlob, label, changed := tfs.ParentBlob(relPath); changed {
-		ed.SetDiffBase(parentBlob, label)
+	if parentBlob, leftLabel, rightLabel, changed := tfs.DiffBase(relPath); changed {
+		ed.SetDiffSides(parentBlob, leftLabel, rightLabel)
 		if tfs.ChangeStatus(relPath) == 'M' {
 			ed.EnterDiffMode()
 		}

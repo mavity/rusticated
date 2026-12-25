@@ -340,9 +340,6 @@ func (e *editorModel) renderStatusBar(out *terminal.CellBuf) {
 			layoutTag = "SBS"
 		}
 		diffTag := fmt.Sprintf("DIFF +%d -%d %s", e.diffCache.added, e.diffCache.deleted, layoutTag)
-		if e.diffLabel != "" {
-			diffTag = fmt.Sprintf("DIFF(%s) +%d -%d %s", e.diffLabel, e.diffCache.added, e.diffCache.deleted, layoutTag)
-		}
 		rightSegs = append(rightSegs, seg{
 			text:  diffTag + " · ",
 			style: terminal.NewStyle(colorStatusGold, statusBg, terminal.CharBold),

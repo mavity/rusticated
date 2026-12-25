@@ -201,10 +201,12 @@ func paneVisibleIndexRange(firstVisibleCol, width, height int, items []fileItem)
 }
 
 type paneRenderState struct {
-	Title           string
-	TitlePrefix     string // optional unhighlighted prefix rendered before Title (e.g. snapshot timestamp)
-	Dir             string
-	SnapshotBanner  string // commit message rendered across 1..3 rows below the top frame
+	Title                  string
+	TitlePrefix            string // optional unhighlighted prefix rendered before Title (e.g. snapshot timestamp)
+	Dir                    string
+	SnapshotBanner         string // commit message rendered across 1..2 rows below the top frame
+	SnapshotMetaLine       string // optional compact author/timestamp/refs line below SnapshotBanner
+	SnapshotHeaderSelected bool   // true when the snapshot commit header is selected instead of a file entry
 	Width           int
 	Height          int
 	Focused         bool
@@ -435,23 +437,45 @@ func renderFilePane(s paneRenderState) CellBuf {
 	contentY := 1
 	listHeight := s.Height
 	if s.SnapshotBanner != "" && innerH >= 3 {
-		maxRows := 3
-		if innerH-2 < maxRows {
-			maxRows = innerH - 2
+		maxMsgRows := 2
+		if s.SnapshotMetaLine == "" {
+			maxMsgRows = 3
 		}
-		if maxRows < 1 {
-			maxRows = 1
+		if innerH-3 < maxMsgRows {
+			maxMsgRows = max(1, innerH-3)
 		}
-		bannerLines := wrapSnapshotMessage(s.SnapshotBanner, innerW-1, maxRows)
+		bannerLines := wrapSnapshotMessage(s.SnapshotBanner, innerW-1, maxMsgRows)
+		headerSel := s.SnapshotHeaderSelected && s.Focused
+		hdrBG := colorNavy
+		hdrFG := colorWhite
+		metaFG := colorGray
+		if headerSel {
+			hdrBG = colorYellow
+			hdrFG = colorNavy
+			metaFG = colorDarkGray
+		}
 		for i, line := range bannerLines {
 			rowY := 1 + i
 			for x := 1; x < s.Width-1; x++ {
-				buf.Set(x, rowY, makeCell(' ', colorWhite, colorNavy, false))
+				buf.Set(x, rowY, makeCell(' ', hdrFG, hdrBG, false))
 			}
-			drawClippedText(&buf, 2, rowY, innerW-1, line, colorWhite, colorNavy, i == 0)
+			drawClippedText(&buf, 2, rowY, innerW-1, line, hdrFG, hdrBG, i == 0)
 		}
-		contentY = 1 + len(bannerLines)
-		listHeight = s.Height - len(bannerLines)
+		headerRows := len(bannerLines)
+		if s.SnapshotMetaLine != "" && 1+headerRows < s.Height-2 {
+			rowY := 1 + headerRows
+			for x := 1; x < s.Width-1; x++ {
+				buf.Set(x, rowY, makeCell(' ', metaFG, hdrBG, false))
+			}
+			metaText := s.SnapshotMetaLine
+			if headerSel {
+				metaText += "  [Enter/F4: edit]"
+			}
+			drawClippedText(&buf, 2, rowY, innerW-1, metaText, metaFG, hdrBG, false)
+			headerRows++
+		}
+		contentY = 1 + headerRows
+		listHeight = s.Height - headerRows
 	}
 
 	grid := paneGridMetrics(s.Width, listHeight, s.Items)
@@ -482,7 +506,7 @@ func renderFilePane(s paneRenderState) CellBuf {
 					grid.colWidth,
 					s.Width-1,
 					s.Items[idx],
-					idx == selectedIdx && s.Focused,
+					idx == selectedIdx && s.Focused && !s.SnapshotHeaderSelected,
 				)
 			}
 		}

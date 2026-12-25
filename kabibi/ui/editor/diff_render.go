@@ -12,6 +12,9 @@ import (
 const (
 	colorStatusDiffAvailBg  terminal.Color = 0x1B4332
 	colorStatusDiffActiveBg terminal.Color = 0x14532D
+	colorDiffHeaderBg       terminal.Color = 0x102A3A
+	colorDiffHeaderFg       terminal.Color = 0xE2E8F0
+	colorDiffHeaderAccent   terminal.Color = 0xFFD700
 	colorDiffAddBg          terminal.Color = 0x0E3A2A
 	colorDiffAddIntraBg     terminal.Color = 0x1A6B44
 	colorDiffDelBg          terminal.Color = 0x3E1620
@@ -109,6 +112,63 @@ func (e *editorModel) handleDiffKey(ev input.KeyPressEvent) {
 			e.diffLeft += 4
 		}
 	}
+}
+
+func (e *editorModel) diffSideLabels() (left, right string) {
+	left = e.diffLabel
+	if left == "" {
+		left = "original"
+	}
+	right = e.diffRightLabel
+	if right == "" {
+		right = "uncommitted"
+	}
+	return left, right
+}
+
+func (e *editorModel) renderDiffHeaderBar(out *terminal.CellBuf) {
+	if e.height < 3 || e.width <= 0 {
+		return
+	}
+	y := 1
+	hdrStyle := terminal.NewStyle(colorDiffHeaderFg, colorDiffHeaderBg, 0)
+	leftStyle := terminal.NewStyle(colorDiffDelSign, colorDiffHeaderBg, terminal.CharBold)
+	rightStyle := terminal.NewStyle(colorDiffAddSign, colorDiffHeaderBg, terminal.CharBold)
+	arrowStyle := terminal.NewStyle(colorDiffHeaderAccent, colorDiffHeaderBg, terminal.CharBold)
+	divStyle := terminal.NewStyle(colorDiffDivFg, colorDiffHeaderBg, 0)
+
+	out.Fill(terminal.Rect{X: 0, Y: y, W: e.width, H: 1}, terminal.Cell{Grapheme: " ", Style: hdrStyle})
+	leftLabel, rightLabel := e.diffSideLabels()
+
+	if e.useSideBySideDiff() && e.width >= 24 {
+		usableW := e.width - 2
+		leftPaneW := usableW / 2
+		rightPaneW := usableW - leftPaneW
+		divX := leftPaneW
+		rightX := leftPaneW + 1
+
+		drawEditorText(out, 1, y, "-", 1, leftStyle)
+		drawEditorText(out, 3, y, truncateStringToWidth(leftLabel, max(1, leftPaneW-4)), max(1, leftPaneW-4), hdrStyle)
+		out.Set(divX, y, terminal.Cell{Grapheme: "│", Style: divStyle})
+		drawEditorText(out, rightX+1, y, "+", 1, rightStyle)
+		drawEditorText(out, rightX+3, y, truncateStringToWidth(rightLabel, max(1, rightPaneW-4)), max(1, rightPaneW-4), hdrStyle)
+		return
+	}
+
+	// Unified layout: " - <left>  ↔  + <right> "
+	sep := "  ↔  "
+	sepW := stringDisplayWidth(sep)
+	avail := max(4, e.width-2-sepW)
+	halfL := avail / 2
+	halfR := avail - halfL
+	lText := truncateStringToWidth(leftLabel, max(1, halfL))
+	rText := truncateStringToWidth(rightLabel, max(1, halfR))
+	x := 1
+	drawEditorText(out, x, y, lText, e.width-x, hdrStyle)
+	x += stringDisplayWidth(lText)
+	drawEditorText(out, x, y, sep, e.width-x, arrowStyle)
+	x += sepW
+	drawEditorText(out, x, y, rText, e.width-x, hdrStyle)
 }
 
 func (e *editorModel) renderDiff(out *terminal.CellBuf, contentRows int, focused bool) ui.CursorPos {
@@ -232,8 +292,8 @@ func (e *editorModel) renderDiffUnified(out *terminal.CellBuf, contentRows int, 
 	}
 
 	thumbStart, thumbEnd := scrollbarThumb(totalVis, contentRows, e.diffTop)
-	for row := 0; row < contentRows && row+1 < e.height-1; row++ {
-		y := row + 1
+	for row := 0; row < contentRows && row+2 < e.height-1; row++ {
+		y := row + 2
 		out.Fill(terminal.Rect{X: 0, Y: y, W: gutterW, H: 1}, terminal.Cell{Grapheme: " ", Style: gutterBgStyle})
 
 		vIdx := e.diffTop + row
@@ -295,7 +355,7 @@ func (e *editorModel) renderDiffUnified(out *terminal.CellBuf, contentRows int, 
 	}
 
 	if focused && activeVisRow >= e.diffTop && activeVisRow < e.diffTop+contentRows {
-		return ui.CursorPos{X: gutterW, Y: activeVisRow - e.diffTop + 1, Visible: true}
+		return ui.CursorPos{X: gutterW, Y: activeVisRow - e.diffTop + 2, Visible: true}
 	}
 	return ui.CursorPos{}
 }
@@ -398,8 +458,8 @@ func (e *editorModel) renderDiffSideBySide(out *terminal.CellBuf, contentRows in
 	}
 
 	thumbStart, thumbEnd := scrollbarThumb(totalVis, contentRows, e.diffTop)
-	for row := 0; row < contentRows && row+1 < e.height-1; row++ {
-		y := row + 1
+	for row := 0; row < contentRows && row+2 < e.height-1; row++ {
+		y := row + 2
 		out.Fill(terminal.Rect{X: 0, Y: y, W: leftGutterW, H: 1}, terminal.Cell{Grapheme: " ", Style: gutterBgStyle})
 		out.Set(divX, y, terminal.Cell{Grapheme: "│", Style: divStyle})
 		out.Fill(terminal.Rect{X: rightX, Y: y, W: rightGutterW, H: 1}, terminal.Cell{Grapheme: " ", Style: gutterBgStyle})
@@ -469,7 +529,7 @@ func (e *editorModel) renderDiffSideBySide(out *terminal.CellBuf, contentRows in
 	}
 
 	if focused && activeVisRow >= e.diffTop && activeVisRow < e.diffTop+contentRows {
-		return ui.CursorPos{X: rightX + rightGutterW, Y: activeVisRow - e.diffTop + 1, Visible: true}
+		return ui.CursorPos{X: rightX + rightGutterW, Y: activeVisRow - e.diffTop + 2, Visible: true}
 	}
 	return ui.CursorPos{}
 }

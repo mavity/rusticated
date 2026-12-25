@@ -83,6 +83,14 @@ func (t *TreeFS) ModTime() time.Time {
 	return t.modTime
 }
 
+// AuthorName returns the snapshot commit's author name.
+func (t *TreeFS) AuthorName() string {
+	if t == nil || t.commit == nil {
+		return ""
+	}
+	return t.commit.Author.Name
+}
+
 // Message returns the snapshot commit's message with trailing newlines trimmed.
 func (t *TreeFS) Message() string {
 	return strings.TrimRight(t.commit.Message, "\r\n")
@@ -686,98 +694,153 @@ func (m *SnapshotMountManager) Release(repoRoot, commitHash string) error {
 	return nil
 }
 
-// ParentBlob returns the file content from the snapshot commit's first parent
-// whenever relPath changed in this commit. For newly added files or root
-// commits, data is empty and changed is true so the entire file diffs as added.
-func (t *TreeFS) ParentBlob(relPath string) (data []byte, label string, changed bool) {
+func formatCommitDiffLabel(branch, hash, message string) string {
+	subj := strings.TrimSpace(message)
+	if nl := strings.IndexAny(subj, "\r\n"); nl >= 0 {
+		subj = strings.TrimSpace(subj[:nl])
+	}
+	if len(subj) > 48 {
+		subj = subj[:47] + "…"
+	}
+	short := hash
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	if branch != "" {
+		if subj != "" {
+			return branch + `: "` + subj + `"`
+		}
+		return branch
+	}
+	if short != "" && subj != "" {
+		return short + ` "` + subj + `"`
+	}
+	if short != "" {
+		return short
+	}
+	return subj
+}
+
+// DiffBase returns the parent blob bytes plus human-readable left/right labels
+// (commit hash + subject, or "(new file)") for relPath when it changed in this commit.
+func (t *TreeFS) DiffBase(relPath string) (data []byte, leftLabel, rightLabel string, changed bool) {
 	if t == nil || t.commit == nil || t.repo == nil || t.repo.repo == nil {
-		return nil, "", false
+		return nil, "", "", false
 	}
 	clean := cleanTreeRelPath(relPath)
 	if clean == "" {
-		return nil, "", false
+		return nil, "", "", false
 	}
 	if t.ChangeStatus(clean) == 0 {
-		return nil, "", false
+		return nil, "", "", false
 	}
+	rightLabel = formatCommitDiffLabel("", t.commit.Hash.String(), t.commit.Message)
 	if len(t.commit.ParentHashes) == 0 {
-		return []byte{}, "root", true
+		return []byte{}, "(new file)", rightLabel, true
 	}
 	parentHash := t.commit.ParentHashes[0]
-	label = parentHash.String()
-	if len(label) > 7 {
-		label = label[:7]
-	}
 	parentCommit, err := t.repo.repo.CommitObject(parentHash)
 	if err != nil {
-		return []byte{}, label, true
+		return []byte{}, "(new file)", rightLabel, true
 	}
+	leftLabel = formatCommitDiffLabel("", parentHash.String(), parentCommit.Message)
 	parentTree, err := parentCommit.Tree()
 	if err != nil {
-		return []byte{}, label, true
+		return []byte{}, "(new file)", rightLabel, true
 	}
 	f, err := parentTree.File(clean)
 	if err != nil {
-		return []byte{}, label, true
+		return []byte{}, "(new file)", rightLabel, true
 	}
 	r, err := f.Reader()
 	if err != nil {
-		return []byte{}, label, true
+		return []byte{}, "(new file)", rightLabel, true
 	}
 	defer r.Close()
 	b, err := io.ReadAll(r)
 	if err != nil {
-		return []byte{}, label, true
+		return []byte{}, "(new file)", rightLabel, true
 	}
-	return b, label, true
+	return b, leftLabel, rightLabel, true
+}
+
+// ParentBlob returns the file content from the snapshot commit's first parent
+// whenever relPath changed in this commit. For newly added files or root
+// commits, data is empty and changed is true so the entire file diffs as added.
+func (t *TreeFS) ParentBlob(relPath string) (data []byte, label string, changed bool) {
+	data, leftLabel, _, changed := t.DiffBase(relPath)
+	if !changed {
+		return nil, "", false
+	}
+	if len(t.commit.ParentHashes) == 0 {
+		return data, "root", true
+	}
+	parentHash := t.commit.ParentHashes[0].String()
+	if len(parentHash) > 7 {
+		parentHash = parentHash[:7]
+	}
+	_ = leftLabel
+	return data, parentHash, true
+}
+
+// HeadDiffBaseForFile returns the tracked blob bytes plus human-readable labels
+// (branch + commit message vs "uncommitted") for absPath inside a Git repository.
+func HeadDiffBaseForFile(absPath string) (data []byte, leftLabel, rightLabel string, ok bool) {
+	if absPath == "" {
+		return nil, "", "", false
+	}
+	cleanAbs, err := filepath.Abs(absPath)
+	if err != nil {
+		return nil, "", "", false
+	}
+	repo, err := Open(filepath.Dir(cleanAbs))
+	if err != nil || repo == nil || repo.repo == nil {
+		return nil, "", "", false
+	}
+	rel, err := filepath.Rel(repo.Root(), cleanAbs)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return nil, "", "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+		return nil, "", "", false
+	}
+	headRef, err := repo.repo.Head()
+	if err != nil {
+		return nil, "", "", false
+	}
+	headCommit, err := repo.repo.CommitObject(headRef.Hash())
+	if err != nil {
+		return nil, "", "", false
+	}
+	headTree, err := headCommit.Tree()
+	if err != nil {
+		return nil, "", "", false
+	}
+	f, err := headTree.File(relSlash)
+	if err != nil {
+		return nil, "", "", false
+	}
+	r, err := f.Reader()
+	if err != nil {
+		return nil, "", "", false
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, "", "", false
+	}
+	branch := ""
+	if headRef.Name().IsBranch() {
+		branch = headRef.Name().Short()
+	}
+	leftLabel = formatCommitDiffLabel(branch, headCommit.Hash.String(), headCommit.Message)
+	return b, leftLabel, "uncommitted", true
 }
 
 // HeadBlobForFile returns the HEAD commit's blob bytes for absPath if absPath
 // is a tracked file inside a Git repository.
 func HeadBlobForFile(absPath string) ([]byte, bool) {
-	if absPath == "" {
-		return nil, false
-	}
-	cleanAbs, err := filepath.Abs(absPath)
-	if err != nil {
-		return nil, false
-	}
-	repo, err := Open(filepath.Dir(cleanAbs))
-	if err != nil || repo == nil || repo.repo == nil {
-		return nil, false
-	}
-	rel, err := filepath.Rel(repo.Root(), cleanAbs)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return nil, false
-	}
-	relSlash := filepath.ToSlash(rel)
-	if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
-		return nil, false
-	}
-	headRef, err := repo.repo.Head()
-	if err != nil {
-		return nil, false
-	}
-	headCommit, err := repo.repo.CommitObject(headRef.Hash())
-	if err != nil {
-		return nil, false
-	}
-	headTree, err := headCommit.Tree()
-	if err != nil {
-		return nil, false
-	}
-	f, err := headTree.File(relSlash)
-	if err != nil {
-		return nil, false
-	}
-	r, err := f.Reader()
-	if err != nil {
-		return nil, false
-	}
-	defer r.Close()
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return nil, false
-	}
-	return b, true
+	b, _, _, ok := HeadDiffBaseForFile(absPath)
+	return b, ok
 }

@@ -110,6 +110,7 @@ type editorModel struct {
 	diffBaseLines    []string
 	diffBaseHL       [][]styledSpan
 	diffLabel        string
+	diffRightLabel   string
 	diffDirty        bool
 	diffCache        diffComputed
 	diffMode         bool
@@ -264,16 +265,22 @@ func (e *editorModel) invalidate() {
 	}
 }
 
-// SetDiffBase attaches a Git comparison base (e.g. HEAD or parent commit blob)
-// to the editor. Diff mode becomes available whenever the buffer differs from
-// this base in Text mode.
+// SetDiffBase attaches a comparison base to the editor. Diff mode becomes
+// available whenever the buffer differs from this base in Text mode.
 func (e *editorModel) SetDiffBase(base []byte, label string) {
+	e.SetDiffSides(base, label, "")
+}
+
+// SetDiffSides attaches a comparison base with explicit human-readable labels
+// for both the left (base) and right (current) sides shown in the diff header bar.
+func (e *editorModel) SetDiffSides(base []byte, leftLabel, rightLabel string) {
 	if e == nil {
 		return
 	}
 	e.diffHasBase = true
 	e.diffBaseRaw = append([]byte(nil), base...)
-	e.diffLabel = label
+	e.diffLabel = leftLabel
+	e.diffRightLabel = rightLabel
 	e.decodeDiffBase()
 	e.diffDirty = true
 	e.ensureDiff()
@@ -959,7 +966,9 @@ func (e *editorModel) Render(r terminal.Rect, ctx ui.RenderContext) string {
 	} else if e.diffMode {
 		e.ensureHighlight()
 		e.ensureDiff()
-		cursor = e.renderDiff(&out, contentRows, docFocused)
+		e.renderDiffHeaderBar(&out)
+		diffRows := max(0, contentRows-1)
+		cursor = e.renderDiff(&out, diffRows, docFocused)
 	} else {
 		e.ensureHighlight()
 		gutterW, textW, contentRows, curVis := e.prepareView()

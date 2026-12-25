@@ -52,10 +52,13 @@ type GitNavigatorState struct {
 	detailCh      chan detailResult
 	detailDone    chan struct{}
 	onDispatch    func(func())
-	searchQuery   string
-	filteredIdx   []int // indices into rows when searchQuery != ""
-	pageSize      int
-	loadingFailed string
+	searchQuery       string
+	filteredIdx       []int // indices into rows when searchQuery != ""
+	pageSize          int
+	loadingFailed     string
+	inspectorFocused  bool
+	inspectorIdx      int
+	lastSplitVertical bool
 }
 
 // NewGitNavigator opens the repository at repoPath and loads the initial graph page.
@@ -220,7 +223,90 @@ func (n *GitNavigatorState) Select(idx int) {
 		idx = count - 1
 	}
 	n.selectedIdx = idx
+	n.inspectorIdx = 0
 	n.refreshDetail()
+}
+
+// InspectorFocused reports whether keyboard focus is currently inside the right-hand commit inspector.
+func (n *GitNavigatorState) InspectorFocused() bool {
+	return n != nil && n.inspectorFocused && n.lastSplitVertical
+}
+
+// SetInspectorFocused switches focus between the graph list and the right-hand commit inspector.
+func (n *GitNavigatorState) SetInspectorFocused(v bool) {
+	if n == nil {
+		return
+	}
+	if v && !n.lastSplitVertical {
+		return
+	}
+	n.inspectorFocused = v
+	if v {
+		n.clampInspectorIdx()
+	}
+}
+
+// IsRightSplit reports whether the last rendered layout placed the commit inspector on the right.
+func (n *GitNavigatorState) IsRightSplit() bool {
+	return n != nil && n.lastSplitVertical
+}
+
+// InspectorFiles returns the commit's changed files in display column order (added, updated, deleted).
+func (n *GitNavigatorState) InspectorFiles() []gitcore.CommitFileChange {
+	if n == nil {
+		return nil
+	}
+	var added, updated, deleted []gitcore.CommitFileChange
+	for _, f := range n.detail.Files {
+		switch f.Status {
+		case 'A':
+			added = append(added, f)
+		case 'D':
+			deleted = append(deleted, f)
+		default:
+			updated = append(updated, f)
+		}
+	}
+	out := make([]gitcore.CommitFileChange, 0, len(n.detail.Files))
+	out = append(out, added...)
+	out = append(out, updated...)
+	out = append(out, deleted...)
+	return out
+}
+
+func (n *GitNavigatorState) clampInspectorIdx() {
+	if n == nil {
+		return
+	}
+	maxIdx := len(n.detail.Files) // 0 = metadata header, 1..N = files
+	if n.inspectorIdx < 0 {
+		n.inspectorIdx = 0
+	}
+	if n.inspectorIdx > maxIdx {
+		n.inspectorIdx = maxIdx
+	}
+}
+
+// MoveInspector moves selection within the right-hand commit inspector (0 = metadata, 1..N = changed files).
+func (n *GitNavigatorState) MoveInspector(delta int) {
+	if n == nil {
+		return
+	}
+	n.inspectorIdx += delta
+	n.clampInspectorIdx()
+}
+
+// SelectedInspectorFile returns the highlighted changed file when focused in the inspector.
+func (n *GitNavigatorState) SelectedInspectorFile() (gitcore.CommitFileChange, bool) {
+	if n == nil || !n.inspectorFocused || n.inspectorIdx <= 0 {
+		return gitcore.CommitFileChange{}, false
+	}
+	files := n.InspectorFiles()
+	idx := n.inspectorIdx - 1
+	if idx < 0 || idx >= len(files) {
+		return gitcore.CommitFileChange{}, false
+	}
+	return files[idx], true
 }
 
 // Move shifts selection by delta rows.
@@ -525,6 +611,10 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 	}
 
 	vertical := innerW >= 88 || (innerW >= 62 && innerW >= bodyH*2)
+	nav.lastSplitVertical = vertical
+	if !vertical {
+		nav.inspectorFocused = false
+	}
 
 	if vertical {
 		leftW := (innerW * 58) / 100
@@ -542,9 +632,9 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 		for y := 0; y < bodyH; y++ {
 			buf.Set(divX, innerY+y, makeCell('│', colorGray, colorBlue, false))
 		}
-		renderGraphListPane(&buf, innerX, innerY, leftW, bodyH, nav, focused)
+		renderGraphListPane(&buf, innerX, innerY, leftW, bodyH, nav, focused && !nav.inspectorFocused)
 		if rightW > 0 {
-			renderCommitInspectorPane(&buf, innerX+leftW+1, innerY, rightW, bodyH, nav)
+			renderCommitInspectorPaneFocused(&buf, innerX+leftW+1, innerY, rightW, bodyH, nav, focused && nav.inspectorFocused)
 		}
 	} else {
 		topH := (bodyH * 70) / 100
@@ -563,7 +653,7 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 		}
 		renderGraphListPane(&buf, innerX, innerY, innerW, topH, nav, focused)
 		if botH > 0 {
-			renderCommitInspectorPane(&buf, innerX, innerY+topH+1, innerW, botH, nav)
+			renderCommitInspectorPaneFocused(&buf, innerX, innerY+topH+1, innerW, botH, nav, false)
 		}
 	}
 
@@ -571,7 +661,12 @@ func renderGitNavigator(width, height int, title string, focused bool, nav *GitN
 	if searching {
 		renderPaneSearch(&buf, width, height, searchText, searchPos, nav.visibleCount() > 0)
 	} else {
-		hint := " Enter:snapshot  Esc:exit  Alt+type:filter "
+		hint := " Enter:snapshot  F4:edit  Esc:exit  Alt+type:filter "
+		if nav.inspectorFocused {
+			hint = " Enter:open/edit  F4:edit  Left/Esc:graph "
+		} else if vertical {
+			hint = " Enter:snapshot  Right:details  F4:edit  Esc:exit "
+		}
 		if runewidth.StringWidth(hint) < width-2 {
 			drawClippedText(&buf, 2, height-1, width-4, hint, colorFadedMeta, colorBlue, false)
 		}
@@ -764,6 +859,10 @@ func renderGraphCells(buf *CellBuf, x, rowY, maxX int, cells []gitcore.GraphCell
 }
 
 func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState) {
+	renderCommitInspectorPaneFocused(buf, x, y, w, h, nav, false)
+}
+
+func renderCommitInspectorPaneFocused(buf *CellBuf, x, y, w, h int, nav *GitNavigatorState, inspectorFocused bool) {
 	if w <= 0 || h <= 0 {
 		return
 	}
@@ -783,7 +882,14 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	endY := y + h
 
 	if !d.IsWorkingTree && d.Hash != "" {
-		drawClippedText(buf, x, rowY, w, d.Hash, colorCyan, colorBlue, true)
+		hashFG, hashBG := colorCyan, colorBlue
+		if inspectorFocused && nav.inspectorIdx == 0 {
+			hashFG, hashBG = colorNavy, colorYellow
+			for cx := x; cx < x+w; cx++ {
+				buf.Set(cx, rowY, makeCell(' ', hashFG, hashBG, false))
+			}
+		}
+		drawClippedText(buf, x, rowY, w, d.Hash, hashFG, hashBG, true)
 		rowY++
 		if rowY < endY && d.AuthorName != "" {
 			committerDiffers := d.CommitterName != "" &&
@@ -922,6 +1028,7 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 	remW := availW % numCols
 
 	colX := x
+	globalFileIdx := 0
 	for i, g := range groups {
 		colW := baseW
 		if i < remW {
@@ -945,11 +1052,21 @@ func renderCommitInspectorPane(buf *CellBuf, x, y, w, h int, nav *GitNavigatorSt
 			}
 		}
 		for fi, fp := range g.files {
+			globalFileIdx++
 			fy := rowY + 1 + fi
 			if fy >= endY {
-				break
+				continue
 			}
-			drawClippedText(buf, colX, fy, colW, fp, fileFG, colorBlue, false)
+			fFG, fBG := fileFG, colorBlue
+			fBold := false
+			if inspectorFocused && nav.inspectorIdx == globalFileIdx {
+				fFG, fBG = colorNavy, colorYellow
+				fBold = true
+				for cx := colX; cx < colX+colW; cx++ {
+					buf.Set(cx, fy, makeCell(' ', fFG, fBG, false))
+				}
+			}
+			drawClippedText(buf, colX, fy, colW, fp, fFG, fBG, fBold)
 		}
 		colX += colW + 1 // 1-space gap between columns
 	}

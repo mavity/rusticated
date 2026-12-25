@@ -46,8 +46,9 @@ type AppWidget struct {
 	disableAI                 bool
 	restorePanelsAfterCommand bool
 
-	dialog ui.Widget
-	editor *editor.EditorWidget
+	dialog       ui.Widget
+	editor       *editor.EditorWidget
+	commitEditor *filemanager.GitCommitEditorWidget
 
 	opCancel context.CancelFunc
 	opResume chan filemanager.CollisionChoice
@@ -275,8 +276,8 @@ func (w *AppWidget) OpenEditor(path string, exitOnClose bool) error {
 	if err != nil {
 		return err
 	}
-	if headBlob, ok := gitcore.HeadBlobForFile(path); ok {
-		ed.SetDiffBase(headBlob, "HEAD")
+	if headBlob, leftLabel, rightLabel, ok := gitcore.HeadDiffBaseForFile(path); ok {
+		ed.SetDiffSides(headBlob, leftLabel, rightLabel)
 	}
 	ed.SaveOnExit = exitOnClose
 	ed.OnCloseFunc = func() {
@@ -550,6 +551,7 @@ func (w *AppWidget) Measure(c ui.Constraints) ui.Size {
 	panelsVis := w.panelsVisible
 	claimed := w.fullScreenClaimed
 	ed := w.editor
+	ced := w.commitEditor
 	dlg := w.dialog
 	w.mu.Unlock()
 
@@ -562,7 +564,7 @@ func (w *AppWidget) Measure(c ui.Constraints) ui.Size {
 		maxH = 24
 	}
 
-	if EnableBudapestBackground || ed != nil || panelsVis || claimed {
+	if EnableBudapestBackground || ed != nil || ced != nil || panelsVis || claimed {
 		return ui.Size{W: maxW, H: maxH}
 	}
 	if dlg != nil {
@@ -584,6 +586,7 @@ func (w *AppWidget) Render(r terminal.Rect, ctx ui.RenderContext) string {
 	w.pendingDispatches = nil
 	panelsVis := w.panelsVisible
 	ed := w.editor
+	ced := w.commitEditor
 	dlg := w.dialog
 	w.mu.Unlock()
 
@@ -593,6 +596,9 @@ func (w *AppWidget) Render(r terminal.Rect, ctx ui.RenderContext) string {
 
 	if ed != nil {
 		return ed.Render(r, ctx.ForChild(true))
+	}
+	if ced != nil {
+		return ced.Render(r, ctx.ForChild(true))
 	}
 
 	shellANSI := w.sh.Render(r, ctx.ForChild(dlg == nil))
@@ -801,6 +807,7 @@ func scaleRGB(c terminal.Color, factor float64) terminal.Color {
 func (w *AppWidget) HandleEvent(e input.Event) bool {
 	w.mu.Lock()
 	ed := w.editor
+	ced := w.commitEditor
 	dlg := w.dialog
 	panelsVis := w.panelsVisible
 	w.mu.Unlock()
@@ -835,9 +842,18 @@ func (w *AppWidget) HandleEvent(e input.Event) bool {
 		return true
 	}
 
-	// 1. Full-screen editor takeover has top priority
+	// 1. Full-screen editor takeover has top priority (overlays commitEditor too)
 	if ed != nil {
 		handled := ed.HandleEvent(e)
+		if handled {
+			w.invalidate()
+		}
+		return handled
+	}
+
+	// 1b. Full-screen Git Metadata Editor takeover
+	if ced != nil {
+		handled := ced.HandleEvent(e)
 		if handled {
 			w.invalidate()
 		}
@@ -1031,9 +1047,21 @@ func (w *AppWidget) HandleEvent(e input.Event) bool {
 				w.openRenameDialog()
 				return true
 			case "f4":
-				if active := w.panels.ActivePane(); active != nil && active.Mode() == filemanager.GitSnapshotMode {
-					w.openSnapshotEditorOnSelected(active)
-					return true
+				if active := w.panels.ActivePane(); active != nil {
+					if active.Mode() == filemanager.GitNavMode {
+						active.HandleEvent(keyEv)
+						w.invalidate()
+						return true
+					}
+					if active.Mode() == filemanager.GitSnapshotMode {
+						if active.SnapshotHeaderSelected() {
+							active.HandleEvent(keyEv)
+							w.invalidate()
+							return true
+						}
+						w.openSnapshotEditorOnSelected(active)
+						return true
+					}
 				}
 				w.openEditorOnSelected()
 				return true
@@ -1850,7 +1878,7 @@ func (w *AppWidget) openEditorAndWaitWithOptions(ctx context.Context, path strin
 	ed := w.editor
 	if ed != nil {
 		if diffPath != "" {
-			ed.SetDiffBase(diffBase, diffLabel)
+			ed.SetDiffSides(diffBase, diffLabel, filepath.Base(path))
 			ed.EnterDiffMode()
 		} else if diffMode != nil {
 			if *diffMode {

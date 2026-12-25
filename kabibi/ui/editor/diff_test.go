@@ -103,7 +103,7 @@ func TestDiffStatusBarColorsAndLiveEditActivation(t *testing.T) {
 	}
 
 	// Attach identical base: still neutral dark gray (no changes yet).
-	ed.SetDiffBase([]byte("package main\nvar x = 1\n"), "HEAD")
+	ed.SetDiffSides([]byte("package main\nvar x = 1\n"), `main: "Initial commit"`, "uncommitted")
 	if ed.DiffAvailable() {
 		t.Fatal("DiffAvailable should be false when buffer matches base")
 	}
@@ -125,7 +125,8 @@ func TestDiffStatusBarColorsAndLiveEditActivation(t *testing.T) {
 		t.Fatalf("expected F6:Diff hint in status bar, got %q", diffRowText(buf, 11))
 	}
 
-	// Press F6 -> enters diff mode and status bar turns active green-teal.
+	// Press F6 -> enters diff mode and status bar turns active green-teal,
+	// with a dedicated comparison bar on row 1 showing both human-readable labels.
 	ed.HandleEvent(input.KeyPressEvent{Code: input.KeyF6})
 	if !ed.DiffMode() {
 		t.Fatal("F6 should enable diff mode")
@@ -134,8 +135,12 @@ func TestDiffStatusBarColorsAndLiveEditActivation(t *testing.T) {
 	if got := buf.Get(0, 11).Style.Background(); got != colorStatusDiffActiveBg {
 		t.Fatalf("status bg with diff active = %06X, want %06X", got, colorStatusDiffActiveBg)
 	}
-	if !strings.Contains(diffRowText(buf, 11), "DIFF(HEAD)") {
-		t.Fatalf("expected DIFF(HEAD) badge in status bar, got %q", diffRowText(buf, 11))
+	if !strings.Contains(diffRowText(buf, 11), "DIFF +") {
+		t.Fatalf("expected DIFF badge in status bar, got %q", diffRowText(buf, 11))
+	}
+	hdrRow := diffRowText(buf, 1)
+	if !strings.Contains(hdrRow, `main: "Initial commit"`) || !strings.Contains(hdrRow, "uncommitted") {
+		t.Fatalf("expected comparison bar on row 1 with branch/commit and uncommitted, got %q", hdrRow)
 	}
 
 	// Press Alt+D -> exits diff mode.
@@ -155,13 +160,14 @@ func TestDiffSyntaxHighlightingPreservedOnDiffBackgrounds(t *testing.T) {
 	// Unified layout (width 80 < 100)
 	buf := renderToBuf(t, ed, 80, 12)
 
-	// Row 1: "package main" (context)
-	// Row 2: deleted line "func oldName() int { return 1 }"
-	// Row 3: added line   "func newName() int { return 2 }"
+	// Row 1: diff comparison header bar
+	// Row 2: "package main" (context)
+	// Row 3: deleted line "func oldName() int { return 1 }"
+	// Row 4: added line   "func newName() int { return 2 }"
 	foundKeywordOnDel := false
 	foundIntraDel := false
 	for x := 0; x < buf.Width-1; x++ {
-		c := buf.Get(x, 2)
+		c := buf.Get(x, 3)
 		if c.Style.Background() == colorDiffDelBg && c.Style.Foreground() == editorForeground[sidKeyword] {
 			foundKeywordOnDel = true
 		}
@@ -170,17 +176,17 @@ func TestDiffSyntaxHighlightingPreservedOnDiffBackgrounds(t *testing.T) {
 		}
 	}
 	if !foundKeywordOnDel {
-		t.Fatalf("expected Chroma keyword fg (%06X) layered over deleted line bg (%06X) on row 2: %q",
-			editorForeground[sidKeyword], colorDiffDelBg, diffRowText(buf, 2))
+		t.Fatalf("expected Chroma keyword fg (%06X) layered over deleted line bg (%06X) on row 3: %q",
+			editorForeground[sidKeyword], colorDiffDelBg, diffRowText(buf, 3))
 	}
 	if !foundIntraDel {
-		t.Fatalf("expected intraline deleted bg (%06X) on row 2: %q", colorDiffDelIntraBg, diffRowText(buf, 2))
+		t.Fatalf("expected intraline deleted bg (%06X) on row 3: %q", colorDiffDelIntraBg, diffRowText(buf, 3))
 	}
 
 	foundKeywordOnAdd := false
 	foundIntraAdd := false
 	for x := 0; x < buf.Width-1; x++ {
-		c := buf.Get(x, 3)
+		c := buf.Get(x, 4)
 		if c.Style.Background() == colorDiffAddBg && c.Style.Foreground() == editorForeground[sidKeyword] {
 			foundKeywordOnAdd = true
 		}
@@ -189,11 +195,11 @@ func TestDiffSyntaxHighlightingPreservedOnDiffBackgrounds(t *testing.T) {
 		}
 	}
 	if !foundKeywordOnAdd {
-		t.Fatalf("expected Chroma keyword fg (%06X) layered over added line bg (%06X) on row 3: %q",
-			editorForeground[sidKeyword], colorDiffAddBg, diffRowText(buf, 3))
+		t.Fatalf("expected Chroma keyword fg (%06X) layered over added line bg (%06X) on row 4: %q",
+			editorForeground[sidKeyword], colorDiffAddBg, diffRowText(buf, 4))
 	}
 	if !foundIntraAdd {
-		t.Fatalf("expected intraline added bg (%06X) on row 3: %q", colorDiffAddIntraBg, diffRowText(buf, 3))
+		t.Fatalf("expected intraline added bg (%06X) on row 4: %q", colorDiffAddIntraBg, diffRowText(buf, 4))
 	}
 }
 
