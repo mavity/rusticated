@@ -1,0 +1,9 @@
+[package]
+name = "node"
+version.workspace = true
+edition.workspace = true
+publish = false
+rust-version.workspace = true
+
+[dependencies]
+boa_engine = { path = "../rusticated-jit/boa/core/engine", default-features = false }

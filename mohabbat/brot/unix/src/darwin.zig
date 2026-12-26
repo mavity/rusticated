@@ -38,6 +38,8 @@ pub const UnixPlatformHost = extern struct {
     wasm_len: usize,
     kwemu_bytes: [*]const u8,
     kwemu_len: usize,
+    node_bytes: ?[*]const u8 = null,
+    node_len: usize = 0,
 };
 
 fn loadLibCb(name: [*:0]const u8, flags: c_int) callconv(.c) ?*anyopaque {
@@ -132,6 +134,7 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
     const runtime_slice = pool.findEntry(raw_pool, runtime_name) orelse die("brot: runtime not found in pool\n", 22);
     const wasm_slice = pool.findEntry(raw_pool, "brain.wasm") orelse die("brot: application brain not found in pool\n", 28);
     const kwemu_slice = pool.findEntry(raw_pool, "kwemu.wasm") orelse die("brot: kwemu.wasm not found in pool\n", 29);
+    const node_slice = pool.findEntry(raw_pool, "node.wasm");
 
     const code_aligned = (pal_slice.len + 16383) & ~@as(usize, 16383);
     const total_map = PREFIX_ABI_OFFSET + code_aligned;
@@ -157,6 +160,8 @@ pub fn runMain(argv: []const [*:0]const u8) noreturn {
         .wasm_len = wasm_slice.len,
         .kwemu_bytes = kwemu_slice.ptr,
         .kwemu_len = kwemu_slice.len,
+        .node_bytes = if (node_slice) |ns| ns.ptr else null,
+        .node_len = if (node_slice) |ns| ns.len else 0,
     };
     const code_ptr = pal_base + PREFIX_ABI_OFFSET;
     @memcpy(code_ptr[0..pal_slice.len], pal_slice);

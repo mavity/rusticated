@@ -23,7 +23,8 @@ Repeatable read-only in-memory mounts (`--mount <spec>` on native/Node vegetable
 | `go` / `golang` | `go.dev/dl/?mode=json` → first stable `linux` + `arm64` `.tar.gz` (+ `sha256`) | `1` | `/opt/go` | `PATH+=/opt/go/bin`, `GOROOT=/opt/go`, `CGO_ENABLED=0`, `GOCACHE=/tmp/go-cache`, `GOPATH=/home/user/go` |
 | `rust` | `static.rust-lang.org/dist/channel-rust-stable.toml` (`rustc`, `rust-std`, `cargo` for `aarch64-unknown-linux-musl` + `xz_hash`) + implicit `c` | `2` | `/opt/rust` (+ `/`) | `PATH+=/opt/rust/bin`, `CARGO_HOME=/home/user/.cargo`, `LD_LIBRARY_PATH=/lib:/usr/lib:/opt/rust/lib` |
 | `python` | Alpine `latest-stable` aarch64 `python3` + deps + implicit `c` | `0` | `/` | `PATH+=/usr/bin`, `PYTHONDONTWRITEBYTECODE=1`, `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, `LD_LIBRARY_PATH=/lib:/usr/lib` |
-| `node` | Alpine `latest-stable` aarch64 `nodejs`, `npm` + deps + implicit `c` | `0` | `/` | `PATH+=/usr/bin`, `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, `LD_LIBRARY_PATH=/lib:/usr/lib` |
+
+> **Note:** `node` is no longer an Alpine AArch64 toolchain mount; it is provided natively as the embedded `node.wasm` runtime inside `MHBTPOOL` (exposed at `/.mohabbat/bin/node`, `/usr/bin/node`, and `/bin/node`; see [node.md](node.md)).
 
 - **Cache layout (`buildCacheBaseDir`):** `<home>/.cache/mohabbat/mounts` (fallback `<temp>/mohabbat-mounts`). Downloads stay in original compressed format, write atomically via `.tmp` rename, and verify SHA-256.
 - **Unique `(dev, ino)`:** `mount_fs.zig` assigns `dev = 0x4d484254` and per-node `ino = @intFromPtr(node)` so musl `dlopen` never deduplicates distinct `.so` files.

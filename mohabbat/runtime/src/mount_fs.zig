@@ -14,13 +14,14 @@ pub const VfsNode = struct {
     mode: u32,
     mtime_ns: i64 = 0,
     size_override: ?u64 = null,
+    borrowed: bool = false,
     data: []u8 = &.{},
     target: []u8 = &.{},
     children: std.StringHashMapUnmanaged(*VfsNode) = .empty,
 
     pub fn deinit(self: *VfsNode, alloc: std.mem.Allocator) void {
         switch (self.kind) {
-            .file => if (self.data.len > 0) alloc.free(self.data),
+            .file => if (!self.borrowed and self.data.len > 0) alloc.free(self.data),
             .symlink => if (self.target.len > 0) alloc.free(self.target),
             .dir => {
                 var it = self.children.iterator();
@@ -341,6 +342,30 @@ pub const MountTable = struct {
             .mode = if (mode != 0) mode else 0o644,
             .mtime_ns = mtime_ns,
             .data = data_owned,
+        };
+        try p.parent.children.put(alloc, key, node);
+    }
+
+    pub fn insertStaticFile(alloc: std.mem.Allocator, mount: *MountEntry, rel_path: []const u8, data_borrowed: []const u8, mode: u32, mtime_ns: i64) !void {
+        const trimmed = std.mem.trim(u8, rel_path, "/");
+        if (trimmed.len == 0) return;
+        const p = try ensureParentDir(alloc, mount.root, trimmed, mtime_ns);
+        if (p.leaf.len == 0) return;
+        if (p.parent.children.fetchRemove(p.leaf)) |old| {
+            alloc.free(old.key);
+            old.value.deinit(alloc);
+            alloc.destroy(old.value);
+        }
+        const key = try alloc.dupe(u8, p.leaf);
+        errdefer alloc.free(key);
+        const node = try alloc.create(VfsNode);
+        errdefer alloc.destroy(node);
+        node.* = .{
+            .kind = .file,
+            .mode = if (mode != 0) mode else 0o755,
+            .mtime_ns = mtime_ns,
+            .borrowed = true,
+            .data = @constCast(data_borrowed),
         };
         try p.parent.children.put(alloc, key, node);
     }
@@ -744,6 +769,10 @@ pub const MergedEnv = struct {
 };
 
 pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, specs: []const mount_args.MountSpec, path_list_sep: u8) !MergedEnv {
+    return buildMergedEnvWithPath(alloc, base_env_packed, specs, path_list_sep, null);
+}
+
+pub fn buildMergedEnvWithPath(alloc: std.mem.Allocator, base_env_packed: []const u8, specs: []const mount_args.MountSpec, path_list_sep: u8, extra_path_dir: ?[]const u8) !MergedEnv {
     var keys: std.ArrayListUnmanaged([]const u8) = .empty;
     defer keys.deinit(alloc);
     var vals: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -782,6 +811,14 @@ pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, spe
     var extra_bins: std.ArrayListUnmanaged([]u8) = .empty;
     defer extra_bins.deinit(alloc);
 
+    if (extra_path_dir) |ep| {
+        if (ep.len > 0) {
+            const b = try alloc.dupe(u8, ep);
+            try owned_strings.append(alloc, b);
+            try extra_bins.append(alloc, b);
+        }
+    }
+
     for (specs) |sp| {
         switch (sp.kind) {
             .toolchain_zig => {
@@ -809,7 +846,7 @@ pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, spe
                 try setIfMissing(alloc, &keys, &vals, "LD_LIBRARY_PATH", ld);
                 try extra_bins.append(alloc, @constCast("/usr/bin"));
             },
-            .toolchain_c, .toolchain_python, .toolchain_node => {
+            .toolchain_c, .toolchain_python => {
                 const base = std.mem.trimEnd(u8, sp.mount_path, "/");
                 const b = if (base.len == 0)
                     try alloc.dupe(u8, "/usr/bin")
@@ -819,8 +856,6 @@ pub fn buildMergedEnv(alloc: std.mem.Allocator, base_env_packed: []const u8, spe
                 try extra_bins.append(alloc, b);
                 if (sp.kind == .toolchain_python) {
                     try setIfMissing(alloc, &keys, &vals, "PYTHONDONTWRITEBYTECODE", "1");
-                }
-                if (sp.kind == .toolchain_python or sp.kind == .toolchain_node) {
                     try setIfMissing(alloc, &keys, &vals, "SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
                     try setIfMissing(alloc, &keys, &vals, "LD_LIBRARY_PATH", "/lib:/usr/lib");
                 }

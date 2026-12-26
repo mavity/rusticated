@@ -720,24 +720,22 @@ impl OpenOptions {
     #[cfg(target_family = "wasm")]
     /// Opens a file using the configured `OpenOptions` on wasm.
     pub async fn open<P: AsRef<str>>(&self, path: P) -> io::Result<File> {
-        let mut flags = 0u32;
-        if self.read {
-            flags |= 1;
-        }
-        if self.write {
-            flags |= 2;
-        }
+        let mut flags: u32 = match (self.read, self.write || self.append) {
+            (true, true) => 2,  // O_RDWR
+            (false, true) => 1, // O_WRONLY
+            _ => 0,             // O_RDONLY
+        };
         if self.create {
-            flags |= 4;
-        }
-        if self.truncate {
-            flags |= 8;
-        }
-        if self.append {
-            flags |= 16;
+            flags |= 0o100; // O_CREAT
         }
         if self.create_new {
-            flags |= 32;
+            flags |= 0o100 | 0o200; // O_CREAT | O_EXCL
+        }
+        if self.truncate {
+            flags |= 0o1000; // O_TRUNC
+        }
+        if self.append {
+            flags |= 0o2000; // O_APPEND
         }
 
         let path_bytes = path.as_ref().as_bytes().to_vec();
@@ -1908,7 +1906,7 @@ async fn metadata_wasm(path: &str, flags: u32) -> io::Result<Metadata> {
     if err != 0 {
         return Err(io::Error::from_raw_os_error(err as i32));
     }
-    if result_ext < ABI_STAT_WIRE_SIZE as u64 {
+    if result_ext != 0 && result_ext < ABI_STAT_WIRE_SIZE as u64 {
         return Err(io::Error::other("incomplete stat payload"));
     }
 

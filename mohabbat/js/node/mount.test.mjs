@@ -328,7 +328,7 @@ test('loadMounts supports / rootPrefixes and marks failed lazy load without serv
       throw new Error('offline');
     },
     appConfig: {
-      defaultMounts: ['c', 'node'],
+      defaultMounts: ['c', 'python'],
       shallowMounts: [
         {
           toolchain: 'c',
@@ -336,22 +336,22 @@ test('loadMounts supports / rootPrefixes and marks failed lazy load without serv
           entries: [{ p: '/usr/bin', k: 2, m: 0o755 }],
         },
         {
-          toolchain: 'node',
+          toolchain: 'python',
           mountPath: '/',
           entries: [
             { p: '/usr/bin', k: 2, m: 0o755 },
-            { p: '/usr/bin/node', k: 1, m: 0o755, s: 99 },
+            { p: '/usr/bin/python3', k: 1, m: 0o755, s: 99 },
           ],
         },
       ],
     },
   });
-  assert.equal(mt.unloadedToolchainForPath('/usr/lib/node_modules/npm/bin/npm-cli.js', '/'), 'node');
+  assert.equal(mt.unloadedToolchainForPath('/usr/lib/python3.12/os.py', '/'), 'python');
   assert.equal(mt.unloadedToolchainForPath('/usr/include/stdio.h', '/'), 'c');
   assert.equal(mt.unloadedToolchainForPath('/home/user/app.js', '/'), null);
 
-  await assert.rejects(() => mt.ensureToolchainLoaded('node'), /offline/);
-  const nodeRes = mt.resolve('/usr/bin/node', '/', true);
-  assert.equal(nodeRes.found, true);
-  assert.equal(nodeRes.mount.lazyFailed, true);
+  await assert.rejects(() => mt.ensureToolchainLoaded('python'), /offline/);
+  const pyRes = mt.resolve('/usr/bin/python3', '/', true);
+  assert.equal(pyRes.found, true);
+  assert.equal(pyRes.mount.lazyFailed, true);
 });

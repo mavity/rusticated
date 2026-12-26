@@ -58,8 +58,6 @@ func getShallowToolchainDef(raw string) (shallowToolchainDef, bool) {
 		return shallowToolchainDef{canonical: "rust", mountPath: "/opt/rust", pathDirs: []string{"/opt/rust/bin"}, stripComponents: 2}, true
 	case "python":
 		return shallowToolchainDef{canonical: "python", mountPath: "/", pathDirs: []string{"/usr/bin"}, stripComponents: 0}, true
-	case "node":
-		return shallowToolchainDef{canonical: "node", mountPath: "/", pathDirs: []string{"/usr/bin"}, stripComponents: 0}, true
 	default:
 		return shallowToolchainDef{}, false
 	}
@@ -391,7 +389,7 @@ func resolveShallowDownloads(tc string) ([]shallowDownload, error) {
 		}
 		return out, nil
 
-	case "c", "python", "node":
+	case "c", "python":
 		repos := []string{
 			"https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/",
 			"https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/aarch64/",
@@ -478,8 +476,6 @@ func resolveShallowDownloads(tc string) ([]shallowDownload, error) {
 		roots := []string{"musl", "musl-dev", "libgcc", "binutils", "gcc", "ca-certificates-bundle"}
 		if tc == "python" {
 			roots = []string{"python3", "ca-certificates-bundle"}
-		} else if tc == "node" {
-			roots = []string{"nodejs", "npm", "ca-certificates-bundle"}
 		}
 		stack := append([]string(nil), roots...)
 		resolved := map[string]bool{}

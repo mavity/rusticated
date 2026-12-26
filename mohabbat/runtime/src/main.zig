@@ -79,6 +79,10 @@ const RuntimeGlobals = struct {
     kwemu_module: zwasm.Module = undefined,
     kwemu_bytes: ?[*]const u8 = null,
     kwemu_bytes_len: usize = 0,
+    has_node_module: bool = false,
+    node_module: zwasm.Module = undefined,
+    node_bytes: ?[*]const u8 = null,
+    node_bytes_len: usize = 0,
     root_ctx: ?*wasm_env.GuestContext = null,
     contexts: std.ArrayListUnmanaged(*wasm_env.GuestContext) = undefined,
     wrapped_ops: std.ArrayListUnmanaged(PendingWrapped) = undefined,
@@ -245,7 +249,7 @@ fn isLazyTcReadyFn(ptr: *anyopaque, tc_idx: u16) bool {
     if (tc_idx >= g.lazy_toolchains.items.len) return true;
     const tc = g.lazy_toolchains.items[tc_idx];
     if (tc.state != .loaded and tc.state != .failed) return false;
-    if (tc.kind == .toolchain_rust or tc.kind == .toolchain_python or tc.kind == .toolchain_node) {
+    if (tc.kind == .toolchain_rust or tc.kind == .toolchain_python) {
         if (findLazyToolchainByKind(g, .toolchain_c)) |c_idx| {
             const c_tc = g.lazy_toolchains.items[c_idx];
             if (c_tc.state != .loaded and c_tc.state != .failed) return false;
@@ -289,7 +293,7 @@ fn requestLazyLoadFn(ptr: *anyopaque, tc_idx: u16) bool {
     }
 
     const target_tc = &g.lazy_toolchains.items[tc_idx];
-    if (target_tc.kind == .toolchain_rust or target_tc.kind == .toolchain_python or target_tc.kind == .toolchain_node) {
+    if (target_tc.kind == .toolchain_rust or target_tc.kind == .toolchain_python) {
         if (findLazyToolchainByKind(g, .toolchain_c)) |c_idx| {
             const c_tc = &g.lazy_toolchains.items[c_idx];
             if (c_tc.state == .unloaded) {
@@ -423,6 +427,34 @@ fn ensureKwemuCompiled(g: *RuntimeGlobals) bool {
     return true;
 }
 
+fn ensureNodeCompiled(g: *RuntimeGlobals) bool {
+    if (g.has_node_module) return true;
+    const node_ptr = g.node_bytes orelse return false;
+    if (g.node_bytes_len == 0) return false;
+    const bytes = node_ptr[0..g.node_bytes_len];
+    const alloc = g.alloc();
+    var mod = g.engine.compile(bytes) catch return false;
+    errdefer mod.deinit();
+    var imports = mod.imports(alloc) catch return false;
+    defer imports.deinit();
+    for (imports.items) |imp| {
+        if (!std.mem.eql(u8, imp.module, "env")) return false;
+    }
+    g.node_module = mod;
+    g.has_node_module = true;
+    return true;
+}
+
+fn mountBuiltinNode(g: *RuntimeGlobals, alloc: std.mem.Allocator) void {
+    const node_ptr = g.node_bytes orelse return;
+    if (g.node_bytes_len == 0) return;
+    const bytes = node_ptr[0..g.node_bytes_len];
+    const m = g.mounts.addMount(alloc, "/") catch return;
+    mount_fs.MountTable.insertStaticFile(alloc, m, ".mohabbat/bin/node", bytes, 0o755, 0) catch {};
+    mount_fs.MountTable.insertStaticFile(alloc, m, "usr/bin/node", bytes, 0o755, 0) catch {};
+    mount_fs.MountTable.insertStaticFile(alloc, m, "bin/node", bytes, 0o755, 0) catch {};
+}
+
 fn packNulList(alloc: std.mem.Allocator, items: []const []const u8) ![]u8 {
     var total: usize = 0;
     for (items) |item| total += item.len + 1;
@@ -450,6 +482,100 @@ fn spawnKwemuFn(
 ) bool {
     const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
     if (!ensureKwemuCompiled(g)) return false;
+    return spawnChildModule(
+        g,
+        &g.kwemu_module,
+        null,
+        parent_ctx_ptr,
+        owner,
+        guest_ov_off,
+        resolved_prog,
+        resolved_args,
+        env_vars,
+        cwd,
+        stdio_specs,
+        sysroot,
+    );
+}
+
+fn spawnWasmFn(
+    ptr: *anyopaque,
+    parent_ctx_ptr: *anyopaque,
+    owner: virtual_io.GuestOwner,
+    guest_ov_off: i32,
+    wasm_bytes: []const u8,
+    resolved_prog: []const u8,
+    resolved_args: []const []const u8,
+    env_vars: []const []const u8,
+    cwd: []const u8,
+    stdio_specs: []const kwemu_spawn.StdioSpec,
+    sysroot: []const u8,
+) bool {
+    const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
+    if (g.node_bytes) |np| {
+        if (wasm_bytes.ptr == np and wasm_bytes.len == g.node_bytes_len) {
+            if (!ensureNodeCompiled(g)) return false;
+            return spawnChildModule(
+                g,
+                &g.node_module,
+                null,
+                parent_ctx_ptr,
+                owner,
+                guest_ov_off,
+                resolved_prog,
+                resolved_args,
+                env_vars,
+                cwd,
+                stdio_specs,
+                sysroot,
+            );
+        }
+    }
+    const alloc = g.alloc();
+    var mod = g.engine.compile(wasm_bytes) catch return false;
+    var imports = mod.imports(alloc) catch {
+        mod.deinit();
+        return false;
+    };
+    defer imports.deinit();
+    for (imports.items) |imp| {
+        if (!std.mem.eql(u8, imp.module, "env")) {
+            mod.deinit();
+            return false;
+        }
+    }
+    return spawnChildModule(
+        g,
+        null,
+        mod,
+        parent_ctx_ptr,
+        owner,
+        guest_ov_off,
+        resolved_prog,
+        resolved_args,
+        env_vars,
+        cwd,
+        stdio_specs,
+        sysroot,
+    );
+}
+
+fn spawnChildModule(
+    g: *RuntimeGlobals,
+    shared_mod: ?*zwasm.Module,
+    owned_mod: ?zwasm.Module,
+    parent_ctx_ptr: *anyopaque,
+    owner: virtual_io.GuestOwner,
+    guest_ov_off: i32,
+    resolved_prog: []const u8,
+    resolved_args: []const []const u8,
+    env_vars: []const []const u8,
+    cwd: []const u8,
+    stdio_specs: []const kwemu_spawn.StdioSpec,
+    sysroot: []const u8,
+) bool {
+    var owned_mod_local = owned_mod;
+    errdefer if (owned_mod_local) |*m| m.deinit();
     const parent_ctx: *wasm_env.GuestContext = @ptrCast(@alignCast(parent_ctx_ptr));
     const alloc = g.alloc();
 
@@ -594,14 +720,26 @@ fn spawnKwemuFn(
         }
     }
 
-    // Compile/instantiate kwemu.wasm for this child.
-    child_ctx.entry_kind = findEntryKind(&g.kwemu_module, alloc);
+    // Instantiate child WASM module.
+    if (owned_mod_local) |m| {
+        child_ctx.owned_module = m;
+        owned_mod_local = null;
+    }
+    errdefer if (child_ctx.owned_module) |*m| {
+        m.deinit();
+        child_ctx.owned_module = null;
+    };
+    const mod_ptr: *zwasm.Module = if (child_ctx.owned_module != null)
+        &child_ctx.owned_module.?
+    else
+        (shared_mod orelse return false);
+    child_ctx.entry_kind = findEntryKind(mod_ptr, alloc);
     child_ctx.linker = zwasm.Linker.init(&g.engine);
     var linker_init = true;
     errdefer if (linker_init) child_ctx.linker.deinit();
 
     wasm_env.registerForContext(&child_ctx.linker, child_ctx) catch return false;
-    child_ctx.instance = child_ctx.linker.instantiate(&g.kwemu_module, .{ .fuel = .unmetered, .max_memory_pages = .unmetered, .engine = .jit }) catch return false;
+    child_ctx.instance = child_ctx.linker.instantiate(mod_ptr, .{ .fuel = .unmetered, .max_memory_pages = .unmetered, .engine = .jit }) catch return false;
     var inst_init = true;
     errdefer if (inst_init) child_ctx.instance.deinit();
 
@@ -697,6 +835,7 @@ fn startSpawnFn(ptr: *anyopaque, parent_ctx: *wasm_env.GuestContext, guest_ov_of
         .request_lazy_load_fn = requestLazyLoadFn,
         .is_lazy_tc_ready_fn = isLazyTcReadyFn,
         .spawn_kwemu_fn = spawnKwemuFn,
+        .spawn_wasm_fn = spawnWasmFn,
         .forward_host_spawn_fn = forwardHostSpawnFn,
     };
 
@@ -833,7 +972,10 @@ fn startRootGuest(g: *RuntimeGlobals) void {
         .entry_kind = findEntryKind(&g.module, alloc),
         .path_sep = g.path_sep,
     };
-    if (g.mount_args_parsed.filtered_packed != null or g.env_specs.items.len > 0) {
+    mountBuiltinNode(g, alloc);
+
+    const has_builtin_node = g.node_bytes != null and g.node_bytes_len > 0;
+    if (g.mount_args_parsed.filtered_packed != null or g.env_specs.items.len > 0 or has_builtin_node) {
         const fp = g.mount_args_parsed.filtered_packed orelse &.{};
         if (fp.len > 0) {
             root_ctx.args_packed = alloc.dupe(u8, fp) catch panicMsg("zwasm: OOM root args");
@@ -841,7 +983,7 @@ fn startRootGuest(g: *RuntimeGlobals) void {
             root_ctx.has_args_override = true;
         }
 
-        if (g.env_specs.items.len > 0) {
+        if (g.env_specs.items.len > 0 or has_builtin_node) {
             var dummy: [1]u8 = undefined;
             const r = pal_bridge.abi().get_env(&dummy, 0);
             const needed: usize = @intCast(r & 0xffff_ffff);
@@ -851,7 +993,8 @@ fn startRootGuest(g: *RuntimeGlobals) void {
                 base_env = alloc.alloc(u8, needed) catch panicMsg("zwasm: OOM base_env");
                 _ = pal_bridge.abi().get_env(base_env.ptr, base_env.len);
             }
-            const merged = mount_fs.buildMergedEnv(alloc, base_env, g.env_specs.items, g.path_list_sep) catch panicMsg("zwasm: OOM merged_env");
+            const extra_dir: ?[]const u8 = if (has_builtin_node) "/.mohabbat/bin" else null;
+            const merged = mount_fs.buildMergedEnvWithPath(alloc, base_env, g.env_specs.items, g.path_list_sep, extra_dir) catch panicMsg("zwasm: OOM merged_env");
             root_ctx.env_packed = merged.packed_buf;
             root_ctx.env_count = merged.count;
             root_ctx.has_env_override = true;
@@ -1017,7 +1160,6 @@ fn initDefaultShallowMountsFromWasm(g: *RuntimeGlobals, alloc: std.mem.Allocator
         m_entry.lazy_root_prefixes = switch (spec.kind) {
             .toolchain_c => &.{ "/usr/include", "/usr/lib/gcc", "/usr/libexec/gcc", "/lib/ld-musl-" },
             .toolchain_python => &.{ "/usr/lib/python", "/usr/include/python" },
-            .toolchain_node => &.{ "/usr/lib/node_modules", "/usr/include/node" },
             else => &.{},
         };
 
@@ -1099,6 +1241,8 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         if (wasm_len == 0) panicMsg("zwasm: wasm_len is 0");
         g.kwemu_bytes = pal_bridge.abi().kwemu_bytes;
         g.kwemu_bytes_len = pal_bridge.abi().kwemu_len;
+        g.node_bytes = pal_bridge.abi().node_bytes;
+        g.node_bytes_len = pal_bridge.abi().node_len;
 
         const alloc = g.alloc();
         if (hdr.guard_fault_ready != 0) {
@@ -1149,7 +1293,7 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
             var needs_c = false;
             var has_c_root = false;
             for (g.mount_args_parsed.specs.items) |sp| {
-                if (sp.kind == .toolchain_rust or sp.kind == .toolchain_python or sp.kind == .toolchain_node) needs_c = true;
+                if (sp.kind == .toolchain_rust or sp.kind == .toolchain_python) needs_c = true;
                 if (sp.kind == .toolchain_c and std.mem.eql(u8, sp.mount_path, "/")) has_c_root = true;
             }
             if (needs_c and !has_c_root) {
@@ -1314,7 +1458,7 @@ comptime {
 
 test "zwasm runtime unit smoke" {
     _ = @import("pal_bridge.zig");
-    try std.testing.expectEqual(@as(usize, 408), @sizeOf(pal_abi.PalAbiTable));
+    try std.testing.expectEqual(@as(usize, 424), @sizeOf(pal_abi.PalAbiTable));
 }
 
 const TestExport = struct {

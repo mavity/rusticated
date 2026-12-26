@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(test), no_std)]
 #![allow(internal_features)]
+#![feature(rustc_attrs)]
 #![cfg_attr(not(test), feature(lang_items))]
 #![feature(prelude_import)]
 #![cfg_attr(not(test), feature(alloc_error_handler))]
@@ -14,9 +15,21 @@
 // No prelude_import here, as this IS the std library providing the prelude.
 
 #[cfg_attr(test, allow(unused_extern_crates))]
-pub extern crate alloc;
+extern crate alloc as alloc_crate;
 #[cfg(not(test))]
 mod allocator;
+#[cfg(not(test))]
+mod float_math;
+
+/// Memory allocation APIs (mirrors `std::alloc`).
+pub mod alloc {
+    pub use alloc_crate::alloc::*;
+    #[doc(hidden)]
+    pub use alloc_crate::{borrow, boxed, collections, format, rc, string, sync, vec};
+}
+
+/// Re-export `core::f32`, `core::f64`, and `core::unreachable`.
+pub use core::{f32, f64, unreachable};
 
 /// Prelude for the standard library.
 pub mod prelude {
@@ -28,14 +41,16 @@ pub mod prelude {
         pub use core::prelude::v1::*;
 
         // alloc types that are normally injected by the std prelude
-        pub use alloc::borrow::ToOwned;
-        pub use alloc::boxed::Box;
-        pub use alloc::string::{String, ToString};
-        pub use alloc::vec::Vec;
+        #[allow(unused_imports)]
+        pub(crate) use crate::alloc_crate as alloc;
+        pub use alloc_crate::borrow::ToOwned;
+        pub use alloc_crate::boxed::Box;
+        pub use alloc_crate::string::{String, ToString};
+        pub use alloc_crate::vec::Vec;
         // Macros
         pub use crate::ffi::EncodeWideExt;
         pub use crate::{eprint, eprintln, format, print, println, spawn, thread_local};
-        pub use alloc::vec;
+        pub use alloc_crate::vec;
         pub use core::{
             assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, matches,
             panic, todo, unimplemented, unreachable, write, writeln,
@@ -46,7 +61,6 @@ pub mod prelude {
         pub use core::cmp::{Eq, Ord, PartialEq, PartialOrd};
         pub use core::convert::{AsMut, AsRef, From, Into, TryFrom, TryInto};
         pub use core::default::Default;
-        pub use core::fmt::{Debug, Display};
         pub use core::iter::{
             DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator,
         };
@@ -95,36 +109,48 @@ use prelude::v1::*;
 // platform-specific modules (fs, time, ...) can use std::fs, std::time, etc.
 // without duplicating raw-syscall struct definitions for every architecture.
 
+/// Single-threaded WASM backing cell for `thread_local!` without requiring `#![feature(thread_local)]`.
+#[doc(hidden)]
+pub struct __WasmTlsCell<T>(pub core::cell::UnsafeCell<Option<T>>);
+
+// SAFETY: `wasm32-rusticated-unknown-unknown` is strictly single-threaded.
+unsafe impl<T> Sync for __WasmTlsCell<T> {}
+
 /// Declares one or more thread-local values, initialised lazily on first access.
 ///
-/// Works identically to `std::thread_local!` but is implemented using the nightly
-/// `#[thread_local]` attribute. Values are not dropped on thread exit.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// thread_local! {
-///     static COUNTER: crate::cell::Cell<u32> = crate::cell::Cell::new(0);
-/// }
-/// COUNTER.with(|c| c.set(c.get() + 1));
-/// ```
+/// Works identically to `std::thread_local!`. On native targets uses nightly
+/// `#[thread_local]`; on single-threaded WASM uses a plain static cell so
+/// external crates do not need `#![feature(thread_local)]`. Values are not
+/// dropped on thread exit.
 #[macro_export]
 macro_rules! thread_local {
     () => {};
+
+    // Support for Rust 2024 `const { ... }` block init (no trailing semicolon)
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }) => {
+        $crate::thread_local!($(#[$attr])* $vis static $name: $t = const { $init };);
+    };
 
     // Support for Rust 2024 `const { ... }` block init
     ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $init:expr }; $($rest:tt)*) => {
         $(#[$attr])*
         $vis static $name: $crate::thread::LocalKey<$t> = {
+            #[cfg(not(target_family = "wasm"))]
             #[thread_local]
             static STORAGE: $crate::cell::UnsafeCell<::core::option::Option<$t>> =
                 $crate::cell::UnsafeCell::new(::core::option::Option::None);
 
+            #[cfg(target_family = "wasm")]
+            static STORAGE: $crate::__WasmTlsCell<$t> =
+                $crate::__WasmTlsCell($crate::cell::UnsafeCell::new(::core::option::Option::None));
+
             fn __get() -> *const $t {
-                // SAFETY: `#[thread_local]` guarantees exclusive single-thread
-                // access; this function must not be called re-entrantly.
+                // SAFETY: exclusive single-thread access.
                 unsafe {
+                    #[cfg(not(target_family = "wasm"))]
                     let ptr = STORAGE.get();
+                    #[cfg(target_family = "wasm")]
+                    let ptr = STORAGE.0.get();
                     if (*ptr).is_none() {
                         *ptr = ::core::option::Option::Some($init);
                     }
@@ -138,18 +164,29 @@ macro_rules! thread_local {
         $crate::thread_local!($($rest)*);
     };
 
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => {
+        $crate::thread_local!($(#[$attr])* $vis static $name: $t = $init;);
+    };
+
     ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
         $(#[$attr])*
         $vis static $name: $crate::thread::LocalKey<$t> = {
+            #[cfg(not(target_family = "wasm"))]
             #[thread_local]
             static STORAGE: $crate::cell::UnsafeCell<::core::option::Option<$t>> =
                 $crate::cell::UnsafeCell::new(::core::option::Option::None);
 
+            #[cfg(target_family = "wasm")]
+            static STORAGE: $crate::__WasmTlsCell<$t> =
+                $crate::__WasmTlsCell($crate::cell::UnsafeCell::new(::core::option::Option::None));
+
             fn __get() -> *const $t {
-                // SAFETY: `#[thread_local]` guarantees exclusive single-thread
-                // access; this function must not be called re-entrantly.
+                // SAFETY: exclusive single-thread access.
                 unsafe {
+                    #[cfg(not(target_family = "wasm"))]
                     let ptr = STORAGE.get();
+                    #[cfg(target_family = "wasm")]
+                    let ptr = STORAGE.0.get();
                     if (*ptr).is_none() {
                         *ptr = ::core::option::Option::Some($init);
                     }
@@ -506,13 +543,21 @@ pub mod tty;
 mod lib_intrinsics;
 
 // -- std-shaped re-exports from core / alloc ---------------------------------
+/// Dynamic typing (`Any`, `TypeId`).
+pub mod any {
+    pub use core::any::*;
+}
+/// Fixed-size array utilities (`from_fn`, `from_ref`, `IntoIter`).
+pub mod array {
+    pub use core::array::*;
+}
 /// Borrow utilities (`ToOwned`, `Cow`).
 pub mod borrow {
-    pub use alloc::borrow::*;
+    pub use alloc_crate::borrow::*;
 }
 /// Heap-allocated pointer type.
 pub mod boxed {
-    pub use alloc::boxed::*;
+    pub use alloc_crate::boxed::*;
 }
 /// Cell types (`RefCell`, `UnsafeCell`, `OnceCell`).
 pub mod cell {
@@ -548,6 +593,7 @@ pub mod future {
 }
 /// Hashing traits.
 pub mod hash {
+    pub use crate::collections::hash_map::RandomState;
     pub use core::hash::*;
 }
 /// CPU hints (`spin_loop`).
@@ -574,6 +620,10 @@ pub mod ops {
 pub mod num {
     pub use core::num::*;
 }
+/// Panic support (`AssertUnwindSafe`, `UnwindSafe`, `RefUnwindSafe`, `Location`).
+pub mod panic {
+    pub use core::panic::*;
+}
 /// Pinned-memory utilities.
 pub mod pin {
     pub use core::pin::*;
@@ -584,7 +634,7 @@ pub mod ptr {
 }
 /// Reference-counted single-thread pointer.
 pub mod rc {
-    pub use alloc::rc::*;
+    pub use alloc_crate::rc::*;
 }
 /// Slice utilities and iterators.
 pub mod slice {
@@ -596,20 +646,21 @@ pub mod str {
 }
 /// Growable UTF-8 string type.
 pub mod string {
-    pub use alloc::string::*;
+    pub use alloc_crate::string::*;
 }
 
-/// Async task types (`Context`, `Poll`, `Waker`).
+/// Async task types (`Context`, `Poll`, `Waker`, `Wake`).
 pub mod task {
     #[cfg(not(target_family = "wasm"))]
     pub use crate::rt::executor::{JoinError, JoinHandle};
+    pub use alloc_crate::task::Wake;
     pub use core::task::*;
 }
 /// Growable array type.
 #[macro_use]
 pub mod vec {
-    pub use alloc::vec;
-    pub use alloc::vec::*;
+    pub use alloc_crate::vec;
+    pub use alloc_crate::vec::*;
 }
 
 /// Re-exports from the runtime engine.

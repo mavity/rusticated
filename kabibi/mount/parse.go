@@ -15,14 +15,13 @@ const (
 	SourceToolchainC
 	SourceToolchainZig
 	SourceToolchainPython
-	SourceToolchainNode
 	SourceURL
 	SourceLocalFile
 )
 
 func (k SourceKind) IsToolchain() bool {
 	switch k {
-	case SourceToolchainGo, SourceToolchainRust, SourceToolchainC, SourceToolchainZig, SourceToolchainPython, SourceToolchainNode:
+	case SourceToolchainGo, SourceToolchainRust, SourceToolchainC, SourceToolchainZig, SourceToolchainPython:
 		return true
 	default:
 		return false
@@ -41,8 +40,6 @@ func (k SourceKind) String() string {
 		return "toolchain_zig"
 	case SourceToolchainPython:
 		return "toolchain_python"
-	case SourceToolchainNode:
-		return "toolchain_node"
 	case SourceURL:
 		return "url"
 	case SourceLocalFile:
@@ -104,8 +101,6 @@ func ClassifySource(source string) SourceKind {
 		return SourceToolchainZig
 	case "python":
 		return SourceToolchainPython
-	case "node":
-		return SourceToolchainNode
 	}
 	if HasURLScheme(source) {
 		return SourceURL
@@ -160,7 +155,7 @@ func DefaultMountPath(source string, kind SourceKind) string {
 		return "/opt/rust"
 	case SourceToolchainZig:
 		return "/opt/zig"
-	case SourceToolchainC, SourceToolchainPython, SourceToolchainNode:
+	case SourceToolchainC, SourceToolchainPython:
 		return "/"
 	default:
 		s := source
@@ -319,13 +314,6 @@ func MergeMountEnv(base map[string]string, specs []MountSpec, pathListSep byte) 
 			if out["PYTHONDONTWRITEBYTECODE"] == "" {
 				out["PYTHONDONTWRITEBYTECODE"] = "1"
 			}
-			if out["SSL_CERT_FILE"] == "" {
-				out["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
-			}
-			addLD("/lib")
-			addLD("/usr/lib")
-		case SourceToolchainNode:
-			addPath("/usr/bin")
 			if out["SSL_CERT_FILE"] == "" {
 				out["SSL_CERT_FILE"] = "/etc/ssl/certs/ca-certificates.crt"
 			}

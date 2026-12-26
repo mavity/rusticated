@@ -60,6 +60,8 @@ pub const ReloadRequest = extern struct {
     wasm_len: usize,
     kwemu_ptr: ?[*]const u8 = null,
     kwemu_len: usize = 0,
+    node_ptr: ?[*]const u8 = null,
+    node_len: usize = 0,
     state_ptr: ?[*]const u8 = null,
     state_len: usize = 0,
 };
@@ -287,6 +289,8 @@ pub const PalAbiTable = extern struct {
     fd_isatty: *const fn (u32) callconv(pal_cc) u32,
     system_info_wait: *const fn (*Overlapped) callconv(pal_cc) void,
     watch_read: *const fn (*Overlapped, u64, [*]u8, usize) callconv(pal_cc) void,
+    node_bytes: ?[*]const u8 = null,
+    node_len: usize = 0,
 };
 
 comptime {
@@ -296,7 +300,7 @@ comptime {
     if (@sizeOf(AbiMemorySlot) != 16) @compileError("AbiMemorySlot must be 16 bytes");
     if (@sizeOf(AbiPlatformInfo) != 1328) @compileError("AbiPlatformInfo must be 1328 bytes");
     if (@sizeOf(AbiWatchEvent) != 16) @compileError("AbiWatchEvent must be 16 bytes");
-    if (@sizeOf(PalAbiTable) != 51 * 8) @compileError("PalAbiTable must be 51 slots (408 bytes)");
+    if (@sizeOf(PalAbiTable) != 53 * 8) @compileError("PalAbiTable must be 53 slots (424 bytes)");
 }
 
 test "ABI struct sizes and offsets" {
@@ -305,7 +309,9 @@ test "ABI struct sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(AbiStat));
     try std.testing.expectEqual(@as(usize, 1328), @sizeOf(AbiPlatformInfo));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(AbiWatchEvent));
-    try std.testing.expectEqual(@as(usize, 408), @sizeOf(PalAbiTable));
+    try std.testing.expectEqual(@as(usize, 424), @sizeOf(PalAbiTable));
     try std.testing.expectEqual(@as(usize, 0x188), @offsetOf(PalAbiTable, "system_info_wait"));
     try std.testing.expectEqual(@as(usize, 0x190), @offsetOf(PalAbiTable, "watch_read"));
+    try std.testing.expectEqual(@as(usize, 0x198), @offsetOf(PalAbiTable, "node_bytes"));
+    try std.testing.expectEqual(@as(usize, 0x1a0), @offsetOf(PalAbiTable, "node_len"));
 }

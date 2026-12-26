@@ -1,0 +1,191 @@
+// Self-hosted higher-order builtins so callbacks invoking synchronous I/O
+// (e.g., `files.map(f => fs.readFileSync(f))`) remain at Rust VM depth 1
+// and suspend cleanly on Mohabbat's async Overlapped ABI.
+(function () {
+  'use strict';
+
+  function checkCallable(fn) {
+    if (typeof fn !== 'function') {
+      throw new TypeError(String(fn) + ' is not a function');
+    }
+  }
+
+  function toLength(val) {
+    const n = Number(val);
+    if (Number.isNaN(n) || n <= 0) return 0;
+    return Math.min(Math.floor(n), 9007199254740991);
+  }
+
+  Array.prototype.forEach = function forEach(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.forEach called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    for (let i = 0; i < len; i++) {
+      if (i in o) {
+        if (thisArg === undefined) callback(o[i], i, o);
+        else callback.call(thisArg, o[i], i, o);
+      }
+    }
+  };
+
+  Array.prototype.map = function map(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.map called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    const res = new Array(len);
+    for (let i = 0; i < len; i++) {
+      if (i in o) {
+        res[i] = thisArg === undefined ? callback(o[i], i, o) : callback.call(thisArg, o[i], i, o);
+      }
+    }
+    return res;
+  };
+
+  Array.prototype.filter = function filter(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.filter called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    const res = [];
+    for (let i = 0; i < len; i++) {
+      if (i in o) {
+        const val = o[i];
+        const ok = thisArg === undefined ? callback(val, i, o) : callback.call(thisArg, val, i, o);
+        if (ok) res.push(val);
+      }
+    }
+    return res;
+  };
+
+  Array.prototype.reduce = function reduce(callback, initialValue) {
+    if (this == null) throw new TypeError('Array.prototype.reduce called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    let k = 0;
+    let acc;
+    if (arguments.length >= 2) {
+      acc = initialValue;
+    } else {
+      while (k < len && !(k in o)) k++;
+      if (k >= len) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[k++];
+    }
+    for (; k < len; k++) {
+      if (k in o) acc = callback(acc, o[k], k, o);
+    }
+    return acc;
+  };
+
+  Array.prototype.reduceRight = function reduceRight(callback, initialValue) {
+    if (this == null) throw new TypeError('Array.prototype.reduceRight called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    let k = len - 1;
+    let acc;
+    if (arguments.length >= 2) {
+      acc = initialValue;
+    } else {
+      while (k >= 0 && !(k in o)) k--;
+      if (k < 0) throw new TypeError('Reduce of empty array with no initial value');
+      acc = o[k--];
+    }
+    for (; k >= 0; k--) {
+      if (k in o) acc = callback(acc, o[k], k, o);
+    }
+    return acc;
+  };
+
+  Array.prototype.some = function some(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.some called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    for (let i = 0; i < len; i++) {
+      if (i in o) {
+        const ok = thisArg === undefined ? callback(o[i], i, o) : callback.call(thisArg, o[i], i, o);
+        if (ok) return true;
+      }
+    }
+    return false;
+  };
+
+  Array.prototype.every = function every(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.every called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    for (let i = 0; i < len; i++) {
+      if (i in o) {
+        const ok = thisArg === undefined ? callback(o[i], i, o) : callback.call(thisArg, o[i], i, o);
+        if (!ok) return false;
+      }
+    }
+    return true;
+  };
+
+  Array.prototype.find = function find(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.find called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    for (let i = 0; i < len; i++) {
+      const val = o[i];
+      const ok = thisArg === undefined ? callback(val, i, o) : callback.call(thisArg, val, i, o);
+      if (ok) return val;
+    }
+    return undefined;
+  };
+
+  Array.prototype.findIndex = function findIndex(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.findIndex called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    for (let i = 0; i < len; i++) {
+      const ok = thisArg === undefined ? callback(o[i], i, o) : callback.call(thisArg, o[i], i, o);
+      if (ok) return i;
+    }
+    return -1;
+  };
+
+  Array.prototype.flatMap = function flatMap(callback, thisArg) {
+    if (this == null) throw new TypeError('Array.prototype.flatMap called on null or undefined');
+    checkCallable(callback);
+    const o = Object(this);
+    const len = toLength(o.length);
+    const res = [];
+    for (let i = 0; i < len; i++) {
+      if (i in o) {
+        const mapped = thisArg === undefined ? callback(o[i], i, o) : callback.call(thisArg, o[i], i, o);
+        if (Array.isArray(mapped)) {
+          for (let j = 0; j < mapped.length; j++) {
+            if (j in mapped) res.push(mapped[j]);
+          }
+        } else {
+          res.push(mapped);
+        }
+      }
+    }
+    return res;
+  };
+
+  Map.prototype.forEach = function forEach(callback, thisArg) {
+    checkCallable(callback);
+    for (const [k, v] of this.entries()) {
+      if (thisArg === undefined) callback(v, k, this);
+      else callback.call(thisArg, v, k, this);
+    }
+  };
+
+  Set.prototype.forEach = function forEach(callback, thisArg) {
+    checkCallable(callback);
+    for (const v of this.values()) {
+      if (thisArg === undefined) callback(v, v, this);
+      else callback.call(thisArg, v, v, this);
+    }
+  };
+})();

@@ -279,6 +279,7 @@ pub const GuestContext = struct {
     is_root: bool = false,
     linker: zwasm.Linker = undefined,
     instance: zwasm.Instance = undefined,
+    owned_module: ?zwasm.Module = null,
     kw_jit: zwasm.JitSlotHost = .{},
     entry_kind: EntryKind = .none,
     started: bool = false,
@@ -327,6 +328,10 @@ pub const GuestContext = struct {
         }
         self.kw_jit.deinit();
         self.instance.deinit();
+        if (self.owned_module) |*m| {
+            m.deinit();
+            self.owned_module = null;
+        }
         self.linker.deinit();
         if (self.args_packed.len > 0) self.alloc.free(self.args_packed);
         if (self.env_packed.len > 0) self.alloc.free(self.env_packed);
@@ -476,6 +481,8 @@ fn envProcessExit(caller: *zwasm.Caller, code: i32, req_ptr: i32) !i32 {
         .wasm_len = wasm_slice.len,
         .kwemu_ptr = if (kwemu_slice) |ks| ks.ptr else null,
         .kwemu_len = if (kwemu_slice) |ks| ks.len else 0,
+        .node_ptr = pal_bridge.abi().node_bytes,
+        .node_len = pal_bridge.abi().node_len,
         .state_ptr = if (state_slice) |ss| ss.ptr else null,
         .state_len = if (state_slice) |ss| ss.len else 0,
     };

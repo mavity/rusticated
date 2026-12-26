@@ -69,11 +69,6 @@ test('parseMountSpec matches native mount_args rules', () => {
     source: 'python',
     kind: 'toolchain_python'
   });
-  assert.deepEqual(MohabbatMount.parseMountSpec('node'), {
-    mountPath: '/',
-    source: 'node',
-    kind: 'toolchain_node'
-  });
 });
 
 function makeTar(files) {

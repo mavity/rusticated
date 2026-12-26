@@ -262,7 +262,7 @@ fn stageWindowsReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
     const new_pal_base = va(null, new_pal_total, 0x3000, 0x04) orelse return pal_abi.ERROR_NOMEM;
     @memcpy((new_pal_base + pal_abi.PREFIX_ABI_OFFSET)[0..req.pal_len], req.pal_ptr[0..req.pal_len]);
 
-    const payload_total_raw = req.runtime_len + req.wasm_len + req.kwemu_len + req.state_len;
+    const payload_total_raw = req.runtime_len + req.wasm_len + req.kwemu_len + req.node_len + req.state_len;
     const payload_total = pageAlign(@max(payload_total_raw, 1));
     const payload_base = va(null, payload_total, 0x3000, 0x04) orelse {
         _ = vf(new_pal_base, 0, 0x8000);
@@ -285,6 +285,13 @@ fn stageWindowsReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
         break :blk dst;
     } else null;
 
+    const node_dst: ?[*]const u8 = if (req.node_len > 0 and req.node_ptr != null) blk: {
+        const dst = payload_base + off;
+        @memcpy(dst[0..req.node_len], req.node_ptr.?[0..req.node_len]);
+        off += req.node_len;
+        break :blk dst;
+    } else null;
+
     const state_dst: ?[*]const u8 = if (req.state_len > 0 and req.state_ptr != null) blk: {
         const dst = payload_base + off;
         @memcpy(dst[0..req.state_len], req.state_ptr.?[0..req.state_len]);
@@ -300,6 +307,8 @@ fn stageWindowsReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
     new_host.wasm_payload_size = req.wasm_len;
     new_host.kwemu_payload = kwemu_dst;
     new_host.kwemu_payload_size = req.kwemu_len;
+    new_host.node_payload = node_dst;
+    new_host.node_payload_size = req.node_len;
     const dst_host: *win.WindowsPlatformHost = @ptrCast(@alignCast(new_pal_base));
     dst_host.* = new_host;
 
@@ -1710,15 +1719,17 @@ fn abiWatchRead(ov: *pal_abi.Overlapped, handle: u64, buf: [*]u8, len: usize) ca
 }
 
 fn initializeAbiTable(table: *pal_abi.PalAbiTable, wasm_bytes: ?[*]const u8, wasm_len: usize) void {
-    initializeAbiTableWithKwemu(table, wasm_bytes, wasm_len, null, 0);
+    initializeAbiTableWithPayloads(table, wasm_bytes, wasm_len, null, 0, null, 0);
 }
 
-fn initializeAbiTableWithKwemu(
+fn initializeAbiTableWithPayloads(
     table: *pal_abi.PalAbiTable,
     wasm_bytes: ?[*]const u8,
     wasm_len: usize,
     kwemu_bytes: ?[*]const u8,
     kwemu_len: usize,
+    node_bytes: ?[*]const u8,
+    node_len: usize,
 ) void {
     table.* = .{
         .wasm_bytes = wasm_bytes,
@@ -1772,6 +1783,8 @@ fn initializeAbiTableWithKwemu(
         .fd_isatty = abiFdIsatty,
         .system_info_wait = abiSystemInfoWait,
         .watch_read = abiWatchRead,
+        .node_bytes = node_bytes,
+        .node_len = node_len,
     };
 }
 
@@ -1926,12 +1939,14 @@ pub fn windowsPlatformMain() callconv(win.win_cc) i32 {
     s.rt_mem_size = total_size;
 
     const table: *pal_abi.PalAbiTable = @ptrCast(@alignCast(mem_base));
-    initializeAbiTableWithKwemu(
+    initializeAbiTableWithPayloads(
         table,
         s.host.wasm_payload,
         s.host.wasm_payload_size,
         s.host.kwemu_payload,
         s.host.kwemu_payload_size,
+        s.host.node_payload,
+        s.host.node_payload_size,
     );
 
     const code_ptr = mem_base + pal_abi.PREFIX_ABI_OFFSET;
