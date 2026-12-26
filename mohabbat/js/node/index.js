@@ -5219,9 +5219,13 @@ export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
       mounts.specs = [];
     }
     const nodeMount = mounts.addMount('/');
-    MountTable.insertFile(nodeMount, '.mohabbat/bin/node', nodeWasm, 0o755, 0n);
-    MountTable.insertFile(nodeMount, 'usr/bin/node', nodeWasm, 0o755, 0n);
-    MountTable.insertFile(nodeMount, 'bin/node', nodeWasm, 0o755, 0n);
+    for (const p of [
+      '.mohabbat/bin/node', 'usr/bin/node', 'bin/node',
+      '.mohabbat/bin/npm', 'usr/bin/npm', 'bin/npm',
+      '.mohabbat/bin/npx', 'usr/bin/npx', 'bin/npx',
+    ]) {
+      MountTable.insertFile(nodeMount, p, nodeWasm, 0o755, 0n);
+    }
   }
   let env = mounts ? mergeMountEnvObject(process.env, mounts.specs || []) : undefined;
   if (nodeWasm) {

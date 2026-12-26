@@ -3707,6 +3707,183 @@
     }
   }
 
+  // ── node:tls, HTTP CONNECT proxy, node:https & upgraded fetch ───────────
+  class TLSSocket extends Transform {
+    constructor(tlsId, opts = {}) {
+      super();
+      this._tlsId = tlsId || 0;
+      this._reading = false;
+      this.authorized = true;
+      this.encrypted = true;
+      this.remoteAddress = opts.host || '127.0.0.1';
+      this.remotePort = opts.port || 443;
+      if (this._tlsId) this._startReadLoop();
+    }
+    _attach(tlsId) {
+      this._tlsId = tlsId;
+      this.emit('connect');
+      this.emit('secureConnect');
+      this._startReadLoop();
+    }
+    _startReadLoop() {
+      if (this._reading || !this._tlsId) return;
+      this._reading = true;
+      const step = () => {
+        if (!this._tlsId || this.destroyed) { this._reading = false; return; }
+        R.tls.read(this._tlsId, 16384).then((bytes) => {
+          if (!bytes || bytes.length === 0) {
+            this._reading = false;
+            this.push(null);
+            return;
+          }
+          this.push(new Buffer(bytes));
+          step();
+        }, (e) => {
+          this._reading = false;
+          this._closeSock();
+          this.emit('error', e);
+        });
+      };
+      step();
+    }
+    _write(chunk, enc, cb) {
+      if (!this._tlsId) { cb(new Error('TLS socket not connected')); return; }
+      const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), enc || 'utf8');
+      R.tls.write(this._tlsId, buf).then(() => cb(), (e) => cb(e));
+    }
+    _final(cb) { this._closeSock(); cb(); }
+    _closeSock() {
+      if (this._tlsId) {
+        const id = this._tlsId;
+        this._tlsId = 0;
+        R.tls.close(id);
+        this.emit('close', false);
+      }
+    }
+    destroy(err) {
+      this._closeSock();
+      return super.destroy(err);
+    }
+  }
+
+  function tlsConnect(portOrOpts, hostOrCb, optsOrCb, cb) {
+    let opts = {};
+    if (typeof portOrOpts === 'object' && portOrOpts !== null) {
+      opts = Object.assign({}, portOrOpts);
+      if (typeof hostOrCb === 'function') cb = hostOrCb;
+    } else {
+      opts.port = Number(portOrOpts) || 443;
+      if (typeof hostOrCb === 'string') {
+        opts.host = hostOrCb;
+        if (typeof optsOrCb === 'function') cb = optsOrCb;
+        else if (optsOrCb && typeof optsOrCb === 'object') Object.assign(opts, optsOrCb);
+      } else if (typeof hostOrCb === 'function') {
+        cb = hostOrCb;
+      } else if (hostOrCb && typeof hostOrCb === 'object') {
+        Object.assign(opts, hostOrCb);
+        if (typeof optsOrCb === 'function') cb = optsOrCb;
+      }
+    }
+    const host = opts.host || opts.hostname || '127.0.0.1';
+    const port = Number(opts.port) || 443;
+    const servername = opts.servername || host;
+    const rejectUnauthorized = opts.rejectUnauthorized !== false;
+    const sock = new TLSSocket(0, { host, port });
+    if (typeof cb === 'function') sock.once('secureConnect', cb);
+    const p = opts.socket && opts.socket._sockId
+      ? R.tls.upgrade(opts.socket._sockId, servername, rejectUnauthorized)
+      : R.tls.connect(host, port, servername, rejectUnauthorized);
+    if (opts.socket && opts.socket._sockId) {
+      opts.socket._sockId = 0;
+      opts.socket._reading = false;
+    }
+    p.then((tlsId) => sock._attach(tlsId), (e) => sock.emit('error', e));
+    return sock;
+  }
+
+  const tlsMod = {
+    TLSSocket,
+    connect: tlsConnect,
+    createSecureContext() { return {}; },
+  };
+
+  function shouldBypassProxy(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    if (!h) return true;
+    const raw = R.process.env.NO_PROXY || R.process.env.no_proxy || '';
+    if (!raw) return false;
+    const entries = raw.split(',');
+    for (let i = 0; i < entries.length; i++) {
+      let item = entries[i].trim().toLowerCase();
+      if (!item) continue;
+      if (item === '*') return true;
+      const colon = item.lastIndexOf(':');
+      if (colon > 0 && !item.includes(']')) item = item.slice(0, colon);
+      if (item.startsWith('.')) {
+        if (h === item.slice(1) || h.endsWith(item)) return true;
+      } else if (h === item || h.endsWith('.' + item)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function resolveProxyForUrl(protocol, hostname) {
+    if (shouldBypassProxy(hostname)) return null;
+    const raw = protocol === 'https:'
+      ? (R.process.env.HTTPS_PROXY || R.process.env.https_proxy || R.process.env.HTTP_PROXY || R.process.env.http_proxy || '')
+      : (R.process.env.HTTP_PROXY || R.process.env.http_proxy || '');
+    if (!raw) return null;
+    try {
+      const pu = new URL(raw.includes('://') ? raw : 'http://' + raw);
+      const auth = pu.username
+        ? Buffer.from(`${decodeURIComponent(pu.username)}:${decodeURIComponent(pu.password || '')}`).toString('base64')
+        : '';
+      return {
+        host: pu.hostname,
+        port: Number(pu.port) || (pu.protocol === 'https:' ? 443 : 80),
+        auth,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function openConnectTunnel(proxy, targetHost, targetPort) {
+    const sockId = await R.net.connect(proxy.host, proxy.port);
+    try {
+      let req = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n`;
+      if (proxy.auth) req += `Proxy-Authorization: Basic ${proxy.auth}\r\n`;
+      req += '\r\n';
+      await R.net.write(sockId, Buffer.from(req, 'utf8'));
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const bytes = await R.net.read(sockId, 4096);
+        if (!bytes || bytes.length === 0) {
+          throw new Error(`Proxy CONNECT to ${targetHost}:${targetPort} closed prematurely`);
+        }
+        chunks.push(new Buffer(bytes));
+        total += bytes.length;
+        const all = Buffer.concat(chunks);
+        const sep = all.indexOf('\r\n\r\n');
+        if (sep >= 0) {
+          const headStr = all.subarray(0, sep).toString('utf8');
+          const firstLine = headStr.split('\r\n')[0] || '';
+          const m = /^HTTP\/\d\.\d\s+(\d+)/.exec(firstLine);
+          if (!m || Number(m[1]) !== 200) {
+            throw new Error(`Proxy CONNECT failed: ${firstLine}`);
+          }
+          return sockId;
+        }
+        if (total > 65536) throw new Error('Proxy CONNECT response header too large');
+      }
+    } catch (e) {
+      R.net.close(sockId);
+      throw e;
+    }
+  }
+
   class ClientRequest extends Writable {
     constructor(opts, cb) {
       super();
@@ -3723,42 +3900,80 @@
     }
     _final(cb) {
       const body = Buffer.concat(this._bodyChunks);
+      const isHttps = this._opts.protocol === 'https:' || this._opts._tls === true;
+      const defaultPort = isHttps ? 443 : 80;
       const host = this._opts.hostname || this._opts.host || '127.0.0.1';
-      const port = Number(this._opts.port || 80);
+      const port = Number(this._opts.port || defaultPort);
       const method = (this._opts.method || 'GET').toUpperCase();
       const reqPath = this._opts.path || '/';
-      if (!this._headers['host']) this._headers['host'] = port === 80 ? host : `${host}:${port}`;
+      const proxy = resolveProxyForUrl(isHttps ? 'https:' : 'http:', host);
+
+      if (!this._headers['host']) this._headers['host'] = port === defaultPort ? host : `${host}:${port}`;
       if (!this._headers['connection']) this._headers['connection'] = 'close';
       if (body.length > 0 && !this._headers['content-length']) this._headers['content-length'] = String(body.length);
-      let head = `${method} ${reqPath} HTTP/1.1\r\n`;
+
+      const requestTarget = (!isHttps && proxy)
+        ? `http://${host}${port === 80 ? '' : ':' + port}${reqPath}`
+        : reqPath;
+      if (!isHttps && proxy && proxy.auth && !this._headers['proxy-authorization']) {
+        this._headers['proxy-authorization'] = `Basic ${proxy.auth}`;
+      }
+
+      let head = `${method} ${requestTarget} HTTP/1.1\r\n`;
       for (const [k, v] of Object.entries(this._headers)) head += `${k}: ${v}\r\n`;
       head += '\r\n';
       const wire = Buffer.concat([Buffer.from(head, 'utf8'), body]);
-      const sock = netMod.createConnection(port, host);
-      const rawChunks = [];
-      sock.on('error', (e) => { this.emit('error', e); cb(); });
-      sock.on('connect', () => { sock.write(wire); });
-      sock.on('data', (c) => rawChunks.push(c));
-      sock.on('end', () => {
-        sock._closeSock();
-        const all = Buffer.concat(rawChunks);
-        const sep = all.indexOf('\r\n\r\n');
-        const headStr = sep >= 0 ? all.subarray(0, sep).toString('utf8') : all.toString('utf8');
-        let respBody = sep >= 0 ? all.subarray(sep + 4) : Buffer.alloc(0);
-        const { first, headers } = parseHttpHeaders(headStr);
-        const m = /^HTTP\/\d\.\d\s+(\d+)\s*(.*)$/.exec(first);
-        const res = new IncomingMessage(sock);
-        res.statusCode = m ? Number(m[1]) : 200;
-        res.statusMessage = m ? m[2] : '';
-        res.headers = headers;
-        if (headers['transfer-encoding'] && headers['transfer-encoding'].toLowerCase().includes('chunked')) {
-          respBody = decodeChunkedBody(respBody);
+
+      const attachSocket = (sock, connectEvent) => {
+        const rawChunks = [];
+        sock.on('error', (e) => { this.emit('error', e); cb(); });
+        sock.on(connectEvent, () => { sock.write(wire); });
+        sock.on('data', (c) => rawChunks.push(c));
+        sock.on('end', () => {
+          sock._closeSock();
+          const all = Buffer.concat(rawChunks);
+          const sep = all.indexOf('\r\n\r\n');
+          const headStr = sep >= 0 ? all.subarray(0, sep).toString('utf8') : all.toString('utf8');
+          let respBody = sep >= 0 ? all.subarray(sep + 4) : Buffer.alloc(0);
+          const { first, headers } = parseHttpHeaders(headStr);
+          const m = /^HTTP\/\d\.\d\s+(\d+)\s*(.*)$/.exec(first);
+          const res = new IncomingMessage(sock);
+          res.statusCode = m ? Number(m[1]) : 200;
+          res.statusMessage = m ? m[2] : '';
+          res.headers = headers;
+          if (method !== 'HEAD' && headers['transfer-encoding'] && headers['transfer-encoding'].toLowerCase().includes('chunked')) {
+            respBody = decodeChunkedBody(respBody);
+          }
+          this.emit('response', res);
+          if (method !== 'HEAD' && respBody.length > 0) res.push(respBody);
+          res.push(null);
+          cb();
+        });
+      };
+
+      if (isHttps) {
+        const servername = this._opts.servername || host;
+        const rejectUnauthorized = this._opts.rejectUnauthorized !== false;
+        if (proxy) {
+          openConnectTunnel(proxy, host, port).then((sockId) => {
+            const tlsSock = new TLSSocket(0, { host, port });
+            attachSocket(tlsSock, 'secureConnect');
+            R.tls.upgrade(sockId, servername, rejectUnauthorized).then(
+              (tlsId) => tlsSock._attach(tlsId),
+              (e) => { R.net.close(sockId); tlsSock.emit('error', e); }
+            );
+          }, (e) => { this.emit('error', e); cb(); });
+        } else {
+          const tlsSock = tlsConnect({ host, port, servername, rejectUnauthorized });
+          attachSocket(tlsSock, 'secureConnect');
         }
-        this.emit('response', res);
-        if (respBody.length > 0) res.push(respBody);
-        res.push(null);
-        cb();
-      });
+      } else if (proxy) {
+        const sock = netMod.createConnection(proxy.port, proxy.host);
+        attachSocket(sock, 'connect');
+      } else {
+        const sock = netMod.createConnection(port, host);
+        attachSocket(sock, 'connect');
+      }
     }
   }
 
@@ -3808,12 +4023,19 @@
     return { opts, cb };
   }
 
+  class HttpAgent {
+    constructor(opts = {}) { this.options = opts; }
+    destroy() {}
+  }
+
   const httpMod = {
     STATUS_CODES: HTTP_STATUS_CODES,
     METHODS: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     IncomingMessage,
     ServerResponse,
     ClientRequest,
+    Agent: HttpAgent,
+    globalAgent: new HttpAgent(),
     createServer: createHttpServer,
     request(input, opts, cb) {
       const norm = normalizeHttpOptions(input, opts, cb);
@@ -3826,37 +4048,89 @@
     },
   };
 
+  const httpsMod = {
+    Agent: HttpAgent,
+    globalAgent: new HttpAgent(),
+    request(input, opts, cb) {
+      const norm = normalizeHttpOptions(input, opts, cb);
+      norm.opts.protocol = 'https:';
+      if (!norm.opts.port) norm.opts.port = 443;
+      return new ClientRequest(norm.opts, norm.cb);
+    },
+    get(input, opts, cb) {
+      const req = httpsMod.request(input, opts, cb);
+      req.end();
+      return req;
+    },
+  };
+
   function fetchFn(input, init = {}) {
     const reqObj = input instanceof Request ? input : new Request(input, init);
-    return new Promise((resolve, reject) => {
-      const u = new URL(reqObj.url);
-      if (u.protocol !== 'http:') {
-        return reject(new Error(`fetch: protocol '${u.protocol}' requires TLS (only http: is enabled in this build)`));
+    const redirectMode = init.redirect || 'follow';
+    const signal = init.signal || reqObj.signal || null;
+
+    const doRequest = (targetUrl, method, headers, bodyBytes, hops) => new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        return reject(signal.reason || new Error('The operation was aborted'));
       }
-      const headers = {};
-      for (const [k, v] of reqObj.headers.entries()) headers[k] = v;
-      const req = httpMod.request({
+      const u = new URL(targetUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return reject(new Error(`fetch: unsupported protocol '${u.protocol}'`));
+      }
+      const reqHeaders = Object.assign({}, headers);
+      if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'accept-encoding')) {
+        reqHeaders['accept-encoding'] = 'gzip';
+      }
+      const transport = u.protocol === 'https:' ? httpsMod : httpMod;
+      const req = transport.request({
+        protocol: u.protocol,
         hostname: u.hostname,
-        port: u.port ? Number(u.port) : 80,
+        port: u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80),
         path: u.pathname + u.search,
-        method: reqObj.method,
-        headers,
+        method,
+        headers: reqHeaders,
       }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
-          resolve(new Response(Buffer.concat(chunks), {
-            status: res.statusCode,
+          const status = res.statusCode;
+          const loc = res.headers['location'];
+          if (redirectMode === 'follow' && loc && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
+            if (hops >= 20) return reject(new Error('fetch: too many redirects'));
+            const nextUrl = new URL(loc, targetUrl).toString();
+            const nextMethod = (status === 303 || ((status === 301 || status === 302) && method === 'POST')) ? 'GET' : method;
+            const nextBody = nextMethod === 'GET' ? null : bodyBytes;
+            const nextHeaders = Object.assign({}, headers);
+            if (new URL(nextUrl).origin !== u.origin) {
+              for (const k of Object.keys(nextHeaders)) {
+                if (k.toLowerCase() === 'authorization') delete nextHeaders[k];
+              }
+            }
+            return doRequest(nextUrl, nextMethod, nextHeaders, nextBody, hops + 1).then(resolve, reject);
+          }
+          let body = Buffer.concat(chunks);
+          const ce = (res.headers['content-encoding'] || '').toLowerCase().trim();
+          if (body.length > 0 && ce === 'gzip') {
+            try { body = zlibMod.gunzipSync(body); } catch (e) { return reject(e); }
+          } else if (body.length > 0 && ce === 'deflate') {
+            try { body = zlibMod.inflateSync(body); } catch (e) { return reject(e); }
+          }
+          resolve(new Response(body, {
+            status,
             statusText: res.statusMessage,
             headers: res.headers,
-            url: reqObj.url,
+            url: targetUrl,
           }));
         });
       });
       req.on('error', reject);
-      if (reqObj._bodyBytes && reqObj._bodyBytes.length > 0) req.write(reqObj._bodyBytes);
+      if (bodyBytes && bodyBytes.length > 0) req.write(bodyBytes);
       req.end();
     });
+
+    const headers = {};
+    for (const [k, v] of reqObj.headers.entries()) headers[k] = v;
+    return doRequest(reqObj.url, reqObj.method, headers, reqObj._bodyBytes || null, 0);
   }
 
   // ── process.stdin, node:tty, node:readline, node:child_process ───────────
@@ -4058,7 +4332,7 @@
     spawn(command, args, opts) {
       const parsed = parseCommandArgs(command, args, opts);
       const cp = new ChildProcess();
-      R.process.childSpawn(parsed.prog, parsed.args, parsed.env).then(async (info) => {
+      R.process.childSpawn(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd).then(async (info) => {
         cp.pid = info.id;
         cp.emit('spawn');
         const pump = async (isErr, stream) => {
@@ -4086,7 +4360,7 @@
     spawnSync(command, args, opts) {
       const parsed = parseCommandArgs(command, args, opts);
       try {
-        const res = R.process.childSpawnSync(parsed.prog, parsed.args, parsed.env);
+        const res = R.process.childSpawnSync(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd);
         const enc = parsed.opts.encoding;
         const outBuf = new Buffer(res.stdout);
         const errBuf = new Buffer(res.stderr);
@@ -4414,7 +4688,9 @@
     dns: dnsMod,
     'dns/promises': dnsPromises,
     net: netMod,
+    tls: tlsMod,
     http: httpMod,
+    https: httpsMod,
     test: testFn,
     timers: {
       setTimeout: setTimeoutFn,

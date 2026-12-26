@@ -7,6 +7,7 @@ mod fs_ops;
 mod net_ops;
 mod proc_ops;
 mod repl;
+mod tls_ops;
 
 use boa_engine::{
     Context, JsValue, Module, Script, Source,
@@ -24,6 +25,7 @@ use std::tty::{stderr, stdin};
 
 const SELF_HOSTED_JS: &str = include_str!("self_hosted.js");
 const NODE_STDLIB_JS: &str = include_str!("node_stdlib.js");
+const NPM_CLI_JS: &str = include_str!("npm_cli.js");
 const VM_BUDGET: u32 = 262_144;
 const VERSION_STR: &str = "v22.0.0-mohabbat\n";
 
@@ -46,11 +48,56 @@ enum CliAction {
     Eval(String, Vec<String>),
     File(String, Vec<String>),
     Stdin(Vec<String>),
+    BuiltinTool(&'static str, Vec<String>),
+}
+
+fn detect_builtin_tool(exe: &str) -> Option<&'static str> {
+    let base = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
+    let stem = base
+        .strip_suffix(".wasm")
+        .or_else(|| base.strip_suffix(".exe"))
+        .unwrap_or(base);
+    if stem.eq_ignore_ascii_case("npm") {
+        Some("npm")
+    } else if stem.eq_ignore_ascii_case("npx") {
+        Some("npx")
+    } else {
+        None
+    }
 }
 
 fn parse_cli() -> CliOptions {
     let raw: Vec<String> = std::env::args().collect();
     let exe = raw.first().cloned().unwrap_or_else(|| "node".to_string());
+    if let Some(tool) = detect_builtin_tool(&exe) {
+        return CliOptions {
+            action: CliAction::BuiltinTool(tool, raw),
+            preloads: Vec::new(),
+            exec_argv: Vec::new(),
+            check_only: false,
+            print_result: false,
+            input_type_module: false,
+            interactive: false,
+            repl_await: true,
+        };
+    }
+    if let Some(first) = raw.get(1) {
+        if first == "--mohabbat-npm" || first == "--mohabbat-npx" {
+            let tool = if first == "--mohabbat-npx" { "npx" } else { "npm" };
+            let mut forwarded = vec![tool.to_string()];
+            forwarded.extend_from_slice(&raw[2..]);
+            return CliOptions {
+                action: CliAction::BuiltinTool(tool, forwarded),
+                preloads: Vec::new(),
+                exec_argv: Vec::new(),
+                check_only: false,
+                print_result: false,
+                input_type_module: false,
+                interactive: false,
+                repl_await: true,
+            };
+        }
+    }
     let mut preloads = Vec::new();
     let mut exec_argv = Vec::new();
     let mut check_only = false;
@@ -208,6 +255,7 @@ fn bootstrap_context(
     let timers_obj = event_loop::build_timers_object(ctx);
     let (crypto_obj, zlib_obj) = crypto_zlib::build_crypto_and_zlib(ctx);
     let net_obj = net_ops::build_net_object(ctx);
+    let tls_obj = tls_ops::build_tls_object(ctx);
 
     let rusticated_obj = ObjectInitializer::new(ctx)
         .property(js_string!("fs"), fs_obj, Attribute::all())
@@ -217,6 +265,7 @@ fn bootstrap_context(
         .property(js_string!("crypto"), crypto_obj, Attribute::all())
         .property(js_string!("zlib"), zlib_obj, Attribute::all())
         .property(js_string!("net"), net_obj, Attribute::all())
+        .property(js_string!("tls"), tls_obj, Attribute::all())
         .build();
 
     ctx.register_global_property(js_string!("__rusticated"), rusticated_obj, Attribute::all())?;
@@ -371,6 +420,77 @@ async fn async_main() {
     let cli = parse_cli();
 
     let (entry_code, js_argv, is_file_path) = match cli.action {
+        CliAction::BuiltinTool(tool, raw_args) => {
+            let loader = Rc::new(esm_loader::MohabbatModuleLoader::new());
+            let job_exec = Rc::new(esm_loader::MohabbatJobExecutor::new());
+            let mut ctx = match ContextBuilder::new()
+                .module_loader(loader)
+                .job_executor(job_exec.clone())
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    proc_ops::write_all_stream(
+                        &mut err_out,
+                        format!("context init error: {e}\n").as_bytes(),
+                    )
+                    .await;
+                    exit_now(1);
+                    return;
+                }
+            };
+            let mut js_argv = vec![raw_args.first().cloned().unwrap_or_else(|| tool.to_string())];
+            if raw_args.len() > 1 {
+                js_argv.extend_from_slice(&raw_args[1..]);
+            }
+            if let Err(e) = bootstrap_context(&mut ctx, &js_argv, &[]) {
+                proc_ops::write_all_stream(
+                    &mut err_out,
+                    format!("bootstrap error: {e}\n").as_bytes(),
+                )
+                .await;
+                exit_now(1);
+                return;
+            }
+            let tool_args = if raw_args.len() > 1 { &raw_args[1..] } else { &[] };
+            let arr = boa_engine::object::builtins::JsArray::from_iter(
+                tool_args.iter().map(|s| JsValue::from(js_string!(s.as_str()))),
+                &mut ctx,
+            );
+            let _ = ctx.register_global_property(
+                js_string!("__mohabbatNpmMode"),
+                JsValue::from(js_string!(tool)),
+                Attribute::all(),
+            );
+            let _ = ctx.register_global_property(
+                js_string!("__mohabbatNpmArgv"),
+                JsValue::from(arr),
+                Attribute::all(),
+            );
+            match Script::parse(Source::from_bytes(NPM_CLI_JS.as_bytes()), None, &mut ctx) {
+                Ok(s) => {
+                    if let Err(e) = s.evaluate_async_with_budget(&mut ctx, VM_BUDGET).await {
+                        event_loop::handle_js_exception(&mut ctx, e);
+                    }
+                }
+                Err(e) => {
+                    proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
+                    exit_now(1);
+                    return;
+                }
+            }
+            if event_loop::exit_code().is_none() {
+                run_event_loop(&mut ctx, &job_exec).await;
+            }
+            if let Some(msg) = event_loop::take_uncaught_error() {
+                proc_ops::write_all_stream(&mut err_out, msg.as_bytes()).await;
+            }
+            let final_code =
+                event_loop::exit_code().unwrap_or_else(|| read_process_exit_code(&mut ctx));
+            emit_process_event(&mut ctx, "exit", Some(JsValue::from(final_code)));
+            exit_now(final_code);
+            return;
+        }
         CliAction::Version => {
             let mut out = std::tty::stdout();
             proc_ops::write_all_stream(&mut out, VERSION_STR.as_bytes()).await;

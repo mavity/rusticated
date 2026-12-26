@@ -221,7 +221,12 @@ fn proc_signal_wait(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     )
 }
 
-fn encode_spawn_config(program: &str, args: &[String], env: &[(String, String)]) -> Vec<u8> {
+fn encode_spawn_config(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: Option<&str>,
+) -> Vec<u8> {
     let mut cfg = Vec::new();
     cfg.extend_from_slice(program.as_bytes());
     cfg.push(0);
@@ -237,6 +242,15 @@ fn encode_spawn_config(program: &str, args: &[String], env: &[(String, String)])
         cfg.push(0);
     }
     cfg.push(0);
+    if let Some(dir) = cwd {
+        if !dir.is_empty() {
+            cfg.extend_from_slice(dir.as_bytes());
+            cfg.push(0);
+        }
+    }
+    cfg.push(0);
+    // Section 3: stdio (stdin=null, stdout=pipe, stderr=pipe)
+    cfg.extend_from_slice(b"null\0pipe\0pipe\0\0");
     cfg
 }
 
@@ -244,8 +258,9 @@ async fn spawn_child_raw(
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    cwd: Option<String>,
 ) -> Result<(u32, bool, bool, bool), String> {
-    let cfg = encode_spawn_config(&program, &args, &env);
+    let cfg = encode_spawn_config(&program, &args, &env, cwd.as_deref());
     struct SpawnFut {
         cfg: Vec<u8>,
         submitted: bool,
@@ -414,9 +429,16 @@ fn child_spawn_async(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     let program = args.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
     let argv = extract_str_array(args.get_or_undefined(1), ctx);
     let env = extract_env_pairs(args.get_or_undefined(2), ctx);
+    let cwd = args.get(3).and_then(|v| {
+        if v.is_undefined() || v.is_null() {
+            None
+        } else {
+            v.to_string(ctx).ok().map(|s| s.to_std_string_escaped())
+        }
+    });
     event_loop::spawn_promise(
         ctx,
-        spawn_child_raw(program, argv, env),
+        spawn_child_raw(program, argv, env, cwd),
         |(id, has_in, has_out, has_err), ctx| {
             Ok(ObjectInitializer::new(ctx)
                 .property(js_string!("id"), JsValue::from(id), Attribute::all())
@@ -475,9 +497,16 @@ fn child_spawn_sync(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     let program = args.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
     let argv = extract_str_array(args.get_or_undefined(1), ctx);
     let env = extract_env_pairs(args.get_or_undefined(2), ctx);
+    let cwd = args.get(3).and_then(|v| {
+        if v.is_undefined() || v.is_null() {
+            None
+        } else {
+            v.to_string(ctx).ok().map(|s| s.to_std_string_escaped())
+        }
+    });
     ctx.suspend_sync_io(async move {
         let res = async {
-            let (id, _hi, has_out, has_err) = spawn_child_raw(program, argv, env).await?;
+            let (id, _hi, has_out, has_err) = spawn_child_raw(program, argv, env, cwd).await?;
             let mut stdout_bytes = Vec::new();
             let mut stderr_bytes = Vec::new();
             if has_out {
