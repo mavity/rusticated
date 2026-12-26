@@ -40,10 +40,9 @@
 
     const poolPtr = exports.pool_ptr() >>> 0;
     const poolLen = exports.pool_len() >>> 0;
-    const poolCopy = new Uint8Array(poolLen);
-    poolCopy.set(new Uint8Array(exports.memory.buffer, poolPtr, poolLen));
+    const poolView = new Uint8Array(exports.memory.buffer, poolPtr, poolLen);
 
-    const entries = parsePoolToc(poolCopy);
+    const entries = parsePoolToc(poolView);
     const brainWasm = entries.get('brain.wasm');
     if (!brainWasm) {
       throw new Error('MHBTPOOL missing brain.wasm');
@@ -162,6 +161,7 @@
         console.warn('Invalid app-config.json in MHBTPOOL:', err);
       }
     }
+    entries.clear();
 
     const toolchains = [];
     const customMounts = [];

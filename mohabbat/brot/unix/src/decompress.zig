@@ -152,6 +152,11 @@ fn OutBuf(comptime AllocCtx: type) type {
             }
         }
 
+        fn ensureExact(self: *@This(), exact_cap: usize) Error!void {
+            if (self.buf.len >= exact_cap) return;
+            self.buf = self.alloc_ctx.realloc(self.buf, exact_cap) orelse return error.OutOfMemory;
+        }
+
         fn ensureCapacity(self: *@This(), min_cap: usize) Error!void {
             if (self.buf.len >= min_cap) return;
             var new_cap = if (self.buf.len == 0) @as(usize, 64 * 1024) else self.buf.len;
@@ -196,6 +201,11 @@ fn OutBuf(comptime AllocCtx: type) type {
             if (self.pos == 0) {
                 self.deinit();
                 return self.alloc_ctx.alloc(0) orelse return error.OutOfMemory;
+            }
+            if (self.pos == self.buf.len) {
+                const owned = self.buf;
+                self.buf = &.{};
+                return owned;
             }
             const trimmed = self.alloc_ctx.realloc(self.buf, self.pos) orelse return error.OutOfMemory;
             self.buf = &.{};
@@ -1460,7 +1470,11 @@ pub fn decompressZstd(alloc_ctx: anytype, compressed: []const u8) Error![]u8 {
         const frame_block_size_max = @min(block_size_max, window_size);
 
         if (content_size) |cs| {
-            try out.ensureExtra(cs);
+            if (out.buf.len == 0) {
+                try out.ensureExact(cs);
+            } else {
+                try out.ensureExtra(cs);
+            }
         }
 
         var decode = Decode.init();
@@ -1506,7 +1520,11 @@ pub fn decompressZstd(alloc_ctx: anytype, compressed: []const u8) Error![]u8 {
 
                     if (seq_hdr.sequence_count > 0) {
                         try decode.readInitialFseState(&bit_stream);
-                        try out.ensureExtra(frame_block_size_max);
+                        const seq_extra = if (content_size) |cs|
+                            @min(frame_block_size_max, std.math.sub(usize, cs, frame_decompressed) catch return error.MalformedFrame)
+                        else
+                            frame_block_size_max;
+                        try out.ensureExtra(seq_extra);
                         const write_base = out.pos;
                         for (0..seq_hdr.sequence_count - 1) |_| {
                             bytes_written += try decode.decodeSequence(out.buf, write_base + bytes_written, &bit_stream);
@@ -1581,4 +1599,43 @@ test "zstd decompress round-trip" {
     const out = try decompressZstd(t_alloc, &zstd_hello);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("hello", out);
+}
+
+test "zstd exact content_size single allocation" {
+    const CountingAlloc = struct {
+        a: std.mem.Allocator,
+        alloc_calls: *usize,
+        last_len: *usize,
+        pub fn alloc(self: @This(), len: usize) ?[]u8 {
+            self.alloc_calls.* += 1;
+            self.last_len.* = len;
+            return self.a.alloc(u8, len) catch null;
+        }
+        pub fn realloc(self: @This(), buf: []u8, new_len: usize) ?[]u8 {
+            self.alloc_calls.* += 1;
+            self.last_len.* = new_len;
+            return self.a.realloc(buf, new_len) catch null;
+        }
+        pub fn free(self: @This(), buf: []u8) void {
+            self.a.free(buf);
+        }
+    };
+    var calls: usize = 0;
+    var last_len: usize = 0;
+    const c_alloc = CountingAlloc{
+        .a = std.testing.allocator,
+        .alloc_calls = &calls,
+        .last_len = &last_len,
+    };
+    const zstd_hello = [_]u8{
+        0x28, 0xb5, 0x2f, 0xfd,
+        0x20, 0x05,
+        0x29, 0x00, 0x00,
+        'h', 'e', 'l', 'l', 'o',
+    };
+    const out = try decompressZstd(c_alloc, &zstd_hello);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("hello", out);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expectEqual(@as(usize, 5), last_len);
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1183,6 +1184,106 @@ func TestFilterShallowEntriesFollowsPathSymlinks(t *testing.T) {
 		t.Fatal("did not expect unrelated /usr/share/doc/unrelated.txt in shallow entries")
 	}
 }
+
+func TestZstdWasmMemoryFootprint(t *testing.T) {
+	if _, err := exec.LookPath("zig"); err != nil {
+		t.Skipf("zig not found: %v", err)
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skipf("node not found: %v", err)
+	}
+	nextDir, err := findMohabbatDir()
+	if err != nil {
+		t.Fatalf("locate mohabbat: %v", err)
+	}
+
+	workDir := t.TempDir()
+	zstdWasmPath, err := buildZigZstdWasm(nextDir, workDir, false)
+	if err != nil {
+		t.Fatalf("buildZigZstdWasm failed: %v", err)
+	}
+
+	// Build a ~20.1 MiB pool (incompressible-ish mix + boot script) that previously
+	// caused wasm_allocator to allocate 64 MiB + 32 MiB = 96 MiB for output alone.
+	payload := make([]byte, 20*1024*1024+123456)
+	var x uint32 = 0x12345678
+	for i := range payload {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		if i%4 == 0 {
+			payload[i] = byte(x)
+		}
+	}
+	bootJs := []byte("globalThis.__bootOk=true;")
+	compressed, err := encodeSharedPool([]poolItem{
+		{name: "browser-boot.js", override: bootJs},
+		{name: "brain.wasm", override: payload},
+	})
+	if err != nil {
+		t.Fatalf("encodeSharedPool failed: %v", err)
+	}
+	rawPoolLen := 16 + 2*40 + len(bootJs) + len(payload)
+	encoded := encodeBase122h(compressed)
+	encodedPath := filepath.Join(workDir, "pool.b122h")
+	if err := os.WriteFile(encodedPath, encoded, 0o644); err != nil {
+		t.Fatalf("write encoded pool: %v", err)
+	}
+
+	script := `
+const fs = require('fs');
+(async () => {
+  const z = fs.readFileSync(process.argv[1]);
+  const pStr = fs.readFileSync(process.argv[2], 'utf8');
+  const attrLen = Buffer.byteLength(pStr, 'utf8');
+  let inst;
+  const res = await WebAssembly.instantiate(z, {
+    env: {
+      js_eval: (ptr, len) => {
+        const s = new TextDecoder().decode(new Uint8Array(inst.exports.memory.buffer, ptr >>> 0, len >>> 0));
+        (0, eval)(s);
+      }
+    }
+  });
+  inst = res.instance;
+  const inPtr = inst.exports.zstd_alloc(attrLen) >>> 0;
+  if (!inPtr) throw new Error('zstd_alloc failed');
+  const enc = new TextEncoder().encodeInto(pStr, new Uint8Array(inst.exports.memory.buffer, inPtr, attrLen));
+  if (enc.read !== pStr.length || enc.written !== attrLen) throw new Error('encodeInto mismatch');
+  const rc = inst.exports.browser_boot(inPtr, enc.written);
+  const memBytes = inst.exports.memory.buffer.byteLength;
+  const poolLen = inst.exports.pool_len() >>> 0;
+  console.log(JSON.stringify({ rc, memBytes, poolLen, bootOk: Boolean(globalThis.__bootOk) }));
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	cmd := exec.Command("node", "-e", script, zstdWasmPath, encodedPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node zstd.wasm footprint check failed: %v\n%s", err, out)
+	}
+	var res struct {
+		RC       int  `json:"rc"`
+		MemBytes int  `json:"memBytes"`
+		PoolLen  int  `json:"poolLen"`
+		BootOk   bool `json:"bootOk"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+		t.Fatalf("parse node output %q: %v", out, err)
+	}
+	if res.RC != 0 || !res.BootOk || res.PoolLen != rawPoolLen {
+		t.Fatalf("unexpected boot result: %+v (want rc=0, bootOk=true, poolLen=%d)", res, rawPoolLen)
+	}
+	maxExpected := len(encoded) + rawPoolLen + 3*1024*1024
+	t.Logf("zstd.wasm peak linear memory: %.2f MiB (encoded=%.2f MiB, pool=%.2f MiB, limit=%.2f MiB)",
+		float64(res.MemBytes)/(1024*1024),
+		float64(len(encoded))/(1024*1024),
+		float64(rawPoolLen)/(1024*1024),
+		float64(maxExpected)/(1024*1024))
+	if res.MemBytes > maxExpected {
+		t.Fatalf("zstd.wasm memory blowup: got %d bytes, want <= %d bytes", res.MemBytes, maxExpected)
+	}
+}
+
 
 
 
