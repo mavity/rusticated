@@ -89,36 +89,63 @@ fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
     Ok(val.to_string(ctx)?.to_std_string_escaped().into_bytes())
 }
 
+pub(crate) async fn resolve_host_addrs(host: &str) -> Result<Vec<String>, String> {
+    let host_len = host.len();
+    let out_cap = 4096usize;
+    let mut buf = vec![0u8; host_len + out_cap];
+    buf[..host_len].copy_from_slice(host.as_bytes());
+    let (err, res_ext, _, out) =
+        std::rt::wasm::OverlappedBufferFuture::new(buf, move |ov, ptr, _cap| unsafe {
+            net_lookup(ov, ptr, host_len as u32, ptr.add(host_len), out_cap as u32);
+        })
+        .await;
+    if err != 0 {
+        return Err(format!("ENOTFOUND: getaddrinfo {host} (errno {err})"));
+    }
+    let total = (res_ext as usize).min(out_cap);
+    if total < 8 {
+        return Err(format!("ENOTFOUND: getaddrinfo {host} (short reply)"));
+    }
+    // Wire format: [totalSize u32 LE][count u32 LE][families u8*N][raw IP bytes...]
+    let data = &out[host_len..host_len + total];
+    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if count == 0 || 8 + count > data.len() {
+        return Err(format!("ENOTFOUND: getaddrinfo {host} (no addresses)"));
+    }
+    let families = &data[8..8 + count];
+    let mut off = 8 + count;
+    let mut addrs = Vec::with_capacity(count);
+    for &fam in families {
+        if fam == 4 {
+            if off + 4 > data.len() {
+                break;
+            }
+            let ip = core::net::Ipv4Addr::new(data[off], data[off + 1], data[off + 2], data[off + 3]);
+            addrs.push(ip.to_string());
+            off += 4;
+        } else if fam == 6 {
+            if off + 16 > data.len() {
+                break;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&data[off..off + 16]);
+            addrs.push(core::net::Ipv6Addr::from(octets).to_string());
+            off += 16;
+        } else {
+            break;
+        }
+    }
+    if addrs.is_empty() {
+        return Err(format!("ENOTFOUND: getaddrinfo {host} (no supported addresses)"));
+    }
+    Ok(addrs)
+}
+
 fn net_lookup_async(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let host = args.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
     event_loop::spawn_promise(
         ctx,
-        async move {
-            let host_len = host.len();
-            let out_cap = 2048usize;
-            let mut buf = vec![0u8; host_len + out_cap];
-            buf[..host_len].copy_from_slice(host.as_bytes());
-            let (err, res_ext, _, out) =
-                std::rt::wasm::OverlappedBufferFuture::new(buf, move |ov, ptr, _cap| unsafe {
-                    net_lookup(ov, ptr, host_len as u32, ptr.add(host_len), out_cap as u32);
-                })
-                .await;
-            if err != 0 {
-                return Err(format!("ENOTFOUND: getaddrinfo {host} (errno {err})"));
-            }
-            let n = (res_ext as usize).min(out_cap);
-            let slice = &out[host_len..host_len + n];
-            let mut addrs = Vec::new();
-            for entry in slice.split(|&b| b == 0 || b == b'\n') {
-                if !entry.is_empty() {
-                    let s = String::from_utf8_lossy(entry).trim().to_string();
-                    if !s.is_empty() {
-                        addrs.push(s);
-                    }
-                }
-            }
-            Ok(addrs)
-        },
+        async move { resolve_host_addrs(&host).await },
         |addrs, ctx| {
             let arr = JsArray::from_iter(
                 addrs.into_iter().map(|a| JsValue::from(js_string!(a))),
@@ -136,11 +163,26 @@ fn net_connect_async(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
     event_loop::spawn_promise(
         ctx,
         async move {
+            let trimmed = host.trim();
+            let (target_ip, is_v6) = if trimmed.parse::<core::net::Ipv4Addr>().is_ok() {
+                (trimmed.to_string(), false)
+            } else if trimmed.parse::<core::net::Ipv6Addr>().is_ok() {
+                (trimmed.to_string(), true)
+            } else {
+                let addrs = resolve_host_addrs(trimmed).await?;
+                if let Some(ip) = addrs.iter().find(|a| a.parse::<core::net::Ipv4Addr>().is_ok()) {
+                    (ip.clone(), false)
+                } else if let Some(ip) = addrs.iter().find(|a| a.parse::<core::net::Ipv6Addr>().is_ok()) {
+                    (ip.clone(), true)
+                } else {
+                    (trimmed.to_string(), trimmed.contains(':'))
+                }
+            };
             let mut flags = NET_OPEN_FLAG_CONNECT;
-            if host.contains(':') {
+            if is_v6 {
                 flags |= NET_OPEN_FLAG_IPV6;
             }
-            let bytes = host.as_bytes().to_vec();
+            let bytes = target_ip.as_bytes().to_vec();
             let len = bytes.len() as u32;
             let (err, handle, _, _) =
                 std::rt::wasm::OverlappedBufferFuture::new(bytes, move |ov, ptr, _cap| unsafe {

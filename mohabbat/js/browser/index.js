@@ -6120,6 +6120,10 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
     childHost.handles.set(1n, inheritOut('stdout'));
     childHost.handles.set(2n, inheritOut('stderr'));
 
+    var pipeInHandle = 0n;
+    var pipeOutHandle = 0n;
+    var pipeErrHandle = 0n;
+
     for (let i = 0; i < stdio.length && i < 3; i++) {
       const spec = stdio[i];
       if (spec === 'inherit') {
@@ -6134,12 +6138,15 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
           childHost.handles.set(0n, childR);
           closers.push(() => childR.close());
           pipeHandles.push(parentH);
+          pipeInHandle = parentH;
         } else {
           const parentH = parentHost.allocHandle(wirePipeRead(pipe, false));
           const childW = wirePipeWrite(pipe, false);
           childHost.handles.set(BigInt(i), childW);
           closers.push(() => childW.close());
           pipeHandles.push(parentH);
+          if (i === 1) pipeOutHandle = parentH;
+          else if (i === 2) pipeErrHandle = parentH;
         }
       } else if (spec.startsWith('fd:')) {
         const hNum = BigInt(parseInt(spec.slice(3), 10) || 0);
@@ -6249,6 +6256,9 @@ async function spawnKwemuProcess({ kwemuModule, parentHost, fs, params, args, en
   const extraView = new DataView(extra.buffer);
   extraView.setBigUint64(0, childHandle, true);
   extraView.setBigUint64(8, ptyHandle, true);
+  extraView.setBigUint64(16, typeof pipeInHandle === 'bigint' ? pipeInHandle : 0n, true);
+  extraView.setBigUint64(24, typeof pipeOutHandle === 'bigint' ? pipeOutHandle : 0n, true);
+  extraView.setBigUint64(32, typeof pipeErrHandle === 'bigint' ? pipeErrHandle : 0n, true);
 
   let extResult = childHandle;
   if (ptyHandle !== 0n) {

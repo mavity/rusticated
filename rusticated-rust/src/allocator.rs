@@ -73,8 +73,6 @@ mod backend_wasm {
             (old_pages * PAGE_SIZE) as *mut u8
         }
     }
-
-    pub unsafe fn release(_ptr: *mut u8, _size: usize) {}
 }
 
 #[cfg(any(target_os = "linux", rusticated_linux))]
@@ -84,7 +82,11 @@ use backend_wasm as backend;
 #[cfg(windows)]
 use backend_windows as backend;
 
+#[cfg(target_family = "wasm")]
+const PAGE_SIZE: usize = 65536;
+#[cfg(not(target_family = "wasm"))]
 const PAGE_SIZE: usize = 4096;
+
 const BLOCK_HEADER_SIZE: usize = 32;
 const MIN_ALLOC_CLASS: usize = 16;
 const SMALL_CLASSES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];
@@ -106,8 +108,17 @@ struct FreePayload {
     next: *mut BlockHeader,
 }
 
+#[cfg(target_family = "wasm")]
+#[repr(C)]
+struct FreeRegion {
+    next: *mut FreeRegion,
+    size: usize,
+}
+
 struct AllocatorState {
     free_lists: [*mut BlockHeader; SMALL_CLASSES.len()],
+    #[cfg(target_family = "wasm")]
+    large_free_list: *mut FreeRegion,
 }
 
 unsafe impl Sync for AllocatorState {}
@@ -117,6 +128,8 @@ impl AllocatorState {
     const fn new() -> Self {
         Self {
             free_lists: [ptr::null_mut(); SMALL_CLASSES.len()],
+            #[cfg(target_family = "wasm")]
+            large_free_list: ptr::null_mut(),
         }
     }
 }
@@ -167,7 +180,7 @@ unsafe impl GlobalAlloc for RusticatedAllocator {
         let old_size = if unsafe { (*header).kind } == KIND_SMALL {
             SMALL_CLASSES[unsafe { (*header).class_index as usize }]
         } else {
-            unsafe { (*header).region_size }
+            unsafe { (*header).region_size.saturating_sub((*header).payload_offset) }
         };
 
         if new_size <= old_size {
@@ -194,6 +207,114 @@ unsafe impl GlobalAlloc for RusticatedAllocator {
     }
 }
 
+#[cfg(target_family = "wasm")]
+unsafe fn take_free_region(state: &mut AllocatorState, needed: usize) -> *mut u8 {
+    let mut prev: *mut FreeRegion = ptr::null_mut();
+    let mut cur = state.large_free_list;
+
+    while !cur.is_null() {
+        let cur_size = unsafe { (*cur).size };
+        let cur_next = unsafe { (*cur).next };
+        if cur_size >= needed {
+            let rem = cur_size - needed;
+            if rem >= PAGE_SIZE {
+                let tail = (cur as usize + needed) as *mut FreeRegion;
+                unsafe {
+                    ptr::write(
+                        tail,
+                        FreeRegion {
+                            next: cur_next,
+                            size: rem,
+                        },
+                    );
+                }
+                if prev.is_null() {
+                    state.large_free_list = tail;
+                } else {
+                    unsafe { (*prev).next = tail };
+                }
+            } else if prev.is_null() {
+                state.large_free_list = cur_next;
+            } else {
+                unsafe { (*prev).next = cur_next };
+            }
+            return cur as *mut u8;
+        }
+        prev = cur;
+        cur = cur_next;
+    }
+
+    ptr::null_mut()
+}
+
+#[cfg(target_family = "wasm")]
+unsafe fn insert_free_region(state: &mut AllocatorState, base: usize, size: usize) {
+    if size < PAGE_SIZE {
+        return;
+    }
+    let mut prev: *mut FreeRegion = ptr::null_mut();
+    let mut cur = state.large_free_list;
+
+    while !cur.is_null() && (cur as usize) < base {
+        prev = cur;
+        cur = unsafe { (*cur).next };
+    }
+
+    // Try merging with `prev`.
+    if !prev.is_null() {
+        let prev_base = prev as usize;
+        let prev_size = unsafe { (*prev).size };
+        if prev_base + prev_size == base {
+            let mut merged_size = prev_size + size;
+            let mut merged_next = cur;
+            if !cur.is_null() && base + size == cur as usize {
+                merged_size += unsafe { (*cur).size };
+                merged_next = unsafe { (*cur).next };
+            }
+            unsafe {
+                (*prev).size = merged_size;
+                (*prev).next = merged_next;
+            }
+            return;
+        }
+    }
+
+    // Insert new node (optionally merging with `cur`).
+    let mut node_size = size;
+    let mut node_next = cur;
+    if !cur.is_null() && base + size == cur as usize {
+        node_size += unsafe { (*cur).size };
+        node_next = unsafe { (*cur).next };
+    }
+    let node = base as *mut FreeRegion;
+    unsafe {
+        ptr::write(
+            node,
+            FreeRegion {
+                next: node_next,
+                size: node_size,
+            },
+        );
+    }
+    if prev.is_null() {
+        state.large_free_list = node;
+    } else {
+        unsafe { (*prev).next = node };
+    }
+}
+
+unsafe fn reserve_region(state: &mut AllocatorState, region_size: usize) -> *mut u8 {
+    #[cfg(target_family = "wasm")]
+    {
+        let reused = unsafe { take_free_region(state, region_size) };
+        if !reused.is_null() {
+            return reused;
+        }
+    }
+    let _ = state;
+    unsafe { backend::reserve(region_size) }
+}
+
 unsafe fn allocate_small(class_index: usize) -> *mut u8 {
     let mut state = STATE.lock();
     if let Some(block) = unsafe { state.free_lists[class_index].as_mut() } {
@@ -205,13 +326,13 @@ unsafe fn allocate_small(class_index: usize) -> *mut u8 {
 
     let class_size = SMALL_CLASSES[class_index];
     let stride = align_up(BLOCK_HEADER_SIZE + class_size, 16);
-    let page = unsafe { backend::reserve(PAGE_SIZE) };
+    let page = unsafe { reserve_region(&mut state, PAGE_SIZE) };
     if page.is_null() {
         return ptr::null_mut();
     }
 
     let base = page as usize;
-    let start = align_up(base + BLOCK_HEADER_SIZE, 16);
+    let start = align_up(base + BLOCK_HEADER_SIZE, 16) - BLOCK_HEADER_SIZE;
     let mut current = start;
     let mut free_list: *mut BlockHeader = ptr::null_mut();
 
@@ -240,6 +361,9 @@ unsafe fn allocate_small(class_index: usize) -> *mut u8 {
     }
 
     if free_list.is_null() {
+        #[cfg(target_family = "wasm")]
+        unsafe { insert_free_region(&mut state, base, PAGE_SIZE) };
+        #[cfg(not(target_family = "wasm"))]
         unsafe { backend::release(page, PAGE_SIZE) };
         return ptr::null_mut();
     }
@@ -267,8 +391,13 @@ unsafe fn dealloc_small(ptr: *mut u8, header: *mut BlockHeader) {
 }
 
 unsafe fn allocate_large(size: usize, align: usize) -> *mut u8 {
-    let region_size = align_up(size + BLOCK_HEADER_SIZE + align, PAGE_SIZE);
-    let raw = unsafe { backend::reserve(region_size) };
+    let region_size = align_up(
+        size.saturating_add(BLOCK_HEADER_SIZE).saturating_add(align),
+        PAGE_SIZE,
+    );
+    let mut state = STATE.lock();
+    let raw = unsafe { reserve_region(&mut state, region_size) };
+    drop(state);
     if raw.is_null() {
         return ptr::null_mut();
     }
@@ -294,12 +423,24 @@ unsafe fn allocate_large(size: usize, align: usize) -> *mut u8 {
 }
 
 unsafe fn dealloc_large(header: *mut BlockHeader) {
-    let raw = unsafe { (*header).raw_base as *mut u8 };
-    unsafe { backend::release(raw, (*header).region_size) };
+    let raw_base = unsafe { (*header).raw_base };
+    let region_size = unsafe { (*header).region_size };
+    #[cfg(target_family = "wasm")]
+    {
+        let mut state = STATE.lock();
+        unsafe { insert_free_region(&mut state, raw_base, region_size) };
+    }
+    #[cfg(not(target_family = "wasm"))]
+    unsafe {
+        backend::release(raw_base as *mut u8, region_size);
+    }
 }
 
 fn select_class(size: usize, align: usize) -> Option<usize> {
-    let required = align_up(size.max(align).max(MIN_ALLOC_CLASS), 16);
+    if align > 16 {
+        return None;
+    }
+    let required = align_up(size.max(MIN_ALLOC_CLASS), 16);
     SMALL_CLASSES.iter().position(|&class| class >= required)
 }
 

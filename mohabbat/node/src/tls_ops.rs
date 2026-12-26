@@ -197,12 +197,31 @@ async fn verify_cert_chain_host(name: &str, certs: &[Vec<u8>]) -> Result<bool, S
     Ok(res_ext == 1)
 }
 
+async fn resolve_host_ip(host: &str) -> Result<(String, bool), String> {
+    let trimmed = host.trim();
+    if trimmed.parse::<core::net::Ipv4Addr>().is_ok() {
+        return Ok((trimmed.to_string(), false));
+    }
+    if trimmed.parse::<core::net::Ipv6Addr>().is_ok() {
+        return Ok((trimmed.to_string(), true));
+    }
+    let addrs = net_ops::resolve_host_addrs(trimmed).await?;
+    if let Some(ip) = addrs.iter().find(|a| a.parse::<core::net::Ipv4Addr>().is_ok()) {
+        return Ok((ip.clone(), false));
+    }
+    if let Some(ip) = addrs.iter().find(|a| a.parse::<core::net::Ipv6Addr>().is_ok()) {
+        return Ok((ip.clone(), true));
+    }
+    Ok((trimmed.to_string(), trimmed.contains(':')))
+}
+
 async fn raw_connect(host: &str, port: u16) -> Result<u64, String> {
+    let (target_ip, is_v6) = resolve_host_ip(host).await?;
     let mut flags = NET_OPEN_FLAG_CONNECT;
-    if host.contains(':') {
+    if is_v6 {
         flags |= NET_OPEN_FLAG_IPV6;
     }
-    let bytes = host.as_bytes().to_vec();
+    let bytes = target_ip.as_bytes().to_vec();
     let len = bytes.len() as u32;
     let (err, handle, _, _) =
         std::rt::wasm::OverlappedBufferFuture::new(bytes, move |ov, ptr, _cap| unsafe {
