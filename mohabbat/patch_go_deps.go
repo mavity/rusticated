@@ -805,6 +805,25 @@ func removeStaleXSysCPUAliases(jitDir string, files map[string][]byte) error {
 	return nil
 }
 
+// patchAdrianLiechtiGoGitInMemory applies deterministic wasip1/async-I/O
+// performance and compatibility patches to github.com/adrianliechti/go-git:
+//
+//   - porcelain.go: add `git rm --ignore-unmatch`; switch (*repo).stage to
+//     single-pass walkFilesTopDown, reuse unmergedPaths, and use stageFileCached
+//     with shared idxByPath/now; switch (*gitRun).rm to indexEntriesByPath +
+//     worktreeEntryCached.
+//   - files.go: switch (*gitRun).clean to single-pass walkFilesTopDown.
+//   - stash.go: switch (*repo).stashPush to worktreeSideCached, single-pass
+//     walkFilesTopDown, and worktreeEntryCached.
+//   - merge.go: switch (*repo).applyMerge to indexEntriesByPath +
+//     worktreeEntryCached.
+//   - worktree.go: add indexEntriesByPath, setEntryCached, and stageFileCached
+//     (O(1) stage-0 index lookups/updates + stat-cache reuse); switch
+//     addIgnored to walkFilesTopDown; switch switchTo and resetHard to
+//     stat-cached worktree reads and O(1) index updates; optimize computeStatus
+//     with single-pass walkFilesTopDown.
+//   - diff.go / rename.go / inspect.go: stat-cache fast path (2s racy-clean
+//     guard), rename hash index, and diff pre-filtering.
 func patchAdrianLiechtiGoGitInMemory(files map[string][]byte) error {
 	type textReplacement struct {
 		old     string
@@ -829,6 +848,50 @@ func patchAdrianLiechtiGoGitInMemory(files map[string][]byte) error {
 
 	if err := applyReplacements("porcelain.go", []textReplacement{
 		{
+			old:     "\t\"strings\"\n",
+			patched: "\t\"strings\"\n\t\"time\"\n",
+			label:   "porcelain.go time import",
+		},
+		{
+			old: `	m, err := r.ignoreMatcher()
+	if err != nil {
+		return err
+	}
+	files, err := r.walkFiles("", m, force)
+	if err != nil {
+		return err
+	}
+	tracked := r.indexSide(idx)
+	for p := range unmergedPaths(idx) {
+		tracked[p] = entry{}
+	}`,
+			patched: `	files, err := r.walkFilesTopDown("", force)
+	if err != nil {
+		return err
+	}
+	tracked := r.indexSide(idx)
+	unmerged := unmergedPaths(idx)
+	for p := range unmerged {
+		tracked[p] = entry{}
+	}`,
+			label: "stage single-pass top-down ignore walk and unmerged reuse",
+		},
+		{
+			old: `	for p := range selected {
+		if err := r.stageFile(idx, p); err != nil {
+			return err
+		}
+	}`,
+			patched: `	idxByPath := indexEntriesByPath(idx)
+	now := time.Now()
+	for p := range selected {
+		if err := r.stageFileCached(idx, idxByPath, unmerged, now, p); err != nil {
+			return err
+		}
+	}`,
+			label: "stage stat-cached and O(1) index staging loop",
+		},
+		{
 			old:     "cached, recursive, force, quiet := false, false, false, false",
 			patched: "cached, recursive, force, quiet, ignoreUnmatch := false, false, false, false, false",
 			label:   "git rm flag variables",
@@ -842,6 +905,388 @@ func patchAdrianLiechtiGoGitInMemory(files map[string][]byte) error {
 			old:     "if !found {\n\t\t\treturn fatalf(\"pathspec '%s' did not match any files\", paths[i])\n\t\t}",
 			patched: "if !found && !ignoreUnmatch {\n\t\t\treturn fatalf(\"pathspec '%s' did not match any files\", paths[i])\n\t\t}",
 			label:   "git rm unmatched pathspec guard",
+		},
+		{
+			old: `	if !force {
+		var staged, local, both []string
+		for _, p := range targets {
+			if _, conflicted := unmerged[p]; conflicted {
+				continue // removing resolves the conflict
+			}
+			ie, _ := idx.Entry(p)
+			he, inHead := headSide[p]
+			we, inWork, err := r.worktreeEntry(p)`,
+			patched: `	if !force {
+		idxByPath := indexEntriesByPath(idx)
+		now := time.Now()
+		var staged, local, both []string
+		for _, p := range targets {
+			if _, conflicted := unmerged[p]; conflicted {
+				continue // removing resolves the conflict
+			}
+			ie := idxByPath[p]
+			he, inHead := headSide[p]
+			we, inWork, err := r.worktreeEntryCached(p, ie, now, true)`,
+			label: "git rm O(1) index lookup and stat-cached worktreeEntry",
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := applyReplacements("files.go", []textReplacement{
+		{
+			old: `	m, err := r.ignoreMatcher()
+	if err != nil {
+		return err
+	}
+	files, err := r.walkFiles("", m, true)
+	if err != nil {
+		return err
+	}`,
+			patched: `	files, err := r.walkFilesTopDown("", true)
+	if err != nil {
+		return err
+	}`,
+			label: "git clean single-pass top-down ignore walk",
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := applyReplacements("stash.go", []textReplacement{
+		{
+			old:     "\t\"strings\"\n",
+			patched: "\t\"strings\"\n\t\"time\"\n",
+			label:   "stash.go time import",
+		},
+		{
+			old: `	work, err := r.worktreeSide(paths2)
+	if err != nil {
+		return err
+	}`,
+			patched: `	work, err := r.worktreeSideCached(paths2, idx, true)
+	if err != nil {
+		return err
+	}`,
+			label: "stashPush stat-cached worktreeSide",
+		},
+		{
+			old: `	if untracked {
+		m, err := r.ignoreMatcher()
+		if err != nil {
+			return err
+		}
+		files, err := r.walkFiles("", m, all)
+		if err != nil {
+			return err
+		}`,
+			patched: `	if untracked {
+		files, err := r.walkFilesTopDown("", all)
+		if err != nil {
+			return err
+		}`,
+			label: "stashPush single-pass top-down ignore walk",
+		},
+		{
+			old: `	if len(untrackedFiles) > 0 {
+		uSide := side{}
+		for _, p := range untrackedFiles {
+			e, _, err := r.worktreeEntry(p)`,
+			patched: `	if len(untrackedFiles) > 0 {
+		now := time.Now()
+		uSide := side{}
+		for _, p := range untrackedFiles {
+			e, _, err := r.worktreeEntryCached(p, nil, now, true)`,
+			label: "stashPush explicit worktreeEntryCached call",
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := applyReplacements("merge.go", []textReplacement{
+		{
+			old:     "\t\"strings\"\n",
+			patched: "\t\"strings\"\n\t\"time\"\n",
+			label:   "merge.go time import",
+		},
+		{
+			old: `	cur := r.indexSide(idx)
+	var dirty, untracked []string
+	for _, mp := range tm.paths {
+		o := ours[mp.path]
+		oursEntry := &o
+		if _, ok := ours[mp.path]; !ok {
+			oursEntry = nil
+		}
+		if mp.conflict == "" && sameEntry(mp.result, oursEntry) {
+			continue
+		}
+		ie, inIndex := cur[mp.path]
+		we, inWork, err := r.worktreeEntry(mp.path)`,
+			patched: `	cur := r.indexSide(idx)
+	idxByPath := indexEntriesByPath(idx)
+	now := time.Now()
+	var dirty, untracked []string
+	for _, mp := range tm.paths {
+		o := ours[mp.path]
+		oursEntry := &o
+		if _, ok := ours[mp.path]; !ok {
+			oursEntry = nil
+		}
+		if mp.conflict == "" && sameEntry(mp.result, oursEntry) {
+			continue
+		}
+		ie, inIndex := cur[mp.path]
+		we, inWork, err := r.worktreeEntryCached(mp.path, idxByPath[mp.path], now, true)`,
+			label: "applyMerge stat-cached worktreeEntry",
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := applyReplacements("worktree.go", []textReplacement{
+		{
+			old:     "\t\"strings\"\n",
+			patched: "\t\"strings\"\n\t\"time\"\n",
+			label:   "worktree.go time import",
+		},
+		{
+			old: `	m, err := r.ignoreMatcher()
+	if err != nil {
+		return err
+	}
+	files, err := r.walkFiles("", m, true)
+	if err != nil {
+		return err
+	}`,
+			patched: `	files, err := r.walkFilesTopDown("", true)
+	if err != nil {
+		return err
+	}`,
+			label: "addIgnored single-pass top-down ignore walk",
+		},
+		{
+			old: `// stageFile writes the worktree file p to the object store and index.
+func (r *repo) stageFile(idx *index.Index, p string) error {
+	e, ok, err := r.worktreeEntry(p)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		removeEntry(idx, p)
+		return nil
+	}
+	if cur, err := idx.Entry(p); err == nil && cur.Hash == e.hash && cur.Mode == e.mode {
+		return nil
+	}
+	if e.mode == filemode.Submodule {
+		if !e.unknown && !e.hash.IsZero() {
+			setEntry(idx, p, e, nil)
+		}
+		return nil
+	}
+	data, _ := e.data()
+	if _, err := r.writeBlob(data, e.mode); err != nil {
+		return err
+	}
+	info, _ := r.wt.Stat(p)
+	setEntry(idx, p, e, info)
+	return nil
+}`,
+			patched: `// indexEntriesByPath builds an O(1) lookup map for stage-0 index entries so
+// hot loops avoid O(N^2) linear scans via idx.Entry(p) and setEntry.
+func indexEntriesByPath(idx *index.Index) map[string]*index.Entry {
+	out := make(map[string]*index.Entry, len(idx.Entries))
+	for _, e := range idx.Entries {
+		if e.Stage == stageMerged {
+			out[e.Name] = e
+		}
+	}
+	return out
+}
+
+// setEntryCached updates p at stage 0 in O(1) when p has no conflict stages,
+// falling back to setEntry when clearing conflict entries.
+func setEntryCached(idx *index.Index, idxByPath map[string]*index.Entry, unmerged map[string][4]bool, p string, e entry, info os.FileInfo) {
+	if unmerged != nil {
+		if _, conflicted := unmerged[p]; conflicted {
+			setEntry(idx, p, e, info)
+			delete(unmerged, p)
+			if idxByPath != nil {
+				if ie, err := idx.Entry(p); err == nil {
+					idxByPath[p] = ie
+				}
+			}
+			return
+		}
+	}
+	if idxByPath == nil {
+		setEntry(idx, p, e, info)
+		return
+	}
+	ie := idxByPath[p]
+	if ie == nil {
+		ie = &index.Entry{Name: p}
+		idx.Entries = append(idx.Entries, ie)
+		idxByPath[p] = ie
+	}
+	ie.Hash, ie.Mode = e.hash, e.mode
+	ie.Size = 0
+	if info != nil {
+		ie.Size = uint32(info.Size())
+		ie.ModifiedAt = info.ModTime()
+	}
+}
+
+// stageFile writes the worktree file p to the object store and index.
+func (r *repo) stageFile(idx *index.Index, p string) error {
+	return r.stageFileCached(idx, nil, nil, time.Time{}, p)
+}
+
+// stageFileCached writes the worktree file p to the object store and index,
+// reusing cached stage-0 index hashes when stat metadata matches (non-racy).
+func (r *repo) stageFileCached(idx *index.Index, idxByPath map[string]*index.Entry, unmerged map[string][4]bool, now time.Time, p string) error {
+	var cur *index.Entry
+	if idxByPath != nil {
+		cur = idxByPath[p]
+	} else {
+		cur, _ = idx.Entry(p)
+	}
+	e, ok, err := r.worktreeEntryCached(p, cur, now, true)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		removeEntry(idx, p)
+		if idxByPath != nil {
+			delete(idxByPath, p)
+		}
+		if unmerged != nil {
+			delete(unmerged, p)
+		}
+		return nil
+	}
+	if cur != nil && cur.Hash == e.hash && cur.Mode == e.mode {
+		return nil
+	}
+	if e.mode == filemode.Submodule {
+		if !e.unknown && !e.hash.IsZero() {
+			setEntryCached(idx, idxByPath, unmerged, p, e, nil)
+		}
+		return nil
+	}
+	data, _ := e.data()
+	if _, err := r.writeBlob(data, e.mode); err != nil {
+		return err
+	}
+	info, _ := r.wt.Stat(p)
+	setEntryCached(idx, idxByPath, unmerged, p, e, info)
+	return nil
+}`,
+			label: "stageFile stat-cache and O(1) index update helpers",
+		},
+		{
+			old: `	cur := r.indexSide(idx)
+	moves := changes(from, to, nil)
+	if !force {
+		var dirty, untracked []string
+		for _, c := range moves {
+			if (c.from != nil && c.from.mode == filemode.Submodule) || (c.to != nil && c.to.mode == filemode.Submodule) {
+				continue // checkout leaves submodule contents alone
+			}
+			ie, inIndex := cur[c.path]
+			we, inWork, err := r.worktreeEntry(c.path)`,
+			patched: `	cur := r.indexSide(idx)
+	idxByPath := indexEntriesByPath(idx)
+	unmerged := unmergedPaths(idx)
+	now := time.Now()
+	moves := changes(from, to, nil)
+	if !force {
+		var dirty, untracked []string
+		for _, c := range moves {
+			if (c.from != nil && c.from.mode == filemode.Submodule) || (c.to != nil && c.to.mode == filemode.Submodule) {
+				continue // checkout leaves submodule contents alone
+			}
+			ie, inIndex := cur[c.path]
+			we, inWork, err := r.worktreeEntryCached(c.path, idxByPath[c.path], now, true)`,
+			label: "switchTo stat-cached worktreeEntry",
+		},
+		{
+			old: `		if c.to == nil {
+			removeEntry(idx, c.path)
+			if err := r.removeFile(c.path); err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := r.writeFile(c.path, *c.to)
+		if err != nil {
+			return err
+		}
+		setEntry(idx, c.path, *c.to, info)`,
+			patched: `		if c.to == nil {
+			removeEntry(idx, c.path)
+			delete(idxByPath, c.path)
+			delete(unmerged, c.path)
+			if err := r.removeFile(c.path); err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := r.writeFile(c.path, *c.to)
+		if err != nil {
+			return err
+		}
+		setEntryCached(idx, idxByPath, unmerged, c.path, *c.to, info)`,
+			label: "switchTo O(1) index updates",
+		},
+		{
+			old: `	idx.Entries = nil
+	for p := range paths {
+		e, ok := to[p]
+		if !ok {
+			if err := r.removeFile(p); err != nil {
+				return err
+			}
+			continue
+		}
+		we, inWork, err := r.worktreeEntry(p)
+		if err != nil {
+			return err
+		}
+		var info os.FileInfo
+		if inWork && we.hash == e.hash && we.mode == e.mode {
+			info, _ = r.wt.Stat(p)
+		} else if info, err = r.writeFile(p, e); err != nil {
+			return err
+		}
+		setEntry(idx, p, e, info)
+	}`,
+			patched: `	prevIdx := indexEntriesByPath(idx)
+	now := time.Now()
+	newIdxByPath := make(map[string]*index.Entry, len(to))
+	idx.Entries = make([]*index.Entry, 0, len(to))
+	for p := range paths {
+		e, ok := to[p]
+		if !ok {
+			if err := r.removeFile(p); err != nil {
+				return err
+			}
+			continue
+		}
+		we, inWork, err := r.worktreeEntryCached(p, prevIdx[p], now, true)
+		if err != nil {
+			return err
+		}
+		var info os.FileInfo
+		if inWork && we.hash == e.hash && we.mode == e.mode {
+			info, _ = r.wt.Stat(p)
+		} else if info, err = r.writeFile(p, e); err != nil {
+			return err
+		}
+		setEntryCached(idx, newIdxByPath, nil, p, e, info)
+	}`,
+			label: "resetHard stat-cached worktreeEntry and O(1) index rebuild",
 		},
 	}); err != nil {
 		return err
