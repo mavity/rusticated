@@ -208,8 +208,10 @@ const (
 )
 
 type aiBlockSegment struct {
-	isThought bool
-	text      string
+	isThought      bool
+	hasTool        bool
+	toolBlockIndex int
+	text           string
 }
 
 // CommandBlock is a shell-stack widget for a banner, command, or AI turn. Its

@@ -1034,6 +1034,9 @@ func (s *Shell) OnAICommandStart(command string, cwd string) (onChunk func([]byt
 	}
 	s.blocks = append(s.blocks, block)
 	idx := len(s.blocks) - 1
+	if parentIndex >= 0 {
+		appendAIToolSegmentLocked(&s.blocks[parentIndex], idx)
+	}
 	s.mu.Unlock()
 	s.invalidate()
 
@@ -1112,16 +1115,74 @@ func (s *Shell) renderStackBlocksLocked(width int) ([]terminal.CellBuf, []int) {
 			rendered = append(rendered, s.renderBlockWidgetLocked(&promptBlock, width))
 			blockIndexes = append(blockIndexes, i)
 		}
-		for _, childIndex := range children {
-			rendered = append(rendered, s.renderBlockWidgetLocked(&s.blocks[childIndex], width))
-			blockIndexes = append(blockIndexes, childIndex)
+
+		// Render thoughts, tool executions, and assistant text in exact chronological order.
+		emittedChildren := make(map[int]bool, len(children))
+		hasSegTool := false
+		for _, seg := range block.aiSegments {
+			if seg.hasTool {
+				hasSegTool = true
+				break
+			}
 		}
-		if block.Output.Len() > 0 || block.AnimLine != "" {
-			responseBlock := *block
-			responseBlock.Prompt = ""
-			responseBlock.Input = ""
-			rendered = append(rendered, s.renderBlockWidgetLocked(&responseBlock, width))
-			blockIndexes = append(blockIndexes, i)
+		if hasSegTool {
+			var pending []aiBlockSegment
+			flushPending := func() {
+				if len(pending) == 0 {
+					return
+				}
+				segBlock := CommandBlock{
+					Kind:       block.Kind,
+					Source:     block.Source,
+					aiSegments: pending,
+					Status:     block.Status,
+				}
+				rendered = append(rendered, s.renderBlockWidgetLocked(&segBlock, width))
+				blockIndexes = append(blockIndexes, i)
+				pending = nil
+			}
+			for _, seg := range block.aiSegments {
+				if seg.hasTool {
+					flushPending()
+					childIndex := seg.toolBlockIndex
+					if childIndex >= 0 && childIndex < len(s.blocks) && isToolBlock[childIndex] && !emittedChildren[childIndex] {
+						emittedChildren[childIndex] = true
+						rendered = append(rendered, s.renderBlockWidgetLocked(&s.blocks[childIndex], width))
+						blockIndexes = append(blockIndexes, childIndex)
+					}
+					continue
+				}
+				pending = append(pending, seg)
+			}
+			flushPending()
+			for _, childIndex := range children {
+				if !emittedChildren[childIndex] {
+					rendered = append(rendered, s.renderBlockWidgetLocked(&s.blocks[childIndex], width))
+					blockIndexes = append(blockIndexes, childIndex)
+				}
+			}
+			if block.AnimLine != "" {
+				animBlock := CommandBlock{
+					Kind:     block.Kind,
+					Source:   block.Source,
+					AnimLine: block.AnimLine,
+					Status:   block.Status,
+				}
+				rendered = append(rendered, s.renderBlockWidgetLocked(&animBlock, width))
+				blockIndexes = append(blockIndexes, i)
+			}
+		} else {
+			for _, childIndex := range children {
+				rendered = append(rendered, s.renderBlockWidgetLocked(&s.blocks[childIndex], width))
+				blockIndexes = append(blockIndexes, childIndex)
+			}
+			if block.Output.Len() > 0 || block.thoughtLen > 0 || len(block.aiSegments) > 0 || block.AnimLine != "" {
+				responseBlock := *block
+				responseBlock.Prompt = ""
+				responseBlock.Input = ""
+				rendered = append(rendered, s.renderBlockWidgetLocked(&responseBlock, width))
+				blockIndexes = append(blockIndexes, i)
+			}
 		}
 	}
 	return rendered, blockIndexes
@@ -2177,16 +2238,26 @@ func appendAISegmentLocked(block *CommandBlock, isThought bool, text string) {
 	if text == "" {
 		return
 	}
-	if n := len(block.aiSegments); n > 0 && block.aiSegments[n-1].isThought == isThought {
+	if n := len(block.aiSegments); n > 0 && !block.aiSegments[n-1].hasTool && block.aiSegments[n-1].isThought == isThought {
 		block.aiSegments[n-1].text += text
 		return
 	}
 	block.aiSegments = append(block.aiSegments, aiBlockSegment{isThought: isThought, text: text})
 }
 
+func appendAIToolSegmentLocked(block *CommandBlock, toolBlockIndex int) {
+	block.aiSegments = append(block.aiSegments, aiBlockSegment{
+		hasTool:        true,
+		toolBlockIndex: toolBlockIndex,
+	})
+}
+
 func renderAISegments(segments []aiBlockSegment, active bool, width int) string {
 	var b strings.Builder
 	for _, seg := range segments {
+		if seg.hasTool {
+			continue
+		}
 		var part string
 		if seg.isThought {
 			part = RenderThoughtANSI(seg.text, width)
