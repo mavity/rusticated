@@ -3498,8 +3498,9 @@
           try {
             const bytes = await R.net.read(this._sockId, 16384);
             if (!bytes || bytes.length === 0) {
+              // Peer half-closed (EOF): end the readable side, but keep the
+              // write side open until end()/destroy() so HTTP servers can reply.
               this.push(null);
-              this._closeSock();
               break;
             }
             this._gotData = true;
@@ -3508,7 +3509,6 @@
             if (this._closed || this.destroyed) break;
             if (this._gotData) {
               this.push(null);
-              this._closeSock();
             } else {
               this.destroy(e);
             }
@@ -3740,6 +3740,7 @@
       sock.on('connect', () => { sock.write(wire); });
       sock.on('data', (c) => rawChunks.push(c));
       sock.on('end', () => {
+        sock._closeSock();
         const all = Buffer.concat(rawChunks);
         const sep = all.indexOf('\r\n\r\n');
         const headStr = sep >= 0 ? all.subarray(0, sep).toString('utf8') : all.toString('utf8');

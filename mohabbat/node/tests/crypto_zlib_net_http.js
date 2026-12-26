@@ -126,6 +126,35 @@ async function main() {
     url: '/hello?x=1',
     body: 'from-fetch',
   });
+
+  // 5. Half-close (EOF) HTTP server test (mirrors browser virtual-net bridge)
+  const hcPort = 40700 + (crypto.randomInt(0, 800));
+  const hcSrv = http.createServer((req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Hello after half-close!\n');
+    }, 5);
+  });
+  await new Promise((res, rej) => {
+    hcSrv.on('error', rej);
+    hcSrv.listen(hcPort, '127.0.0.1', res);
+  });
+  const hcReply = await new Promise((res, rej) => {
+    const client = net.createConnection(hcPort, '127.0.0.1');
+    const chunks = [];
+    client.on('error', rej);
+    client.on('connect', () => {
+      client.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${hcPort}\r\nConnection: close\r\n\r\n`);
+    });
+    client.on('data', (c) => chunks.push(c));
+    client.on('end', () => {
+      client.destroy();
+      res(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
+  hcSrv.close();
+  assert.ok(hcReply.includes('200 OK'));
+  assert.ok(hcReply.includes('Hello after half-close!'));
 }
 
 main().catch((e) => {
