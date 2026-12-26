@@ -4,16 +4,17 @@ Mohabbat embeds **`node.wasm`** (a pure-Rust, Boa-powered Node.js-compatible run
 
 ---
 
-## Design Mandates & Non-Goals
+## Design Mandates & Explicit Non-Goals
 
 - **Zero WASI, zero WASIX:** `node.wasm` targets `wasm32-rusticated-unknown-unknown` and imports **only** the Rusticated `"env"` ABI (plus optional `kw_host_jit_*`). No WASI/WASIX shims or foreign import namespaces are permitted.
-- **Strictly asynchronous host I/O:** All host filesystem, network, timer, TTY, and process operations use Rusticated `Overlapped` completions with full `run()` stack unwinding. No blocking I/O, no `block_on`, no Binaryen Asyncify, no JSPI, and no `SharedArrayBuffer`/COOP/COEP headers.
-- **Zero C++ in the runtime:** Built entirely in Rust (`boa_engine` + `rusticated-rust` + pure-Rust crates) with Cargo’s size-optimized release profile (`opt-level = "z"`, `lto = "fat"`, `strip = "symbols"`), keeping the compressed pool footprint small enough (~1.5–3 MB zstd) to live inside every vegetable’s `MHBTPOOL`.
+- **Strictly asynchronous host I/O:** All host filesystem, network, timer, TTY, signal, and process operations use Rusticated `Overlapped` completions with full `run()` stack unwinding. No blocking I/O, no `block_on`, no Binaryen Asyncify, no JSPI, and no `SharedArrayBuffer`/COOP/COEP headers.
+- **Zero C++ in the runtime:** Built entirely in Rust (`boa_engine` via JIT overlay + `rusticated-rust` + pure-Rust crates) with Cargo’s size-optimized release profile (`opt-level = "z"`, `lto = "fat"`, `strip = "symbols"`), keeping the compressed pool footprint small enough to live inside every vegetable’s `MHBTPOOL`.
 - **Host parity:** Native `zwasm` (`mohabbat/runtime/`), browser JS (`mohabbat/js/browser/index.js`), and Node JS (`mohabbat/js/node/index.js`) hosts execute `node.wasm` identically.
 - **Explicit non-goals:**
   - Native `.node` C/C++ addons (`dlopen`/N-API native binaries) are not supported; portable pure-JS npm packages are the target.
-  - Full ICU / `Intl` data tables are excluded from the default `MHBTPOOL` build to preserve vegetable size (optional lazy mount if needed later).
-  - Nested `WebAssembly.*` execution inside JS guests is deferred out of the initial runtime surface.
+  - Full ICU / `Intl` data tables are excluded from the default `MHBTPOOL` build to preserve vegetable size.
+  - Nested `WebAssembly.*` inside `node.wasm` is intentionally parked for the future reversed-`Overlapped` satellite WASM architecture rather than embedding a second WASM interpreter.
+  - V8-specific internal APIs (`node:v8`, `node:inspector`, `node:cluster`, `node:worker_threads`) are out of scope.
 
 ---
 
@@ -21,10 +22,9 @@ Mohabbat embeds **`node.wasm`** (a pure-Rust, Boa-powered Node.js-compatible run
 
 Similarly to `kwemu.wasm`, `node.wasm` is compiled once by the Mohabbat builder and stored as a single TOC entry (`"node.wasm"`) inside the shared Zstandard-compressed `MHBTPOOL`:
 
-- **Builder integration (`mohabbat/build/`, `mohabbat/patch_boa.go`):** Fetches upstream `boa-dev/boa` (`v0.21.1`) into `target/boa-upstream`, applies deterministic `rusticated-rust` & linear-memory suspend patches in memory into the gitignored `mohabbat/rusticated-jit/boa` overlay (`ApplyBoaOverlay`, mirroring `ApplyKwemuOverlay` for `kwemu`), compiles `mohabbat/node` targeting `wasm32-rusticated-unknown-unknown` in parallel with `kwemu.wasm`, and packs `"node.wasm"` into `MHBTPOOL` (for both vegetables and the runner).
+- **Builder integration (`mohabbat/build/`, `mohabbat/patch_boa.go`):** Fetches upstream `boa-dev/boa` (`v0.21.1`) into gitignored `target/boa-upstream`, applies deterministic `rusticated-rust` and linear-memory suspend patches in memory into gitignored `mohabbat/rusticated-jit/boa` (`ApplyBoaOverlay`, mirroring `ApplyKwemuOverlay` for `kwemu`), compiles `mohabbat/node` targeting `wasm32-rusticated-unknown-unknown` in parallel with `kwemu.wasm`, and packs `"node.wasm"` into `MHBTPOOL` (for both vegetables and the runner).
 - **Brot & PAL handoff (`PalAbiTable`):** Brot launchers extract `"node.wasm"` alongside `"kwemu.wasm"` and pass `(node_bytes, node_len)` via `PalAbiTable` (and `ReloadRequest` on in-process reload) to the `zwasm` runtime, or via `nodeWasm` / `params.node` to the Node and browser hosts.
 - **Cached module & virtual executable exposure:** Each host runtime exposes the embedded `node.wasm` bytes (zero-copy) at `/.mohabbat/bin/node`, `/usr/bin/node`, and `/bin/node`, prepending `/.mohabbat/bin` to `PATH` so `node`, `which node`, and `#!/usr/bin/env node` resolve automatically without requiring any `--mount` or network fetch. The `node.wasm` module is compiled once on first use and cached (`ensureNodeCompiled` / `cachedNodeModule`), while every invocation instantiates a fresh lightweight `GuestContext`.
-- **Process isolation:** Running `node.wasm` as a child WASM process (rather than linking a JS engine into each guest application) gives every vegetable—Go or Rust—full Node.js process semantics (`process.argv`, `process.env`, `process.cwd()`, `process.exit()`, virtual stdio/pipes/PTYs, `SIGINT`/`SIGTERM`, concurrent `node` processes, and complete linear-memory reclamation on exit).
 
 ---
 
@@ -33,24 +33,53 @@ Similarly to `kwemu.wasm`, `node.wasm` is compiled once by the Mohabbat builder 
 To execute `node.wasm` (and any other Rusticated `.wasm` executable placed in the VFS or mounted via `--mount`/`?mount`), Mohabbat generalizes child executable dispatch across all three hosts (`mohabbat/runtime/src/kwemu_spawn.zig`, `mohabbat/js/browser/index.js`, and `mohabbat/js/node/index.js`):
 
 - **Format-driven detection:** During the existing async `Overlapped`-driven `SpawnProbe` header read (after `PATH` resolution and up to 4 `#!` / `#!/usr/bin/env` shebang hops):
-  - **`\x7fELF` (AArch64):** Dispatches to `kwemu.wasm` (existing behavior).
-  - **`\x00asm` (`00 61 73 6D`):** Validates that the module imports **only** `"env"` (preserving `zwasm`’s `validateImports` invariant), compiles/caches the `Module` (caching embedded `node.wasm` once on first spawn), and instantiates an isolated child `GuestContext`.
+  - **`\x7fELF` (AArch64):** Dispatches to `kwemu.wasm`.
+  - **`\x00asm` (`00 61 73 6D`):** Validates that the module imports **only** `"env"` (preserving `zwasm`’s `validateImports` invariant), reuses the cached module for built-in `node.wasm` or compiles the target `.wasm`, and instantiates an isolated child `GuestContext`.
   - **Other formats:** Forwards unchanged to `PalAbiTable.process_spawn`.
 - **Isolated `GuestContext` & Virtual I/O:** The spawned WASM child receives its own linear memory, `argv`, `env`, `cwd`, `HandleTable` (wired to virtual pipes, virtual PTYs, null streams, or inherited host handles), `JitSlotHost` (`kw_host_jit_*`), and `ChildProc` exit/signal wiring (`process_wait`, `process_signal`), participating directly in the runtime’s cooperative `run()` stepping loop.
-- **Symmetric spawning:** Both root `brain.wasm` and `kwemu.wasm` children can spawn `/bin/node` (and `node.wasm` can spawn `kwemu.wasm`, host processes, or nested `node.wasm` children) through standard `env.process_spawn`.
 
 ---
 
-## Boa Register VM & Cooperative Event Loop
+## CLI Flags, Entrypoints & Exit Lifecycle
 
-`node.wasm` embeds **Boa (`boa_engine` v0.21+)**, whose register-based VM stores all JS activation frames (`Vec<CallFrame>`) and registers/arguments (`Vec<JsValue>`) on the Rust heap in WASM linear memory—decoupled from the WASM call stack.
+`node.wasm` supports standard Node.js CLI invocation:
 
-A single `async_main()` on `rusticated-rust`’s executor (`std::rt`) drives the Node.js event loop:
+| Flag / Form | Behavior |
+| --- | --- |
+| `-v`, `--version` | Prints `v22.0.0-mohabbat\n` and exits `0`. |
+| `-h`, `--help` | Prints usage summary and exits `0`. |
+| `-e <code>`, `--eval <code>` | Evaluates `<code>` as a script (with CommonJS `require` available) and drains the event loop. |
+| `-p <code>`, `--print <code>` | Evaluates `<code>`, formats the result with `util.inspect`, prints it to stdout, and drains the event loop. |
+| `-r <mod>`, `--require <mod>` | Preloads one or more modules via `require()` before executing the main script or `-e`/`-p`. |
+| `-c`, `--check` | Syntax-checks the target script without executing it. |
+| `--input-type=module\|commonjs` | Selects ESM or CommonJS parsing for `-e`/`-p`/stdin input. |
+| `--` | Ends node option parsing; subsequent arguments pass verbatim to `process.argv`. |
+| `<script>` `[args...]` | Executes `<script>` as ESM (if `.mjs` or nearest `package.json` has `"type": "module"`) or CommonJS (`.cjs` / `.js` default). |
+| No script with piped stdin | Reads script source from stdin until EOF and executes it. |
 
-- **Budgeted VM execution:** Scripts and callbacks run through `Context::run_async_with_budget(budget).await`. Each bytecode opcode decrements the instruction budget; when exhausted, the VM yields cooperatively (`yield_now().await`) so timers, signals, and I/O completions are never starved.
-- **Microtask & Promise queue:** A custom `boa_engine::job::JobExecutor` integrates ECMAScript Promise reactions, `queueMicrotask`, and `NativeAsyncJob` futures directly with `std::rt` (no Tokio).
-- **Ref-counted handle lifecycle:** Active servers, open sockets, timers, filesystem watchers, and child processes increment an `active_refs` counter (supporting Node’s `.ref()` and `.unref()`). When the VM and microtask queues are empty and `active_refs == 0`, the loop emits `beforeExit` / `exit` and terminates cleanly.
-- **Clean control-inversion idle:** Whenever all pending work is waiting on host `Overlapped` completions, every Rust `Future` returns `Poll::Pending` and `run()` unwinds completely back to the Mohabbat host.
+- **Exit code lifecycle:** `process.exit(code)` sets the requested exit code, emits `'exit'` (best-effort synchronous listeners), and terminates immediately via `process_exit`. Otherwise, when the event loop drains (`active_refs == 0`, no pending microtasks/nextTicks/immediates), it emits `'beforeExit'` (allowing listeners to schedule more work), then `'exit'`, and calls `process_exit(process.exitCode ?? 0)`.
+- **Uncaught errors:** Uncaught synchronous exceptions, uncaught timer/I/O callback exceptions, and unhandled Promise rejections check `process.listeners('uncaughtException')` / `process.listeners('unhandledRejection')`. If unhandled, they print the error/stack to stderr and terminate with exit code `1`.
+
+---
+
+## Boa Register VM, Event Loop & Ordering Semantics
+
+`node.wasm` embeds **Boa (`boa_engine` v0.21.1)**, whose register-based VM stores all JS activation frames (`Vec<CallFrame>`) and registers/arguments (`Vec<JsValue>`) on the Rust heap in WASM linear memory—decoupled from the WASM call stack.
+
+A single `async_main()` on `rusticated-rust`’s executor (`std::rt`) drives the Node.js event loop with deterministic turn ordering:
+
+- **Budgeted VM execution:** Scripts and callbacks run through `Context::run_async_with_budget(budget).await` so long loops yield cooperatively.
+- **Turn draining order:**
+  - Drain `process.nextTick` queue first (strictly ahead of Promise microtasks).
+  - Drain ECMAScript microtask / Promise reaction queue (`ctx.run_jobs()`), re-draining `nextTick` if any microtask scheduled one.
+  - Drain ready `setImmediate` callbacks (each tick checks `nextTick` + microtasks afterward).
+  - Drain ready host I/O completions and expired `setTimeout` / `setInterval` timers.
+  - If `active_refs == 0` and all queues are empty, emit `'beforeExit'`; if still empty, emit `'exit'` and exit cleanly.
+  - Otherwise `wait_for_event().await`, returning `Poll::Pending` and unwinding `run()` completely back to Mohabbat.
+- **Timer handles (`Timeout` / `Immediate`):**
+  - `setTimeout` and `setInterval` return a `Timeout` object supporting `.ref()`, `.unref()`, `.hasRef()`, `.refresh()`, and `[Symbol.toPrimitive]()` (returning numeric ID for legacy callers).
+  - `setImmediate` returns an `Immediate` object supporting `.ref()`, `.unref()`, `.hasRef()`, and executes on the dedicated immediate queue (never reusing `setTimeout` delay coercion).
+  - `clearTimeout`, `clearInterval`, and `clearImmediate` accept either a handle object or its numeric ID.
 
 ---
 
@@ -59,70 +88,120 @@ A single `async_main()` on `rusticated-rust`’s executor (`std::rt`) drives the
 `node.wasm` supports **both** asynchronous and synchronous Node.js APIs on top of Mohabbat’s strictly asynchronous `Overlapped` ABI without Binaryen Asyncify:
 
 ### Asynchronous Path
-- Applies to `node:fs/promises`, callback-based `fs.readFile(path, cb)`, `node:net`, `node:http`/`https`, `node:dns`, `node:child_process.spawn`, `fetch`, timers, and streams.
-- Native bindings spawn a `rusticated-rust` async task (`std::fs`, `std::net`, `std::process`, `std::time`) and return a `Promise` or handle object immediately without pausing the VM.
-- On `Overlapped` completion, the event loop resolves/rejects the `Promise` or queues the Node `(err, value)` callback on the next JS turn.
+- Applies to `node:fs/promises`, callback-based `fs.*`, `node:net`, `node:tls`, `node:http`/`https`, `node:dns`, `node:child_process.spawn`, `fetch`, timers, and streams.
+- Native bindings spawn a `rusticated-rust` async task and return a `Promise` or handle object immediately without pausing the VM.
 
 ### Synchronous Path (Linear-Memory VM Suspend / Resume)
-- Applies to `fs.readFileSync`, `fs.writeFileSync`, `fs.statSync`, `fs.readdirSync`, `fs.realpathSync`, CommonJS `require()`, and `child_process.spawnSync`.
-- **Mechanism:**
-  - The synchronous native binding constructs the **same** `rusticated-rust` async `Future` used by the async path, stores `Pin<Box<dyn Future<Output = JsResult<JsValue>>>>` in a `PendingSyncIo` slot on `Context`, and returns a `Suspend` sentinel.
-  - Inside `run_async_with_budget`, immediately after a native call returns `Suspend`, the VM loop `.await`s `PendingSyncIo` directly inside the `async fn`.
-  - `.await`ing suspends the Rust `Future` and unwinds `run()` to Mohabbat while Boa’s `vm.frames` and `vm.stack` remain intact in linear memory. Upon `Overlapped` completion, `run()` re-enters, writes the resolved `JsValue` (or thrown `JsError`) into the caller’s destination register, and resumes at the exact `pc`.
-- **Self-hosted higher-order builtins:** Because Boa implements higher-order collection methods in Rust by default, Realm initialization replaces `Array.prototype.{map,forEach,filter,reduce,some,every,find,flatMap}` and `Map`/`Set.prototype.forEach` with lightweight self-hosted JS equivalents. This keeps calls like `files.map(f => fs.readFileSync(f))` inside `run_async_with_budget` at Rust call depth `1` so they suspend and resume cleanly.
-- **Reentrant boundary invariant:** If synchronous I/O is attempted across an intervening synchronous Rust builtin frame (e.g., inside a `JSON.parse` reviver, a `Proxy` trap, or `String.prototype.replace` callback), the native binding detects `vm_reentrancy_depth > 1` and throws an explicit `ERR_SYNC_IO_IN_REENTRANT_CALLBACK` error instead of blocking.
+- Applies to `fs.*Sync`, CommonJS `require()`, and `child_process.*Sync`.
+- The synchronous native binding registers `Pin<Box<dyn Future<Output = SyncIoContinuation>>>` in `Context::pending_sync_io` via `Context::suspend_sync_io`.
+- Inside `run_async_with_budget`, immediately after the native call returns, the VM `.await`s `pending_sync_io` directly inside the `async fn`, unwinding `run()` while Boa’s `vm.frames` and `vm.stack` remain intact in linear memory.
+- **Self-hosted higher-order builtins (`self_hosted.js`):** Replaces `Array.prototype.{forEach,map,filter,reduce,reduceRight,some,every,find,findIndex,flatMap}` and `Map`/`Set.prototype.forEach` with JS implementations so callbacks invoking sync I/O remain at Rust call depth `1`.
+- **Reentrant boundary invariant:** Attempting sync I/O across an intervening synchronous Rust builtin frame (e.g., `JSON.parse` reviver or `Proxy` trap) detects `sync_run_depth > 0` and throws `ERR_SYNC_IO_IN_REENTRANT_CALLBACK`.
 
 ---
 
-## Rusticated Native Primitives & Node.js Stdlib Split
+## POSIX Error Semantics (`SystemError`)
 
-The runtime separates a narrow, `rusticated-rust`-backed native surface (`__rusticated.*`) from high-level Node.js semantics written in bundled JS (minified/pre-compiled into `node.wasm`):
+Every host-originated failure constructs a JS `Error` with standard Node.js system error fields:
 
-### Native Binding Surface (`__rusticated.*`)
+- `.code`: POSIX symbolic string (`ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EACCES`, `EPERM`, `EBADF`, `EINVAL`, `EIO`, `EPIPE`, `EROFS`, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EADDRINUSE`, `ENOSYS`, `ELOOP`, `ENOTEMPTY`, etc.) mapped deterministically from Rusticated PAL errno values.
+- `.errno`: Negative POSIX-style integer code.
+- `.syscall`: Operation name (`open`, `stat`, `lstat`, `read`, `write`, `mkdir`, `unlink`, `rmdir`, `rename`, `connect`, `bind`, `spawn`, etc.).
+- `.path` (and `.dest` for `rename`/`copyFile`): Offending path when applicable.
+- Module resolution failures attach `err.code = 'MODULE_NOT_FOUND'`.
+
+---
+
+## Native Binding Surface (`__rusticated.*`)
 
 | Binding | `rusticated-rust` / Pure-Rust Backing | Node.js & Web Consumers |
 | --- | --- | --- |
-| `__rusticated.fs` | `std::fs`, `watch_read` | `node:fs`, `node:fs/promises` (sync via `Suspend` + async) |
-| `__rusticated.net` | `std::net` (TCP/UDP/DNS) + pure-Rust `rustls` verified via `"env".net_cert_verify` | `node:net`, `node:dgram`, `node:dns`, `node:tls`, `node:http`, `node:https`, `fetch` |
-| `__rusticated.process` | `std::process`, `std::env`, `std::signal`, `std::tty` | `process`, `node:child_process`, `node:tty`, stdio streams |
-| `__rusticated.time` | `std::time` (clock + async timers & cancel) | `setTimeout`, `setInterval`, `setImmediate`, `performance.now()`, `process.hrtime` |
-| `__rusticated.sys` | `std::system_info` (`AbiPlatformInfo`) | `node:os` (`platform`, `arch`, `homedir`, `tmpdir`, `hostname`, `EOL`) |
-| `__rusticated.crypto` | Pure-Rust `RustCrypto` (`sha2`, `hmac`, `aes-gcm`, `ed25519`) + `getrandom` (`"env".get_random`) | `node:crypto`, `crypto.getRandomValues`, `crypto.subtle` |
-| `__rusticated.zlib` | Pure-Rust `miniz_oxide` / `flate2` / `brotli` | `node:zlib` |
-
-### Browser Virtual Network Integration
-Because `__rusticated.net` routes through `std::net` → Rusticated `net_open`/`net_accept`, running `http.createServer(...).listen(port)` in a browser vegetable automatically exposes `https://<port>.kabi.bi/` over Mohabbat’s [Browser Virtual Network](browser-net.md) with zero Node-layer special casing.
-
-### Bundled JS Stdlib & WinterTC Globals
-- **WinterTC / Web globals** (reusing `boa_runtime` / `boa_wintertc` where compatible, wired to `__rusticated.*`): `console`, `TextEncoder`/`TextDecoder`, `URL`/`URLSearchParams`, `AbortController`/`AbortSignal`, `structuredClone`, `atob`/`btoa`, `Event`/`EventTarget`, `ReadableStream`/`WritableStream`, `fetch`/`Headers`/`Request`/`Response`.
-- **Node.js built-ins (`node:*`):** `node:events`, `node:path` (POSIX/Win32), `node:buffer` (`Buffer` over `Uint8Array`), `node:stream`, `node:util`, `node:assert`, `node:querystring`, `node:string_decoder`, `node:timers`, `node:readline`, `node:fs`, `node:fs/promises`, `node:net`, `node:http`, `node:https`, `node:child_process`, `node:os`, `node:crypto`, `node:zlib`, `node:process`, `node:tty`, `node:module`.
+| `__rusticated.fs` | `std::fs`, raw `path_*` (`stat`/`lstat`/`open`/`read`/`write`/`fstat`/`truncate`/`readdir`/`mkdir`/`remove`/`rename`/`link`/`symlink`/`readlink`/`chmod`/`set_times`), `watch_read` | `node:fs`, `node:fs/promises`, `fs.createReadStream`/`createWriteStream` |
+| `__rusticated.net` | `std::net` (TCP connect/listen/accept/read/write), `net_lookup`, pure-Rust `rustls` verified via `"env".net_cert_verify` | `node:dns`, `node:net`, `node:tls`, `node:http`, `node:https`, `fetch` |
+| `__rusticated.process` | `std::process`, `std::env`, `std::signal`, `std::tty` (`fd_isatty`, `tty_get_size`, `tty_set_mode`) | `process`, `node:child_process`, `node:tty`, `node:readline`, stdio streams |
+| `__rusticated.time` | `std::time` (`now_ns` full `u64` split into `(hi, lo)` or `BigInt`, async timers & cancel) | `setTimeout`, `setInterval`, `setImmediate`, `performance.now()`, `process.hrtime` |
+| `__rusticated.sys` | `std::system_info` (`AbiPlatformInfo`) | `node:os` |
+| `__rusticated.crypto` | Pure-Rust `RustCrypto` (`sha2`, `sha1`, `md5`, `hmac`, `aes-gcm`, `aes`, `cbc`, `ctr`, `pbkdf2`, `scrypt`, `ed25519`) + `"env".get_random` | `node:crypto`, `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle` |
+| `__rusticated.zlib` | Pure-Rust `flate2` / `miniz_oxide` (gzip, deflate, deflateRaw, gunzip, inflate, inflateRaw, unzip) | `node:zlib` |
 
 ---
 
-## Module System (CommonJS & ESM)
+## Module-by-Module API Specification
 
-- **ESM (`import` / `export` / top-level `await`):** Wired to Boa’s `ModuleLoader` trait over async `std::fs`, handling `node:*` built-ins, relative specifiers, `package.json` `"exports"`/`"imports"`, and `node_modules` resolution.
-- **CommonJS (`require()`, `module.exports`, `__filename`, `__dirname`):** Implemented in JS (mirroring Node’s CJS loader) over `fs.readFileSync` / `fs.statSync` / `fs.realpathSync`. Because CJS resolution executes as pure JS calling leaf sync-I/O natives, it stays at Rust call depth `1` and suspends cleanly through `PendingSyncIo`.
-- **Interop:** Supports `.js`, `.cjs`, `.mjs`, `.json`, dynamic `import()`, and `module.createRequire()`.
+### Core Primitives & Utilities
+- **`Buffer` / `node:buffer`:** Full subclass of `Uint8Array` with `from`, `alloc`, `allocUnsafe`, `allocUnsafeSlow`, `isBuffer`, `isEncoding`, `byteLength`, `concat`, `compare`, `copy`, `equals`, `fill`, `indexOf`, `lastIndexOf`, `includes`, `subarray`/`slice` returning `Buffer`, `toString`, `write`, `swap16`/`swap32`/`swap64`, and full binary read/write suites (`readInt8`, `readUInt8`, `readInt16LE/BE`, `readUInt16LE/BE`, `readInt32LE/BE`, `readUInt32LE/BE`, `readFloatLE/BE`, `readDoubleLE/BE`, `readBigInt64LE/BE`, `readBigUInt64LE/BE`, and matching `write*`). Encodings: `utf8`/`utf-8`, `ascii`, `latin1`/`binary`, `hex`, `base64`, `base64url`, `utf16le`/`ucs2`.
+- **`node:events` (`EventEmitter`):** `on`/`addListener`, `once`, `off`/`removeListener`, `removeAllListeners`, `prependListener`, `prependOnceListener`, `emit` (throws unhandled `'error'` events), `listeners`, `rawListeners`, `listenerCount`, `eventNames`, `setMaxListeners`/`getMaxListeners`, `defaultMaxListeners`, `events.once(emitter, name, opts)`.
+- **`node:path`:** Distinct `path.posix` and `path.win32` implementations (`sep`, `delimiter`, `normalize`, `join`, `resolve`, `isAbsolute`, `relative`, `dirname`, `basename`, `extname`, `parse`, `format`, `toNamespacedPath`), with default `path` matching host platform while preserving POSIX normalization for Mohabbat VFS paths.
+- **`console`:** `log`, `info`, `debug`, `warn`, `error`, `assert`, `dir`, `table`, `time`, `timeEnd`, `timeLog`, `trace`, `count`, `countReset`, `group`, `groupEnd`, `clear`.
+- **`node:util`:** `format` (full `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%%`), `inspect` (depth, circular-safe formatting), `promisify`, `callbackify`, `deprecate`, `inherits`, `isDeepStrictEqual`, `types` (`isUint8Array`, `isArrayBuffer`, `isDate`, `isRegExp`, `isMap`, `isSet`, `isPromise`, `isNativeError`, `isTypedArray`, `isBoxedPrimitive`, etc.), `parseArgs`, `TextEncoder`, `TextDecoder`.
+- **`node:assert` & `node:assert/strict`:** `AssertionError` (with `actual`, `expected`, `operator`, `code: 'ERR_ASSERTION'`), `ok`, `equal`/`notEqual`, `strictEqual`/`notStrictEqual`, `deepEqual`/`notDeepEqual`, `deepStrictEqual`/`notDeepStrictEqual` (structural equality handling `NaN`, `-0`, `BigInt`, `Map`, `Set`, `Date`, `RegExp`, `TypedArray`, cycles), `throws`/`doesNotThrow` (matching class, RegExp, predicate, or error object), `rejects`/`doesNotReject`, `match`/`doesNotMatch`, `fail`, `ifError`.
+- **`node:os`:** `EOL`, `platform`, `arch`, `type`, `release`, `version`, `endianness`, `homedir`, `tmpdir`, `hostname`, `cpus`, `totalmem`, `freemem`, `uptime`, `userInfo`, `constants`.
+
+### Complete Filesystem & Streams
+- **`node:fs` & `node:fs/promises`:**
+  - Sync, callback, and Promise variants for: `readFile`, `writeFile`, `appendFile`, `stat`, `lstat` (`STAT_FLAG_NOFOLLOW`), `readdir` (with `{ withFileTypes: true, recursive: true }`, returning `Dirent` objects), `mkdir` (`recursive`, `mode`), `rmdir`, `rm` (`recursive`, `force`), `unlink`, `rename`, `copyFile`, `realpath`, `readlink`, `symlink`, `link`, `chmod`, `utimes`, `truncate`, `access`, `mkdtemp`, `existsSync`.
+  - Low-level descriptor APIs: `open`/`openSync`, `close`/`closeSync`, `read`/`readSync`, `write`/`writeSync`, `fstat`/`fstatSync`, `ftruncate`/`ftruncateSync`, plus `fs.promises.open` (`FileHandle`).
+  - Full `Stats` object (`size`, `mode`, `uid`, `gid`, `ino`, `dev`, `rdev`, `nlink`, `blksize`, `blocks`, `atimeMs`, `mtimeMs`, `ctimeMs`, `birthtimeMs`, `atime`/`mtime`/`ctime`/`birthtime` `Date`s, `isFile`, `isDirectory`, `isSymbolicLink`, `isFIFO`, `isSocket`, `isBlockDevice`, `isCharacterDevice`).
+  - `fs.constants` (`F_OK`, `R_OK`, `W_OK`, `X_OK`, `O_*`, `COPYFILE_*`), `fs.createReadStream`, `fs.createWriteStream`, `fs.watch` (over `watch_read`).
+- **`node:stream` & `node:stream/promises`:** Buffered `Readable`, `Writable`, `Duplex`, `Transform`, `PassThrough` with `highWaterMark`, backpressure (`write()` returning `false` + `'drain'`), `pause`/`resume`, `pipe`/`unpipe`, `cork`/`uncork`, `destroy`, `Symbol.asyncIterator` (`for await`), `Readable.from`, `pipeline`, `finished`.
+- **`node:string_decoder`:** `StringDecoder` preserving incomplete multi-byte UTF-8/UTF-16 sequences across chunk boundaries.
+
+### Web Standards & WinterTC Globals
+- **`URL`, `URLSearchParams`, & `node:url`:** WHATWG-compliant `URL` and `URLSearchParams` plus `fileURLToPath`, `pathToFileURL`, legacy `url.parse`/`url.format`/`url.resolve`.
+- **`node:querystring`:** `parse`, `stringify`, `escape`, `unescape`.
+- **`AbortController` & `AbortSignal`:** `abort(reason)`, `aborted`, `reason`, `throwIfAborted()`, `AbortSignal.abort()`, `AbortSignal.timeout(ms)`, `AbortSignal.any(signals)`.
+- **`structuredClone`:** Deep structured cloning with cyclic references, `Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `TypedArray`, `Error`.
+- **`Blob`, `File`, `FormData`, `Headers`, `Request`, `Response`:** Standard Fetch API data classes.
+- **Web Streams (`ReadableStream`, `WritableStream`, `TransformStream`):** Reader/writer locking, `pipeTo`, `pipeThrough`, `tee`, `for await`.
+- **`node:perf_hooks` & `node:test`:** `performance.now()`, `performance.timeOrigin`, `performance.mark`/`measure`, plus lightweight `test`/`describe`/`it`/`before`/`after` runner compatible with `node:test`.
+
+### Module System (CommonJS & ESM)
+- **CommonJS:** `require()`, `require.resolve()`, `require.cache`, `module.exports`, `exports`, `__filename`, `__dirname`, `module.createRequire()`, `module.builtinModules`. Supports `.js`, `.cjs`, `.json`, `package.json` `"main"`, and `package.json` `"exports"`/`"imports"` conditional resolution (`"node"`, `"require"`, `"default"`).
+- **ESM:** Wired to Boa’s async `ModuleLoader` over `std::fs` for `.mjs` files and packages with `"type": "module"`. Supports `import`/`export`, `node:*` built-ins, `package.json` `"exports"` (`"node"`, `"import"`, `"default"`), `import.meta.{url,dirname,filename,resolve}`, and dynamic `import()`.
+
+### Process, TTY, Readline & Child Processes
+- **`process` & `node:tty`:** `process.stdin` (`Readable`), `process.stdout`/`stderr` (`Writable` with real `fd_isatty`, `columns`/`rows` from `tty_get_size`, `setRawMode` via `tty_set_mode`), `process.pid`, `process.execPath`, `process.execArgv`, `process.exitCode`, `process.uptime()`, full-precision `process.hrtime.bigint()`, signal listeners (`SIGINT`, `SIGTERM`, `SIGWINCH`) via `signal_wait`, `process.nextTick`.
+- **`node:readline` & `node:readline/promises`:** Line-buffered `createInterface({ input, output, prompt, terminal })`, `'line'`/`'close'` events, `question()`, `for await` async iteration.
+- **`node:child_process`:** `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync` over `std::process`, returning `ChildProcess` with `stdin`/`stdout`/`stderr` streams, `kill()`, `'exit'`/`'close'`/`'error'` events—automatically inheriting Mohabbat’s `\x00asm` and `kwemu` dispatch.
+
+### Networking, TLS, HTTP, Crypto & Compression
+- **`node:dns` & `node:dns/promises`:** `lookup` and `resolve4`/`resolve6` over Rusticated `net_lookup`.
+- **`node:net`:** `Socket` (`Duplex`), `Server` (`EventEmitter`), `createConnection`/`connect`, `createServer`, `isIP`/`isIPv4`/`isIPv6` over `std::net`.
+- **`node:tls`:** `connect`, `TLSSocket` over pure-Rust `rustls` with certificate validation delegated to `"env".net_cert_verify`.
+- **`node:http` & `node:https`:** HTTP/1.1 `IncomingMessage`, `ServerResponse`, `ClientRequest`, `Server`, `createServer`, `request`, `get`, chunked transfer encoding, keep-alive. Running `http.createServer(...).listen(port)` in a browser vegetable automatically exposes `https://<port>.kabi.bi/` over Mohabbat’s [Browser Virtual Network](browser-net.md).
+- **Global `fetch`:** Full HTTP/HTTPS client over `node:http`/`node:https` supporting `Request`, `Response`, `Headers`, `AbortSignal`, redirects, streaming bodies, `.text()`, `.json()`, `.arrayBuffer()`, `.bytes()`.
+- **`node:crypto` & `globalThis.crypto`:** `randomBytes`, `randomFillSync`, `randomInt`, `randomUUID`, `createHash` (`sha256`, `sha512`, `sha1`, `md5`, `sha384`), `createHmac`, `createCipheriv`/`createDecipheriv` (`aes-128/256-gcm/cbc/ctr`), `pbkdf2`/`pbkdf2Sync`, `scrypt`/`scryptSync`, `timingSafeEqual`, plus WebCrypto `crypto.getRandomValues` and `crypto.subtle` (`digest`, `sign`/`verify`, `encrypt`/`decrypt`, `importKey`/`deriveBits`).
+- **`node:zlib`:** `gzip`/`gzipSync`, `gunzip`/`gunzipSync`, `deflate`/`deflateSync`, `inflate`/`inflateSync`, `deflateRaw`/`deflateRawSync`, `inflateRaw`/`inflateRawSync`, `unzip`/`unzipSync`, and streaming `createGzip`/`createGunzip`/`createDeflate`/`createInflate`.
 
 ---
 
-## Optional Flat Register-VM Wasm JIT Tier
+## Conformance Testing Strategy
 
-Once real workloads are profiled, hot JS loops and functions can be accelerated without introducing C++ or breaking linear-memory pausing by reusing Mohabbat’s existing `kw_host_jit_{caps,compile,free}` ABI (`zwasm.JitSlotHost` and JS host equivalents):
+Following Deno’s `node_compat` model—adapted to Mohabbat’s zero-vendoring JIT-fetch convention—`node.wasm` is verified by two complementary suites:
 
-- **Single-frame-deep (`kwemu`-style) dispatch:** JS `CallFrame`s always remain in linear memory; JITted ephemeral `.wasm` modules execute at a fixed WASM call depth of `1` using the existing `(i64, i64, i64, i64) -> i64` `JitSlotHost` signature (`(ctx_ptr, vm_ptr, frame_idx, pc_or_budget) -> exit_status`).
-- **Hot-path specialization:** Promotes loop locals to unboxed WASM `i32`/`f64`/`i64` registers, leverages `cap_simd` where applicable, and delegates rare opcodes via `reverse_thunks` `call_indirect` helpers.
-- **Pausable exit & deoptimization:** On any guard failure, non-inlined JS call, or synchronous I/O native, the JITted block spills live registers back to `vm.stack[rp..]` and returns an `EXIT_PAUSE` / `EXIT_DEOPT` status to `run_async_with_budget`—preserving zero-Asyncify, zero-cascade-deopt pausing.
-- **Browser compile cap:** Emitted ephemeral modules stay `<= 4 KiB` to satisfy Chrome/V8’s synchronous `new WebAssembly.Module` main-thread limit, or use a future async `Overlapped` `jit_compile_async` import backed by `WebAssembly.compile()`.
+### Upstream Node.js `test/parallel` Conformance Harness
+- **On-demand sparse fetch:** A Go test harness (`mohabbat/node_compat_test.go`) shallow sparse-clones `nodejs/node` (`v22` tag) `test/parallel/` and `test/common/` into gitignored `target/node-compat-upstream` (never checked into git).
+- **Checked-in compatibility manifest (`mohabbat/node/compat/manifest.json`):** Explicitly lists the upstream `test/parallel/test-*.js` tests enabled per module (`buffer`, `path`, `events`, `assert`, `util`, `timers`, `url`, `querystring`, `string_decoder`, `fs`, `stream`, `process`, `child_process`, `net`, `http`, `crypto`, `zlib`).
+- **Execution:** Each enabled test runs inside `node.wasm` via `mohabbat-runner.exe` (with a minimal `common/` compatibility shim only for V8-internal flags). As each module is implemented, its upstream Node.js tests are added to `manifest.json` and gated in CI.
+
+### Mohabbat-Specific Runtime Suite (`mohabbat/node/tests/`)
+- Tests invariants unique to Mohabbat’s architecture:
+  - Linear-memory sync I/O suspension inside self-hosted higher-order builtins (`files.map(fs.readFileSync)`).
+  - Reentrant native boundary guard (`ERR_SYNC_IO_IN_REENTRANT_CALLBACK` inside `JSON.parse` revivers).
+  - Zero non-`"env"` imports (strict zero-WASI verification).
+  - Cross-host parity (`zwasm` native runner, Node host, and browser `<port>.kabi.bi` virtual net).
 
 ---
 
 ## Delivery Milestones
 
-- **Boa Sysroot Bring-Up:** Compile `boa_engine` (`default-features = false`) against `rusticated-rust` (`wasm32-rusticated-unknown-unknown`), add any minimal `std` shims needed by transitive crates, and run a budgeted async script via `go run . -r`.
-- **Suspendable Sync I/O Bridge:** Add `PendingSyncIo` / `Suspend` handling to Boa’s `run_async_with_budget`, self-host higher-order `Array`/`Map`/`Set` builtins in JS, and verify `fs.readFileSync()` + `files.map(fs.readFileSync)` across native `zwasm`, browser, and Node hosts.
-- **WASM Executable Dispatch:** Implement `\x00asm` child-WASM detection and instantiation in `kwemu_spawn.zig`, `mohabbat/js/browser/index.js`, and `mohabbat/js/node/index.js`; pack `node.wasm` into `MHBTPOOL` and expose `/bin/node` across all vegetables.
-- **Core Node Stdlib & Module Loader:** Build `__rusticated.{fs,process,time,sys}`, core `node:*` modules (`fs`, `path`, `buffer`, `events`, `stream`, `process`, `os`, `child_process`), CommonJS `require()`, and ESM `ModuleLoader`.
-- **Networking, TLS & Crypto Stack:** Add `__rusticated.{net,crypto,zlib}` with `node:net`, `node:http`/`https`, `fetch`, `node:crypto`, and `node:zlib`, including `<port>.kabi.bi` verification on browser vegetables.
-- **Flat Register-VM Wasm JIT:** Profile CPU-bound JS workloads and implement the `kwemu`-style hot-loop/function WASM emitter over `kw_host_jit_*`.
+- **Boa Sysroot Bring-Up:** *(Done)* Compile `boa_engine` via `ApplyBoaOverlay` (`mohabbat/rusticated-jit/boa`) against `rusticated-rust` (`wasm32-rusticated-unknown-unknown`).
+- **Suspendable Sync I/O Bridge:** *(Done)* `PendingSyncIo` / `suspend_sync_io` in Boa’s `run_async_with_budget` + self-hosted higher-order builtins (`self_hosted.js`).
+- **Vegetable Packaging & Generic Dispatch:** *(Done)* Pack `node.wasm` in `MHBTPOOL`, expose `/.mohabbat/bin/node`, `/usr/bin/node`, `/bin/node`, cache compiled modules across all three hosts, and drop the Alpine `kwemu` `node` toolchain.
+- **Conformance Harness Setup:** Add `mohabbat/node/tests/` and the JIT-fetched `nodejs/node` `test/parallel/` conformance runner (`mohabbat/node/compat/manifest.json` + Go test).
+- **Core Runtime & Error Semantics:** CLI flags (`-p`, `-r`, `-c`, `--`, stdin), `Timeout`/`Immediate` handles, `process.nextTick`, error `.code` properties, uncaught exception reporting, full `Buffer`, `EventEmitter`, `node:path` (`posix`/`win32`), `console`, `node:util`, `node:assert`.
+- **Complete Filesystem & Streams:** Full `node:fs` / `node:fs/promises` (`lstat`, recursive `rm`, `readdir` `withFileTypes`, `realpath`, symlinks, `chmod`, `copyFile`, FD APIs, `watch`), buffered `node:stream` with backpressure/`pipeline`/`for await`, `node:string_decoder`.
+- **Web Standards & ESM Loader:** `URL`/`URLSearchParams`/`node:url`, `node:querystring`, `AbortController`/`AbortSignal`, `structuredClone`, `Blob`/`File`/`FormData`/`Headers`/`Request`/`Response`, Web Streams, `node:perf_hooks`, `node:test`, and ESM `ModuleLoader` + `package.json` `exports`.
+- **Process, TTY & Child Processes:** `process.stdin`, real `Writable` `stdout`/`stderr` with `fd_isatty`/`tty_get_size`, `node:tty`, `node:readline`, signals via `signal_wait`, and `node:child_process`.
+- **Networking, HTTP, Crypto & Compression:** `node:dns`, `node:net`, `node:tls` (`rustls` + `net_cert_verify`), `node:http`/`node:https`, global `fetch`, `node:crypto` + `crypto.subtle`, and `node:zlib`.
+- **Flat Register-VM Wasm JIT:** Profile CPU-bound JS workloads and implement the optional `kwemu`-style hot-loop WASM emitter over `kw_host_jit_*`.

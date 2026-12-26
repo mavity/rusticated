@@ -13,7 +13,7 @@ import (
 const (
 	boaUpstreamRepo   = "https://github.com/boa-dev/boa.git"
 	boaUpstreamTag    = "v0.21.1"
-	boaOverlayVersion = "v0.21.1-rusticated-1"
+	boaOverlayVersion = "v0.21.1-rusticated-2"
 )
 
 var boaOverlayMu sync.Mutex
@@ -508,7 +508,10 @@ impl std::fmt::Debug for PendingSyncIo {
 			old: `                ControlFlow::Break(value) => return value,
             }
 
-            if runtime_budget == 0 {`,
+            if runtime_budget == 0 {
+                runtime_budget = budget;
+                yield_now().await;
+            }`,
 			new: `                ControlFlow::Break(value) => return value,
             }
 
@@ -527,7 +530,10 @@ impl std::fmt::Debug for PendingSyncIo {
                 }
             }
 
-            if runtime_budget == 0 {`,
+            if runtime_budget == 0 {
+                runtime_budget = budget;
+                std::time::sleep(std::time::Duration::from_millis(0)).await;
+            }`,
 		},
 		{
 			file: "core/engine/src/vm/mod.rs",
