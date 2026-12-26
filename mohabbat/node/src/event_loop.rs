@@ -93,6 +93,12 @@ pub fn spawn_bg_refed<F: Future<Output = ()> + 'static>(fut: F) {
     });
 }
 
+pub fn push_ready(cb: LoopCallback) {
+    LOOP_STATE.with(|s| {
+        s.borrow_mut().ready.push_back(cb);
+    });
+}
+
 pub fn has_pending_work() -> bool {
     LOOP_STATE.with(|s| {
         let st = s.borrow();

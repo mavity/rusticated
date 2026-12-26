@@ -256,7 +256,44 @@ fn read_process_exit_code(ctx: &mut Context) -> i32 {
     0
 }
 
+fn has_process_listener(ctx: &mut Context, name: &str) -> bool {
+    let global = ctx.global_object();
+    let Ok(proc_val) = global.get(js_string!("process"), ctx) else {
+        return false;
+    };
+    let Some(proc_obj) = proc_val.as_object() else {
+        return false;
+    };
+    let Ok(lc_fn) = proc_obj.get(js_string!("listenerCount"), ctx) else {
+        return false;
+    };
+    let Some(callable) = lc_fn.as_callable() else {
+        return false;
+    };
+    callable
+        .call(&proc_val, &[JsValue::from(js_string!(name))], ctx)
+        .ok()
+        .and_then(|v| v.to_u32(ctx).ok())
+        .is_some_and(|n| n > 0)
+}
+
 async fn run_event_loop(ctx: &mut Context, job_exec: &Rc<esm_loader::MohabbatJobExecutor>) {
+    // Un-ref'd default SIGINT (Ctrl+C) handler: matches Node.js by terminating with
+    // exit code 130 (128 + SIGINT) unless user code registered `process.on('SIGINT')`.
+    event_loop::spawn_bg(async {
+        let (err, _, _) = std::rt::wasm::OverlappedFuture::new(|ov| unsafe {
+            std::abi::imports::signal_wait(ov, 2);
+        })
+        .await;
+        if err == 0 {
+            event_loop::push_ready(Box::new(|ctx: &mut Context| {
+                if !has_process_listener(ctx, "SIGINT") {
+                    event_loop::set_exit_code(130);
+                }
+            }));
+        }
+    });
+
     loop {
         let mut progressed = false;
         if event_loop::drain_next_ticks(ctx) > 0 {
