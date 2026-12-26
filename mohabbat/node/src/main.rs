@@ -1,88 +1,282 @@
 #![cfg_attr(not(test), no_main)]
 
+mod crypto_zlib;
+mod esm_loader;
 mod event_loop;
 mod fs_ops;
+mod net_ops;
 mod proc_ops;
 
 use boa_engine::{
-    Context, Script, Source, js_string,
+    Context, JsValue, Module, Script, Source,
+    context::ContextBuilder,
+    job::JobExecutor,
+    js_string,
     object::ObjectInitializer,
     property::Attribute,
 };
-use std::tty::stderr;
+use std::cell::RefCell;
+use std::io::AsyncRead;
+use std::path::Path;
+use std::rc::Rc;
+use std::tty::{stderr, stdin};
 
 const SELF_HOSTED_JS: &str = include_str!("self_hosted.js");
 const NODE_STDLIB_JS: &str = include_str!("node_stdlib.js");
-const VM_BUDGET: u32 = 4096;
+const VM_BUDGET: u32 = 262_144;
 const VERSION_STR: &str = "v22.0.0-mohabbat\n";
 
 std::main!(async_main());
+
+struct CliOptions {
+    action: CliAction,
+    preloads: Vec<String>,
+    exec_argv: Vec<String>,
+    check_only: bool,
+    print_result: bool,
+    input_type_module: bool,
+}
 
 enum CliAction {
     Version,
     Help,
     Eval(String, Vec<String>),
     File(String, Vec<String>),
+    Stdin(Vec<String>),
 }
 
-fn parse_cli() -> CliAction {
+fn parse_cli() -> CliOptions {
     let raw: Vec<String> = std::env::args().collect();
     let exe = raw.first().cloned().unwrap_or_else(|| "node".to_string());
+    let mut preloads = Vec::new();
+    let mut exec_argv = Vec::new();
+    let mut check_only = false;
+    let mut print_result = false;
+    let mut input_type_module = false;
     let mut i = 1;
+    let mut end_of_opts = false;
+
     while i < raw.len() {
-        match raw[i].as_str() {
-            "-v" | "--version" => return CliAction::Version,
-            "-h" | "--help" => return CliAction::Help,
-            "-e" | "--eval" => {
-                let code = raw.get(i + 1).cloned().unwrap_or_default();
-                let mut js_argv = vec![exe];
-                if i + 2 < raw.len() {
-                    js_argv.extend_from_slice(&raw[i + 2..]);
+        let arg = raw[i].as_str();
+        if !end_of_opts {
+            match arg {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
                 }
-                return CliAction::Eval(code, js_argv);
-            }
-            arg if !arg.starts_with('-') => {
-                let mut js_argv = vec![exe, arg.to_string()];
-                if i + 1 < raw.len() {
-                    js_argv.extend_from_slice(&raw[i + 1..]);
+                "-v" | "--version" => {
+                    return CliOptions {
+                        action: CliAction::Version,
+                        preloads,
+                        exec_argv,
+                        check_only,
+                        print_result,
+                        input_type_module,
+                    };
                 }
-                return CliAction::File(arg.to_string(), js_argv);
+                "-h" | "--help" => {
+                    return CliOptions {
+                        action: CliAction::Help,
+                        preloads,
+                        exec_argv,
+                        check_only,
+                        print_result,
+                        input_type_module,
+                    };
+                }
+                "-c" | "--check" => {
+                    check_only = true;
+                    exec_argv.push(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                "--input-type=module" => {
+                    input_type_module = true;
+                    exec_argv.push(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                "--input-type" => {
+                    exec_argv.push(arg.to_string());
+                    if let Some(t) = raw.get(i + 1) {
+                        if t == "module" {
+                            input_type_module = true;
+                        }
+                        exec_argv.push(t.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                "-r" | "--require" => {
+                    exec_argv.push(arg.to_string());
+                    if let Some(m) = raw.get(i + 1) {
+                        preloads.push(m.clone());
+                        exec_argv.push(m.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                "-e" | "--eval" | "-p" | "--print" => {
+                    if arg == "-p" || arg == "--print" {
+                        print_result = true;
+                    }
+                    let code = raw.get(i + 1).cloned().unwrap_or_default();
+                    let mut js_argv = vec![exe];
+                    if i + 2 < raw.len() {
+                        js_argv.extend_from_slice(&raw[i + 2..]);
+                    }
+                    return CliOptions {
+                        action: CliAction::Eval(code, js_argv),
+                        preloads,
+                        exec_argv,
+                        check_only,
+                        print_result,
+                        input_type_module,
+                    };
+                }
+                _ if arg.starts_with('-') => {
+                    exec_argv.push(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                _ => {}
             }
-            _ => i += 1,
         }
+        let mut js_argv = vec![exe, arg.to_string()];
+        if i + 1 < raw.len() {
+            js_argv.extend_from_slice(&raw[i + 1..]);
+        }
+        return CliOptions {
+            action: CliAction::File(arg.to_string(), js_argv),
+            preloads,
+            exec_argv,
+            check_only,
+            print_result,
+            input_type_module,
+        };
     }
-    CliAction::Help
+
+    CliOptions {
+        action: CliAction::Stdin(vec![exe]),
+        preloads,
+        exec_argv,
+        check_only,
+        print_result,
+        input_type_module,
+    }
 }
 
-fn bootstrap_context(ctx: &mut Context, js_argv: &[String]) -> boa_engine::JsResult<()> {
+fn bootstrap_context(
+    ctx: &mut Context,
+    js_argv: &[String],
+    exec_argv: &[String],
+) -> boa_engine::JsResult<()> {
     let fs_obj = fs_ops::build_fs_object(ctx);
-    let (proc_obj, sys_obj) = proc_ops::build_process_and_sys(ctx, js_argv);
+    let (proc_obj, sys_obj) = proc_ops::build_process_and_sys(ctx, js_argv, exec_argv);
+    let timers_obj = event_loop::build_timers_object(ctx);
+    let (crypto_obj, zlib_obj) = crypto_zlib::build_crypto_and_zlib(ctx);
+    let net_obj = net_ops::build_net_object(ctx);
 
     let rusticated_obj = ObjectInitializer::new(ctx)
         .property(js_string!("fs"), fs_obj, Attribute::all())
         .property(js_string!("process"), proc_obj, Attribute::all())
         .property(js_string!("sys"), sys_obj, Attribute::all())
+        .property(js_string!("timers"), timers_obj, Attribute::all())
+        .property(js_string!("crypto"), crypto_obj, Attribute::all())
+        .property(js_string!("zlib"), zlib_obj, Attribute::all())
+        .property(js_string!("net"), net_obj, Attribute::all())
         .build();
 
     ctx.register_global_property(js_string!("__rusticated"), rusticated_obj, Attribute::all())?;
-    event_loop::register_timers(ctx)?;
     ctx.eval(Source::from_bytes(SELF_HOSTED_JS))?;
     ctx.eval(Source::from_bytes(NODE_STDLIB_JS))?;
     Ok(())
 }
 
-async fn run_event_loop(ctx: &mut Context) {
+fn emit_process_event(ctx: &mut Context, name: &str, arg: Option<JsValue>) {
+    let global = ctx.global_object();
+    if let Ok(proc_val) = global.get(js_string!("process"), ctx)
+        && let Some(proc_obj) = proc_val.as_object()
+        && let Ok(emit_fn) = proc_obj.get(js_string!("emit"), ctx)
+        && let Some(callable) = emit_fn.as_callable()
+    {
+        let mut args = vec![JsValue::from(js_string!(name))];
+        if let Some(a) = arg {
+            args.push(a);
+        }
+        if let Err(e) = callable.call(&proc_val, &args, ctx) {
+            event_loop::handle_js_exception(ctx, e);
+        }
+    }
+}
+
+fn read_process_exit_code(ctx: &mut Context) -> i32 {
+    let global = ctx.global_object();
+    if let Ok(proc_val) = global.get(js_string!("process"), ctx)
+        && let Some(proc_obj) = proc_val.as_object()
+        && let Ok(ec) = proc_obj.get(js_string!("exitCode"), ctx)
+        && !ec.is_undefined()
+        && !ec.is_null()
+        && let Ok(code) = ec.to_i32(ctx)
+    {
+        return code;
+    }
+    0
+}
+
+async fn run_event_loop(ctx: &mut Context, job_exec: &Rc<esm_loader::MohabbatJobExecutor>) {
     loop {
-        // 1. Drain ECMAScript microtasks / Promise reactions.
-        let _ = ctx.run_jobs();
-        // 2. Drain ready async I/O & timer callbacks.
-        let drained = event_loop::drain_ready(ctx);
-        if drained > 0 {
-            let _ = ctx.run_jobs();
+        let mut progressed = false;
+        if event_loop::drain_next_ticks(ctx) > 0 {
+            progressed = true;
+        }
+        if job_exec.has_pending() {
+            progressed = true;
+            let cell = RefCell::new(&mut *ctx);
+            if let Err(e) = job_exec.clone().run_jobs_async(&cell).await {
+                event_loop::handle_js_exception(ctx, e);
+            }
+        }
+        if event_loop::drain_next_ticks(ctx) > 0 {
+            progressed = true;
+        }
+        if event_loop::exit_code().is_some() {
+            break;
+        }
+        if event_loop::drain_immediates(ctx) > 0 {
+            progressed = true;
+        }
+        if event_loop::exit_code().is_some() {
+            break;
+        }
+        if event_loop::drain_ready(ctx) > 0 {
+            progressed = true;
+        }
+        if event_loop::exit_code().is_some() {
+            break;
+        }
+        if progressed {
             continue;
         }
-        if event_loop::exit_code().is_some() || !event_loop::has_pending_work() {
-            break;
+        if !event_loop::has_pending_work() && !job_exec.has_pending() {
+            let ec = read_process_exit_code(ctx);
+            emit_process_event(ctx, "beforeExit", Some(JsValue::from(ec)));
+            let _ = event_loop::drain_next_ticks(ctx);
+            if job_exec.has_pending() {
+                let cell = RefCell::new(&mut *ctx);
+                let _ = job_exec.clone().run_jobs_async(&cell).await;
+            }
+            if event_loop::exit_code().is_some()
+                || (!event_loop::has_pending_work() && !job_exec.has_pending())
+            {
+                break;
+            }
+            continue;
         }
         event_loop::wait_for_event().await;
     }
@@ -94,9 +288,25 @@ fn exit_now(code: i32) {
     }
 }
 
+async fn read_stdin_all() -> Vec<u8> {
+    let mut input = stdin();
+    let mut out = Vec::new();
+    loop {
+        let (res, buf) = input.read(Vec::with_capacity(4096)).await;
+        match res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    out
+}
+
 async fn async_main() {
+    proc_ops::mark_process_start();
     let mut err_out = stderr();
-    let (entry_code, js_argv, is_file_path) = match parse_cli() {
+    let cli = parse_cli();
+
+    let (entry_code, js_argv, is_file_path) = match cli.action {
         CliAction::Version => {
             let mut out = std::tty::stdout();
             proc_ops::write_all_stream(&mut out, VERSION_STR.as_bytes()).await;
@@ -107,7 +317,7 @@ async fn async_main() {
             let mut out = std::tty::stdout();
             proc_ops::write_all_stream(
                 &mut out,
-                b"Usage: node [-v|--version] [-e|--eval <code>] [<script.js> [args...]]\n",
+                b"Usage: node [-v|--version] [-e|--eval <code>] [-p|--print <code>] [-r|--require <mod>] [-c|--check] [<script.js> [args...]]\n",
             )
             .await;
             exit_now(0);
@@ -120,46 +330,164 @@ async fn async_main() {
                 (text, argv, Some(path))
             }
             Err(e) => {
-                proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
+                proc_ops::write_all_stream(&mut err_out, format!("{}\n", e.message).as_bytes())
+                    .await;
                 exit_now(1);
                 return;
             }
         },
+        CliAction::Stdin(argv) => {
+            let bytes = read_stdin_all().await;
+            if bytes.is_empty() {
+                exit_now(0);
+                return;
+            }
+            (String::from_utf8_lossy(&bytes).into_owned(), argv, None)
+        }
     };
 
-    let mut ctx = Context::default();
-    if let Err(e) = bootstrap_context(&mut ctx, &js_argv) {
+    let loader = Rc::new(esm_loader::MohabbatModuleLoader::new());
+    let job_exec = Rc::new(esm_loader::MohabbatJobExecutor::new());
+    let mut ctx = match ContextBuilder::new()
+        .module_loader(loader.clone())
+        .job_executor(job_exec.clone())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            proc_ops::write_all_stream(&mut err_out, format!("context init error: {e}\n").as_bytes())
+                .await;
+            exit_now(1);
+            return;
+        }
+    };
+    if let Err(e) = bootstrap_context(&mut ctx, &js_argv, &cli.exec_argv) {
         proc_ops::write_all_stream(&mut err_out, format!("bootstrap error: {e}\n").as_bytes())
             .await;
         exit_now(1);
         return;
     }
 
-    // For file execution, wrap with CommonJS module scope (__filename, __dirname, require, module, exports).
-    let final_src = if let Some(ref file_path) = is_file_path {
-        let escaped = file_path.replace('\\', "\\\\").replace('\'', "\\'");
-        format!(
-            "(function(){{ const __filename = require('node:path').resolve('{escaped}'); const __dirname = require('node:path').dirname(__filename); const module = {{ id: __filename, filename: __filename, exports: {{}}, loaded: false }}; const exports = module.exports; const require = globalThis.__mohabbatMakeRequire(__dirname); {entry_code}\nmodule.loaded = true; }})();"
-        )
+    // Strip leading shebang (`#!...`) on script files.
+    let clean_code = if entry_code.starts_with("#!") {
+        match entry_code.find('\n') {
+            Some(pos) => &entry_code[pos..],
+            None => "",
+        }
     } else {
-        entry_code
+        entry_code.as_str()
     };
 
-    let parsed = match Script::parse(Source::from_bytes(final_src.as_bytes()), None, &mut ctx) {
-        Ok(s) => s,
-        Err(e) => {
+    if cli.check_only {
+        if let Err(e) = Script::parse(Source::from_bytes(clean_code.as_bytes()), None, &mut ctx) {
             proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
             exit_now(1);
             return;
         }
-    };
-
-    if let Err(e) = parsed.evaluate_async_with_budget(&mut ctx, VM_BUDGET).await {
-        proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
-        exit_now(1);
+        exit_now(0);
         return;
     }
 
-    run_event_loop(&mut ctx).await;
-    exit_now(event_loop::exit_code().unwrap_or(0));
+    // Execute `-r` / `--require` preloads.
+    for preload in &cli.preloads {
+        let escaped = preload.replace('\\', "\\\\").replace('\'', "\\'");
+        let req_src = format!("require('{escaped}');");
+        if let Ok(s) = Script::parse(Source::from_bytes(req_src.as_bytes()), None, &mut ctx)
+            && let Err(e) = s.evaluate_async_with_budget(&mut ctx, VM_BUDGET).await
+        {
+            proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
+            exit_now(1);
+            return;
+        }
+    }
+
+    // Determine whether this entrypoint should run as an ES Module.
+    let is_esm = if cli.input_type_module {
+        true
+    } else if let Some(ref file_path) = is_file_path {
+        let escaped = file_path.replace('\\', "\\\\").replace('\'', "\\'");
+        let check_js = format!("globalThis.__mohabbatIsEsmFile('{escaped}')");
+        ctx.eval(Source::from_bytes(check_js.as_bytes()))
+            .map(|v| v.to_boolean())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if is_esm {
+        let abs_path = if let Some(ref file_path) = is_file_path {
+            let escaped = file_path.replace('\\', "\\\\").replace('\'', "\\'");
+            let res_js = format!("globalThis.require('node:path').resolve('{escaped}')");
+            ctx.eval(Source::from_bytes(res_js.as_bytes()))
+                .ok()
+                .and_then(|v| v.to_string(&mut ctx).ok())
+                .map(|s| s.to_std_string_escaped())
+                .unwrap_or_else(|| file_path.clone())
+        } else {
+            "<eval>.mjs".to_string()
+        };
+        let src = Source::from_bytes(clean_code.as_bytes()).with_path(Path::new(&abs_path));
+        match Module::parse(src, None, &mut ctx) {
+            Ok(module) => {
+                loader.insert(abs_path, module.clone());
+                let promise = module.load_link_evaluate(&mut ctx);
+                let cell = RefCell::new(&mut ctx);
+                if let Err(e) = job_exec.clone().run_jobs_async(&cell).await {
+                    drop(cell);
+                    event_loop::handle_js_exception(&mut ctx, e);
+                } else {
+                    drop(cell);
+                    if let boa_engine::builtins::promise::PromiseState::Rejected(reason) =
+                        promise.state()
+                    {
+                        event_loop::handle_js_exception(
+                            &mut ctx,
+                            boa_engine::JsError::from_opaque(reason),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
+                exit_now(1);
+                return;
+            }
+        }
+    } else {
+        let final_src = if let Some(ref file_path) = is_file_path {
+            let escaped = file_path.replace('\\', "\\\\").replace('\'', "\\'");
+            format!(
+                "(function(){{ const __filename = globalThis.require('node:path').resolve('{escaped}'); const __dirname = globalThis.require('node:path').dirname(__filename); const module = {{ id: __filename, filename: __filename, exports: {{}}, loaded: false }}; const exports = module.exports; const require = globalThis.__mohabbatMakeRequire(__dirname); {clean_code}\nmodule.loaded = true; }})();"
+            )
+        } else if cli.print_result {
+            format!("console.log(({clean_code}));")
+        } else {
+            clean_code.to_string()
+        };
+
+        let parsed = match Script::parse(Source::from_bytes(final_src.as_bytes()), None, &mut ctx) {
+            Ok(s) => s,
+            Err(e) => {
+                proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
+                exit_now(1);
+                return;
+            }
+        };
+
+        if let Err(e) = parsed.evaluate_async_with_budget(&mut ctx, VM_BUDGET).await {
+            event_loop::handle_js_exception(&mut ctx, e);
+        }
+    }
+
+    if event_loop::exit_code().is_none() {
+        run_event_loop(&mut ctx, &job_exec).await;
+    }
+
+    if let Some(msg) = event_loop::take_uncaught_error() {
+        proc_ops::write_all_stream(&mut err_out, msg.as_bytes()).await;
+    }
+
+    let final_code = event_loop::exit_code().unwrap_or_else(|| read_process_exit_code(&mut ctx));
+    emit_process_event(&mut ctx, "exit", Some(JsValue::from(final_code)));
+    exit_now(final_code);
 }
