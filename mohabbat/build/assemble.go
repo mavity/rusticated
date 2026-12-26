@@ -689,7 +689,7 @@ func assembleVegetable(windowsHostExe string, assets AssemblyAssets, templatesDi
 
 	// 2. Single shared compressed pool blob encoded as Base122h
 	poolEncoded := encodeBase122h(poolCompressed)
-	if _, err := bundle.WriteString("<noembed id=p>"); err != nil {
+	if _, err := fmt.Fprintf(bundle, "<noembed id=p data-l=%d>", len(poolEncoded)); err != nil {
 		return err
 	}
 	poolOffset := int64(bundle.Len())
