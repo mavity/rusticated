@@ -14,3 +14,7 @@ hmac = { version = "0.12", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.2", features = ["custom"] }

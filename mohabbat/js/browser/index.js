@@ -5036,13 +5036,14 @@ function makeBrowserImports(hostState, fs, params = {}) {
         return;
       }
       const removeFlags = Number(flags);
-      if (removeFlags !== 0 && removeFlags !== 0x200) {
+      const isDirFlag = removeFlags === 1 || removeFlags === 0x200;
+      if (removeFlags !== 0 && !isDirFlag) {
         hostState.enqueue(() => hostState.completeOp(Number(ovPtr), opId, wasiEINVAL, 0, 0));
         return;
       }
       resolveStoredPath(p, false).then(({ path: resolved, entry }) => {
         if (!entry) return false;
-        if (removeFlags === 0x200 && entry.type !== 'dir') {
+        if (isDirFlag && entry.type !== 'dir') {
           throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
         }
         if (removeFlags === 0 && entry.type === 'dir') {
@@ -5624,7 +5625,11 @@ function makeBrowserImports(hostState, fs, params = {}) {
         const resolved = await resolveExecutableForKwemuBrowser(fs, childCwd, mergedEnv, parsed.program, parsed.args);
         let childModule = null;
         if (resolved.isWasm && resolved.wasmBytes) {
-          if (params.node && (resolved.program === '/.mohabbat/bin/node' || resolved.program === '/usr/bin/node' || resolved.program === '/bin/node')) {
+          if (params.node && (
+            resolved.program === '/.mohabbat/bin/node' || resolved.program === '/usr/bin/node' || resolved.program === '/bin/node' ||
+            resolved.program === '/.mohabbat/bin/npm' || resolved.program === '/usr/bin/npm' || resolved.program === '/bin/npm' ||
+            resolved.program === '/.mohabbat/bin/npx' || resolved.program === '/usr/bin/npx' || resolved.program === '/bin/npx'
+          )) {
             childModule = await loadNodeModule(params);
           } else {
             const mod = await WebAssembly.compile(resolved.wasmBytes);
@@ -5750,14 +5755,18 @@ let cachedNodePromise = null;
 function createBuiltinNodeMount(nodeBytes) {
   const bytes = nodeBytes instanceof Uint8Array ? nodeBytes : new Uint8Array(nodeBytes);
   const now = Date.now();
-  const filePaths = new Set(['/.mohabbat/bin/node', '/usr/bin/node', '/bin/node']);
+  const filePaths = new Set([
+    '/.mohabbat/bin/node', '/usr/bin/node', '/bin/node',
+    '/.mohabbat/bin/npm', '/usr/bin/npm', '/bin/npm',
+    '/.mohabbat/bin/npx', '/usr/bin/npx', '/bin/npx',
+  ]);
   const dirChildren = new Map([
     ['/', ['/.mohabbat', '/usr', '/bin']],
     ['/.mohabbat', ['/.mohabbat/bin']],
-    ['/.mohabbat/bin', ['/.mohabbat/bin/node']],
+    ['/.mohabbat/bin', ['/.mohabbat/bin/node', '/.mohabbat/bin/npm', '/.mohabbat/bin/npx']],
     ['/usr', ['/usr/bin']],
-    ['/usr/bin', ['/usr/bin/node']],
-    ['/bin', ['/bin/node']],
+    ['/usr/bin', ['/usr/bin/node', '/usr/bin/npm', '/usr/bin/npx']],
+    ['/bin', ['/bin/node', '/bin/npm', '/bin/npx']],
   ]);
   const entries = new Map();
   for (const p of filePaths) {

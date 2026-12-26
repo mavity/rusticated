@@ -449,6 +449,13 @@ async fn mkdir_path(path: String, recursive: bool, mode: u32) -> Result<(), FsEr
             acc.push('/');
         }
         acc.push_str(part);
+        // Skip Windows drive-letter roots like "C:" which cannot be created via mkdir.
+        if acc.len() == 2
+            && acc.as_bytes()[0].is_ascii_alphabetic()
+            && acc.as_bytes()[1] == b':'
+        {
+            continue;
+        }
         let bytes = acc.as_bytes().to_vec();
         let len = bytes.len() as u32;
         let (err, _, _, _) =

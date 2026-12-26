@@ -62,6 +62,19 @@ fn remove_sock(id: u32) -> Option<u64> {
     SOCKETS.with(|m| m.borrow_mut().remove(&id))
 }
 
+pub(crate) fn take_sock(id: u32) -> Option<u64> {
+    if let Some(ovs) = PENDING_OVS.with(|m| m.borrow_mut().remove(&id)) {
+        for ov in ovs {
+            if !ov.is_null() {
+                unsafe {
+                    std::abi::imports::cancel(ov);
+                }
+            }
+        }
+    }
+    remove_sock(id)
+}
+
 fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
     if let Some(obj) = val.as_object() {
         if let Ok(arr) = JsUint8Array::from_object(obj.clone()) {

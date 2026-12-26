@@ -450,9 +450,20 @@ fn mountBuiltinNode(g: *RuntimeGlobals, alloc: std.mem.Allocator) void {
     if (g.node_bytes_len == 0) return;
     const bytes = node_ptr[0..g.node_bytes_len];
     const m = g.mounts.addMount(alloc, "/") catch return;
-    mount_fs.MountTable.insertStaticFile(alloc, m, ".mohabbat/bin/node", bytes, 0o755, 0) catch {};
-    mount_fs.MountTable.insertStaticFile(alloc, m, "usr/bin/node", bytes, 0o755, 0) catch {};
-    mount_fs.MountTable.insertStaticFile(alloc, m, "bin/node", bytes, 0o755, 0) catch {};
+    const paths = [_][]const u8{
+        ".mohabbat/bin/node",
+        "usr/bin/node",
+        "bin/node",
+        ".mohabbat/bin/npm",
+        "usr/bin/npm",
+        "bin/npm",
+        ".mohabbat/bin/npx",
+        "usr/bin/npx",
+        "bin/npx",
+    };
+    for (paths) |p| {
+        mount_fs.MountTable.insertStaticFile(alloc, m, p, bytes, 0o755, 0) catch {};
+    }
 }
 
 fn packNulList(alloc: std.mem.Allocator, items: []const []const u8) ![]u8 {
