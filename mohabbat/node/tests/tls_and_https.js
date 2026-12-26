@@ -45,39 +45,31 @@ async function main() {
   }
 
   // 2. Live HTTPS test against registry.npmjs.org (pure-Rust rustls + net_cert_verify).
-  try {
-    const res = await fetch('https://registry.npmjs.org/is-odd', {
-      headers: { Accept: 'application/vnd.npm.install-v1+json' },
-    });
-    assert.strictEqual(res.status, 200);
-    const meta = await res.json();
-    assert.strictEqual(meta.name, 'is-odd');
-    assert.ok(meta['dist-tags'] && meta['dist-tags'].latest);
+  const res = await fetch('https://registry.npmjs.org/is-odd', {
+    headers: { Accept: 'application/vnd.npm.install-v1+json' },
+  });
+  assert.strictEqual(res.status, 200);
+  const meta = await res.json();
+  assert.strictEqual(meta.name, 'is-odd');
+  assert.ok(meta['dist-tags'] && meta['dist-tags'].latest);
 
-    // Verify mismatched servername is rejected by net_cert_verify before app data is sent.
-    let rejected = false;
-    try {
-      await new Promise((resolve, reject) => {
-        const req = https.get({
-          hostname: 'registry.npmjs.org',
-          port: 443,
-          path: '/is-odd',
-          servername: 'definitely-not-npmjs.invalid',
-        }, () => resolve());
-        req.on('error', reject);
-      });
-    } catch (err) {
-      rejected = true;
-      assert.ok(String(err.message).length > 0);
-    }
-    assert.strictEqual(rejected, true, 'expected TLS hostname mismatch to be rejected');
+  // Verify mismatched servername is rejected by net_cert_verify before app data is sent.
+  let rejected = false;
+  try {
+    await new Promise((resolve, reject) => {
+      const req = https.get({
+        hostname: 'registry.npmjs.org',
+        port: 443,
+        path: '/is-odd',
+        servername: 'definitely-not-npmjs.invalid',
+      }, () => resolve());
+      req.on('error', reject);
+    });
   } catch (err) {
-    // Allow offline environments where DNS/internet is unavailable without failing the suite.
-    const msg = String(err && err.message || err);
-    if (!msg.includes('ENOTFOUND') && !msg.includes('ECONNREFUSED') && !msg.includes('errno')) {
-      throw err;
-    }
+    rejected = true;
+    assert.ok(String(err.message).length > 0);
   }
+  assert.strictEqual(rejected, true, 'expected TLS hostname mismatch to be rejected');
 
   console.log('tls_and_https ok');
 }
