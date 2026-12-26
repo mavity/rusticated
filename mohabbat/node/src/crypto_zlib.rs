@@ -4,17 +4,29 @@ use aes_gcm::{
 };
 use boa_engine::{
     Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, js_string,
-    object::{ObjectInitializer, builtins::JsUint8Array},
+    object::{
+        ObjectInitializer,
+        builtins::{JsArrayBuffer, JsUint8Array},
+    },
 };
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
+pub(crate) fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
     if let Some(obj) = val.as_object() {
         if let Ok(arr) = JsUint8Array::from_object(obj.clone()) {
-            let len = arr.length(ctx)?;
+            let offset = arr.byte_offset(ctx)?;
+            let len = arr.byte_length(ctx)?;
+            if let Ok(buf_val) = arr.buffer(ctx)
+                && let Some(buf_obj) = buf_val.as_object()
+                && let Ok(ab) = JsArrayBuffer::from_object(buf_obj.clone())
+                && let Some(data) = ab.data()
+                && let Some(slice) = data.get(offset..offset.saturating_add(len))
+            {
+                return Ok(slice.to_vec());
+            }
             let mut out = Vec::with_capacity(len);
             for i in 0..len {
                 out.push(arr.get(i, ctx)?.to_u32(ctx)? as u8);
@@ -23,6 +35,37 @@ fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
         }
     }
     Ok(val.to_string(ctx)?.to_std_string_escaped().into_bytes())
+}
+
+fn utf8_decode(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let val = args.get_or_undefined(0);
+    let ignore_bom = args.get(1).is_some_and(|v| v.to_boolean());
+    if let Some(obj) = val.as_object() {
+        if let Ok(arr) = JsUint8Array::from_object(obj.clone()) {
+            let offset = arr.byte_offset(ctx)?;
+            let len = arr.byte_length(ctx)?;
+            if let Ok(buf_val) = arr.buffer(ctx)
+                && let Some(buf_obj) = buf_val.as_object()
+                && let Ok(ab) = JsArrayBuffer::from_object(buf_obj.clone())
+                && let Some(data) = ab.data()
+                && let Some(mut slice) = data.get(offset..offset.saturating_add(len))
+            {
+                if !ignore_bom && slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    slice = &slice[3..];
+                }
+                let s = String::from_utf8_lossy(slice);
+                return Ok(JsValue::from(js_string!(s.as_ref())));
+            }
+        }
+    }
+    let bytes = extract_bytes(val, ctx)?;
+    let slice = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        &bytes[..]
+    };
+    let s = String::from_utf8_lossy(slice);
+    Ok(JsValue::from(js_string!(s.as_ref())))
 }
 
 fn norm_alg(s: &str) -> String {
@@ -356,6 +399,7 @@ pub fn build_crypto_and_zlib(ctx: &mut Context) -> (JsObject, JsObject) {
         .function(NativeFunction::from_fn_ptr(zlib_inflate), js_string!("inflate"), 1)
         .function(NativeFunction::from_fn_ptr(zlib_gzip), js_string!("gzip"), 1)
         .function(NativeFunction::from_fn_ptr(zlib_gunzip), js_string!("gunzip"), 1)
+        .function(NativeFunction::from_fn_ptr(utf8_decode), js_string!("utf8Decode"), 2)
         .build();
 
     (crypto_obj, zlib_obj)

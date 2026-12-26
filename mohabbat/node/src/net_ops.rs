@@ -76,17 +76,7 @@ pub(crate) fn take_sock(id: u32) -> Option<u64> {
 }
 
 fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
-    if let Some(obj) = val.as_object() {
-        if let Ok(arr) = JsUint8Array::from_object(obj.clone()) {
-            let len = arr.length(ctx)?;
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                out.push(arr.get(i, ctx)?.to_u32(ctx)? as u8);
-            }
-            return Ok(out);
-        }
-    }
-    Ok(val.to_string(ctx)?.to_std_string_escaped().into_bytes())
+    crate::crypto_zlib::extract_bytes(val, ctx)
 }
 
 pub(crate) async fn resolve_host_addrs(host: &str) -> Result<Vec<String>, String> {

@@ -150,17 +150,7 @@ fn remove_tls(id: u32) -> Option<Rc<RefCell<TlsConn>>> {
 }
 
 fn extract_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
-    if let Some(obj) = val.as_object() {
-        if let Ok(arr) = JsUint8Array::from_object(obj.clone()) {
-            let len = arr.length(ctx)?;
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                out.push(arr.get(i, ctx)?.to_u32(ctx)? as u8);
-            }
-            return Ok(out);
-        }
-    }
-    Ok(val.to_string(ctx)?.to_std_string_escaped().into_bytes())
+    crate::crypto_zlib::extract_bytes(val, ctx)
 }
 
 async fn verify_cert_chain_host(name: &str, certs: &[Vec<u8>]) -> Result<bool, String> {
@@ -197,41 +187,74 @@ async fn verify_cert_chain_host(name: &str, certs: &[Vec<u8>]) -> Result<bool, S
     Ok(res_ext == 1)
 }
 
-async fn resolve_host_ip(host: &str) -> Result<(String, bool), String> {
+fn net_errno_name(err: u32) -> &'static str {
+    match err {
+        2 => "EACCES",
+        6 => "EAGAIN",
+        8 => "EBADF",
+        11 => "ECANCELED",
+        14 => "ECONNREFUSED",
+        28 => "EINVAL",
+        29 => "EIO",
+        48 => "ENOMEM",
+        52 => "ENOSYS",
+        63 => "EPERM",
+        64 => "EPIPE",
+        73 => "ETIMEDOUT",
+        _ => "ECONNFAILED",
+    }
+}
+
+async fn resolve_host_ips(host: &str) -> Result<Vec<(String, bool)>, String> {
     let trimmed = host.trim();
     if trimmed.parse::<core::net::Ipv4Addr>().is_ok() {
-        return Ok((trimmed.to_string(), false));
+        return Ok(vec![(trimmed.to_string(), false)]);
     }
     if trimmed.parse::<core::net::Ipv6Addr>().is_ok() {
-        return Ok((trimmed.to_string(), true));
+        return Ok(vec![(trimmed.to_string(), true)]);
     }
     let addrs = net_ops::resolve_host_addrs(trimmed).await?;
-    if let Some(ip) = addrs.iter().find(|a| a.parse::<core::net::Ipv4Addr>().is_ok()) {
-        return Ok((ip.clone(), false));
+    let mut out = Vec::new();
+    for a in &addrs {
+        if a.parse::<core::net::Ipv4Addr>().is_ok() {
+            out.push((a.clone(), false));
+        }
     }
-    if let Some(ip) = addrs.iter().find(|a| a.parse::<core::net::Ipv6Addr>().is_ok()) {
-        return Ok((ip.clone(), true));
+    for a in &addrs {
+        if a.parse::<core::net::Ipv6Addr>().is_ok() {
+            out.push((a.clone(), true));
+        }
     }
-    Ok((trimmed.to_string(), trimmed.contains(':')))
+    if out.is_empty() {
+        out.push((trimmed.to_string(), trimmed.contains(':')));
+    }
+    Ok(out)
 }
 
 async fn raw_connect(host: &str, port: u16) -> Result<u64, String> {
-    let (target_ip, is_v6) = resolve_host_ip(host).await?;
-    let mut flags = NET_OPEN_FLAG_CONNECT;
-    if is_v6 {
-        flags |= NET_OPEN_FLAG_IPV6;
+    let candidates = resolve_host_ips(host).await?;
+    let mut last_err = 14u32;
+    for (target_ip, is_v6) in candidates.into_iter().take(4) {
+        let mut flags = NET_OPEN_FLAG_CONNECT;
+        if is_v6 {
+            flags |= NET_OPEN_FLAG_IPV6;
+        }
+        let bytes = target_ip.as_bytes().to_vec();
+        let len = bytes.len() as u32;
+        let (err, handle, _, _) =
+            std::rt::wasm::OverlappedBufferFuture::new(bytes, move |ov, ptr, _cap| unsafe {
+                std::abi::imports::net_open(ov, ptr, len, port, flags);
+            })
+            .await;
+        if err == 0 {
+            return Ok(handle);
+        }
+        last_err = err;
     }
-    let bytes = target_ip.as_bytes().to_vec();
-    let len = bytes.len() as u32;
-    let (err, handle, _, _) =
-        std::rt::wasm::OverlappedBufferFuture::new(bytes, move |ov, ptr, _cap| unsafe {
-            std::abi::imports::net_open(ov, ptr, len, port, flags);
-        })
-        .await;
-    if err != 0 {
-        return Err(format!("ECONNREFUSED: connect {host}:{port} (errno {err})"));
-    }
-    Ok(handle)
+    Err(format!(
+        "{}: connect {host}:{port} (errno {last_err})",
+        net_errno_name(last_err)
+    ))
 }
 
 async fn raw_read_untracked(handle: u64, max_len: usize) -> Result<Vec<u8>, String> {

@@ -414,8 +414,15 @@
     }
   }
 
-  // ── Registry Client ──────────────────────────────────────────────────────
+  // ── Registry Client & ETag Disk Cache ────────────────────────────────────
   const packumentCache = new Map();
+  const packumentInFlight = new Map();
+
+  function getPackumentCacheDir() {
+    const home = os.homedir();
+    if (!home) return '';
+    return path.join(home, '.npm', '_cache');
+  }
 
   function encodePkgName(name) {
     if (name.startsWith('@')) {
@@ -427,20 +434,55 @@
   async function fetchPackument(pkgName, cfg, full = false) {
     const cacheKey = `${cfg.registry}|${full ? 'full' : 'abbr'}|${pkgName}`;
     if (packumentCache.has(cacheKey)) return packumentCache.get(cacheKey);
-    const url = `${cfg.registry}/${encodePkgName(pkgName)}`;
-    const headers = {
-      accept: full ? 'application/json' : 'application/vnd.npm.install-v1+json, application/json;q=0.9',
-      'user-agent': `npm/${NPM_VERSION} node/${process.version} mohabbat`,
-    };
-    const token = getAuthTokenForUrl(url, cfg);
-    if (token) headers.authorization = `Bearer ${token}`;
-    const res = await fetch(url, { headers });
-    if (!res.ok) {
-      throw new Error(`Registry returned HTTP ${res.status} for ${pkgName} (${url})`);
+    if (packumentInFlight.has(cacheKey)) return packumentInFlight.get(cacheKey);
+
+    const task = (async () => {
+      const url = `${cfg.registry}/${encodePkgName(pkgName)}`;
+      const headers = {
+        accept: full ? 'application/json' : 'application/vnd.npm.install-v1+json, application/json;q=0.9',
+        'user-agent': `npm/${NPM_VERSION} node/${process.version} mohabbat`,
+      };
+      const token = getAuthTokenForUrl(url, cfg);
+      if (token) headers.authorization = `Bearer ${token}`;
+
+      const cacheDir = getPackumentCacheDir();
+      let cacheFile = '';
+      let cachedEntry = null;
+      if (cacheDir) {
+        const keyHash = crypto.createHash('sha256').update(cacheKey).digest('hex').slice(0, 24);
+        cacheFile = path.join(cacheDir, `${keyHash}.json`);
+        cachedEntry = await readJsonSafe(cacheFile);
+        if (cachedEntry && cachedEntry.etag && cachedEntry.data) {
+          headers['if-none-match'] = cachedEntry.etag;
+        }
+      }
+
+      const res = await fetch(url, { headers });
+      if (res.status === 304 && cachedEntry && cachedEntry.data) {
+        packumentCache.set(cacheKey, cachedEntry.data);
+        return cachedEntry.data;
+      }
+      if (!res.ok) {
+        throw new Error(`Registry returned HTTP ${res.status} for ${pkgName} (${url})`);
+      }
+      const data = await res.json();
+      packumentCache.set(cacheKey, data);
+      const etag = res.headers.get('etag');
+      if (cacheDir && cacheFile && etag) {
+        try {
+          await fs.mkdir(cacheDir, { recursive: true });
+          await fs.writeFile(cacheFile, JSON.stringify({ etag, data }), 'utf8');
+        } catch (_) {}
+      }
+      return data;
+    })();
+
+    packumentInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      packumentInFlight.delete(cacheKey);
     }
-    const data = await res.json();
-    packumentCache.set(cacheKey, data);
-    return data;
   }
 
   async function downloadTarball(tarballUrl, dist, cfg) {
@@ -513,9 +555,60 @@
     return versionsObj[chosen];
   }
 
+  // ── Platform os/cpu Filtering & Parallel BFS Dependency Resolution ───────
+  function matchesPlatformList(list, actual) {
+    if (!Array.isArray(list) || list.length === 0) return true;
+    const positives = [];
+    const negatives = [];
+    for (const item of list) {
+      const s = String(item || '').trim();
+      if (!s) continue;
+      if (s.startsWith('!')) negatives.push(s.slice(1));
+      else positives.push(s);
+    }
+    if (negatives.includes(actual)) return false;
+    if (positives.length > 0 && !positives.includes(actual)) return false;
+    return true;
+  }
+
+  function isPlatformCompatible(meta) {
+    if (!meta) return true;
+    if (!matchesPlatformList(meta.os, process.platform)) return false;
+    if (!matchesPlatformList(meta.cpu, process.arch)) return false;
+    return true;
+  }
+
+  // Fast pre-filter for well-known native platform-specific optional packages
+  // so we don't even fetch their packuments on non-matching platforms.
+  function isForeignOptionalByName(pkgName) {
+    const n = String(pkgName || '').toLowerCase();
+    const plat = process.platform;
+    const arch = process.arch;
+    if (n === 'fsevents' && plat !== 'darwin') return true;
+    const osTokens = ['darwin', 'linux', 'win32', 'freebsd', 'openbsd', 'netbsd', 'sunos', 'android', 'aix', 'openharmony', 'wasm32'];
+    const archTokens = ['x64', 'arm64', 'arm', 'ia32', 'ppc64', 's390x', 'riscv64', 'loong64', 'mips64el', 'wasi'];
+    // Prune scoped/suffixed native platform binary packages like @esbuild/*, @rollup/rollup-*, @rolldown/binding-*, @swc/core-*, lightningcss-*
+    if (
+      n.startsWith('@esbuild/') ||
+      n.startsWith('@rollup/rollup-') ||
+      n.startsWith('@rolldown/binding-') ||
+      n.startsWith('@swc/core-') ||
+      n.startsWith('lightningcss-') ||
+      n.startsWith('@parcel/watcher-') ||
+      n.startsWith('@tailwindcss/oxide-')
+    ) {
+      const parts = n.split(/[/-]/);
+      const mentionedOs = parts.filter((p) => osTokens.includes(p));
+      if (mentionedOs.length > 0 && !mentionedOs.includes(plat)) return true;
+      const mentionedArch = parts.filter((p) => archTokens.includes(p));
+      if (mentionedArch.length > 0 && !mentionedArch.includes(arch)) return true;
+    }
+    return false;
+  }
+
   // Placement tree: Map<relInstallPath, ResolvedNode>
   // relInstallPath is e.g. "node_modules/lodash" or "node_modules/a/node_modules/b"
-  async function resolveDependencyTree(rootDeps, opts, cfg, lockfile) {
+  async function resolveDependencyTree(rootDeps, opts, cfg, lockfile, onProgress) {
     const placed = new Map();
     const lockPkgs = (lockfile && lockfile.packages) || {};
 
@@ -530,79 +623,137 @@
       }
     }
 
-    async function placeDep(parentRelDir, aliasName, rawRange, isOptional, stack) {
-      const { realName, range } = resolveAliasRange(aliasName, rawRange);
+    // Breadth-first wave resolution with parallel packument prefetching.
+    let wave = rootDeps.map((item) => ({
+      parentRelDir: '',
+      parentNode: null,
+      aliasName: item.name,
+      rawRange: item.range,
+      optional: !!item.optional,
+      stack: new Set(),
+    }));
 
-      // Check if an already-placed visible package satisfies this range
-      const visible = findVisible(parentRelDir, aliasName);
-      if (visible && visible.node.realName === realName && satisfiesRange(parseSemver(visible.node.version), range)) {
-        return visible.relPath;
+    while (wave.length > 0) {
+      // Prefetch all uncached packuments in this wave concurrently.
+      const toPrefetch = new Set();
+      for (const req of wave) {
+        const { realName } = resolveAliasRange(req.aliasName, req.rawRange);
+        if (req.optional && isForeignOptionalByName(realName)) continue;
+        const cacheKey = `${cfg.registry}|abbr|${realName}`;
+        if (!packumentCache.has(cacheKey)) toPrefetch.add(realName);
+      }
+      if (toPrefetch.size > 0) {
+        const names = Array.from(toPrefetch);
+        if (onProgress) onProgress(`resolving (${placed.size} resolved, fetching ${names.length} package${names.length === 1 ? '' : 's'})...`);
+        await runPool(names, 8, async (pkgName) => {
+          try {
+            await fetchPackument(pkgName, cfg, false);
+          } catch (_) {
+            // Errors are handled per-request below (optional vs required).
+          }
+        });
       }
 
-      // Decide target path: hoist to top-level if free, else nest under parentRelDir
-      const topPath = `node_modules/${aliasName}`;
-      const targetPath = !placed.has(topPath)
-        ? topPath
-        : (parentRelDir ? `${parentRelDir}/node_modules/${aliasName}` : topPath);
+      const nextWave = [];
+      for (const req of wave) {
+        const { realName, range } = resolveAliasRange(req.aliasName, req.rawRange);
+        if (req.optional && isForeignOptionalByName(realName)) continue;
 
-      const lockEntry = lockPkgs[targetPath];
-      const pinned = lockEntry && lockEntry.version && (!lockEntry.name || lockEntry.name === realName)
-        ? lockEntry.version
-        : null;
+        const visible = findVisible(req.parentRelDir, req.aliasName);
+        if (visible && visible.node.realName === realName && satisfiesRange(parseSemver(visible.node.version), range)) {
+          if (req.parentNode) req.parentNode.children.push(visible.relPath);
+          continue;
+        }
 
-      let meta;
-      try {
-        meta = await resolveVersionMeta(realName, range, cfg, pinned);
-      } catch (e) {
-        if (isOptional) return null;
-        throw e;
-      }
+        const topPath = `node_modules/${req.aliasName}`;
+        const targetPath = !placed.has(topPath)
+          ? topPath
+          : (req.parentRelDir ? `${req.parentRelDir}/node_modules/${req.aliasName}` : topPath);
 
-      const cycleKey = `${realName}@${meta.version}`;
-      if (stack.has(cycleKey)) return targetPath;
+        const lockEntry = lockPkgs[targetPath];
+        const pinned = lockEntry && lockEntry.version && (!lockEntry.name || lockEntry.name === realName)
+          ? lockEntry.version
+          : null;
 
-      const node = {
-        relPath: targetPath,
-        aliasName,
-        realName,
-        version: meta.version,
-        dist: meta.dist || {},
-        bin: meta.bin || null,
-        scripts: meta.scripts || {},
-        dependencies: meta.dependencies || {},
-        optionalDependencies: meta.optionalDependencies || {},
-        peerDependencies: meta.peerDependencies || {},
-        peerDependenciesMeta: meta.peerDependenciesMeta || {},
-        optional: !!isOptional,
-        children: [],
-      };
-      placed.set(targetPath, node);
+        let meta;
+        try {
+          meta = await resolveVersionMeta(realName, range, cfg, pinned);
+        } catch (e) {
+          if (req.optional) continue;
+          throw e;
+        }
 
-      const nextStack = new Set(stack);
-      nextStack.add(cycleKey);
+        if (req.optional && !isPlatformCompatible(meta)) {
+          continue;
+        }
 
-      for (const [dName, dRange] of Object.entries(node.dependencies)) {
-        const childPath = await placeDep(targetPath, dName, dRange, false, nextStack);
-        if (childPath) node.children.push(childPath);
-      }
-      for (const [dName, dRange] of Object.entries(node.optionalDependencies)) {
-        const childPath = await placeDep(targetPath, dName, dRange, true, nextStack);
-        if (childPath) node.children.push(childPath);
-      }
-      for (const [pName, pRange] of Object.entries(node.peerDependencies)) {
-        const peerOpt = !!(node.peerDependenciesMeta[pName] && node.peerDependenciesMeta[pName].optional);
-        const existing = findVisible(targetPath, pName);
-        if (!existing) {
-          const childPath = await placeDep(parentRelDir, pName, pRange, peerOpt, nextStack);
-          if (childPath) node.children.push(childPath);
+        const cycleKey = `${realName}@${meta.version}`;
+        if (req.stack.has(cycleKey)) {
+          if (req.parentNode) req.parentNode.children.push(targetPath);
+          continue;
+        }
+
+        const node = {
+          relPath: targetPath,
+          aliasName: req.aliasName,
+          realName,
+          version: meta.version,
+          dist: meta.dist || {},
+          bin: meta.bin || null,
+          scripts: meta.scripts || {},
+          dependencies: meta.dependencies || {},
+          optionalDependencies: meta.optionalDependencies || {},
+          peerDependencies: meta.peerDependencies || {},
+          peerDependenciesMeta: meta.peerDependenciesMeta || {},
+          optional: !!req.optional,
+          children: [],
+        };
+        placed.set(targetPath, node);
+        if (req.parentNode) req.parentNode.children.push(targetPath);
+
+        const nextStack = new Set(req.stack);
+        nextStack.add(cycleKey);
+
+        for (const [dName, dRange] of Object.entries(node.dependencies)) {
+          nextWave.push({
+            parentRelDir: targetPath,
+            parentNode: node,
+            aliasName: dName,
+            rawRange: dRange,
+            optional: false,
+            stack: nextStack,
+          });
+        }
+        for (const [dName, dRange] of Object.entries(node.optionalDependencies)) {
+          if (isForeignOptionalByName(dName)) continue;
+          nextWave.push({
+            parentRelDir: targetPath,
+            parentNode: node,
+            aliasName: dName,
+            rawRange: dRange,
+            optional: true,
+            stack: nextStack,
+          });
+        }
+        for (const [pName, pRange] of Object.entries(node.peerDependencies)) {
+          const peerOpt = !!(node.peerDependenciesMeta[pName] && node.peerDependenciesMeta[pName].optional);
+          if (peerOpt) continue;
+          const existing = findVisible(targetPath, pName);
+          if (!existing) {
+            nextWave.push({
+              parentRelDir: req.parentRelDir,
+              parentNode: node,
+              aliasName: pName,
+              rawRange: pRange,
+              optional: false,
+              stack: nextStack,
+            });
+          }
         }
       }
-      return targetPath;
+      wave = nextWave;
     }
 
-    for (const item of rootDeps) {
-      await placeDep('', item.name, item.range, item.optional, new Set());
-    }
     return placed;
   }
 
@@ -889,34 +1040,79 @@
       }
     }
 
-    const placed = await resolveDependencyTree(rootDeps, flags, cfg, isBareInstall ? lockfile : null);
-    const nodes = Array.from(placed.values());
-    let installedCount = 0;
+    const logProgress = (msg) => {
+      if (process.stderr && process.stderr.isTTY) {
+        process.stderr.write(`\r\x1b[Knpm ${msg}`);
+      }
+    };
+    const clearProgress = () => {
+      if (process.stderr && process.stderr.isTTY) {
+        process.stderr.write('\r\x1b[K');
+      }
+    };
 
-    await runPool(nodes, 4, async (node) => {
+    const placed = await resolveDependencyTree(rootDeps, flags, cfg, isBareInstall ? lockfile : null, logProgress);
+    // Sort shallow-to-deep so parent packages are always removed/extracted before
+    // nested `.../node_modules/...` children (prevents parent `fs.rm` from racing
+    // against a nested child's `fs.mkdir`).
+    const nodes = Array.from(placed.values()).sort((a, b) => a.relPath.length - b.relPath.length);
+    const toInstall = [];
+    for (const node of nodes) {
       const destDir = path.join(projectDir, node.relPath);
       const existingPkg = await readJsonSafe(path.join(destDir, 'package.json'));
       if (existingPkg && existingPkg.version === node.version && existingPkg.name === node.realName) {
         await linkPackageBins(projectDir, node);
-        return;
+        continue;
       }
       if (!node.dist || !node.dist.tarball) {
         throw new Error(`Package ${node.realName}@${node.version} has no dist.tarball URL`);
       }
+      toInstall.push(node);
+    }
+
+    // Download tarballs concurrently, then extract sequentially parent-first.
+    const downloaded = new Map();
+    let dlDone = 0;
+    if (toInstall.length > 0) {
+      logProgress(`downloading 0/${toInstall.length} packages...`);
+    }
+    await runPool(toInstall, 8, async (node) => {
       try {
         const tgz = await downloadTarball(node.dist.tarball, node.dist, cfg);
-        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-        await extractTarball(tgz, destDir);
-        await linkPackageBins(projectDir, node);
-        installedCount++;
+        downloaded.set(node.relPath, tgz);
+        dlDone++;
+        logProgress(`downloading ${dlDone}/${toInstall.length} packages...`);
       } catch (e) {
         if (node.optional) {
+          clearProgress();
           process.stderr.write(`npm warn optional dependency ${node.realName}@${node.version} skipped: ${e.message}\n`);
           return;
         }
         throw e;
       }
     });
+
+    let installedCount = 0;
+    for (const node of toInstall) {
+      const tgz = downloaded.get(node.relPath);
+      if (!tgz) continue;
+      logProgress(`extracting ${installedCount + 1}/${downloaded.size} (${node.realName})...`);
+      const destDir = path.join(projectDir, node.relPath);
+      try {
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        await extractTarball(tgz, destDir);
+        await linkPackageBins(projectDir, node);
+        installedCount++;
+      } catch (e) {
+        if (node.optional) {
+          clearProgress();
+          process.stderr.write(`npm warn optional dependency ${node.realName}@${node.version} skipped: ${e.message}\n`);
+          continue;
+        }
+        throw e;
+      }
+    }
+    clearProgress();
 
     if (!flags.noSave && (explicitAdded.length > 0 || await exists(pkgPath))) {
       await writeJson(pkgPath, rootPkg);
