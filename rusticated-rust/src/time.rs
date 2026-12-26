@@ -474,10 +474,37 @@ impl core::ops::Sub for Instant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SystemTime(pub u64);
 
+/// The UNIX epoch (January 1, 1970 00:00:00 UTC).
+#[cfg(target_family = "wasm")]
+pub const UNIX_EPOCH: SystemTime = SystemTime(0);
+
+#[cfg(target_family = "wasm")]
+impl SystemTime {
+    /// The UNIX epoch (January 1, 1970 00:00:00 UTC).
+    pub const UNIX_EPOCH: Self = Self(0);
+
+    /// Returns the system time corresponding to "now".
+    pub fn now() -> Self {
+        Self(now_ns())
+    }
+
+    /// Returns the amount of time elapsed since `earlier`.
+    pub fn duration_since(&self, earlier: Self) -> Result<Duration, SystemTimeError> {
+        if self.0 >= earlier.0 {
+            Ok(Duration::from_nanos(self.0 - earlier.0))
+        } else {
+            Err(SystemTimeError)
+        }
+    }
+}
+
 /// Error returned when a `SystemTime` subtraction underflows.
 #[cfg(target_family = "wasm")]
 #[derive(Debug)]
 pub struct SystemTimeError;
+
+#[cfg(target_family = "wasm")]
+impl core::error::Error for SystemTimeError {}
 
 #[cfg(target_family = "wasm")]
 impl core::fmt::Display for SystemTimeError {

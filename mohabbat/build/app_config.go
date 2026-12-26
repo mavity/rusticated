@@ -126,7 +126,7 @@ func expandShallowMounts(mounts []string) ([]string, []ShallowMountSpec, error) 
 		if def.canonical == "c" {
 			hasC = true
 		}
-		if def.canonical == "rust" || def.canonical == "python" || def.canonical == "node" {
+		if def.canonical == "rust" || def.canonical == "python" {
 			needsC = true
 		}
 		spec, err := buildShallowMountSpec(def.canonical)

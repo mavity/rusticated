@@ -3775,16 +3775,6 @@ const BUILTIN_TOOLCHAINS = {
       SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
       LD_LIBRARY_PATH: '/lib:/usr/lib'
     }
-  },
-  node: {
-    file: 'node.zip',
-    mountPoint: '/',
-    depends: ['crt-musl'],
-    binDirs: ['/usr/bin'],
-    env: {
-      SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-      LD_LIBRARY_PATH: '/lib:/usr/lib'
-    }
   }
 };
 
@@ -5632,17 +5622,28 @@ function makeBrowserImports(hostState, fs, params = {}) {
 
       (async () => {
         const resolved = await resolveExecutableForKwemuBrowser(fs, childCwd, mergedEnv, parsed.program, parsed.args);
-        if (!resolved.isArm64) {
-          hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiENOSYS, 0, 0));
-          return;
+        let childModule = null;
+        if (resolved.isWasm && resolved.wasmBytes) {
+          if (params.node && (resolved.program === '/.mohabbat/bin/node' || resolved.program === '/usr/bin/node' || resolved.program === '/bin/node')) {
+            childModule = await loadNodeModule(params);
+          } else {
+            const mod = await WebAssembly.compile(resolved.wasmBytes);
+            const imports = WebAssembly.Module.imports(mod);
+            if (!imports.every((imp) => imp.module === 'env')) {
+              hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiENOSYS, 0, 0));
+              return;
+            }
+            childModule = mod;
+          }
+        } else if (resolved.isArm64) {
+          childModule = await loadKwemuModule(params);
         }
-        const kwemuModule = await loadKwemuModule(params);
-        if (!kwemuModule) {
+        if (!childModule) {
           hostState.enqueue(() => hostState.completeOp(ovPtrNum, opId, wasiENOSYS, 0, 0));
           return;
         }
         const spawned = await spawnKwemuProcess({
-          kwemuModule,
+          kwemuModule: childModule,
           parentHost: hostState,
           fs,
           params,
@@ -5743,6 +5744,71 @@ function makeBrowserImports(hostState, fs, params = {}) {
 // ── Kwemu Browser Process Runner ─────────────────────────────────────────────
 let cachedKwemuModule = null;
 let cachedKwemuPromise = null;
+let cachedNodeModule = null;
+let cachedNodePromise = null;
+
+function createBuiltinNodeMount(nodeBytes) {
+  const bytes = nodeBytes instanceof Uint8Array ? nodeBytes : new Uint8Array(nodeBytes);
+  const now = Date.now();
+  const filePaths = new Set(['/.mohabbat/bin/node', '/usr/bin/node', '/bin/node']);
+  const dirChildren = new Map([
+    ['/', ['/.mohabbat', '/usr', '/bin']],
+    ['/.mohabbat', ['/.mohabbat/bin']],
+    ['/.mohabbat/bin', ['/.mohabbat/bin/node']],
+    ['/usr', ['/usr/bin']],
+    ['/usr/bin', ['/usr/bin/node']],
+    ['/bin', ['/bin/node']],
+  ]);
+  return {
+    mountPoint: '/',
+    name: 'builtin-node',
+    binDirs: ['/.mohabbat/bin'],
+    env: {},
+    covers() { return true; },
+    hasExactEntry(p) { return filePaths.has(p) || dirChildren.has(p); },
+    async statEntry(p) {
+      if (filePaths.has(p)) return { path: p, type: 'file', mode: 0o755, size: bytes.byteLength, mtime: now };
+      if (dirChildren.has(p)) return { path: p, type: 'dir', mode: 0o755, size: 0, mtime: now };
+      return null;
+    },
+    async readdir(p) {
+      const kids = dirChildren.get(p);
+      if (!kids) return null;
+      const out = [];
+      for (const k of kids) out.push(await this.statEntry(k));
+      return out;
+    },
+    async getEntry(p) {
+      if (filePaths.has(p)) return { path: p, type: 'file', mode: 0o755, size: bytes.byteLength, mtime: now, content: bytes };
+      if (dirChildren.has(p)) return { path: p, type: 'dir', mode: 0o755, size: 0, mtime: now };
+      return null;
+    }
+  };
+}
+
+async function loadNodeModule(params = {}) {
+  if (params.nodeModule instanceof WebAssembly.Module) {
+    return params.nodeModule;
+  }
+  if (cachedNodeModule) return cachedNodeModule;
+  if (cachedNodePromise) return cachedNodePromise;
+
+  cachedNodePromise = (async () => {
+    const src = params.node;
+    if (src instanceof ArrayBuffer || ArrayBuffer.isView(src)) {
+      const mod = await WebAssembly.compile(src);
+      const imports = WebAssembly.Module.imports(mod);
+      if (!imports.every((imp) => imp.module === 'env')) return null;
+      cachedNodeModule = mod;
+      return cachedNodeModule;
+    }
+    return null;
+  })();
+
+  const mod = await cachedNodePromise;
+  if (!mod) cachedNodePromise = null;
+  return mod;
+}
 
 function parseProcessSpawnConfig(cfgBytes, decoder) {
   const parts = [];
@@ -5842,13 +5908,22 @@ async function readBrowserExecutable(fs, cwd, envMap, target) {
   return null;
 }
 
+function isWasmBytes(bytes) {
+  return bytes && bytes.length >= 8 &&
+    bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d &&
+    bytes[4] === 0x01 && bytes[5] === 0x00 && bytes[6] === 0x00 && bytes[7] === 0x00;
+}
+
 async function resolveExecutableForKwemuBrowser(fs, cwd, envMap, program, args) {
   let cur = await readBrowserExecutable(fs, cwd, envMap, program);
-  if (!cur) return { program, args, isArm64: false };
+  if (!cur) return { program, args, isArm64: false, isWasm: false };
   let curArgs = [...args];
   for (let depth = 0; depth < 4; depth++) {
+    if (isWasmBytes(cur.content)) {
+      return { program: cur.path, args: curArgs, isArm64: false, isWasm: true, wasmBytes: cur.content };
+    }
     if (isArm64ElfBytes(cur.content)) {
-      return { program: cur.path, args: curArgs, isArm64: true };
+      return { program: cur.path, args: curArgs, isArm64: true, isWasm: false };
     }
     const sb = parseShebangLine(cur.content);
     if (!sb) break;
@@ -5865,7 +5940,10 @@ async function resolveExecutableForKwemuBrowser(fs, cwd, envMap, program, args) 
     curArgs = [...extra, cur.path, ...curArgs];
     cur = next;
   }
-  return { program: cur.path, args: curArgs, isArm64: isArm64ElfBytes(cur.content) };
+  if (isWasmBytes(cur.content)) {
+    return { program: cur.path, args: curArgs, isArm64: false, isWasm: true, wasmBytes: cur.content };
+  }
+  return { program: cur.path, args: curArgs, isArm64: isArm64ElfBytes(cur.content), isWasm: false };
 }
 
 async function loadKwemuModule(params = {}) {
@@ -6398,7 +6476,13 @@ async function unpackMohabbatNextBundle(bytes) {
     kwemuBuf = new ArrayBuffer(kwemuSlice.length);
     new Uint8Array(kwemuBuf).set(kwemuSlice);
   }
-  return { brain: outBuf, kwemu: kwemuBuf };
+  let nodeBuf = null;
+  const nodeSlice = entries.get('node.wasm');
+  if (nodeSlice && nodeSlice.length > 0) {
+    nodeBuf = new ArrayBuffer(nodeSlice.length);
+    new Uint8Array(nodeBuf).set(nodeSlice);
+  }
+  return { brain: outBuf, kwemu: kwemuBuf, node: nodeBuf };
 }
 
 async function unpackVegetableBundle(buffer) {
@@ -6672,7 +6756,6 @@ async function washmhost(params = {}) {
     const rootPrefixesByTc = {
       'crt-musl': ['/usr/include', '/usr/lib/gcc', '/usr/libexec/gcc', '/lib/ld-musl-'],
       python: ['/usr/lib/python', '/usr/include/python'],
-      node: ['/usr/lib/node_modules', '/usr/include/node'],
     };
 
     const normalizeTc = (name) => {
@@ -6777,6 +6860,7 @@ async function washmhost(params = {}) {
   // Fetch / load WASM binary or Vegetable
   let loadedWasmURL = '';
   let embeddedKwemu = null;
+  let embeddedNode = null;
   let wasmTarget = null;
   if (params.wasm instanceof WebAssembly.Module) {
     wasmTarget = params.wasm;
@@ -6794,17 +6878,24 @@ async function washmhost(params = {}) {
                       headBytes[3] === 0x6D;
 
     if (!isRawWasm) {
-      // Unpack payload WASM (brain) and optional embedded kwemu.wasm directly from the vegetable
+      // Unpack payload WASM (brain) and optional embedded kwemu.wasm / node.wasm directly from the vegetable
       const bundle = await unpackVegetableBundle(wasmBinary);
       wasmBinary = bundle.brain;
       embeddedKwemu = bundle.kwemu;
+      embeddedNode = bundle.node || null;
     }
     wasmTarget = wasmBinary;
   }
 
-  const effectiveParams = (!params.kwemu && embeddedKwemu)
+  let effectiveParams = (!params.kwemu && embeddedKwemu)
     ? { ...params, kwemu: embeddedKwemu }
     : params;
+  if (!effectiveParams.node && embeddedNode) {
+    effectiveParams = { ...effectiveParams, node: embeddedNode };
+  }
+  if (effectiveParams.node && (effectiveParams.node instanceof ArrayBuffer || ArrayBuffer.isView(effectiveParams.node))) {
+    fs.addMount(createBuiltinNodeMount(effectiveParams.node));
+  }
   const { env, virtualNet } = makeBrowserImports(hostState, fs, effectiveParams);
   const instantiated = await WebAssembly.instantiate(wasmTarget, { env });
   const instance = wasmTarget instanceof WebAssembly.Module ? instantiated : instantiated.instance;

@@ -20,7 +20,6 @@
     if (source === 'c' || source === 'crt-musl') return 'toolchain_c';
     if (source === 'zig') return 'toolchain_zig';
     if (source === 'python') return 'toolchain_python';
-    if (source === 'node') return 'toolchain_node';
     if (hasUrlScheme(source)) return 'url';
     return 'local_file';
   }
@@ -66,7 +65,6 @@
       case 'toolchain_zig': return '/opt/zig';
       case 'toolchain_c':
       case 'toolchain_python':
-      case 'toolchain_node':
         return '/';
       default: {
         if (kind === 'url') {

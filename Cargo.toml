@@ -1,5 +1,6 @@
 [workspace]
-members = ["rusticated-rust", "demo", "demo/loch", "kabibi-rust"]
+members = ["rusticated-rust", "demo", "demo/loch", "kabibi-rust", "mohabbat/node"]
+exclude = ["mohabbat/rusticated-jit/boa"]
 resolver = "3"
 
 

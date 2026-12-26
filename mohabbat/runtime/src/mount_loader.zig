@@ -725,7 +725,7 @@ pub const MountBootstrap = struct {
                     return;
                 };
             },
-            .toolchain_c, .toolchain_python, .toolchain_node => {
+            .toolchain_c, .toolchain_python => {
                 self.task = .tc_resolve;
                 self.http = pal_http.HttpFetch.create(self.alloc, "GET", "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/APKINDEX.tar.gz", "", "") catch {
                     self.fail("OOM alpine main");
@@ -749,7 +749,6 @@ pub const MountBootstrap = struct {
             .toolchain_rust => "rust",
             .toolchain_c => "c",
             .toolchain_python => "python",
-            .toolchain_node => "node",
             else => "other",
         };
         const fname = basenameOfUrl(dl.url);
@@ -952,7 +951,7 @@ pub const MountBootstrap = struct {
                                 return true;
                             };
                         },
-                        .toolchain_c, .toolchain_python, .toolchain_node => {
+                        .toolchain_c, .toolchain_python => {
                             self.alpine_main_gz = self.alloc.dupe(u8, body) catch {
                                 self.fail("OOM");
                                 return true;
@@ -981,10 +980,8 @@ pub const MountBootstrap = struct {
                     }
                     const c_roots = [_][]const u8{ "musl", "musl-dev", "libgcc", "binutils", "gcc", "ca-certificates-bundle" };
                     const py_roots = [_][]const u8{ "python3", "ca-certificates-bundle" };
-                    const node_roots = [_][]const u8{ "nodejs", "npm", "ca-certificates-bundle" };
                     const roots: []const []const u8 = switch (sp.kind) {
                         .toolchain_python => &py_roots,
-                        .toolchain_node => &node_roots,
                         else => &c_roots,
                     };
                     self.downloads = parseAlpineApkIndex(self.alloc, self.alpine_main_gz, h.response.?.body, roots) catch {

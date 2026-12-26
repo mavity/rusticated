@@ -4,7 +4,10 @@ pub use alloc::sync::{Arc, Weak};
 pub use core::sync::*;
 pub use spin::LazyLock;
 pub use spin::mutex::SpinMutex;
-pub use spin::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+pub use spin::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// RAII guard for [`Mutex`] matching `std::sync::MutexGuard<'a, T>`.
+pub type MutexGuard<'a, T> = spin::MutexGuard<'a, T, spin::relax::Spin>;
 
 /// A synchronization primitive which can be written to only once.
 pub struct OnceLock<T> {

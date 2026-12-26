@@ -121,6 +121,10 @@ pub fn isArm64ElfHeader(hdr: []const u8) bool {
     return e_machine == 183; // EM_AARCH64
 }
 
+pub fn isWasmHeader(hdr: []const u8) bool {
+    return hdr.len >= 8 and std.mem.eql(u8, hdr[0..8], "\x00asm\x01\x00\x00\x00");
+}
+
 pub const ShebangParsed = struct {
     interp: []const u8,
     arg: []const u8,
@@ -243,6 +247,19 @@ pub const SpawnHooks = struct {
         []const StdioSpec, // stdio_specs
         []const u8, // sysroot
     ) bool,
+    spawn_wasm_fn: ?*const fn (
+        *anyopaque,
+        *anyopaque, // parent_ctx_ptr
+        virtual_io.GuestOwner,
+        i32, // guest_ov_off
+        []const u8, // wasm_bytes
+        []const u8, // resolved_prog
+        []const []const u8, // resolved_args
+        []const []const u8, // env_vars
+        []const u8, // cwd
+        []const StdioSpec, // stdio_specs
+        []const u8, // sysroot
+    ) bool = null,
     forward_host_spawn_fn: *const fn (
         *anyopaque,
         *anyopaque, // parent_ctx_ptr
@@ -255,6 +272,7 @@ pub const SpawnHooks = struct {
 const ProbePhase = enum {
     cand_open,
     cand_read,
+    cand_read_wasm,
     user_open,
     user_read,
     wait_lazy_mount,
@@ -283,6 +301,8 @@ pub const SpawnProbe = struct {
     file_handle: u64 = 0,
     has_file: bool = false,
     hdr_buf: [256]u8 = undefined,
+    wasm_buf: std.ArrayListUnmanaged(u8) = .empty,
+    wasm_chunk: []u8 = &.{},
     user_server: ?*mount_user.UserMountServer = null,
     user_fid: u64 = 0,
     user_mem: [24 + 256]u8 = @splat(0),
@@ -372,6 +392,8 @@ pub const SpawnProbe = struct {
         self.alloc.free(self.cur_prog);
         self.alloc.free(self.effective_cwd);
         self.alloc.free(self.sysroot);
+        self.wasm_buf.deinit(self.alloc);
+        if (self.wasm_chunk.len > 0) self.alloc.free(self.wasm_chunk);
         self.parsed.deinit(self.alloc);
         self.alloc.free(self.raw_cfg);
         self.alloc.destroy(self);
@@ -504,6 +526,14 @@ pub const SpawnProbe = struct {
                                     }
                                     const hdr_len = @min(f.node.data.len, 256);
                                     const hdr = f.node.data[0..hdr_len];
+                                    if (isWasmHeader(hdr)) {
+                                        if (self.hooks.spawn_wasm_fn != null) {
+                                            self.dispatchWasm(f.node.data);
+                                        } else {
+                                            self.fallbackToHost();
+                                        }
+                                        return;
+                                    }
                                     if (isArm64ElfHeader(hdr)) {
                                         if (self.hooks.has_kwemu_module_fn(self.hooks.ptr)) {
                                             self.dispatchKwemu();
@@ -562,6 +592,34 @@ pub const SpawnProbe = struct {
                 self.raw_cfg,
             );
         }
+    }
+
+    fn dispatchWasm(self: *SpawnProbe, wasm_bytes: []const u8) void {
+        self.phase = .done;
+        if (self.abandoned) return;
+        if (self.hooks.spawn_wasm_fn) |spawn_fn| {
+            const ok = spawn_fn(
+                self.hooks.ptr,
+                self.parent_ctx_ptr,
+                self.owner,
+                self.guest_ov_off,
+                wasm_bytes,
+                self.cur_cand,
+                self.resolved_args.items,
+                self.merged_env.items,
+                self.effective_cwd,
+                self.parsed.stdio[0..self.parsed.stdio_count],
+                self.sysroot,
+            );
+            if (ok) return;
+        }
+        self.hooks.forward_host_spawn_fn(
+            self.hooks.ptr,
+            self.parent_ctx_ptr,
+            self.owner,
+            self.guest_ov_off,
+            self.raw_cfg,
+        );
     }
 
     fn dispatchKwemu(self: *SpawnProbe) void {
@@ -702,13 +760,36 @@ pub const SpawnProbe = struct {
                 .cand_read => {
                     const err = self.ov.@"error";
                     const n: usize = @intCast(@min(self.ov.result_ext, self.hdr_buf.len));
-                    pal_bridge.abi().handle_close(self.file_handle);
-                    self.has_file = false;
                     if (err != 0) {
+                        pal_bridge.abi().handle_close(self.file_handle);
+                        self.has_file = false;
                         self.startNextCandidate();
                         continue;
                     }
                     const hdr = self.hdr_buf[0..n];
+                    if (isWasmHeader(hdr) and self.hooks.spawn_wasm_fn != null) {
+                        self.wasm_buf.clearRetainingCapacity();
+                        self.wasm_buf.appendSlice(self.alloc, hdr) catch {
+                            pal_bridge.abi().handle_close(self.file_handle);
+                            self.has_file = false;
+                            self.fallbackToHost();
+                            return true;
+                        };
+                        if (self.wasm_chunk.len == 0) {
+                            self.wasm_chunk = self.alloc.alloc(u8, 65536) catch {
+                                pal_bridge.abi().handle_close(self.file_handle);
+                                self.has_file = false;
+                                self.fallbackToHost();
+                                return true;
+                            };
+                        }
+                        self.ov = .{};
+                        self.phase = .cand_read_wasm;
+                        pal_bridge.abi().read(&self.ov, self.file_handle, self.wasm_chunk.ptr, self.wasm_chunk.len);
+                        continue;
+                    }
+                    pal_bridge.abi().handle_close(self.file_handle);
+                    self.has_file = false;
                     if (isArm64ElfHeader(hdr)) {
                         if (self.hooks.has_kwemu_module_fn(self.hooks.ptr)) {
                             self.dispatchKwemu();
@@ -726,9 +807,33 @@ pub const SpawnProbe = struct {
                             continue;
                         }
                     }
-                    // Not an ARM64 ELF and not a valid shebang hop.
+                    // Not an ARM64 ELF, not a WASM executable, and not a valid shebang hop.
                     self.fallbackToHost();
                     return true;
+                },
+                .cand_read_wasm => {
+                    const err = self.ov.@"error";
+                    const n: usize = @intCast(@min(self.ov.result_ext, self.wasm_chunk.len));
+                    if (err != 0) {
+                        pal_bridge.abi().handle_close(self.file_handle);
+                        self.has_file = false;
+                        self.fallbackToHost();
+                        return true;
+                    }
+                    if (n == 0) {
+                        pal_bridge.abi().handle_close(self.file_handle);
+                        self.has_file = false;
+                        self.dispatchWasm(self.wasm_buf.items);
+                        return true;
+                    }
+                    self.wasm_buf.appendSlice(self.alloc, self.wasm_chunk[0..n]) catch {
+                        pal_bridge.abi().handle_close(self.file_handle);
+                        self.has_file = false;
+                        self.fallbackToHost();
+                        return true;
+                    };
+                    self.ov = .{};
+                    pal_bridge.abi().read(&self.ov, self.file_handle, self.wasm_chunk.ptr, self.wasm_chunk.len);
                 },
                 .wait_lazy_mount, .user_open, .user_read, .done => return true,
             }

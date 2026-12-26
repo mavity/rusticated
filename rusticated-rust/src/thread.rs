@@ -30,6 +30,24 @@ impl<T: 'static> LocalKey<T> {
     }
 }
 
+impl<T: Copy + 'static> LocalKey<core::cell::Cell<T>> {
+    /// Returns a copy of the contained value.
+    pub fn get(&'static self) -> T {
+        self.with(core::cell::Cell::get)
+    }
+
+    /// Sets the contained value.
+    pub fn set(&'static self, value: T) {
+        self.with(|c| c.set(value));
+    }
+}
+
+/// Returns whether the current thread is unwinding due to a panic (always `false` under `panic = "abort"`).
+#[must_use]
+pub const fn panicking() -> bool {
+    false
+}
+
 /// Handle to a spawned OS thread. Dropping it detaches the thread.
 pub struct JoinHandle<T> {
     _phantom: PhantomData<T>,

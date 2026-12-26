@@ -349,8 +349,6 @@ func LoadToolchainDynamic(client *http.Client, cacheBase string, kind SourceKind
 		name, strip = "rust", 2
 	case SourceToolchainPython:
 		name, strip = "python", 0
-	case SourceToolchainNode:
-		name, strip = "node", 0
 	default:
 		return fmt.Errorf("not a toolchain kind: %v", kind)
 	}
@@ -408,7 +406,7 @@ func LoadToolchainDynamic(client *http.Client, cacheBase string, kind SourceKind
 		if err2 != nil {
 			return err2
 		}
-	case SourceToolchainC, SourceToolchainPython, SourceToolchainNode:
+	case SourceToolchainC, SourceToolchainPython:
 		const mainRepo = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64"
 		raw, err := fetch(mainRepo + "/APKINDEX.tar.gz")
 		if err != nil {
@@ -420,8 +418,6 @@ func LoadToolchainDynamic(client *http.Client, cacheBase string, kind SourceKind
 			roots = []string{"musl", "musl-dev", "libgcc", "binutils", "gcc", "ca-certificates-bundle"}
 		case SourceToolchainPython:
 			roots = []string{"python3"}
-		case SourceToolchainNode:
-			roots = []string{"nodejs", "npm"}
 		}
 		dls, err = ParseAlpineAPKIndex(raw, mainRepo, roots)
 		if err != nil {

@@ -714,6 +714,8 @@ class HostState {
     this.mounts = options.mounts || null;
     this.userMounts = options.userMounts || [];
     this.kwemuWasm = options.kwemuWasm || null;
+    this.nodeWasm = options.nodeWasm || null;
+    this.cachedNodeModulePromise = options.cachedNodeModulePromise || null;
     this.brotWasm = options.brotWasm || null;
     const before = BigInt(Date.now()) * 1_000_000n;
     const monotonic = process.hrtime.bigint();
@@ -2880,10 +2882,16 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     }
     envObj = guestRuntimeEnvForWasm(envObj);
 
-    if (hs.kwemuWasm) {
+    {
       const launchKwemuOrHost = (resolvedKw) => {
         if (!hs.isOpActive(ovPtr, opId)) return;
-        if (!resolvedKw.isArm64) {
+        let targetWasmBytes = null;
+        if (resolvedKw.isWasm && resolvedKw.wasmBytes) {
+          targetWasmBytes = resolvedKw.wasmBytes;
+        } else if (resolvedKw.isArm64 && hs.kwemuWasm) {
+          targetWasmBytes = hs.kwemuWasm;
+        }
+        if (!targetWasmBytes) {
           fallbackToHostSpawn();
           return;
         }
@@ -2976,6 +2984,8 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           mounts: hs.mounts,
           userMounts: hs.userMounts,
           kwemuWasm: hs.kwemuWasm,
+          nodeWasm: hs.nodeWasm,
+          cachedNodeModulePromise: hs.cachedNodeModulePromise,
           brotWasm: hs.brotWasm,
         });
         if (ptyHandleObj) {
@@ -3006,7 +3016,10 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
             hs.stdin.setRawMode(inheritedStdinRawMode);
           }
         };
-        childHost.run(hs.kwemuWasm).then(
+        const runPromise = (hs.nodeWasm && targetWasmBytes === hs.nodeWasm)
+          ? (hs.cachedNodeModulePromise || (hs.cachedNodeModulePromise = WebAssembly.compile(hs.nodeWasm))).then((mod) => childHost.run(mod))
+          : childHost.run(targetWasmBytes);
+        runPromise.then(
           (code) => {
             exited = true;
             exitCodeVal = Number(code) || 0;
@@ -3682,7 +3695,6 @@ function classifyMountSource(source) {
   if (source === 'c' || source === 'crt-musl') return 'toolchain_c';
   if (source === 'zig') return 'toolchain_zig';
   if (source === 'python') return 'toolchain_python';
-  if (source === 'node') return 'toolchain_node';
   if (hasUrlScheme(source)) return 'url';
   return 'local_file';
 }
@@ -3739,7 +3751,7 @@ function defaultMountPath(source, kind) {
   if (kind === 'toolchain_go') return '/opt/go';
   if (kind === 'toolchain_rust') return '/opt/rust';
   if (kind === 'toolchain_zig') return '/opt/zig';
-  if (kind === 'toolchain_c' || kind === 'toolchain_python' || kind === 'toolchain_node') return '/';
+  if (kind === 'toolchain_c' || kind === 'toolchain_python') return '/';
   let s = source;
   if (kind === 'url') {
     const q = s.indexOf('?');
@@ -4179,10 +4191,10 @@ export function mergeMountEnvObject(baseEnv, specs) {
       extraBins.push(`${mp}/bin`, '/usr/bin');
       setIfMissing('CARGO_HOME', '/home/user/.cargo');
       setIfMissing('LD_LIBRARY_PATH', `/lib:/usr/lib:${mp}/lib`);
-    } else if (sp.kind === 'toolchain_c' || sp.kind === 'toolchain_python' || sp.kind === 'toolchain_node') {
+    } else if (sp.kind === 'toolchain_c' || sp.kind === 'toolchain_python') {
       extraBins.push(mp ? `${mp}/usr/bin` : '/usr/bin');
-      if (sp.kind === 'toolchain_python') setIfMissing('PYTHONDONTWRITEBYTECODE', '1');
-      if (sp.kind === 'toolchain_python' || sp.kind === 'toolchain_node') {
+      if (sp.kind === 'toolchain_python') {
+        setIfMissing('PYTHONDONTWRITEBYTECODE', '1');
         setIfMissing('SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt');
         setIfMissing('LD_LIBRARY_PATH', '/lib:/usr/lib');
       }
@@ -4761,7 +4773,7 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
       return { url: u, expectedSha256: hashes.get(s) || '', strip: 2 };
     });
   }
-  if (kind === 'toolchain_c' || kind === 'toolchain_python' || kind === 'toolchain_node') {
+  if (kind === 'toolchain_c' || kind === 'toolchain_python') {
     const repos = [
       'https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64/',
       'https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/aarch64/',
@@ -4806,9 +4818,7 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
     }
     const stack = kind === 'toolchain_python'
       ? ['python3', 'ca-certificates-bundle']
-      : kind === 'toolchain_node'
-        ? ['nodejs', 'npm', 'ca-certificates-bundle']
-        : ['musl', 'musl-dev', 'libgcc', 'binutils', 'gcc', 'ca-certificates-bundle'];
+      : ['musl', 'musl-dev', 'libgcc', 'binutils', 'gcc', 'ca-certificates-bundle'];
     const resolved = new Set();
     const out = [];
     while (stack.length > 0) {
@@ -4838,7 +4848,7 @@ export async function loadMounts(rawSpecs, opts = {}) {
   if (!hasExplicit && shallowMounts.length === 0 && defaultMounts.length === 0) return null;
 
   const explicitSpecs = hasExplicit ? rawSpecs.map(parseMountParam) : [];
-  const needsC = explicitSpecs.some(s => s.kind === 'toolchain_rust' || s.kind === 'toolchain_python' || s.kind === 'toolchain_node');
+  const needsC = explicitSpecs.some(s => s.kind === 'toolchain_rust' || s.kind === 'toolchain_python');
   const hasCRoot = explicitSpecs.some(s => s.kind === 'toolchain_c' && s.mountPath === '/');
   if (needsC && !hasCRoot) {
     explicitSpecs.unshift({ mountPath: '/', source: 'c', kind: 'toolchain_c' });
@@ -4883,7 +4893,6 @@ export async function loadMounts(rawSpecs, opts = {}) {
   const shallowRootPrefixes = {
     c: ['/usr/include', '/usr/lib/gcc', '/usr/libexec/gcc', '/lib/ld-musl-'],
     python: ['/usr/lib/python', '/usr/include/python'],
-    node: ['/usr/lib/node_modules', '/usr/include/node'],
   };
   const shallowByTc = new Map();
   for (const sm of shallowMounts) {
@@ -4923,7 +4932,7 @@ export async function loadMounts(rawSpecs, opts = {}) {
 
     const p = (async () => {
       try {
-        if ((tcName === 'rust' || tcName === 'python' || tcName === 'node') && shallowByTc.has('c')) {
+        if ((tcName === 'rust' || tcName === 'python') && shallowByTc.has('c')) {
           await table.ensureToolchainLoaded('c');
         }
         const stagedMount = MountTable.createMountEntry(info.mount.mountPath);
@@ -5020,31 +5029,54 @@ function lookupExecutableNode(program, cwd, envObj, mounts) {
   return '';
 }
 
+function isWasmBytes(buf) {
+  return !!(buf && buf.length >= 8 &&
+    buf[0] === 0x00 && buf[1] === 0x61 && buf[2] === 0x73 && buf[3] === 0x6d &&
+    buf[4] === 0x01 && buf[5] === 0x00 && buf[6] === 0x00 && buf[7] === 0x00);
+}
+
+function readExecFullBytes(filePath, mounts, cwd) {
+  if (mounts && !mounts.isEmpty()) {
+    const res = mounts.resolve(filePath, cwd, true);
+    if (res.found && !res.syntheticDir && res.node && res.node.kind === 'file' && res.node.data) {
+      return res.node.data;
+    }
+  }
+  try {
+    return fs.readFileSync(filePath);
+  } catch (_) {
+    return null;
+  }
+}
+
 export function resolveExecutableForKwemu(program, args, cwd, envObj, mounts) {
   const resolved = lookupExecutableNode(program, cwd, envObj, mounts);
-  if (!resolved) return { program, args, isArm64: false };
+  if (!resolved) return { program, args, isArm64: false, isWasm: false };
   let curPath = resolved;
   let curArgs = [...args];
   for (let hop = 0; hop < 4; hop++) {
     const hdr = readExecHeader(curPath, mounts, cwd);
-    if (!hdr) return { program: curPath, args: curArgs, isArm64: false };
-    if (isArm64ElfBytes(hdr)) return { program: curPath, args: curArgs, isArm64: true };
+    if (!hdr) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
+    if (isWasmBytes(hdr)) return { program: curPath, args: curArgs, isArm64: false, isWasm: true, wasmBytes: readExecFullBytes(curPath, mounts, cwd) };
+    if (isArm64ElfBytes(hdr)) return { program: curPath, args: curArgs, isArm64: true, isWasm: false };
     const sb = parseShebangBuf(hdr);
-    if (!sb) return { program: curPath, args: curArgs, isArm64: false };
+    if (!sb) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
     if ((sb.interp === '/usr/bin/env' || sb.interp.endsWith('/env')) && sb.arg) {
       const fields = sb.arg.split(/\s+/);
       const next = lookupExecutableNode(fields[0], cwd, envObj, mounts);
-      if (!next) return { program: curPath, args: curArgs, isArm64: false };
+      if (!next) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
       curArgs = [...fields.slice(1), curPath, ...curArgs];
       curPath = next;
       continue;
     }
     const next = lookupExecutableNode(sb.interp, cwd, envObj, mounts);
-    if (!next) return { program: curPath, args: curArgs, isArm64: false };
+    if (!next) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
     curArgs = sb.arg ? [sb.arg, curPath, ...curArgs] : [curPath, ...curArgs];
     curPath = next;
   }
-  return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(readExecHeader(curPath, mounts, cwd)) };
+  const finalHdr = readExecHeader(curPath, mounts, cwd);
+  if (isWasmBytes(finalHdr)) return { program: curPath, args: curArgs, isArm64: false, isWasm: true, wasmBytes: readExecFullBytes(curPath, mounts, cwd) };
+  return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(finalHdr), isWasm: false };
 }
 
 async function ensureMountFileLoaded(cand, mounts, cwd) {
@@ -5061,31 +5093,34 @@ async function ensureMountFileLoaded(cand, mounts, cwd) {
 
 export async function resolveExecutableForKwemuAsync(program, args, cwd, envObj, mounts) {
   const resolved = lookupExecutableNode(program, cwd, envObj, mounts);
-  if (!resolved) return { program, args, isArm64: false };
+  if (!resolved) return { program, args, isArm64: false, isWasm: false };
   let curPath = resolved;
   let curArgs = [...args];
   for (let hop = 0; hop < 4; hop++) {
     await ensureMountFileLoaded(curPath, mounts, cwd);
     const hdr = readExecHeader(curPath, mounts, cwd);
-    if (!hdr) return { program: curPath, args: curArgs, isArm64: false };
-    if (isArm64ElfBytes(hdr)) return { program: curPath, args: curArgs, isArm64: true };
+    if (!hdr) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
+    if (isWasmBytes(hdr)) return { program: curPath, args: curArgs, isArm64: false, isWasm: true, wasmBytes: readExecFullBytes(curPath, mounts, cwd) };
+    if (isArm64ElfBytes(hdr)) return { program: curPath, args: curArgs, isArm64: true, isWasm: false };
     const sb = parseShebangBuf(hdr);
-    if (!sb) return { program: curPath, args: curArgs, isArm64: false };
+    if (!sb) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
     if ((sb.interp === '/usr/bin/env' || sb.interp.endsWith('/env')) && sb.arg) {
       const fields = sb.arg.split(/\s+/);
       const next = lookupExecutableNode(fields[0], cwd, envObj, mounts);
-      if (!next) return { program: curPath, args: curArgs, isArm64: false };
+      if (!next) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
       curArgs = [...fields.slice(1), curPath, ...curArgs];
       curPath = next;
       continue;
     }
     const next = lookupExecutableNode(sb.interp, cwd, envObj, mounts);
-    if (!next) return { program: curPath, args: curArgs, isArm64: false };
+    if (!next) return { program: curPath, args: curArgs, isArm64: false, isWasm: false };
     curArgs = sb.arg ? [sb.arg, curPath, ...curArgs] : [curPath, ...curArgs];
     curPath = next;
   }
   await ensureMountFileLoaded(curPath, mounts, cwd);
-  return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(readExecHeader(curPath, mounts, cwd)) };
+  const finalHdr = readExecHeader(curPath, mounts, cwd);
+  if (isWasmBytes(finalHdr)) return { program: curPath, args: curArgs, isArm64: false, isWasm: true, wasmBytes: readExecFullBytes(curPath, mounts, cwd) };
+  return { program: curPath, args: curArgs, isArm64: isArm64ElfBytes(finalHdr), isWasm: false };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5173,17 +5208,35 @@ export function createNodeWashmhost(options = {}) {
 
 export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
   const { mountSpecs, filteredArgs } = splitMountArgs(argv || []);
-  const mounts = await loadMounts(mountSpecs, {
+  let mounts = await loadMounts(mountSpecs, {
     brotWasm: extra.brotWasm || null,
     appConfig: extra.appConfig || null,
   });
-  const env = mounts ? mergeMountEnvObject(process.env, mounts.specs) : undefined;
+  const nodeWasm = extra.nodeWasm && extra.nodeWasm.length > 0 ? extra.nodeWasm : null;
+  if (nodeWasm) {
+    if (!mounts) {
+      mounts = new MountTable();
+      mounts.specs = [];
+    }
+    const nodeMount = mounts.addMount('/');
+    MountTable.insertFile(nodeMount, '.mohabbat/bin/node', nodeWasm, 0o755, 0n);
+    MountTable.insertFile(nodeMount, 'usr/bin/node', nodeWasm, 0o755, 0n);
+    MountTable.insertFile(nodeMount, 'bin/node', nodeWasm, 0o755, 0n);
+  }
+  let env = mounts ? mergeMountEnvObject(process.env, mounts.specs || []) : undefined;
+  if (nodeWasm) {
+    env = env ? { ...env } : { ...process.env };
+    const sep = path.delimiter;
+    const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
+    env[pathKey] = env[pathKey] ? `/.mohabbat/bin${sep}${env[pathKey]}` : '/.mohabbat/bin';
+  }
   return createNodeWashmhost({
     args: filteredArgs,
     env,
     ptyAddon,
     mounts,
     kwemuWasm: extra.kwemuWasm || null,
+    nodeWasm,
     brotWasm: extra.brotWasm || null,
     listenProcessSignals: true
   }).run(brainWasm);

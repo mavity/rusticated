@@ -14,6 +14,11 @@ import (
 func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) error {
 	target := "wasm32-rusticated-unknown-unknown"
 	projectName := filepath.Base(absProjectDir)
+	if projectName == "node" {
+		if err := ApplyBoaOverlay(ws, verbose); err != nil {
+			return fmt.Errorf("apply boa overlay: %w", err)
+		}
+	}
 	vlogf(verbose, "🍆  Building Rust project %s -> WASM\n", absProjectDir)
 
 	meta := GetBuildMetadata(ws)

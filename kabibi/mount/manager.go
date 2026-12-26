@@ -52,7 +52,7 @@ func (m *Manager) MountSpecs(rawSpecs []string) error {
 		if err != nil {
 			return err
 		}
-		if sp.Kind == SourceToolchainRust || sp.Kind == SourceToolchainPython || sp.Kind == SourceToolchainNode {
+		if sp.Kind == SourceToolchainRust || sp.Kind == SourceToolchainPython {
 			needsC = true
 		}
 		if sp.Kind == SourceToolchainC && sp.MountPath == "/" {

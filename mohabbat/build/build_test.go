@@ -1144,19 +1144,19 @@ func TestReadAppWebDefaultMounts(t *testing.T) {
 }
 
 func TestFilterShallowEntriesFollowsPathSymlinks(t *testing.T) {
-	def, ok := getShallowToolchainDef("node")
+	def, ok := getShallowToolchainDef("python")
 	if !ok {
-		t.Fatal("missing node shallow toolchain def")
+		t.Fatal("missing python shallow toolchain def")
 	}
 	all := map[string]ShallowEntry{
-		"/usr/bin/npm": {
-			Path: "/usr/bin/npm",
+		"/usr/bin/python3": {
+			Path: "/usr/bin/python3",
 			Kind: 3,
 			Mode: 0o777,
-			Link: "../lib/node_modules/npm/bin/npm-cli.js",
+			Link: "../lib/python3/bin/python3-real",
 		},
-		"/usr/lib/node_modules/npm/bin/npm-cli.js": {
-			Path: "/usr/lib/node_modules/npm/bin/npm-cli.js",
+		"/usr/lib/python3/bin/python3-real": {
+			Path: "/usr/lib/python3/bin/python3-real",
 			Kind: 1,
 			Mode: 0o755,
 			Size: 42,
@@ -1173,11 +1173,11 @@ func TestFilterShallowEntriesFollowsPathSymlinks(t *testing.T) {
 	for _, e := range filtered {
 		got[e.Path] = e
 	}
-	if _, ok := got["/usr/bin/npm"]; !ok {
-		t.Fatal("expected /usr/bin/npm in shallow entries")
+	if _, ok := got["/usr/bin/python3"]; !ok {
+		t.Fatal("expected /usr/bin/python3 in shallow entries")
 	}
-	if _, ok := got["/usr/lib/node_modules/npm/bin/npm-cli.js"]; !ok {
-		t.Fatal("expected symlink target /usr/lib/node_modules/npm/bin/npm-cli.js in shallow entries")
+	if _, ok := got["/usr/lib/python3/bin/python3-real"]; !ok {
+		t.Fatal("expected symlink target /usr/lib/python3/bin/python3-real in shallow entries")
 	}
 	if _, ok := got["/usr/share/doc/unrelated.txt"]; ok {
 		t.Fatal("did not expect unrelated /usr/share/doc/unrelated.txt in shallow entries")

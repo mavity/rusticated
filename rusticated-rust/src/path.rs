@@ -27,6 +27,20 @@ use crate::string::{String, ToString};
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Path(str);
 
+impl From<&Path> for crate::rc::Rc<Path> {
+    fn from(p: &Path) -> Self {
+        let rc_str: crate::rc::Rc<str> = crate::rc::Rc::from(&p.0);
+        // SAFETY: `Path` is `#[repr(transparent)]` over `str`.
+        unsafe { crate::rc::Rc::from_raw(crate::rc::Rc::into_raw(rc_str) as *const Path) }
+    }
+}
+
+impl From<PathBuf> for crate::rc::Rc<Path> {
+    fn from(p: PathBuf) -> Self {
+        Self::from(p.as_path())
+    }
+}
+
 impl Path {
     /// Coerce a string slice to a `Path`.
     ///
