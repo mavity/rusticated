@@ -34,6 +34,34 @@ func TestPatchKwemuFilesInMemoryZig017(t *testing.T) {
 	}
 }
 
+func TestPatchJitCoreForWazeroAnchors(t *testing.T) {
+	src := strings.Join([]string{
+		`pub const enabled = options.jit and builtin.cpu.arch == .wasm64;`,
+		`extern "unkernel" fn kw_host_jit_caps() u32;`,
+		`const p: *volatile u32 = @ptrFromInt(cpu + off);`,
+		`pub var simd_ok: bool = false;`,
+		`            const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);`,
+		`            // export "f"`,
+		`            e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });`,
+		`            const code_at = e.pos;`,
+		`            e.op(0x0a);`,
+	}, "\n")
+	out := patchJitCoreForWazero(src)
+
+	for _, want := range []string{
+		`builtin.cpu.arch == .wasm32`,
+		`extern "env" fn kw_host_jit_`,
+		`var elem_slot_off: usize = 0;`,
+		`st.buf[elem_slot_off + k]`,
+		`elem_slot_off = e.pos - 8;`,
+		`const code_at = e.pos;`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in patched jitcore output, got:\n%s", want, out)
+		}
+	}
+}
+
 func TestApplyKwemuOverlay(t *testing.T) {
 	ws, err := ResolveWorkspace("")
 	if err != nil {

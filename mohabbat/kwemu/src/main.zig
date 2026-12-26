@@ -6209,7 +6209,7 @@ export fn run() i32 {
             .uninit => {
                 const phys_mem = initPhysMem();
                 const cpu: *kw.struct_kw_cpu = @ptrCast(&cpu_block);
-                kw.kw_cpu_init(cpu);
+                kw.kw_cpu_init(cpu, cpu_block.len);
                 const isa = kw.kw_set_isa(cpu, kw.kw_isa_supported());
                 hwcap = elf_mod.hwcapFromIsa(isa);
                 phys.initInPlace(phys_mem, cpu);

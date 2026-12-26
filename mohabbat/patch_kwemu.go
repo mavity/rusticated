@@ -10,7 +10,10 @@ import (
 	"sync"
 )
 
-const kwemuUpstreamRepo = "https://github.com/pithings/unkernel.git"
+const (
+	kwemuUpstreamRepo   = "https://github.com/pithings/unkernel.git"
+	kwemuUpstreamCommit = "0e61fec2ad8630af85e83ad44af830cf443eacc7"
+)
 
 var (
 	kwemuOverlayMu   sync.Mutex
@@ -68,6 +71,20 @@ func ensureKwemuUpstream(upstreamDir string, verbose bool) error {
 	header := filepath.Join(upstreamDir, "include", "kw_emu.h")
 	if _, err1 := os.Stat(sentinel); err1 == nil {
 		if _, err2 := os.Stat(header); err2 == nil {
+			if out, err := exec.Command("git", "-C", upstreamDir, "rev-parse", "HEAD").Output(); err == nil {
+				if strings.TrimSpace(string(out)) == kwemuUpstreamCommit {
+					return nil
+				}
+			}
+			vlogf(verbose, "🍆  Updating upstream kwemu to %s...\n", kwemuUpstreamCommit[:7])
+			fetchCmd := exec.Command("git", "-C", upstreamDir, "fetch", "--depth", "1", "origin", kwemuUpstreamCommit)
+			if out, err := fetchCmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("git fetch kwemu upstream %s: %w\n%s", kwemuUpstreamCommit, err, strings.TrimSpace(string(out)))
+			}
+			coCmd := exec.Command("git", "-C", upstreamDir, "checkout", "--detach", "FETCH_HEAD")
+			if out, err := coCmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("git checkout kwemu upstream %s: %w\n%s", kwemuUpstreamCommit, err, strings.TrimSpace(string(out)))
+			}
 			return nil
 		}
 	}
@@ -75,7 +92,7 @@ func ensureKwemuUpstream(upstreamDir string, verbose bool) error {
 	if err := os.MkdirAll(filepath.Dir(upstreamDir), 0o755); err != nil {
 		return err
 	}
-	vlogf(verbose, "🍆  Fetching upstream kwemu from %s...\n", kwemuUpstreamRepo)
+	vlogf(verbose, "🍆  Fetching upstream kwemu from %s (%s)...\n", kwemuUpstreamRepo, kwemuUpstreamCommit[:7])
 	cmd := exec.Command("git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", kwemuUpstreamRepo, upstreamDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git clone kwemu upstream: %w\n%s", err, strings.TrimSpace(string(out)))
@@ -83,6 +100,16 @@ func ensureKwemuUpstream(upstreamDir string, verbose bool) error {
 	sparseCmd := exec.Command("git", "-C", upstreamDir, "sparse-checkout", "set", "src", "include")
 	if out, err := sparseCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git sparse-checkout kwemu: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command("git", "-C", upstreamDir, "rev-parse", "HEAD").Output(); err != nil || strings.TrimSpace(string(out)) != kwemuUpstreamCommit {
+		fetchCmd := exec.Command("git", "-C", upstreamDir, "fetch", "--depth", "1", "origin", kwemuUpstreamCommit)
+		if out, err := fetchCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git fetch kwemu upstream %s: %w\n%s", kwemuUpstreamCommit, err, strings.TrimSpace(string(out)))
+		}
+		coCmd := exec.Command("git", "-C", upstreamDir, "checkout", "--detach", "FETCH_HEAD")
+		if out, err := coCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git checkout kwemu upstream %s: %w\n%s", kwemuUpstreamCommit, err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
@@ -110,11 +137,19 @@ func patchKwemuFilesInMemory(files map[string][]byte) {
 			s = reZigArrayRepeat.ReplaceAllString(s, `@as([$3]$1, @splat($2))`)
 		}
 
-		// 4. wasm32 pointer-size assertion in emu/kwemu.zig
+		// 4. wasm32 pointer-size assertion and integer widths in emu/kwemu.zig
 		if rel == "src/emu/kwemu.zig" {
 			s = strings.ReplaceAll(s,
 				"std.debug.assert(@sizeOf(usize) == 8);",
 				"std.debug.assert(@sizeOf(usize) == 4 or @sizeOf(usize) == 8);",
+			)
+			s = strings.ReplaceAll(s,
+				"return @ptrFromInt(@intFromPtr(self) + self.priv.grow.max - @sizeOf([Grow.dropped_n]u32));",
+				"return @ptrFromInt(@intFromPtr(self) + @as(usize, @intCast(self.priv.grow.max)) - @sizeOf([Grow.dropped_n]u32));",
+			)
+			s = strings.ReplaceAll(s,
+				"return .{ @intCast(key >> (64 - @ctz(@as(usize, Grow.dropped_n)))), @as(u32, @truncate(key)) | 1 };",
+				"return .{ @intCast(key >> (64 - @ctz(@as(u64, Grow.dropped_n)))), @as(u32, @truncate(key)) | 1 };",
 			)
 		}
 
@@ -169,7 +204,7 @@ func patchJitCoreForWazero(s string) string {
 	)
 	// Patch the active elem slot right after allocSlot(cpu) in install().
 	s = strings.ReplaceAll(s,
-		"            if (kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm) < 0) {",
+		"            const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);",
 		"            {\n"+
 			"                var sv = tableSlot(i);\n"+
 			"                for (0..4) |k| {\n"+
@@ -178,7 +213,7 @@ func patchJitCoreForWazero(s string) string {
 			"                }\n"+
 			"                st.buf[elem_slot_off + 4] = @truncate(sv & 0x7f);\n"+
 			"            }\n"+
-			"            if (kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm) < 0) {",
+			"            const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);",
 	)
 	// Import memory & __indirect_function_table from "kwemu" instead of "env".
 	s = strings.ReplaceAll(s,
@@ -211,12 +246,14 @@ func patchJitCoreForWazero(s string) string {
 	s = strings.ReplaceAll(s,
 		"            // export \"f\"\n"+
 			"            e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });\n"+
+			"            const code_at = e.pos;\n"+
 			"            e.op(0x0a);",
 		"            // export \"f\"\n"+
 			"            e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });\n"+
 			"            // active elem section: table 0, offset i32.const <5-byte sleb128>, funcidx [0]\n"+
 			"            e.ops(&.{ 0x09, 0x0b, 0x01, 0x00, W.i32_const, 0x80, 0x80, 0x80, 0x80, 0x00, W.end, 0x01, 0x00 });\n"+
 			"            elem_slot_off = e.pos - 8;\n"+
+			"            const code_at = e.pos;\n"+
 			"            e.op(0x0a);",
 	)
 	return s

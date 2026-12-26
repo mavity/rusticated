@@ -58,9 +58,15 @@ const HWCAP_SHA1: u64 = 1 << 5;
 const HWCAP_SHA2: u64 = 1 << 6;
 const HWCAP_CRC32: u64 = 1 << 7;
 const HWCAP_ATOMICS: u64 = 1 << 8;
+const HWCAP_FPHP: u64 = 1 << 9;
+const HWCAP_ASIMDHP: u64 = 1 << 10;
 const HWCAP_CPUID: u64 = 1 << 11;
+const HWCAP_JSCVT: u64 = 1 << 13;
+const HWCAP_LRCPC: u64 = 1 << 15;
 const HWCAP_SHA3: u64 = 1 << 17;
+const HWCAP_ASIMDDP: u64 = 1 << 20;
 const HWCAP_SHA512: u64 = 1 << 21;
+const HWCAP_ILRCPC: u64 = 1 << 26;
 
 pub fn hwcapFromIsa(isa: u64) u64 {
     var h: u64 = HWCAP_FP | HWCAP_ASIMD | HWCAP_CPUID;
@@ -72,6 +78,10 @@ pub fn hwcapFromIsa(isa: u64) u64 {
     if (isa & kw.KW_ISA_LSE != 0) h |= HWCAP_ATOMICS;
     if (isa & kw.KW_ISA_SHA512 != 0) h |= HWCAP_SHA512;
     if (isa & kw.KW_ISA_SHA3 != 0) h |= HWCAP_SHA3;
+    if (isa & kw.KW_ISA_JSCVT != 0) h |= HWCAP_JSCVT;
+    if (isa & kw.KW_ISA_DOTPROD != 0) h |= HWCAP_ASIMDDP;
+    if (isa & kw.KW_ISA_LRCPC != 0) h |= HWCAP_LRCPC | HWCAP_ILRCPC;
+    if (isa & kw.KW_ISA_FP16 != 0) h |= HWCAP_FPHP | HWCAP_ASIMDHP;
     return h;
 }
 
