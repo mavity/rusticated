@@ -1895,6 +1895,22 @@ func (w *FilePaneWidget) ActivateSelected() bool {
 		if w.nav == nil {
 			return false
 		}
+		if w.nav.InspectorFocused() {
+			row, ok := w.nav.SelectedRow()
+			if !ok || row.IsWorkingTree || row.Hash == "" {
+				return true
+			}
+			if f, isFile := w.nav.SelectedInspectorFile(); isFile {
+				if w.OnOpenCommitFile != nil {
+					w.OnOpenCommitFile(w.nav.Root(), row.Hash, f.Path, f.Status)
+				}
+				return true
+			}
+			if w.OnEditCommit != nil {
+				w.OnEditCommit(w.nav.Root(), row.Hash)
+			}
+			return true
+		}
 		if w.nav.IsParentSelected() {
 			if w.OnExitGit != nil {
 				w.OnExitGit(w.nav.Root())
@@ -1912,6 +1928,12 @@ func (w *FilePaneWidget) ActivateSelected() bool {
 			return true
 		}
 		return false
+	}
+	if w.mode == GitSnapshotMode && w.snapshotHeaderSelected {
+		if w.OnEditCommit != nil {
+			w.OnEditCommit(w.snapshotRepoRoot, w.snapshotCommitHash)
+		}
+		return true
 	}
 	item, ok := w.SelectedItem()
 	if !ok {

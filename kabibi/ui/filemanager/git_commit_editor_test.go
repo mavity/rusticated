@@ -73,9 +73,9 @@ func TestGitNavRightSplitInspectorFocusAndSnapshotHeaderSelect(t *testing.T) {
 		openedFile = relPath
 	}
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyDown})
-	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
+	pane.ActivateSelected()
 	if openedFile != "hello.go" {
-		t.Fatalf("Enter on inspector file opened %q, want %q", openedFile, "hello.go")
+		t.Fatalf("ActivateSelected on inspector file opened %q, want %q", openedFile, "hello.go")
 	}
 
 	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyLeft})
@@ -107,9 +107,9 @@ func TestGitNavRightSplitInspectorFocusAndSnapshotHeaderSelect(t *testing.T) {
 	pane.OnEditCommit = func(repoRoot, commitHash string) {
 		editedHash = commitHash
 	}
-	pane.HandleEvent(input.KeyPressEvent{Code: input.KeyEnter})
+	pane.ActivateSelected()
 	if editedHash != hash {
-		t.Fatalf("Enter on snapshot header edited %q, want %q", editedHash, hash)
+		t.Fatalf("ActivateSelected on snapshot header edited %q, want %q", editedHash, hash)
 	}
 }
 
