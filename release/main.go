@@ -209,6 +209,7 @@ func main() {
 		dst string
 	}{
 		{src: filepath.Join(ws, "README.md"), dst: filepath.Join(distDir, "README.md")},
+		{src: filepath.Join(ws, "release", "site", "bridge.html"), dst: filepath.Join(distDir, "bridge.html")},
 		{src: filepath.Join(ws, "release", "site", "port-proxy", "sw.js"), dst: filepath.Join(distDir, "port-proxy", "sw.js")},
 		{src: filepath.Join(ws, "release", "site", "port-proxy", "shell.html"), dst: filepath.Join(distDir, "port-proxy", "shell.html")},
 		{src: filepath.Join(distDir, "index.html"), dst: filepath.Join(ws, "kabibi", "vscode", "kabibi.html")},
@@ -229,7 +230,6 @@ func main() {
 		filepath.Join(distDir, "mount_fs.js"),
 		filepath.Join(distDir, "washmhost.js"),
 		filepath.Join(distDir, "net-bridge.js"),
-		filepath.Join(distDir, "bridge.html"),
 		filepath.Join(distDir, "port-proxy", "net-bridge.js"),
 		filepath.Join(ws, "kabibi", "vscode", "mount_fs.js"),
 		filepath.Join(ws, "kabibi", "vscode", "washmhost.js"),
