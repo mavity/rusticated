@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
 const tls = require('node:tls');
 const zlib = require('node:zlib');
 
@@ -42,6 +43,38 @@ async function main() {
     assert.deepStrictEqual(body, { ok: true, via: 'gzip-redirect' });
   } finally {
     await new Promise((resolve) => srv.close(resolve));
+  }
+
+  // 1b. Verify HTTP/1.1 keep-alive connection reuse across sequential fetch() calls.
+  let kaConnections = 0;
+  const kaSrv = net.createServer((sock) => {
+    kaConnections++;
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      while (buf.includes('\r\n\r\n')) {
+        const idx = buf.indexOf('\r\n\r\n');
+        const head = buf.slice(0, idx);
+        buf = buf.slice(idx + 4);
+        const m = /^GET\s+(\S+)/.exec(head);
+        const body = JSON.stringify({ path: m ? m[1] : '/', conn: kaConnections });
+        sock.write(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
+        );
+      }
+    });
+  });
+  const kaPort = 18453;
+  await new Promise((resolve) => kaSrv.listen(kaPort, '127.0.0.1', resolve));
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${kaPort}/one`);
+    assert.deepStrictEqual(await r1.json(), { path: '/one', conn: 1 });
+    const r2 = await fetch(`http://127.0.0.1:${kaPort}/two`);
+    assert.deepStrictEqual(await r2.json(), { path: '/two', conn: 1 });
+    assert.strictEqual(kaConnections, 1, 'expected second fetch to reuse pooled keep-alive socket');
+  } finally {
+    http.globalAgent.destroy();
+    await new Promise((resolve) => kaSrv.close(resolve));
   }
 
   // 2. Live HTTPS test against registry.npmjs.org (pure-Rust rustls + net_cert_verify).

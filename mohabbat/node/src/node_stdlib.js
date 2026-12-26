@@ -47,27 +47,40 @@
         : ArrayBuffer.isView(input)
           ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
           : new Uint8Array(input);
+      if (bytes.length === 0) return '';
+      if (R.zlib && typeof R.zlib.utf8Decode === 'function' && (this.encoding === 'utf-8' || this.encoding === 'utf8')) {
+        return R.zlib.utf8Decode(bytes, this.ignoreBOM);
+      }
       let i = 0;
       if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
         i = 3;
       }
       let out = '';
+      const CHUNK = 4096;
+      const parts = [];
+      let codes = [];
       while (i < bytes.length) {
         const b0 = bytes[i++];
-        if (b0 < 0x80) { out += String.fromCharCode(b0); continue; }
-        if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {
-          out += String.fromCharCode(((b0 & 0x1F) << 6) | (bytes[i++] & 0x3F));
+        if (b0 < 0x80) {
+          codes.push(b0);
+        } else if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {
+          codes.push(((b0 & 0x1F) << 6) | (bytes[i++] & 0x3F));
         } else if ((b0 & 0xF0) === 0xE0 && i + 1 < bytes.length) {
-          out += String.fromCharCode(((b0 & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F));
+          codes.push(((b0 & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F));
         } else if ((b0 & 0xF8) === 0xF0 && i + 2 < bytes.length) {
           const cp = ((b0 & 0x07) << 18) | ((bytes[i++] & 0x3F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
           const off = cp - 0x10000;
-          out += String.fromCharCode(0xD800 + (off >> 10), 0xDC00 + (off & 0x3FF));
+          codes.push(0xD800 + (off >> 10), 0xDC00 + (off & 0x3FF));
         } else {
-          out += '\uFFFD';
+          codes.push(0xFFFD);
+        }
+        if (codes.length >= CHUNK) {
+          parts.push(String.fromCharCode.apply(null, codes));
+          codes.length = 0;
         }
       }
-      return out;
+      if (codes.length > 0) parts.push(String.fromCharCode.apply(null, codes));
+      return parts.length === 0 ? out : parts.join('');
     }
   }
 
@@ -165,14 +178,21 @@
     if (enc === 'base64') return bytesToBase64(slice);
     if (enc === 'base64url') return bytesToBase64(slice).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     if (enc === 'latin1') {
-      let s = '';
-      for (let i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i]);
-      return s;
+      const parts = [];
+      for (let i = 0; i < slice.length; i += 4096) {
+        parts.push(String.fromCharCode.apply(null, slice.subarray(i, Math.min(i + 4096, slice.length))));
+      }
+      return parts.join('');
     }
     if (enc === 'ascii') {
-      let s = '';
-      for (let i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i] & 0x7F);
-      return s;
+      const parts = [];
+      for (let i = 0; i < slice.length; i += 4096) {
+        const end = Math.min(i + 4096, slice.length);
+        const chunk = new Array(end - i);
+        for (let j = i; j < end; j++) chunk[j - i] = slice[j] & 0x7F;
+        parts.push(String.fromCharCode.apply(null, chunk));
+      }
+      return parts.join('');
     }
     if (enc === 'utf16le') {
       let s = '';
@@ -3493,8 +3513,10 @@
       return this;
     }
     _startReadLoop() {
+      if (this._reading || this._closed || this.destroyed || this._idle || this._sockId === null) return;
+      this._reading = true;
       const pump = async () => {
-        while (!this._closed && !this.destroyed && this._sockId !== null) {
+        while (!this._closed && !this.destroyed && !this._idle && this._sockId !== null) {
           try {
             const bytes = await R.net.read(this._sockId, 16384);
             if (!bytes || bytes.length === 0) {
@@ -3515,6 +3537,7 @@
             break;
           }
         }
+        this._reading = false;
       };
       pump();
     }
@@ -3726,10 +3749,10 @@
       this._startReadLoop();
     }
     _startReadLoop() {
-      if (this._reading || !this._tlsId) return;
+      if (this._reading || !this._tlsId || this.destroyed || this._idle) return;
       this._reading = true;
       const step = () => {
-        if (!this._tlsId || this.destroyed) { this._reading = false; return; }
+        if (!this._tlsId || this.destroyed || this._idle) { this._reading = false; return; }
         R.tls.read(this._tlsId, 16384).then((bytes) => {
           if (!bytes || bytes.length === 0) {
             this._reading = false;
@@ -3737,7 +3760,8 @@
             return;
           }
           this.push(new Buffer(bytes));
-          step();
+          if (!this._idle && !this.destroyed && this._tlsId) step();
+          else this._reading = false;
         }, (e) => {
           this._reading = false;
           this._closeSock();
@@ -3884,6 +3908,83 @@
     }
   }
 
+  class HttpAgent {
+    constructor(opts = {}) {
+      this.options = opts;
+      this.keepAlive = opts.keepAlive !== false;
+      this.keepAliveMsecs = Number(opts.keepAliveMsecs) || 15000;
+      this.maxFreeSockets = Number(opts.maxFreeSockets) || 12;
+      this._free = new Map();
+    }
+    _evict(key, entry) {
+      const list = this._free.get(key);
+      if (list) {
+        const idx = list.indexOf(entry);
+        if (idx >= 0) list.splice(idx, 1);
+        if (list.length === 0) this._free.delete(key);
+      }
+      if (entry.timer) { clearTimerFn(entry.timer); entry.timer = null; }
+      entry.sock.off('close', entry.onDead);
+      entry.sock.off('error', entry.onDead);
+      entry.sock.off('end', entry.onDead);
+    }
+    acquire(key) {
+      if (!this.keepAlive) return null;
+      const list = this._free.get(key);
+      while (list && list.length > 0) {
+        const entry = list.pop();
+        if (list.length === 0) this._free.delete(key);
+        if (entry.timer) { clearTimerFn(entry.timer); entry.timer = null; }
+        entry.sock.off('close', entry.onDead);
+        entry.sock.off('error', entry.onDead);
+        entry.sock.off('end', entry.onDead);
+        const s = entry.sock;
+        if (!s.destroyed && !s._closed && (s._tlsId || s._sockId !== null)) {
+          s._idle = false;
+          return s;
+        }
+      }
+      return null;
+    }
+    release(key, sock) {
+      if (!this.keepAlive || sock.destroyed || sock._closed || (!sock._tlsId && sock._sockId === null)) {
+        sock._closeSock();
+        return;
+      }
+      let list = this._free.get(key);
+      if (!list) { list = []; this._free.set(key, list); }
+      while (list.length >= this.maxFreeSockets) {
+        const oldest = list.shift();
+        if (oldest.timer) clearTimerFn(oldest.timer);
+        oldest.sock.off('close', oldest.onDead);
+        oldest.sock.off('error', oldest.onDead);
+        oldest.sock.off('end', oldest.onDead);
+        oldest.sock._closeSock();
+      }
+      sock._idle = true;
+      const entry = { sock, timer: null, onDead: null };
+      entry.onDead = () => { this._evict(key, entry); };
+      sock.on('close', entry.onDead);
+      sock.on('error', entry.onDead);
+      sock.on('end', entry.onDead);
+      entry.timer = setTimeoutFn(() => {
+        this._evict(key, entry);
+        sock._closeSock();
+      }, this.keepAliveMsecs);
+      if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
+      list.push(entry);
+    }
+    destroy() {
+      for (const [key, list] of Array.from(this._free.entries())) {
+        for (const entry of list.slice()) {
+          this._evict(key, entry);
+          entry.sock._closeSock();
+        }
+      }
+      this._free.clear();
+    }
+  }
+
   class ClientRequest extends Writable {
     constructor(opts, cb) {
       super();
@@ -3907,9 +4008,16 @@
       const method = (this._opts.method || 'GET').toUpperCase();
       const reqPath = this._opts.path || '/';
       const proxy = resolveProxyForUrl(isHttps ? 'https:' : 'http:', host);
+      const servername = this._opts.servername || host;
+      const rejectUnauthorized = this._opts.rejectUnauthorized !== false;
+
+      const agent = this._opts.agent === false
+        ? null
+        : (this._opts.agent || (isHttps ? httpsMod.globalAgent : httpMod.globalAgent));
+      const wantKeepAlive = !!(agent && agent.keepAlive && this._headers['connection'] !== 'close');
 
       if (!this._headers['host']) this._headers['host'] = port === defaultPort ? host : `${host}:${port}`;
-      if (!this._headers['connection']) this._headers['connection'] = 'close';
+      if (!this._headers['connection']) this._headers['connection'] = wantKeepAlive ? 'keep-alive' : 'close';
       if (body.length > 0 && !this._headers['content-length']) this._headers['content-length'] = String(body.length);
 
       const requestTarget = (!isHttps && proxy)
@@ -3924,55 +4032,236 @@
       head += '\r\n';
       const wire = Buffer.concat([Buffer.from(head, 'utf8'), body]);
 
-      const attachSocket = (sock, connectEvent) => {
-        const rawChunks = [];
-        sock.on('error', (e) => { this.emit('error', e); cb(); });
-        sock.on(connectEvent, () => { sock.write(wire); });
-        sock.on('data', (c) => rawChunks.push(c));
-        sock.on('end', () => {
-          sock._closeSock();
-          const all = Buffer.concat(rawChunks);
-          const sep = all.indexOf('\r\n\r\n');
-          const headStr = sep >= 0 ? all.subarray(0, sep).toString('utf8') : all.toString('utf8');
-          let respBody = sep >= 0 ? all.subarray(sep + 4) : Buffer.alloc(0);
-          const { first, headers } = parseHttpHeaders(headStr);
-          const m = /^HTTP\/\d\.\d\s+(\d+)\s*(.*)$/.exec(first);
-          const res = new IncomingMessage(sock);
-          res.statusCode = m ? Number(m[1]) : 200;
-          res.statusMessage = m ? m[2] : '';
-          res.headers = headers;
-          if (method !== 'HEAD' && headers['transfer-encoding'] && headers['transfer-encoding'].toLowerCase().includes('chunked')) {
-            respBody = decodeChunkedBody(respBody);
+      const poolKey = `${isHttps ? 'https' : 'http'}://${host}:${port}:${servername}:${rejectUnauthorized ? 1 : 0}:${proxy ? proxy.host + ':' + proxy.port : ''}`;
+      let cbDone = false;
+      const finishCb = () => { if (!cbDone) { cbDone = true; cb(); } };
+
+      const sendOnSocket = (sock, connectEvent, fromPool) => {
+        let buf = Buffer.alloc(0);
+        let headersParsed = false;
+        let res = null;
+        let mode = 'eof'; // 'none' | 'length' | 'chunked' | 'eof'
+        let remaining = 0;
+        let chunkState = 'size'; // 'size' | 'data' | 'crlf' | 'trailers'
+        let chunkNeed = 0;
+        let finished = false;
+        let canReuse = wantKeepAlive;
+
+        const detach = () => {
+          sock.off('data', onData);
+          sock.off('end', onEnd);
+          sock.off('error', onError);
+          if (connectEvent) sock.off(connectEvent, onConnect);
+        };
+
+        const completeResponse = (allowReuse) => {
+          if (finished) return;
+          finished = true;
+          detach();
+          if (allowReuse && canReuse && agent) {
+            sock._idle = true;
+            agent.release(poolKey, sock);
+          } else {
+            sock._closeSock();
           }
-          this.emit('response', res);
-          if (method !== 'HEAD' && respBody.length > 0) res.push(respBody);
-          res.push(null);
-          cb();
-        });
+          if (res) res.push(null);
+          finishCb();
+        };
+
+        const processBody = () => {
+          if (mode === 'none') {
+            completeResponse(true);
+            return;
+          }
+          if (mode === 'length') {
+            if (remaining === 0) {
+              completeResponse(true);
+              return;
+            }
+            if (buf.length > 0) {
+              const take = Math.min(buf.length, remaining);
+              const out = buf.subarray(0, take);
+              buf = buf.subarray(take);
+              remaining -= take;
+              if (out.length > 0) res.push(out);
+              if (remaining === 0) {
+                completeResponse(true);
+              }
+            }
+            return;
+          }
+          if (mode === 'chunked') {
+            for (;;) {
+              if (chunkState === 'size') {
+                const nl = buf.indexOf('\r\n');
+                if (nl < 0) return;
+                const line = buf.subarray(0, nl).toString('ascii').split(';')[0].trim();
+                const sz = parseInt(line, 16);
+                buf = buf.subarray(nl + 2);
+                if (Number.isNaN(sz)) {
+                  completeResponse(false);
+                  return;
+                }
+                if (sz === 0) {
+                  chunkState = 'trailers';
+                } else {
+                  chunkNeed = sz;
+                  chunkState = 'data';
+                }
+              } else if (chunkState === 'data') {
+                if (buf.length === 0) return;
+                const take = Math.min(buf.length, chunkNeed);
+                const out = buf.subarray(0, take);
+                buf = buf.subarray(take);
+                chunkNeed -= take;
+                if (out.length > 0) res.push(out);
+                if (chunkNeed === 0) chunkState = 'crlf';
+              } else if (chunkState === 'crlf') {
+                if (buf.length < 2) return;
+                buf = buf.subarray(2);
+                chunkState = 'size';
+              } else if (chunkState === 'trailers') {
+                if (buf.length >= 2 && buf[0] === 0x0d && buf[1] === 0x0a) {
+                  buf = buf.subarray(2);
+                  completeResponse(true);
+                  return;
+                }
+                const endT = buf.indexOf('\r\n\r\n');
+                if (endT < 0) return;
+                buf = buf.subarray(endT + 4);
+                completeResponse(true);
+                return;
+              }
+            }
+          }
+          // mode === 'eof'
+          if (buf.length > 0) {
+            const out = buf;
+            buf = Buffer.alloc(0);
+            res.push(out);
+          }
+        };
+
+        const onData = (c) => {
+          if (finished) return;
+          const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+          if (!headersParsed) {
+            const sep = buf.indexOf('\r\n\r\n');
+            if (sep < 0) return;
+            const headStr = buf.subarray(0, sep).toString('utf8');
+            buf = buf.subarray(sep + 4);
+            const { first, headers } = parseHttpHeaders(headStr);
+            const m = /^HTTP\/\d\.\d\s+(\d+)\s*(.*)$/.exec(first);
+            res = new IncomingMessage(sock);
+            res.statusCode = m ? Number(m[1]) : 200;
+            res.statusMessage = m ? m[2] : '';
+            res.headers = headers;
+            headersParsed = true;
+            if ((headers['connection'] || '').toLowerCase().includes('close')) {
+              canReuse = false;
+            }
+            if (method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304 || (res.statusCode >= 100 && res.statusCode < 200)) {
+              mode = 'none';
+            } else if (headers['transfer-encoding'] && headers['transfer-encoding'].toLowerCase().includes('chunked')) {
+              mode = 'chunked';
+            } else if (headers['content-length'] !== undefined) {
+              mode = 'length';
+              remaining = Math.max(0, Number(headers['content-length']) || 0);
+            } else {
+              mode = 'eof';
+              canReuse = false;
+            }
+            this.emit('response', res);
+          }
+          processBody();
+        };
+
+        const onEnd = () => {
+          if (finished) return;
+          if (!headersParsed && fromPool) {
+            detach();
+            sock._closeSock();
+            openFresh();
+            return;
+          }
+          if (!headersParsed) {
+            const headStr = buf.toString('utf8');
+            const { first, headers } = parseHttpHeaders(headStr);
+            const m = /^HTTP\/\d\.\d\s+(\d+)\s*(.*)$/.exec(first);
+            res = new IncomingMessage(sock);
+            res.statusCode = m ? Number(m[1]) : 200;
+            res.statusMessage = m ? m[2] : '';
+            res.headers = headers;
+            headersParsed = true;
+            this.emit('response', res);
+          } else if (buf.length > 0 && mode === 'eof') {
+            res.push(buf);
+            buf = Buffer.alloc(0);
+          }
+          completeResponse(false);
+        };
+
+        const onError = (e) => {
+          if (finished) return;
+          if (!headersParsed && fromPool) {
+            detach();
+            sock._closeSock();
+            openFresh();
+            return;
+          }
+          finished = true;
+          detach();
+          sock._closeSock();
+          this.emit('error', e);
+          finishCb();
+        };
+
+        const onConnect = () => {
+          sock.write(wire);
+        };
+
+        sock.on('data', onData);
+        sock.on('end', onEnd);
+        sock.on('error', onError);
+        if (fromPool) {
+          sock._idle = false;
+          sock.write(wire);
+          sock._startReadLoop();
+        } else {
+          sock.on(connectEvent, onConnect);
+        }
       };
 
-      if (isHttps) {
-        const servername = this._opts.servername || host;
-        const rejectUnauthorized = this._opts.rejectUnauthorized !== false;
-        if (proxy) {
-          openConnectTunnel(proxy, host, port).then((sockId) => {
-            const tlsSock = new TLSSocket(0, { host, port });
-            attachSocket(tlsSock, 'secureConnect');
-            R.tls.upgrade(sockId, servername, rejectUnauthorized).then(
-              (tlsId) => tlsSock._attach(tlsId),
-              (e) => { R.net.close(sockId); tlsSock.emit('error', e); }
-            );
-          }, (e) => { this.emit('error', e); cb(); });
+      const openFresh = () => {
+        if (isHttps) {
+          if (proxy) {
+            openConnectTunnel(proxy, host, port).then((sockId) => {
+              const tlsSock = new TLSSocket(0, { host, port });
+              sendOnSocket(tlsSock, 'secureConnect', false);
+              R.tls.upgrade(sockId, servername, rejectUnauthorized).then(
+                (tlsId) => tlsSock._attach(tlsId),
+                (e) => { R.net.close(sockId); tlsSock.emit('error', e); }
+              );
+            }, (e) => { this.emit('error', e); finishCb(); });
+          } else {
+            const tlsSock = tlsConnect({ host, port, servername, rejectUnauthorized });
+            sendOnSocket(tlsSock, 'secureConnect', false);
+          }
+        } else if (proxy) {
+          const sock = netMod.createConnection(proxy.port, proxy.host);
+          sendOnSocket(sock, 'connect', false);
         } else {
-          const tlsSock = tlsConnect({ host, port, servername, rejectUnauthorized });
-          attachSocket(tlsSock, 'secureConnect');
+          const sock = netMod.createConnection(port, host);
+          sendOnSocket(sock, 'connect', false);
         }
-      } else if (proxy) {
-        const sock = netMod.createConnection(proxy.port, proxy.host);
-        attachSocket(sock, 'connect');
+      };
+
+      const pooled = agent ? agent.acquire(poolKey) : null;
+      if (pooled) {
+        sendOnSocket(pooled, null, true);
       } else {
-        const sock = netMod.createConnection(port, host);
-        attachSocket(sock, 'connect');
+        openFresh();
       }
     }
   }
@@ -4021,11 +4310,6 @@
       opts = Object.assign({}, input || {});
     }
     return { opts, cb };
-  }
-
-  class HttpAgent {
-    constructor(opts = {}) { this.options = opts; }
-    destroy() {}
   }
 
   const httpMod = {
