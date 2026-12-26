@@ -1,9 +1,10 @@
 use boa_engine::{
     Context, JsArgs, JsBigInt, JsNativeError, JsObject, JsResult, JsValue, NativeFunction,
+    builtins::promise::PromiseState,
     js_string,
     object::{
         ObjectInitializer,
-        builtins::{JsArray, JsUint8Array},
+        builtins::{JsArray, JsPromise, JsUint8Array},
     },
     property::Attribute,
     vm::SyncIoContinuation,
@@ -519,6 +520,35 @@ fn child_spawn_sync(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     })
 }
 
+fn proc_inspect_promise_state(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let val = args.get_or_undefined(0);
+    if let Some(obj) = val.as_object()
+        && let Ok(p) = JsPromise::from_object(obj.clone())
+    {
+        return match p.state() {
+            PromiseState::Pending => Ok(ObjectInitializer::new(ctx)
+                .property(js_string!("state"), JsValue::from(js_string!("pending")), Attribute::all())
+                .build()
+                .into()),
+            PromiseState::Fulfilled(v) => Ok(ObjectInitializer::new(ctx)
+                .property(js_string!("state"), JsValue::from(js_string!("fulfilled")), Attribute::all())
+                .property(js_string!("value"), v, Attribute::all())
+                .build()
+                .into()),
+            PromiseState::Rejected(r) => Ok(ObjectInitializer::new(ctx)
+                .property(js_string!("state"), JsValue::from(js_string!("rejected")), Attribute::all())
+                .property(js_string!("value"), r, Attribute::all())
+                .build()
+                .into()),
+        };
+    }
+    Ok(JsValue::null())
+}
+
 fn read_host_env() -> Vec<(String, String)> {
     // SAFETY: probing required size with null pointer is defined by Rusticated ABI.
     let probe = unsafe { std::abi::imports::get_env(core::ptr::null_mut(), 0) };
@@ -719,6 +749,11 @@ pub fn build_process_and_sys(
             NativeFunction::from_fn_ptr(child_kill),
             js_string!("childKill"),
             2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(proc_inspect_promise_state),
+            js_string!("inspectPromiseState"),
+            1,
         )
         .function(
             NativeFunction::from_fn_ptr(child_spawn_sync),
