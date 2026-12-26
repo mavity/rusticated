@@ -5759,29 +5759,40 @@ function createBuiltinNodeMount(nodeBytes) {
     ['/usr/bin', ['/usr/bin/node']],
     ['/bin', ['/bin/node']],
   ]);
+  const entries = new Map();
+  for (const p of filePaths) {
+    entries.set(p, { path: p, type: 'file', mode: 0o755, size: bytes.byteLength, mtime: now });
+  }
+  for (const p of dirChildren.keys()) {
+    entries.set(p, { path: p, type: 'dir', mode: 0o755, size: 0, mtime: now });
+  }
   return {
     mountPoint: '/',
     name: 'builtin-node',
+    entries,
     binDirs: ['/.mohabbat/bin'],
     env: {},
     covers() { return true; },
-    hasExactEntry(p) { return filePaths.has(p) || dirChildren.has(p); },
+    hasExactEntry(p) { return entries.has(p); },
     async statEntry(p) {
-      if (filePaths.has(p)) return { path: p, type: 'file', mode: 0o755, size: bytes.byteLength, mtime: now };
-      if (dirChildren.has(p)) return { path: p, type: 'dir', mode: 0o755, size: 0, mtime: now };
-      return null;
+      const meta = entries.get(p);
+      return meta ? { ...meta } : null;
     },
     async readdir(p) {
       const kids = dirChildren.get(p);
       if (!kids) return null;
       const out = [];
-      for (const k of kids) out.push(await this.statEntry(k));
+      for (const k of kids) {
+        const meta = entries.get(k);
+        if (meta) out.push({ ...meta });
+      }
       return out;
     },
     async getEntry(p) {
-      if (filePaths.has(p)) return { path: p, type: 'file', mode: 0o755, size: bytes.byteLength, mtime: now, content: bytes };
-      if (dirChildren.has(p)) return { path: p, type: 'dir', mode: 0o755, size: 0, mtime: now };
-      return null;
+      const meta = entries.get(p);
+      if (!meta) return null;
+      if (meta.type === 'file') return { ...meta, content: bytes };
+      return { ...meta };
     }
   };
 }
