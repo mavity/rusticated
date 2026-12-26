@@ -6,6 +6,7 @@ mod event_loop;
 mod fs_ops;
 mod net_ops;
 mod proc_ops;
+mod repl;
 
 use boa_engine::{
     Context, JsValue, Module, Script, Source,
@@ -35,6 +36,8 @@ struct CliOptions {
     check_only: bool,
     print_result: bool,
     input_type_module: bool,
+    interactive: bool,
+    repl_await: bool,
 }
 
 enum CliAction {
@@ -53,6 +56,8 @@ fn parse_cli() -> CliOptions {
     let mut check_only = false;
     let mut print_result = false;
     let mut input_type_module = false;
+    let mut interactive = false;
+    let mut repl_await = true;
     let mut i = 1;
     let mut end_of_opts = false;
 
@@ -73,6 +78,8 @@ fn parse_cli() -> CliOptions {
                         check_only,
                         print_result,
                         input_type_module,
+                        interactive,
+                        repl_await,
                     };
                 }
                 "-h" | "--help" => {
@@ -83,10 +90,24 @@ fn parse_cli() -> CliOptions {
                         check_only,
                         print_result,
                         input_type_module,
+                        interactive,
+                        repl_await,
                     };
                 }
                 "-c" | "--check" => {
                     check_only = true;
+                    exec_argv.push(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                "-i" | "--interactive" => {
+                    interactive = true;
+                    exec_argv.push(arg.to_string());
+                    i += 1;
+                    continue;
+                }
+                "--no-experimental-repl-await" => {
+                    repl_await = false;
                     exec_argv.push(arg.to_string());
                     i += 1;
                     continue;
@@ -137,6 +158,8 @@ fn parse_cli() -> CliOptions {
                         check_only,
                         print_result,
                         input_type_module,
+                        interactive,
+                        repl_await,
                     };
                 }
                 _ if arg.starts_with('-') => {
@@ -158,6 +181,8 @@ fn parse_cli() -> CliOptions {
             check_only,
             print_result,
             input_type_module,
+            interactive,
+            repl_await,
         };
     }
 
@@ -168,6 +193,8 @@ fn parse_cli() -> CliOptions {
         check_only,
         print_result,
         input_type_module,
+        interactive,
+        repl_await,
     }
 }
 
@@ -317,7 +344,7 @@ async fn async_main() {
             let mut out = std::tty::stdout();
             proc_ops::write_all_stream(
                 &mut out,
-                b"Usage: node [-v|--version] [-e|--eval <code>] [-p|--print <code>] [-r|--require <mod>] [-c|--check] [<script.js> [args...]]\n",
+                b"Usage: node [-v|--version] [-i|--interactive] [-e|--eval <code>] [-p|--print <code>] [-r|--require <mod>] [-c|--check] [<script.js> [args...]]\n",
             )
             .await;
             exit_now(0);
@@ -337,6 +364,53 @@ async fn async_main() {
             }
         },
         CliAction::Stdin(argv) => {
+            if cli.interactive || repl::is_stdin_tty() {
+                let loader = Rc::new(esm_loader::MohabbatModuleLoader::new());
+                let job_exec = Rc::new(esm_loader::MohabbatJobExecutor::new());
+                let mut ctx = match ContextBuilder::new()
+                    .module_loader(loader)
+                    .job_executor(job_exec.clone())
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        proc_ops::write_all_stream(
+                            &mut err_out,
+                            format!("context init error: {e}\n").as_bytes(),
+                        )
+                        .await;
+                        exit_now(1);
+                        return;
+                    }
+                };
+                if let Err(e) = bootstrap_context(&mut ctx, &argv, &cli.exec_argv) {
+                    proc_ops::write_all_stream(
+                        &mut err_out,
+                        format!("bootstrap error: {e}\n").as_bytes(),
+                    )
+                    .await;
+                    exit_now(1);
+                    return;
+                }
+                for preload in &cli.preloads {
+                    let escaped = preload.replace('\\', "\\\\").replace('\'', "\\'");
+                    let req_src = format!("require('{escaped}');");
+                    if let Ok(s) =
+                        Script::parse(Source::from_bytes(req_src.as_bytes()), None, &mut ctx)
+                        && let Err(e) = s.evaluate_async_with_budget(&mut ctx, VM_BUDGET).await
+                    {
+                        proc_ops::write_all_stream(&mut err_out, format!("{e}\n").as_bytes()).await;
+                        exit_now(1);
+                        return;
+                    }
+                }
+                repl::run_repl(&mut ctx, &job_exec, cli.repl_await).await;
+                let final_code =
+                    event_loop::exit_code().unwrap_or_else(|| read_process_exit_code(&mut ctx));
+                emit_process_event(&mut ctx, "exit", Some(JsValue::from(final_code)));
+                exit_now(final_code);
+                return;
+            }
             let bytes = read_stdin_all().await;
             if bytes.is_empty() {
                 exit_now(0);
@@ -460,7 +534,9 @@ async fn async_main() {
                 "(function(){{ const __filename = globalThis.require('node:path').resolve('{escaped}'); const __dirname = globalThis.require('node:path').dirname(__filename); const module = {{ id: __filename, filename: __filename, exports: {{}}, loaded: false }}; const exports = module.exports; const require = globalThis.__mohabbatMakeRequire(__dirname); {clean_code}\nmodule.loaded = true; }})();"
             )
         } else if cli.print_result {
-            format!("console.log(({clean_code}));")
+            format!(
+                "process.stdout.write(globalThis.__mohabbatReplFormat(({clean_code}), !!process.stdout.isTTY) + '\\n');"
+            )
         } else {
             clean_code.to_string()
         };

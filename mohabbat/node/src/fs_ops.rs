@@ -289,6 +289,10 @@ pub async fn read_file_bytes(path: String) -> Result<Vec<u8>, FsError> {
     Ok(out)
 }
 
+pub async fn write_file_bytes_pub(path: String, data: Vec<u8>) -> Result<(), FsError> {
+    write_file_bytes(path, data, false).await
+}
+
 async fn write_file_bytes(path: String, data: Vec<u8>, append: bool) -> Result<(), FsError> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true);

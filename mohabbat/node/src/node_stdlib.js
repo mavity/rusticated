@@ -1106,41 +1106,289 @@
     isDataView: v => v instanceof DataView,
   };
 
-  function inspectValue(v, depth = 2, seen = new Set()) {
-    if (v === null) return 'null';
-    if (v === undefined) return 'undefined';
-    if (typeof v === 'string') return `'${v}'`;
-    if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'symbol') return String(v);
-    if (typeof v === 'bigint') return `${v}n`;
-    if (typeof v === 'function') return `[Function: ${v.name || '(anonymous)'}]`;
+  const INSPECT_CUSTOM = Symbol.for('nodejs.util.inspect.custom');
+  const INSPECT_COLORS = {
+    reset: [0, 0],
+    bold: [1, 22],
+    dim: [2, 22],
+    italic: [3, 23],
+    underline: [4, 24],
+    white: [37, 39],
+    grey: [90, 39],
+    black: [30, 39],
+    blue: [34, 39],
+    cyan: [36, 39],
+    green: [32, 39],
+    magenta: [35, 39],
+    red: [31, 39],
+    yellow: [33, 39],
+  };
+  const INSPECT_STYLES = {
+    bigint: 'yellow',
+    boolean: 'yellow',
+    date: 'magenta',
+    module: 'underline',
+    name: undefined,
+    null: 'bold',
+    number: 'yellow',
+    regexp: 'red',
+    special: 'cyan',
+    string: 'green',
+    symbol: 'green',
+    undefined: 'grey',
+  };
+  const INSPECT_DEFAULT_OPTIONS = {
+    showHidden: false,
+    depth: 2,
+    colors: false,
+    customInspect: true,
+    showProxy: false,
+    maxArrayLength: 100,
+    maxStringLength: 10000,
+    breakLength: 80,
+    compact: 3,
+    sorted: false,
+    getters: false,
+  };
+  const IDENT_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
+
+  function stylizeNoColor(str) { return str; }
+  function stylizeWithColor(str, styleType) {
+    const style = INSPECT_STYLES[styleType];
+    if (!style) return str;
+    const codes = INSPECT_COLORS[style];
+    if (!codes) return str;
+    return `\u001b[${codes[0]}m${str}\u001b[${codes[1]}m`;
+  }
+
+  function stripAnsi(s) {
+    return s.replace(/\u001b\[[0-9;]*m/g, '');
+  }
+
+  function quoteString(str, maxLen) {
+    let truncated = '';
+    let s = str;
+    if (typeof maxLen === 'number' && maxLen >= 0 && s.length > maxLen) {
+      const rem = s.length - maxLen;
+      s = s.slice(0, maxLen);
+      truncated = `... ${rem} more character${rem > 1 ? 's' : ''}`;
+    }
+    const escaped = s
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r')
+      .replace(/\t/g, '\\t');
+    return `'${escaped}'${truncated}`;
+  }
+
+  function formatKey(k, stylize) {
+    if (typeof k === 'symbol') return `[${stylize(String(k), 'symbol')}]`;
+    return IDENT_RE.test(k) ? k : quoteString(k);
+  }
+
+  function collectInspectKeys(v, opts) {
+    let keys = opts.showHidden ? Object.getOwnPropertyNames(v) : Object.keys(v);
+    if (opts.sorted) {
+      keys = keys.slice().sort(typeof opts.sorted === 'function' ? opts.sorted : undefined);
+    }
+    const syms = Object.getOwnPropertySymbols(v).filter((sym) =>
+      opts.showHidden || Object.prototype.propertyIsEnumerable.call(v, sym)
+    );
+    return keys.concat(syms);
+  }
+
+  function formatContainer(open, close, items, prefix, opts, indent) {
+    if (items.length === 0) return prefix ? `${prefix}${open}${close}` : `${open}${close}`;
+    const inner = items.join(', ');
+    const single = prefix ? `${prefix}${open} ${inner} ${close}` : `${open} ${inner} ${close}`;
+    const breakLen = typeof opts.breakLength === 'number' ? opts.breakLength : 80;
+    const forceMulti = opts.compact === false || items.some((it) => it.includes('\n'));
+    if (!forceMulti && stripAnsi(single).length + indent <= breakLen) {
+      return single;
+    }
+    const pad = ' '.repeat(indent + 2);
+    const closePad = ' '.repeat(indent);
+    const body = items.map((it) => pad + it.replace(/\n/g, '\n' + pad)).join(',\n');
+    return prefix ? `${prefix}${open}\n${body}\n${closePad}${close}` : `${open}\n${body}\n${closePad}${close}`;
+  }
+
+  function getObjectPrefix(v) {
+    if (Array.isArray(v)) return '';
+    const proto = Object.getPrototypeOf(v);
+    if (proto === null) return '[Object: null prototype] ';
+    if (proto === Object.prototype) return '';
+    const name = v.constructor && v.constructor.name;
+    return name && name !== 'Object' ? `${name} ` : '';
+  }
+
+  function formatValueInternal(v, opts, recurseTimes, ctx, indent) {
+    const stylize = opts.stylize;
+    if (v === null) return stylize('null', 'null');
+    if (v === undefined) return stylize('undefined', 'undefined');
+    const t = typeof v;
+    if (t === 'string') return stylize(quoteString(v, opts.maxStringLength), 'string');
+    if (t === 'number') return stylize(Object.is(v, -0) ? '-0' : String(v), 'number');
+    if (t === 'boolean') return stylize(String(v), 'boolean');
+    if (t === 'bigint') return stylize(`${v}n`, 'bigint');
+    if (t === 'symbol') return stylize(String(v), 'symbol');
+    if (t === 'function') {
+      const label = v.name ? `[Function: ${v.name}]` : '[Function (anonymous)]';
+      return stylize(label, 'special');
+    }
+
+    if (opts.customInspect && typeof v[INSPECT_CUSTOM] === 'function' && v[INSPECT_CUSTOM] !== inspectValue) {
+      try {
+        const custom = v[INSPECT_CUSTOM](recurseTimes, opts, inspectValue);
+        if (typeof custom === 'string') return custom;
+        return formatValueInternal(custom, opts, recurseTimes, ctx, indent);
+      } catch (_) {}
+    }
+
+    if (ctx.seen.has(v)) {
+      let id = ctx.refs.get(v);
+      if (id === undefined) {
+        id = ++ctx.refCounter;
+        ctx.refs.set(v, id);
+      }
+      return stylize(`[Circular *${id}]`, 'special');
+    }
+
+    if (v instanceof Date) {
+      return stylize(Number.isNaN(v.getTime()) ? 'Invalid Date' : v.toISOString(), 'date');
+    }
+    if (v instanceof RegExp) return stylize(String(v), 'regexp');
     if (v instanceof Error) return v.stack || `${v.name}: ${v.message}`;
-    if (v instanceof Date) return v.toISOString();
-    if (v instanceof RegExp) return String(v);
-    if (Buffer.isBuffer(v)) return `<Buffer ${v.subarray(0, 50).toString('hex').replace(/(..)/g, '$1 ').trim()}>`;
-    if (seen.has(v)) return '[Circular]';
-    if (depth < 0) return Array.isArray(v) ? '[Array]' : '[Object]';
-    seen.add(v);
+
+    // Promise inspection via Boa native helper.
+    if (v instanceof Promise && R.process && typeof R.process.inspectPromiseState === 'function') {
+      const ps = R.process.inspectPromiseState(v);
+      if (ps) {
+        if (ps.state === 'pending') return `Promise { ${stylize('<pending>', 'special')} }`;
+        if (ps.state === 'rejected') {
+          const rStr = formatValueInternal(ps.value, opts, recurseTimes, ctx, indent);
+          return `Promise { ${stylize('<rejected>', 'red')} ${rStr} }`;
+        }
+        if (ps.state === 'fulfilled') {
+          const vStr = formatValueInternal(ps.value, opts, recurseTimes, ctx, indent);
+          return `Promise { ${vStr} }`;
+        }
+      }
+    }
+
+    if (Buffer.isBuffer(v)) {
+      const max = Math.min(v.length, 50);
+      let hex = '';
+      for (let i = 0; i < max; i++) hex += (i > 0 ? ' ' : '') + v[i].toString(16).padStart(2, '0');
+      const more = v.length > 50 ? ` ... ${v.length - 50} more byte${v.length - 50 > 1 ? 's' : ''}` : '';
+      return `<Buffer${hex ? ' ' + hex : ''}${more}>`;
+    }
+    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
+      const name = (v.constructor && v.constructor.name) || 'TypedArray';
+      const max = Math.min(v.length, opts.maxArrayLength === null ? v.length : opts.maxArrayLength);
+      const items = [];
+      for (let i = 0; i < max; i++) items.push(stylize(String(v[i]), 'number'));
+      if (v.length > max) items.push(`... ${v.length - max} more item${v.length - max > 1 ? 's' : ''}`);
+      return `${name}(${v.length}) [ ${items.join(', ')} ]`;
+    }
+    if (v instanceof ArrayBuffer) {
+      return `ArrayBuffer { ${stylize('[Uint8Contents]', 'special')}: <${new Buffer(new Uint8Array(v)).subarray(0, 50).toString('hex').replace(/(..)/g, '$1 ').trim()}>, byteLength: ${stylize(String(v.byteLength), 'number')} }`;
+    }
+    if (v instanceof DataView) {
+      return `DataView { byteLength: ${stylize(String(v.byteLength), 'number')}, byteOffset: ${stylize(String(v.byteOffset), 'number')} }`;
+    }
+
+    if (recurseTimes < 0) {
+      if (Array.isArray(v)) return stylize('[Array]', 'special');
+      if (v instanceof Map) return stylize('[Map]', 'special');
+      if (v instanceof Set) return stylize('[Set]', 'special');
+      return stylize(`[${getObjectPrefix(v).trim() || 'Object'}]`, 'special');
+    }
+
+    ctx.seen.add(v);
+    let out;
     try {
       if (Array.isArray(v)) {
-        return '[ ' + v.map(x => inspectValue(x, depth - 1, seen)).join(', ') + ' ]';
-      }
-      if (v instanceof Map) {
+        const max = opts.maxArrayLength === null ? v.length : opts.maxArrayLength;
+        const limit = Math.min(v.length, max);
         const items = [];
-        for (const [k, val] of v.entries()) items.push(`${inspectValue(k, depth - 1, seen)} => ${inspectValue(val, depth - 1, seen)}`);
-        return `Map(${v.size}) { ${items.join(', ')} }`;
-      }
-      if (v instanceof Set) {
+        for (let i = 0; i < limit; i++) {
+          if (!(i in v)) items.push(stylize('<1 empty item>', 'undefined'));
+          else items.push(formatValueInternal(v[i], opts, recurseTimes - 1, ctx, indent + 2));
+        }
+        if (v.length > limit) {
+          const rem = v.length - limit;
+          items.push(stylize(`... ${rem} more item${rem > 1 ? 's' : ''}`, 'undefined'));
+        }
+        out = formatContainer('[', ']', items, '', opts, indent);
+      } else if (v instanceof Map) {
         const items = [];
-        for (const val of v.values()) items.push(inspectValue(val, depth - 1, seen));
-        return `Set(${v.size}) { ${items.join(', ')} }`;
+        for (const [k, val] of v.entries()) {
+          items.push(`${formatValueInternal(k, opts, recurseTimes - 1, ctx, indent + 2)} => ${formatValueInternal(val, opts, recurseTimes - 1, ctx, indent + 2)}`);
+        }
+        out = formatContainer('{', '}', items, `Map(${v.size}) `, opts, indent);
+      } else if (v instanceof Set) {
+        const items = [];
+        for (const val of v.values()) {
+          items.push(formatValueInternal(val, opts, recurseTimes - 1, ctx, indent + 2));
+        }
+        out = formatContainer('{', '}', items, `Set(${v.size}) `, opts, indent);
+      } else {
+        const prefix = getObjectPrefix(v);
+        const keys = collectInspectKeys(v, opts);
+        const items = [];
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const keyStr = formatKey(k, stylize);
+          const desc = Object.getOwnPropertyDescriptor(v, k);
+          if (desc && (desc.get || desc.set) && !opts.getters) {
+            const label = desc.get && desc.set ? '[Getter/Setter]' : desc.get ? '[Getter]' : '[Setter]';
+            items.push(`${keyStr}: ${stylize(label, 'special')}`);
+          } else {
+            let propVal;
+            try { propVal = v[k]; } catch (err) {
+              items.push(`${keyStr}: ${stylize(`[Thrown ${err && err.name ? err.name : 'Error'}]`, 'red')}`);
+              continue;
+            }
+            items.push(`${keyStr}: ${formatValueInternal(propVal, opts, recurseTimes - 1, ctx, indent + 2)}`);
+          }
+        }
+        out = formatContainer('{', '}', items, prefix, opts, indent);
       }
-      const keys = Object.keys(v);
-      if (keys.length === 0) return '{}';
-      return '{ ' + keys.map(k => `${k}: ${inspectValue(v[k], depth - 1, seen)}`).join(', ') + ' }';
     } finally {
-      seen.delete(v);
+      ctx.seen.delete(v);
     }
+
+    const refId = ctx.refs.get(v);
+    if (refId !== undefined) {
+      return `${stylize(`<ref *${refId}>`, 'special')} ${out}`;
+    }
+    return out;
   }
+
+  function inspectValue(v, optionsOrShowHidden, depthArg, colorArg) {
+    let opts;
+    if (optionsOrShowHidden && typeof optionsOrShowHidden === 'object') {
+      opts = Object.assign({}, INSPECT_DEFAULT_OPTIONS, optionsOrShowHidden);
+    } else if (typeof optionsOrShowHidden === 'number') {
+      // Backwards-compatible internal call inspectValue(v, depth)
+      opts = Object.assign({}, INSPECT_DEFAULT_OPTIONS, { depth: optionsOrShowHidden });
+    } else {
+      opts = Object.assign({}, INSPECT_DEFAULT_OPTIONS);
+      if (optionsOrShowHidden !== undefined) opts.showHidden = !!optionsOrShowHidden;
+      if (depthArg !== undefined) opts.depth = depthArg;
+      if (colorArg !== undefined) opts.colors = !!colorArg;
+    }
+    const useColor = !!opts.colors && !(R.process && R.process.env && R.process.env.NO_COLOR && !opts._forceColor);
+    opts.stylize = useColor ? stylizeWithColor : stylizeNoColor;
+    const depth = opts.depth === null ? Infinity : (typeof opts.depth === 'number' ? opts.depth : 2);
+    const ctx = { seen: new Set(), refs: new Map(), refCounter: 0 };
+    return formatValueInternal(v, opts, depth, ctx, 0);
+  }
+  inspectValue.defaultOptions = INSPECT_DEFAULT_OPTIONS;
+  inspectValue.styles = INSPECT_STYLES;
+  inspectValue.colors = INSPECT_COLORS;
+  inspectValue.custom = INSPECT_CUSTOM;
 
   function format(...args) {
     if (args.length === 0) return '';
@@ -4009,6 +4257,131 @@
     timeOrigin: Date.now(),
   };
 
+  // ── node:repl & Interactive REPL Helpers ─────────────────────────────────
+  const REPL_MODE_SLOPPY = Symbol('repl-sloppy');
+  const REPL_MODE_STRICT = Symbol('repl-strict');
+  const customReplCommands = Object.create(null);
+
+  function Recoverable(err) {
+    this.err = err;
+  }
+  Recoverable.prototype = Object.create(Error.prototype);
+  Recoverable.prototype.constructor = Recoverable;
+
+  function commonPrefix(strings) {
+    if (strings.length === 0) return '';
+    let prefix = strings[0];
+    for (let i = 1; i < strings.length; i++) {
+      while (!strings[i].startsWith(prefix)) {
+        prefix = prefix.slice(0, -1);
+        if (!prefix) return '';
+      }
+    }
+    return prefix;
+  }
+
+  function defaultReplCompleter(line) {
+    const builtinsList = Object.keys(builtins);
+    const dotCmds = ['.break', '.clear', '.editor', '.exit', '.help', '.load', '.save']
+      .concat(Object.keys(customReplCommands).map((k) => '.' + k));
+
+    const trimmed = String(line || '').trimStart();
+    if (trimmed.startsWith('.') && !trimmed.includes(' ')) {
+      const hits = dotCmds.filter((c) => c.startsWith(trimmed));
+      return [hits, trimmed];
+    }
+
+    // require('...') / import('...') specifier completion
+    const reqMatch = /(?:require|import)\(\s*['"]([^'"]*)$/.exec(line);
+    if (reqMatch) {
+      const part = reqMatch[1];
+      const candidates = [];
+      for (const b of builtinsList) {
+        candidates.push(b);
+        candidates.push('node:' + b);
+      }
+      const hits = candidates.filter((c) => c.startsWith(part)).sort();
+      return [hits, part];
+    }
+
+    // Property / global identifier completion
+    const exprMatch = /([a-zA-Z0-9_$.]*)$/.exec(line);
+    const token = exprMatch ? exprMatch[1] : '';
+    const lastDot = token.lastIndexOf('.');
+    let obj = global;
+    let filter = token;
+    if (lastDot >= 0) {
+      const objExpr = token.slice(0, lastDot);
+      filter = token.slice(lastDot + 1);
+      try {
+        obj = objExpr.split('.').reduce((acc, part) => (acc != null ? acc[part] : undefined), global);
+      } catch (_) {
+        obj = undefined;
+      }
+    }
+    if (obj == null) return [[], filter];
+    const names = new Set();
+    let cur = obj;
+    for (let depth = 0; cur != null && depth < 5; depth++) {
+      try {
+        for (const k of Object.getOwnPropertyNames(cur)) names.add(k);
+      } catch (_) {}
+      cur = Object.getPrototypeOf(cur);
+    }
+    const hits = Array.from(names).filter((n) => n.startsWith(filter)).sort();
+    return [hits, filter];
+  }
+
+  function REPLServer(options) {
+    this._events = Object.create(null);
+    this._maxListeners = undefined;
+    const opts = typeof options === 'string' ? { prompt: options } : (options || {});
+    this._prompt = opts.prompt !== undefined ? String(opts.prompt) : '> ';
+    this.input = opts.input || processObj.stdin;
+    this.output = opts.output || processObj.stdout;
+    this.useColors = opts.useColors !== undefined ? !!opts.useColors : !!(this.output && this.output.isTTY);
+    this.useGlobal = opts.useGlobal !== false;
+    this.commands = Object.create(null);
+    this.completer = opts.completer || defaultReplCompleter;
+    this.writer = opts.writer || ((v) => inspectValue(v, { colors: this.useColors, depth: 2 }));
+    this.context = global;
+    this.lines = [];
+    this.defineCommand('help', { help: 'Print this help message', action: () => {
+      if (this.output) this.output.write('Available commands: ' + Object.keys(this.commands).map(c => '.' + c).join(', ') + '\n');
+    }});
+    this.defineCommand('exit', { help: 'Exit the REPL', action: () => this.close() });
+  }
+  REPLServer.prototype = Object.create(EventEmitter.prototype);
+  REPLServer.prototype.constructor = REPLServer;
+  REPLServer.prototype.defineCommand = function (keyword, cmd) {
+    const k = String(keyword).replace(/^\./, '');
+    const spec = typeof cmd === 'function' ? { action: cmd, help: '' } : cmd;
+    this.commands[k] = spec;
+    customReplCommands[k] = spec;
+  };
+  REPLServer.prototype.displayPrompt = function () {
+    if (this.output) this.output.write(this._prompt);
+  };
+  REPLServer.prototype.setPrompt = function (p) { this._prompt = String(p); };
+  REPLServer.prototype.getPrompt = function () { return this._prompt; };
+  REPLServer.prototype.setupHistory = function (_path, cb) {
+    if (typeof cb === 'function') R.timers.enqueueNextTick(() => cb(null, this));
+  };
+  REPLServer.prototype.close = function () {
+    this.emit('exit');
+  };
+
+  const replMod = {
+    REPLServer,
+    Recoverable,
+    REPL_MODE_SLOPPY,
+    REPL_MODE_STRICT,
+    writer: (v) => inspectValue(v, { colors: !!(processObj.stdout && processObj.stdout.isTTY), depth: 2 }),
+    start(opts) {
+      return new REPLServer(opts);
+    },
+  };
+
   // ── Builtin Registry & CommonJS require() ────────────────────────────────
   const builtins = {
     path: pathMod,
@@ -4033,6 +4406,7 @@
     tty: ttyMod,
     readline: readlineMod,
     'readline/promises': readlineMod.promises,
+    repl: replMod,
     child_process: childProcessMod,
     crypto: cryptoMod,
     zlib: zlibMod,
@@ -4375,6 +4749,21 @@
       }
     } catch (_) {}
     return null;
+  };
+  global.__mohabbatReplFormat = (val, useColors) => inspectValue(val, { colors: !!useColors, depth: 2 });
+  global.__mohabbatReplComplete = (prefix) => {
+    const [hits, part] = defaultReplCompleter(prefix);
+    const lcp = commonPrefix(hits);
+    return { hits, common: lcp.startsWith(part) ? lcp.slice(part.length) : '' };
+  };
+  global.__mohabbatReplRunCommand = (cmd, arg) => {
+    const key = String(cmd).replace(/^\./, '');
+    const spec = customReplCommands[key];
+    if (spec && typeof spec.action === 'function') {
+      spec.action(arg);
+      return true;
+    }
+    return false;
   };
   global.__mohabbatEvalCjsSource = (filename, source) => {
     if (Object.prototype.hasOwnProperty.call(cjsCache, filename)) {
