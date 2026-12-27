@@ -1,0 +1,52 @@
+//! Five-Layer Hourglass freestanding Zig runtime root module.
+
+pub const errors = @import("core/errors.zig");
+pub const relptr = @import("core/relptr.zig");
+pub const value = @import("core/value.zig");
+pub const arena = @import("core/arena.zig");
+pub const context = @import("core/context.zig");
+pub const memops = @import("core/memops.zig");
+
+pub const ir_types = @import("ir/types.zig");
+pub const opcode = @import("ir/opcode.zig");
+pub const safepoint = @import("ir/safepoint.zig");
+pub const ir_func = @import("ir/func.zig");
+pub const ir_verify = @import("ir/verify.zig");
+
+pub const linear_slab = @import("mem/linear_slab.zig");
+pub const soft_tlb = @import("mem/soft_tlb.zig");
+pub const gc_heap = @import("mem/gc_heap.zig");
+pub const ic = @import("interp/ic.zig");
+pub const frame = @import("interp/frame.zig");
+pub const dispatch = @import("interp/dispatch.zig");
+
+pub const codebuf = @import("backend/codebuf.zig");
+pub const aarch64 = @import("backend/aarch64.zig");
+pub const x86_64 = @import("backend/x86_64.zig");
+
+pub const wasm_decoder = @import("frontend/wasm/decoder.zig");
+pub const wasm_translate = @import("frontend/wasm/translate.zig");
+
+test {
+    _ = errors;
+    _ = relptr;
+    _ = value;
+    _ = arena;
+    _ = context;
+    _ = ir_types;
+    _ = opcode;
+    _ = safepoint;
+    _ = ir_func;
+    _ = ir_verify;
+    _ = linear_slab;
+    _ = soft_tlb;
+    _ = gc_heap;
+    _ = ic;
+    _ = frame;
+    _ = dispatch;
+    _ = codebuf;
+    _ = aarch64;
+    _ = x86_64;
+    _ = wasm_decoder;
+    _ = wasm_translate;
+}

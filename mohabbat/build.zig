@@ -290,4 +290,87 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallFile(lib.getEmittedBin(), b.fmt("node/{s}", .{spec.out_name}));
         b.getInstallStep().dependOn(&install.step);
     }
+
+    // Hourglass unified runtime slices (literal zero-relocation native + wasm32)
+    {
+        const hourglass_step = b.step("hourglass", "Build relocation-free Hourglass runtime slices (x86_64, aarch64, wasm32)");
+        const test_hourglass_step = b.step("test-hourglass", "Run Hourglass Zig unit tests");
+
+        const hg_test_mod = b.createModule(.{
+            .root_source_file = b.path("hourglass/hourglass.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        });
+        hg_test_mod.addImport("pal_abi", pal_abi_x86);
+        const hg_tests = b.addTest(.{
+            .root_module = hg_test_mod,
+        });
+        const run_hg_tests = b.addRunArtifact(hg_tests);
+        test_hourglass_step.dependOn(&run_hg_tests.step);
+
+        const hg_native_arches = [_]struct { name: []const u8, arch: std.Target.Cpu.Arch }{
+            .{ .name = "hourglass-x86_64", .arch = .x86_64 },
+            .{ .name = "hourglass-aarch64", .arch = .aarch64 },
+        };
+
+        const hg_mod = b.createModule(.{
+            .root_source_file = b.path("hourglass/hourglass.zig"),
+        });
+        hg_mod.addImport("pal_abi", pal_abi_x86);
+
+        for (hg_native_arches) |spec| {
+            const target = freestandingTarget(b, spec.arch);
+            const mod = b.createModule(.{
+                .root_source_file = b.path("hourglass/host/pal_entry.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .pic = true,
+                .stack_protector = false,
+                .omit_frame_pointer = true,
+                .single_threaded = true,
+            });
+            mod.addImport("pal_abi", pal_abi_x86);
+            mod.addImport("hourglass", hg_mod);
+
+            const obj = b.addObject(.{
+                .name = spec.name,
+                .root_module = mod,
+            });
+
+            const link_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-T" });
+            link_cmd.addFileArg(b.path("hourglass/hourglass.ld"));
+            link_cmd.addArgs(&.{ "--build-id=none", "--gc-sections", "--no-undefined", "-o" });
+            const elf = link_cmd.addOutputFileArg(b.fmt("{s}.elf", .{spec.name}));
+            link_cmd.addArtifactArg(obj);
+
+            const install_elf = b.addInstallFile(elf, b.fmt("hourglass/{s}.elf", .{spec.name}));
+            hourglass_step.dependOn(&install_elf.step);
+
+            const pre_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "ld.lld", "-T" });
+            pre_cmd.addFileArg(b.path("hourglass/hourglass.ld"));
+            pre_cmd.addArgs(&.{ "--build-id=none", "--gc-sections", "--no-undefined", "--emit-relocs", "-o" });
+            const pre_elf = pre_cmd.addOutputFileArg(b.fmt(".pre-{s}.elf", .{spec.name}));
+            pre_cmd.addArtifactArg(obj);
+
+            const install_pre = b.addInstallFile(pre_elf, b.fmt("hourglass/.pre-{s}.elf", .{spec.name}));
+            hourglass_step.dependOn(&install_pre.step);
+        }
+
+        const hg_wasm_mod = b.createModule(.{
+            .root_source_file = b.path("hourglass/host/wasm_entry.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        });
+        hg_wasm_mod.addImport("pal_abi", pal_abi_x86);
+        hg_wasm_mod.addImport("hourglass", hg_mod);
+        hg_wasm_mod.export_symbol_names = &.{"hourglass_wasm_selfcheck"};
+        const hg_wasm_exe = b.addExecutable(.{
+            .name = "hourglass-wasm32",
+            .root_module = hg_wasm_mod,
+        });
+        hg_wasm_exe.entry = .disabled;
+        const install_hg_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/hourglass-wasm32.wasm");
+        hourglass_step.dependOn(&install_hg_wasm.step);
+    }
 }
