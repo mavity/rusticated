@@ -1,4 +1,4 @@
-//! Cold Interpreter execution loop over flat Waist IR.
+//! Cold Interpreter execution loop over the flat SSA Runtime Kernel.
 //! Uses a dense PC-relative switch (zero relocations), heap-allocated frames,
 //! budget-enforced cooperative safepoint polling, and stackless async host
 //! suspension.
@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
+const context_mod = @import("../core/context.zig");
 const errors = @import("../core/errors.zig");
 const value_mod = @import("../core/value.zig");
 const func_mod = @import("../ir/func.zig");
@@ -40,7 +41,11 @@ pub const InterpEnv = struct {
     linear_mem: ?*linear_slab.LinearSlab = null,
     host: HostBridge = .{},
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
-    jit_threshold: u32 = 32,
+    jit_threshold: u32 = 64,
+    active_fiber: ?*frame_mod.Fiber = null,
+    jit_scratch: context_mod.ScratchRegs = .{},
+    jit_helpers: context_mod.VmHelpers = .{},
+    jit_helpers_ready: bool = false,
 
     pub inline fn resolveFunc(self: *const InterpEnv, idx: u32) ?*const func_mod.IrFunc {
         if (self.lazy_resolve_fn) |rf| {
@@ -51,52 +56,248 @@ pub const InterpEnv = struct {
     }
 };
 
-fn tryCallJit(
+const JitCallOutcome = union(enum) {
+    fallback,
+    ok: u64,
+    trap: errors.VmError,
+};
+
+fn invokeCalleeFromJit(
+    vm_ctx: *context_mod.VmCtx,
+    env: *InterpEnv,
+    callee: *const func_mod.IrFunc,
+    args: []const u64,
+) u64 {
+    if (vm_ctx.jit_call_depth >= 512) {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.call_stack_overflow);
+        return 0;
+    }
+    vm_ctx.jit_call_depth += 1;
+    defer vm_ctx.jit_call_depth -= 1;
+
+    switch (tryCallJitWithCtx(env, callee, args, vm_ctx)) {
+        .ok => |v| return v,
+        .trap => |err| {
+            vm_ctx.trap_code = @intFromEnum(err);
+            return 0;
+        },
+        .fallback => {},
+    }
+
+    const fiber = env.active_fiber orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_ir);
+        return 0;
+    };
+    const saved_depth = fiber.call_depth;
+    const push_err = fiber.pushFrame(env.arena, callee, args, 0, false);
+    if (push_err != .none) {
+        vm_ctx.trap_code = @intFromEnum(push_err);
+        return 0;
+    }
+    const st = runFiberUntil(env, fiber, saved_depth);
+    if (env.linear_mem) |m| {
+        vm_ctx.linear_mem_base = if (m.base_ptr) |p| @intFromPtr(p) else 0;
+        vm_ctx.linear_mem_len = m.committed_bytes;
+    }
+    if (st == .trapped) {
+        vm_ctx.trap_code = @intFromEnum(fiber.last_error);
+        return 0;
+    }
+    if (st == .suspended) {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.suspended);
+        return 0;
+    }
+    fiber.state = .ready;
+    return if (callee.result_type == .i32) @as(u64, @as(u32, @truncate(fiber.return_value))) else fiber.return_value;
+}
+
+fn jitCallDirectBridge(
+    vm_ctx: *context_mod.VmCtx,
+    func_id: u32,
+    args_ptr: [*]const u64,
+    arg_count: u32,
+) callconv(pal_abi.pal_cc) u64 {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const callee = env.resolveFunc(func_id) orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_function_id);
+        return 0;
+    };
+    return invokeCalleeFromJit(vm_ctx, env, callee, args_ptr[0..arg_count]);
+}
+
+fn jitCallIndirectBridge(
+    vm_ctx: *context_mod.VmCtx,
+    table_idx: u32,
+    args_ptr: [*]const u64,
+    arg_count: u32,
+) callconv(pal_abi.pal_cc) u64 {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    if (table_idx >= env.func_table.len) {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_function_id);
+        return 0;
+    }
+    const target_fn = env.func_table[table_idx];
+    const callee = env.resolveFunc(target_fn) orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_function_id);
+        return 0;
+    };
+    return invokeCalleeFromJit(vm_ctx, env, callee, args_ptr[0..arg_count]);
+}
+
+fn jitCallHostBridge(
+    vm_ctx: *context_mod.VmCtx,
+    host_id: u32,
+    args_ptr: [*]const u64,
+    arg_count: u32,
+) callconv(pal_abi.pal_cc) u64 {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const cb = env.host.call_fn orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.host_import_rejected);
+        return 0;
+    };
+    var host_out: u64 = 0;
+    switch (cb(env.host.ctx, @truncate(host_id), args_ptr[0..arg_count], &host_out)) {
+        .completed => {
+            if (env.linear_mem) |m| {
+                vm_ctx.linear_mem_base = if (m.base_ptr) |p| @intFromPtr(p) else 0;
+                vm_ctx.linear_mem_len = m.committed_bytes;
+            }
+            return host_out;
+        },
+        .suspend_fiber => {
+            vm_ctx.trap_code = @intFromEnum(errors.VmError.suspended);
+            return 0;
+        },
+        .trap => {
+            vm_ctx.trap_code = @intFromEnum(errors.VmError.unreachable_trap);
+            return 0;
+        },
+    }
+}
+
+fn jitMemCopyBridge(
+    vm_ctx: *context_mod.VmCtx,
+    dst: u32,
+    src: u32,
+    len: u32,
+) callconv(pal_abi.pal_cc) void {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const slab = env.linear_mem orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.bounds_out_of_range);
+        return;
+    };
+    const err = slab.copyWithin(dst, src, len);
+    if (err != .none) vm_ctx.trap_code = @intFromEnum(err);
+}
+
+fn jitMemFillBridge(
+    vm_ctx: *context_mod.VmCtx,
+    dst: u32,
+    val: u32,
+    len: u32,
+) callconv(pal_abi.pal_cc) void {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const slab = env.linear_mem orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.bounds_out_of_range);
+        return;
+    };
+    const err = slab.fill(dst, @truncate(val), len);
+    if (err != .none) vm_ctx.trap_code = @intFromEnum(err);
+}
+
+fn tryCallJitWithCtx(
     env: *InterpEnv,
     callee_const: *const func_mod.IrFunc,
     args: []const u64,
-    out_val: *u64,
-) bool {
-    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return false;
-    const cache = env.jit_cache orelse return false;
+    existing_ctx: ?*context_mod.VmCtx,
+) JitCallOutcome {
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return .fallback;
+    const cache = env.jit_cache orelse return .fallback;
     const callee: *func_mod.IrFunc = @constCast(callee_const);
 
-    if (callee.jit_state == .rejected) return false;
+    if (callee.jit_state == .rejected) return .fallback;
+
+    if (callee.jit_state == .compiled) {
+        if (existing_ctx) |vm_ctx| {
+            const JitCtxFn = *const fn (*context_mod.VmCtx, [*]const u64) callconv(pal_abi.pal_cc) u64;
+            const jit_fn: JitCtxFn = @ptrFromInt(callee.jit_entry);
+            const args_ptr: [*]const u64 = if (args.len > 0) args.ptr else @as([*]const u64, @ptrCast(&env.jit_scratch));
+            const raw = jit_fn(vm_ctx, args_ptr);
+            if (vm_ctx.trap_code != 0) {
+                const trap_err: errors.VmError = std.enums.fromInt(errors.VmError, @as(u16, @truncate(vm_ctx.trap_code))) orelse .unreachable_trap;
+                return .{ .trap = trap_err };
+            }
+            return .{ .ok = if (callee.result_type == .i32) @as(u64, @as(u32, @truncate(raw))) else raw };
+        }
+    }
 
     if (callee.jit_state == .cold) {
         callee.jit_hits +|= 1;
-        if (callee.jit_hits < env.jit_threshold) return false;
+        if (callee.jit_hits < env.jit_threshold) return .fallback;
         const arch: jit_regalloc.TargetArch = if (builtin.cpu.arch == .aarch64) .aarch64 else .x86_64;
-        if (!jit_compile.canJitCompileLeaf(callee, arch)) {
+        if (!jit_compile.canJitCompileWithCtx(callee, arch)) {
             callee.jit_state = .rejected;
-            return false;
+            return .fallback;
         }
-        const cres = jit_compile.compileFunc(env.arena, callee, arch);
+        const cres = jit_compile.compileFuncWithCtx(env.arena, callee, arch);
         if (cres.isErr()) {
             callee.jit_state = .rejected;
-            return false;
+            return .fallback;
         }
         var compiled = cres.ok;
         defer compiled.deinit(env.arena);
         const entry_addr = cache.install(compiled.code.bytes.items) orelse {
             callee.jit_state = .rejected;
-            return false;
+            return .fallback;
         };
         callee.jit_entry = entry_addr;
         callee.jit_state = .compiled;
     }
 
-    const entry = callee.jit_entry;
-    const raw: u64 = switch (args.len) {
-        0 => @as(*const fn () callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(),
-        1 => @as(*const fn (u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0]),
-        2 => @as(*const fn (u64, u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0], args[1]),
-        3 => @as(*const fn (u64, u64, u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0], args[1], args[2]),
-        4 => @as(*const fn (u64, u64, u64, u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0], args[1], args[2], args[3]),
-        else => return false,
+    if (!env.jit_helpers_ready) {
+        env.jit_helpers = .{
+            .host_call_bridge = @intFromPtr(&jitCallHostBridge),
+            .jit_call_direct = @intFromPtr(&jitCallDirectBridge),
+            .jit_call_indirect = @intFromPtr(&jitCallIndirectBridge),
+            .jit_mem_copy = @intFromPtr(&jitMemCopyBridge),
+            .jit_mem_fill = @intFromPtr(&jitMemFillBridge),
+        };
+        env.jit_helpers_ready = true;
+    }
+    var local_ctx: context_mod.VmCtx = undefined;
+    const vm_ctx: *context_mod.VmCtx = existing_ctx orelse blk: {
+        local_ctx = .{
+            .linear_mem_base = if (env.linear_mem) |m| (if (m.base_ptr) |p| @intFromPtr(p) else 0) else 0,
+            .linear_mem_len = if (env.linear_mem) |m| m.committed_bytes else 0,
+            .helpers = &env.jit_helpers,
+            .globals_ptr = if (env.globals.len > 0) @intFromPtr(env.globals.ptr) else 0,
+            .globals_len = env.globals.len,
+            .func_table_ptr = if (env.func_table.len > 0) @intFromPtr(env.func_table.ptr) else 0,
+            .func_table_len = env.func_table.len,
+            .scratch = &env.jit_scratch,
+            .trap_code = 0,
+            .env_ptr = @intFromPtr(env),
+        };
+        break :blk &local_ctx;
     };
-    out_val.* = if (callee.result_type == .i32) @as(u64, @as(u32, @truncate(raw))) else raw;
-    return true;
+
+    const JitCtxFn = *const fn (*context_mod.VmCtx, [*]const u64) callconv(pal_abi.pal_cc) u64;
+    const jit_fn: JitCtxFn = @ptrFromInt(callee.jit_entry);
+    const args_ptr: [*]const u64 = if (args.len > 0) args.ptr else @as([*]const u64, @ptrCast(&env.jit_scratch));
+    const raw = jit_fn(vm_ctx, args_ptr);
+    if (vm_ctx.trap_code != 0) {
+        const trap_err: errors.VmError = std.enums.fromInt(errors.VmError, @as(u16, @truncate(vm_ctx.trap_code))) orelse .unreachable_trap;
+        return .{ .trap = trap_err };
+    }
+    return .{ .ok = if (callee.result_type == .i32) @as(u64, @as(u32, @truncate(raw))) else raw };
+}
+
+fn tryCallJit(
+    env: *InterpEnv,
+    callee_const: *const func_mod.IrFunc,
+    args: []const u64,
+) JitCallOutcome {
+    return tryCallJitWithCtx(env, callee_const, args, null);
 }
 
 inline fn asI32(v: u64) i32 {
@@ -176,18 +377,32 @@ fn trapFiber(fiber: *frame_mod.Fiber, err: errors.VmError) frame_mod.FiberState 
 /// Runs `fiber` until it completes, traps, suspends on an async `call_host`,
 /// or exhausts its cooperative `safepoint_poll` budget.
 pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
+    return runFiberUntil(env, fiber, 0);
+}
+
+fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) frame_mod.FiberState {
     if (fiber.state != .ready) return fiber.state;
+
+    const prev_fiber = env.active_fiber;
+    env.active_fiber = fiber;
+    defer env.active_fiber = prev_fiber;
 
     var arg_scratch: [32]u64 = undefined;
 
-    while (fiber.top_frame) |frame| {
-        const func = frame.func;
-        if (frame.pc >= func.insts.items.len) {
+    var frame = fiber.top_frame orelse {
+        fiber.state = .completed;
+        return .completed;
+    };
+    var func = frame.func;
+    var insts = func.insts.items;
+
+    while (true) {
+        if (frame.pc >= insts.len) {
             return trapFiber(fiber, .invalid_ir);
         }
 
         const idx = frame.pc;
-        const inst = func.insts.items[idx];
+        const inst = insts[idx];
         frame.pc = idx + 1;
 
         const a0: u64 = if (inst.arg0.isNone()) 0 else frame.slots[inst.arg0.index()];
@@ -730,21 +945,58 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                 if (err != .none) return trapFiber(fiber, err);
             },
 
-            // Control flow & safepoints
+            // Control flow & safepoints (with atomic SSA block-arg parallel copies)
             .br => {
-                const target_idx = inst.aux;
-                if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
-                frame.block_idx = target_idx;
-                frame.pc = func.blocks.items[target_idx].first_inst;
+                if (inst.flags.has_edge_args) {
+                    const es = func.edge_spans.items[inst.aux];
+                    const target_idx = es.target_block;
+                    if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
+                    const tgt_blk = func.blocks.items[target_idx];
+                    if (es.count > arg_scratch.len or es.count > tgt_blk.param_count) return trapFiber(fiber, .invalid_ir);
+                    for (0..es.count) |i| {
+                        arg_scratch[i] = frame.slots[func.arg_pool.items[es.start + i].index()];
+                    }
+                    for (0..es.count) |i| {
+                        frame.slots[tgt_blk.param_start + i] = arg_scratch[i];
+                    }
+                    if (target_idx <= frame.block_idx and func.jit_state == .cold) {
+                        @constCast(func).jit_hits +|= 1;
+                    }
+                    frame.block_idx = target_idx;
+                    frame.pc = tgt_blk.first_inst;
+                } else {
+                    const target_idx = inst.aux;
+                    if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
+                    if (target_idx <= frame.block_idx and func.jit_state == .cold) {
+                        @constCast(func).jit_hits +|= 1;
+                    }
+                    frame.block_idx = target_idx;
+                    frame.pc = func.blocks.items[target_idx].first_inst;
+                }
             },
             .br_if => {
                 const blk = func.blocks.items[frame.block_idx];
-                const target = if (asU32(a0) != 0) blk.succ0 else blk.succ1;
+                const take_true = asU32(a0) != 0;
+                const target = if (take_true) blk.succ0 else blk.succ1;
                 if (target.isNone() or target.index() >= func.blocks.items.len) {
                     return trapFiber(fiber, .invalid_ir);
                 }
+                const tgt_blk = func.blocks.items[target.index()];
+                if (take_true and inst.flags.has_edge_args) {
+                    const es = func.edge_spans.items[inst.aux];
+                    if (es.count > arg_scratch.len or es.count > tgt_blk.param_count) return trapFiber(fiber, .invalid_ir);
+                    for (0..es.count) |i| {
+                        arg_scratch[i] = frame.slots[func.arg_pool.items[es.start + i].index()];
+                    }
+                    for (0..es.count) |i| {
+                        frame.slots[tgt_blk.param_start + i] = arg_scratch[i];
+                    }
+                }
+                if (target.index() <= frame.block_idx and func.jit_state == .cold) {
+                    @constCast(func).jit_hits +|= 1;
+                }
                 frame.block_idx = target.index();
-                frame.pc = func.blocks.items[target.index()].first_inst;
+                frame.pc = tgt_blk.first_inst;
             },
             .br_table => {
                 const tbl = func.br_tables.items[inst.aux];
@@ -768,18 +1020,24 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
                 }
-                var jit_out: u64 = 0;
-                if (tryCallJit(env, callee, arg_scratch[0..span.count], &jit_out)) {
-                    if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
-                } else {
-                    const err = fiber.pushFrame(
-                        env.arena,
-                        callee,
-                        arg_scratch[0..span.count],
-                        idx,
-                        !inst.ty.isVoid(),
-                    );
-                    if (err != .none) return trapFiber(fiber, err);
+                switch (tryCallJit(env, callee, arg_scratch[0..span.count])) {
+                    .ok => |jit_out| {
+                        if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
+                    },
+                    .trap => |trap_err| return trapFiber(fiber, trap_err),
+                    .fallback => {
+                        const err = fiber.pushFrame(
+                            env.arena,
+                            callee,
+                            arg_scratch[0..span.count],
+                            idx,
+                            !inst.ty.isVoid(),
+                        );
+                        if (err != .none) return trapFiber(fiber, err);
+                        frame = fiber.top_frame.?;
+                        func = frame.func;
+                        insts = func.insts.items;
+                    },
                 }
             },
             .call => {
@@ -790,18 +1048,24 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
                 }
-                var jit_out: u64 = 0;
-                if (tryCallJit(env, callee, arg_scratch[0..span.count], &jit_out)) {
-                    if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
-                } else {
-                    const err = fiber.pushFrame(
-                        env.arena,
-                        callee,
-                        arg_scratch[0..span.count],
-                        idx,
-                        !inst.ty.isVoid(),
-                    );
-                    if (err != .none) return trapFiber(fiber, err);
+                switch (tryCallJit(env, callee, arg_scratch[0..span.count])) {
+                    .ok => |jit_out| {
+                        if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
+                    },
+                    .trap => |trap_err| return trapFiber(fiber, trap_err),
+                    .fallback => {
+                        const err = fiber.pushFrame(
+                            env.arena,
+                            callee,
+                            arg_scratch[0..span.count],
+                            idx,
+                            !inst.ty.isVoid(),
+                        );
+                        if (err != .none) return trapFiber(fiber, err);
+                        frame = fiber.top_frame.?;
+                        func = frame.func;
+                        insts = func.insts.items;
+                    },
                 }
             },
             .call_host => {
@@ -841,8 +1105,17 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                 const ret_slot = frame.return_slot;
                 const has_ret = frame.has_return_slot;
                 const prev = fiber.popFrame(env.arena);
+                if (fiber.call_depth == stop_depth) {
+                    fiber.return_value = ret_val;
+                    fiber.state = .completed;
+                    fiber.last_error = .none;
+                    return .completed;
+                }
                 if (prev) |caller| {
                     if (has_ret) caller.slots[ret_slot] = ret_val;
+                    frame = caller;
+                    func = frame.func;
+                    insts = func.insts.items;
                 } else {
                     fiber.return_value = ret_val;
                     fiber.state = .completed;
@@ -855,9 +1128,6 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
             else => return trapFiber(fiber, .unimplemented),
         }
     }
-
-    fiber.state = .completed;
-    return .completed;
 }
 
 test "Cold Interpreter executes linear memory ops, nested calls, and async host suspension" {
@@ -946,4 +1216,197 @@ test "Cold Interpreter executes linear memory ops, nested calls, and async host 
     try std.testing.expectEqual(frame_mod.FiberState.completed, runFiber(&env, &fiber));
     try std.testing.expectEqual(@as(u64, 142), fiber.return_value);
     try std.testing.expectEqual(@as(u32, 0), fiber.call_depth);
+}
+
+test "JIT trap propagates directly without duplicating side effects in Cold Interpreter" {
+    if (builtin.os.tag != .windows or builtin.cpu.arch != .aarch64) return;
+
+    const WinK32 = struct {
+        extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]u8;
+        extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
+        extern "kernel32" fn VirtualProtect(*anyopaque, usize, u32, *u32) callconv(.winapi) i32;
+        extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+        extern "kernel32" fn FlushInstructionCache(*anyopaque, *const anyopaque, usize) callconv(.winapi) i32;
+
+        fn allocRw(_: ?*anyopaque, size: usize) ?[*]u8 {
+            return VirtualAlloc(null, size, 0x3000, 0x04);
+        }
+        fn protectRw(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+            var old: u32 = 0;
+            return VirtualProtect(ptr, size, 0x04, &old) != 0;
+        }
+        fn protectRx(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+            var old: u32 = 0;
+            return VirtualProtect(ptr, size, 0x20, &old) != 0;
+        }
+        fn flushIcache(_: ?*anyopaque, ptr: [*]const u8, size: usize) void {
+            _ = FlushInstructionCache(GetCurrentProcess(), ptr, size);
+        }
+        fn freeMem(_: ?*anyopaque, ptr: [*]u8, _: usize) void {
+            _ = VirtualFree(ptr, 0, 0x8000);
+        }
+    };
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var slab = linear_slab.LinearSlab.init(linear_slab.TestSlabBacking.vtable(), 1, 4).?;
+    defer slab.deinit();
+
+    var jit_cache = jit_code_cache.JitCodeCache.init(.{
+        .ctx = null,
+        .alloc_rw_fn = WinK32.allocRw,
+        .protect_rw_fn = WinK32.protectRw,
+        .protect_rx_fn = WinK32.protectRx,
+        .flush_icache_fn = WinK32.flushIcache,
+        .free_fn = WinK32.freeMem,
+    });
+    defer jit_cache.deinit();
+
+    // Callee: increments linear[0] by 1, then writes out of bounds at 0x20000 (128KB > 64KB).
+    var callee: func_mod.IrFunc = .{ .id = 0, .param_count = 0, .local_count = 0, .result_type = .void };
+    defer callee.deinit(&arena);
+    const cb0 = callee.createBlock(&arena).?;
+    const addr0 = callee.emitConstI32(&arena, cb0, 0).?;
+    const cur = callee.appendInst(&arena, cb0, .{ .op = .lin_load, .ty = .i32, .flags = op_mod.Opcode.lin_load.defaultFlags(), .arg0 = addr0, .aux = 0 }).?;
+    const one = callee.emitConstI32(&arena, cb0, 1).?;
+    const next = callee.emitBinary(&arena, cb0, .add, .i32, cur, one).?;
+    _ = callee.appendInst(&arena, cb0, .{ .op = .lin_store, .ty = .void, .flags = op_mod.Opcode.lin_store.defaultFlags(), .arg0 = addr0, .arg1 = next, .aux = 0 }).?;
+    const oob_addr = callee.emitConstI32(&arena, cb0, 0x20000).?;
+    _ = callee.appendInst(&arena, cb0, .{ .op = .lin_store, .ty = .void, .flags = op_mod.Opcode.lin_store.defaultFlags(), .arg0 = oob_addr, .arg1 = next, .aux = 0 }).?;
+    _ = callee.emitRet(&arena, cb0, .none).?;
+
+    // Caller: calls callee once.
+    var caller: func_mod.IrFunc = .{ .id = 1, .param_count = 0, .local_count = 0, .result_type = .void };
+    defer caller.deinit(&arena);
+    const mb0 = caller.createBlock(&arena).?;
+    const span_idx: u32 = @intCast(caller.call_spans.items.len);
+    try std.testing.expect(caller.call_spans.append(&arena, .{ .start = 0, .count = 0, .target_id = 0 }));
+    _ = caller.appendInst(&arena, mb0, .{ .op = .call, .ty = .void, .flags = op_mod.Opcode.call.defaultFlags(), .aux = span_idx }).?;
+    _ = caller.emitRet(&arena, mb0, .none).?;
+
+    const funcs = [_]*const func_mod.IrFunc{ &callee, &caller };
+    var env: InterpEnv = .{
+        .arena = &arena,
+        .funcs = &funcs,
+        .linear_mem = &slab,
+        .jit_cache = &jit_cache,
+        .jit_threshold = 1,
+    };
+
+    var fiber: frame_mod.Fiber = .{};
+    defer fiber.deinit(&arena);
+    try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, &caller, &.{}, 0, false));
+
+    try std.testing.expectEqual(frame_mod.FiberState.trapped, runFiber(&env, &fiber));
+    try std.testing.expectEqual(errors.VmError.bounds_out_of_range, fiber.last_error);
+    // Side effect before the OOB trap must have executed exactly once, not twice!
+    const mem = slab.base_ptr.?[0..slab.committed_bytes];
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, mem[0..4], .little));
+}
+
+test "JIT caller invokes .call and .call_indirect preserving live values across calls" {
+    if (builtin.os.tag != .windows or builtin.cpu.arch != .aarch64) return;
+
+    const WinK32 = struct {
+        extern "kernel32" fn VirtualAlloc(?*anyopaque, usize, u32, u32) callconv(.winapi) ?[*]u8;
+        extern "kernel32" fn VirtualFree(*anyopaque, usize, u32) callconv(.winapi) i32;
+        extern "kernel32" fn VirtualProtect(*anyopaque, usize, u32, *u32) callconv(.winapi) i32;
+        extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+        extern "kernel32" fn FlushInstructionCache(*anyopaque, *const anyopaque, usize) callconv(.winapi) i32;
+
+        fn allocRw(_: ?*anyopaque, size: usize) ?[*]u8 {
+            return VirtualAlloc(null, size, 0x3000, 0x04);
+        }
+        fn protectRw(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+            var old: u32 = 0;
+            return VirtualProtect(ptr, size, 0x04, &old) != 0;
+        }
+        fn protectRx(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+            var old: u32 = 0;
+            return VirtualProtect(ptr, size, 0x20, &old) != 0;
+        }
+        fn flushIcache(_: ?*anyopaque, ptr: [*]const u8, size: usize) void {
+            _ = FlushInstructionCache(GetCurrentProcess(), ptr, size);
+        }
+        fn freeMem(_: ?*anyopaque, ptr: [*]u8, _: usize) void {
+            _ = VirtualFree(ptr, 0, 0x8000);
+        }
+    };
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var jit_cache = jit_code_cache.JitCodeCache.init(.{
+        .ctx = null,
+        .alloc_rw_fn = WinK32.allocRw,
+        .protect_rw_fn = WinK32.protectRw,
+        .protect_rx_fn = WinK32.protectRx,
+        .flush_icache_fn = WinK32.flushIcache,
+        .free_fn = WinK32.freeMem,
+    });
+    defer jit_cache.deinit();
+
+    // func 0: double(x) = x + x
+    var f_dbl: func_mod.IrFunc = .{ .id = 0, .param_count = 1, .local_count = 1, .result_type = .i32 };
+    defer f_dbl.deinit(&arena);
+    const db0 = f_dbl.createBlock(&arena).?;
+    const dx = f_dbl.emitBlockParam(&arena, db0, .i32).?;
+    const d2 = f_dbl.emitBinary(&arena, db0, .add, .i32, dx, dx).?;
+    _ = f_dbl.emitRet(&arena, db0, d2).?;
+
+    // func 1 (JIT'd!): compute(a, b) = (a + 10) + double(b) + call_indirect(0, a)
+    var f_comp: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    defer f_comp.deinit(&arena);
+    const cb0 = f_comp.createBlock(&arena).?;
+    const ca = f_comp.emitBlockParam(&arena, cb0, .i32).?;
+    const cb = f_comp.emitBlockParam(&arena, cb0, .i32).?;
+    const c10 = f_comp.emitConstI32(&arena, cb0, 10).?;
+    const live_val = f_comp.emitBinary(&arena, cb0, .add, .i32, ca, c10).?; // must survive both calls!
+    const s0_start: u32 = @intCast(f_comp.arg_pool.items.len);
+    try std.testing.expect(f_comp.arg_pool.append(&arena, cb));
+    const s0_idx: u32 = @intCast(f_comp.call_spans.items.len);
+    try std.testing.expect(f_comp.call_spans.append(&arena, .{ .start = s0_start, .count = 1, .target_id = 0 }));
+    const r1 = f_comp.appendInst(&arena, cb0, .{ .op = .call, .ty = .i32, .flags = op_mod.Opcode.call.defaultFlags(), .aux = s0_idx }).?;
+    const c0 = f_comp.emitConstI32(&arena, cb0, 0).?;
+    const s1_start: u32 = @intCast(f_comp.arg_pool.items.len);
+    try std.testing.expect(f_comp.arg_pool.append(&arena, ca));
+    const s1_idx: u32 = @intCast(f_comp.call_spans.items.len);
+    try std.testing.expect(f_comp.call_spans.append(&arena, .{ .start = s1_start, .count = 1, .target_id = 0 }));
+    const r2 = f_comp.appendInst(&arena, cb0, .{ .op = .call_indirect, .ty = .i32, .flags = op_mod.Opcode.call_indirect.defaultFlags(), .arg0 = c0, .aux = s1_idx }).?;
+    const sum1 = f_comp.emitBinary(&arena, cb0, .add, .i32, live_val, r1).?;
+    const sum2 = f_comp.emitBinary(&arena, cb0, .add, .i32, sum1, r2).?;
+    _ = f_comp.emitRet(&arena, cb0, sum2).?;
+
+    // func 2 (wrapper): calls func 1(7, 5) -> (7+10) + 10 + 14 = 41
+    var f_main: func_mod.IrFunc = .{ .id = 2, .param_count = 0, .local_count = 0, .result_type = .i32 };
+    defer f_main.deinit(&arena);
+    const mb0 = f_main.createBlock(&arena).?;
+    const c7 = f_main.emitConstI32(&arena, mb0, 7).?;
+    const c5 = f_main.emitConstI32(&arena, mb0, 5).?;
+    const m_start: u32 = @intCast(f_main.arg_pool.items.len);
+    try std.testing.expect(f_main.arg_pool.append(&arena, c7));
+    try std.testing.expect(f_main.arg_pool.append(&arena, c5));
+    const m_idx: u32 = @intCast(f_main.call_spans.items.len);
+    try std.testing.expect(f_main.call_spans.append(&arena, .{ .start = m_start, .count = 2, .target_id = 1 }));
+    const mr = f_main.appendInst(&arena, mb0, .{ .op = .call, .ty = .i32, .flags = op_mod.Opcode.call.defaultFlags(), .aux = m_idx }).?;
+    _ = f_main.emitRet(&arena, mb0, mr).?;
+
+    const funcs = [_]*const func_mod.IrFunc{ &f_dbl, &f_comp, &f_main };
+    const tbl = [_]u32{0};
+    var env: InterpEnv = .{
+        .arena = &arena,
+        .funcs = &funcs,
+        .func_table = &tbl,
+        .jit_cache = &jit_cache,
+        .jit_threshold = 1,
+    };
+
+    var fiber: frame_mod.Fiber = .{};
+    defer fiber.deinit(&arena);
+    try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, &f_main, &.{}, 0, false));
+    try std.testing.expectEqual(frame_mod.FiberState.completed, runFiber(&env, &fiber));
+    try std.testing.expectEqual(@as(u64, 41), fiber.return_value);
+    try std.testing.expectEqual(func_mod.JitState.compiled, f_comp.jit_state);
+    try std.testing.expectEqual(func_mod.JitState.compiled, f_dbl.jit_state);
 }

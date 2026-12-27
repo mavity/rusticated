@@ -1,4 +1,4 @@
-//! Closed optional type lattice for the Waist IR.
+//! Closed optional type lattice for the SSA Runtime Kernel.
 //! Strictly separates GC-traced managed references from raw linear/scalar values.
 
 const std = @import("std");

@@ -12,6 +12,7 @@ pub const opcode = @import("ir/opcode.zig");
 pub const safepoint = @import("ir/safepoint.zig");
 pub const ir_func = @import("ir/func.zig");
 pub const ir_verify = @import("ir/verify.zig");
+pub const ssa_builder = @import("ir/ssa_builder.zig");
 
 pub const linear_slab = @import("mem/linear_slab.zig");
 pub const soft_tlb = @import("mem/soft_tlb.zig");
@@ -49,6 +50,7 @@ test {
     _ = safepoint;
     _ = ir_func;
     _ = ir_verify;
+    _ = ssa_builder;
     _ = linear_slab;
     _ = soft_tlb;
     _ = gc_heap;

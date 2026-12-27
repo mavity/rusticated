@@ -1,5 +1,5 @@
 //! Inline-cache feedback slots and hotness profiling counters shared between
-//! the Cold Interpreter and the Hot Optimizing JIT.
+//! the Cold Interpreter and the Dynamic Despatch Lowering JIT.
 
 const std = @import("std");
 

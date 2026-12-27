@@ -47,7 +47,7 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?L
             const u = inst.arg1.index();
             if (u < n and idx > last_use[u]) last_use[u] = idx;
         }
-        if (inst.op == .select and inst.aux != 0) {
+        if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
             const cond_v: op_mod.ValueId = @enumFromInt(inst.aux);
             const u = cond_v.index();
             if (u < n and idx > last_use[u]) last_use[u] = idx;
@@ -64,42 +64,70 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?L
         }
     }
 
-    // Extend live ranges across loop back-edges (if block B branches to target T <= B).
+    // Extend live ranges across loop back-edges (coalesced to one scan per block).
     for (f.blocks.items, 0..) |blk, b_idx| {
         const blk_end = blk.first_inst + blk.inst_count;
+        var min_loop_start: u32 = std.math.maxInt(u32);
         const targets = [2]op_mod.BlockId{ blk.succ0, blk.succ1 };
         for (targets) |tgt| {
             if (!tgt.isNone() and tgt.index() <= b_idx) {
-                const loop_start = f.blocks.items[tgt.index()].first_inst;
-                for (0..loop_start) |v| {
-                    if (last_use[v] >= loop_start and last_use[v] < blk_end) {
-                        last_use[v] = blk_end - 1;
+                const ls = f.blocks.items[tgt.index()].first_inst;
+                if (ls < min_loop_start) min_loop_start = ls;
+            }
+        }
+        if (blk.inst_count > 0) {
+            const term = f.insts.items[blk_end - 1];
+            if (term.op == .br_table and term.aux < f.br_tables.items.len) {
+                const tbl = f.br_tables.items[term.aux];
+                for (0..tbl.count + 1) |ti| {
+                    const tgt_idx = if (ti < tbl.count) f.br_targets.items[tbl.start + ti] else tbl.default_target;
+                    if (tgt_idx <= b_idx and tgt_idx < f.blocks.items.len) {
+                        const ls = f.blocks.items[tgt_idx].first_inst;
+                        if (ls < min_loop_start) min_loop_start = ls;
                     }
+                }
+            }
+        }
+        if (min_loop_start != std.math.maxInt(u32)) {
+            for (0..min_loop_start) |v| {
+                if (last_use[v] >= min_loop_start and last_use[v] < blk_end) {
+                    last_use[v] = blk_end - 1;
                 }
             }
         }
     }
 
     var info: LivenessInfo = .{ .last_use = last_use };
-    const bitmap_bytes = (n + 7) / 8;
+    var has_gc = false;
+    for (f.insts.items) |inst| {
+        if (inst.ty.isGcTraced()) {
+            has_gc = true;
+            break;
+        }
+    }
+
+    const bitmap_bytes = if (has_gc) (n + 7) / 8 else 0;
 
     for (f.insts.items, 0..) |inst, i| {
         if (!inst.flags.is_safepoint) continue;
         const sp_idx: u32 = @intCast(i);
-        const bm_off: u32 = @intCast(info.gc_bitmaps.items.len);
-        for (0..bitmap_bytes) |_| {
-            if (!info.gc_bitmaps.append(arena, 0)) {
+        var bm_off: u32 = 0;
+        var live_count: u16 = 0;
+        if (has_gc) {
+            bm_off = @intCast(info.gc_bitmaps.items.len);
+            if (!info.gc_bitmaps.ensureUnusedCapacity(arena, bitmap_bytes)) {
                 info.deinit(arena);
                 return null;
             }
-        }
-
-        var live_count: u16 = 0;
-        for (0..sp_idx) |v| {
-            if (last_use[v] > sp_idx) {
-                live_count += 1;
-                if (f.insts.items[v].ty.isGcTraced()) {
-                    info.gc_bitmaps.items[bm_off + (v >> 3)] |= @as(u8, 1) << @as(u3, @truncate(v));
+            const start = info.gc_bitmaps.items.len;
+            info.gc_bitmaps.items.len = start + bitmap_bytes;
+            @memset(info.gc_bitmaps.items[start .. start + bitmap_bytes], 0);
+            for (0..sp_idx) |v| {
+                if (last_use[v] > sp_idx) {
+                    live_count += 1;
+                    if (f.insts.items[v].ty.isGcTraced()) {
+                        info.gc_bitmaps.items[bm_off + (v >> 3)] |= @as(u8, 1) << @as(u3, @truncate(v));
+                    }
                 }
             }
         }

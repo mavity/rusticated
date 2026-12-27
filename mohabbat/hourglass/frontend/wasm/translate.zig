@@ -1,4 +1,4 @@
-//! Full Core 2.0 WebAssembly stack-to-SSA Waist IR translator & instantiator.
+//! Full Core 2.0 WebAssembly stack-to-SSA Runtime Kernel translator & instantiator.
 //! Supports structured control flow (`block`, `loop`, `if`/`else`/`end`, `br`,
 //! `br_if`, `br_table`), mutable locals, globals, `call_indirect`, sub-word
 //! linear loads/stores, bulk memory, floats, conversions, and `"env"` imports.
@@ -990,7 +990,7 @@ pub fn translateFunction(
     return .wasm_decode_failed;
 }
 
-/// Ready-to-execute WASM module instance holding lazily-translated Waist IR
+/// Ready-to-execute WASM module instance holding lazily-translated SSA Runtime Kernel
 /// functions, fixed-base `LinearSlab`, globals, and indirect function table.
 pub const WasmInstance = struct {
     arena: ?*arena_mod.PalArena = null,

@@ -1,4 +1,4 @@
-// Generic target-independent algebraic & identity rewrite rules for Waist IR.
+// Generic target-independent algebraic & identity rewrite rules for the SSA Runtime Kernel.
 // Compiled at build time by `mohabbat/build/rulegen` into relocation-free Zig.
 
 (add x (const_i32 [0])) => x

@@ -1,4 +1,4 @@
-//! Structural and type verifier for Waist IR functions.
+//! Structural and type verifier for SSA Runtime Kernel functions.
 //! Runs with zero allocations and zero relocations.
 
 const std = @import("std");

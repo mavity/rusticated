@@ -190,7 +190,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         .linear_mem = slab_ptr,
         .host = guest.env_adapter.hostBridge(),
         .jit_cache = &guest.jit_cache,
-        .jit_threshold = 32,
+        .jit_threshold = 64,
     };
 
     var iter: u32 = 0;

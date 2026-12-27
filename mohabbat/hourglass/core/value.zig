@@ -1,4 +1,4 @@
-//! Core value representations for the Optionally-Typed Waist IR:
+//! Core value representations for the optionally-typed SSA Runtime Kernel:
 //! - `GcRef`: 40-bit 8-byte-aligned compressed offset from `gc_heap_base` (up to 8 TiB).
 //! - `DynVal`: 64-bit quiet-NaN-boxed value compatible with x86_64 indefinite NaN (`0xFFF8...`),
 //!   LA57, ARM64 TBI/PAC, and wasm32 hosts identically.

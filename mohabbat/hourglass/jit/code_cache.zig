@@ -1,4 +1,4 @@
-//! Strict W^X executable code cache (`JitCodeCache`) for the Hot Optimizing JIT.
+//! Strict W^X executable code cache (`JitCodeCache`) for the Dynamic Despatch Lowering JIT.
 //! Allocates RW slabs via `PalAbiTable.alloc_mem(MEM_CODE_JIT_RW)`, transitions
 //! between `MEM_CODE_JIT_RW` and `MEM_CODE_EXEC_RX` via `protect_mem`, and
 //! calls `flush_icache` on every installed function. Zero RWX mappings.
@@ -34,7 +34,7 @@ pub const JitCodeCache = struct {
     current_exec: bool = false,
     installed_funcs: u32 = 0,
     installed_bytes: usize = 0,
-    failed_alloc: bool = false,
+    failed_allocs: u32 = 0,
 
     pub fn init(backing: ExecBacking) JitCodeCache {
         return .{ .backing = backing };
@@ -53,7 +53,7 @@ pub const JitCodeCache = struct {
     /// Installs compiled machine code bytes into strict RX memory and returns
     /// the executable entry address, or `null` if the PAL cannot provide W^X memory.
     pub fn install(self: *JitCodeCache, code: []const u8) ?usize {
-        if (code.len == 0 or self.failed_alloc) return null;
+        if (code.len == 0) return null;
 
         const aligned_used = std.mem.alignForward(usize, self.current_used, ALIGN_BYTES);
         const need = std.math.add(usize, aligned_used, code.len) catch return null;
@@ -61,7 +61,7 @@ pub const JitCodeCache = struct {
         if (self.current_base == null or need > self.current_cap) {
             const new_cap = std.mem.alignForward(usize, @max(SLAB_SIZE, code.len), 4096);
             const raw = self.backing.alloc_rw_fn(self.backing.ctx, new_cap) orelse {
-                self.failed_alloc = true;
+                self.failed_allocs +|= 1;
                 return null;
             };
             // Keep previous slab live and RX (functions inside it may still be called).

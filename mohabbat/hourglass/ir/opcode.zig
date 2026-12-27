@@ -44,7 +44,8 @@ pub const InstFlags = packed struct(u8) {
     is_safepoint: bool = false,
     has_side_effect: bool = false,
     is_terminator: bool = false,
-    _reserved: u3 = 0,
+    has_edge_args: bool = false,
+    _reserved: u2 = 0,
 };
 
 pub const Opcode = enum(u16) {

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
+const errors = @import("../core/errors.zig");
 const types = @import("types.zig");
 const op_mod = @import("opcode.zig");
 const safepoint = @import("safepoint.zig");
@@ -35,6 +36,12 @@ pub const BrTableSpan = extern struct {
     default_target: u32,
 };
 
+pub const EdgeArgsSpan = extern struct {
+    start: u32,
+    count: u16,
+    target_block: u16,
+};
+
 pub const JitState = enum(u8) {
     cold = 0,
     compiled = 1,
@@ -47,6 +54,9 @@ pub const IrFunc = struct {
     local_count: u16 = 0,
     result_type: IrType = .void,
     jit_state: JitState = .cold,
+    has_v128: bool = false,
+    has_gc_roots: bool = false,
+    frame_meta_ready: bool = false,
     jit_hits: u32 = 0,
     jit_entry: usize = 0,
     insts: arena_mod.PalVec(IrInst) = .{},
@@ -55,9 +65,11 @@ pub const IrFunc = struct {
     const_v128: arena_mod.PalVec([2]u64) = .{},
     arg_pool: arena_mod.PalVec(ValueId) = .{},
     call_spans: arena_mod.PalVec(CallArgsSpan) = .{},
+    edge_spans: arena_mod.PalVec(EdgeArgsSpan) = .{},
     br_tables: arena_mod.PalVec(BrTableSpan) = .{},
     br_targets: arena_mod.PalVec(u32) = .{},
     safepoints: arena_mod.PalVec(safepoint.SafepointEntry) = .{},
+    gc_root_bitmap: arena_mod.PalVec(u8) = .{},
 
     pub fn deinit(self: *IrFunc, arena: *arena_mod.PalArena) void {
         self.insts.deinit(arena);
@@ -66,9 +78,40 @@ pub const IrFunc = struct {
         self.const_v128.deinit(arena);
         self.arg_pool.deinit(arena);
         self.call_spans.deinit(arena);
+        self.edge_spans.deinit(arena);
         self.br_tables.deinit(arena);
         self.br_targets.deinit(arena);
         self.safepoints.deinit(arena);
+        self.gc_root_bitmap.deinit(arena);
+    }
+
+    /// Computes and caches immutable frame-allocation metadata (`has_v128`,
+    /// `has_gc_roots`, and `gc_root_bitmap`) once per function so `pushFrame`
+    /// never scans `insts` on every call.
+    pub fn ensureFrameMeta(self: *IrFunc, arena: *arena_mod.PalArena) errors.VmError {
+        if (self.frame_meta_ready) return .none;
+        var has_v128 = false;
+        var has_gc = false;
+        for (self.insts.items) |inst| {
+            if (inst.ty.isVector()) has_v128 = true;
+            if (inst.ty.isGcTraced()) has_gc = true;
+            if (has_v128 and has_gc) break;
+        }
+        self.has_v128 = has_v128;
+        self.has_gc_roots = has_gc;
+        if (has_gc) {
+            const bitmap_bytes = (self.insts.items.len + 7) / 8;
+            if (!self.gc_root_bitmap.ensureUnusedCapacity(arena, bitmap_bytes)) return .out_of_memory;
+            self.gc_root_bitmap.items.len = bitmap_bytes;
+            @memset(self.gc_root_bitmap.items, 0);
+            for (self.insts.items, 0..) |inst, idx| {
+                if (inst.ty.isGcTraced()) {
+                    self.gc_root_bitmap.items[idx >> 3] |= @as(u8, 1) << @as(u3, @truncate(idx));
+                }
+            }
+        }
+        self.frame_meta_ready = true;
+        return .none;
     }
 
     pub inline fn getInst(self: *const IrFunc, val: ValueId) *const IrInst {
@@ -205,6 +248,66 @@ pub const IrFunc = struct {
             .ty = .void,
             .flags = Opcode.br.defaultFlags(),
             .aux = target.index(),
+        });
+    }
+
+    pub fn emitBrWithArgs(
+        self: *IrFunc,
+        arena: *arena_mod.PalArena,
+        blk: BlockId,
+        target: BlockId,
+        args: []const ValueId,
+    ) ?ValueId {
+        const b = self.getBlockMut(blk);
+        b.succ0 = target;
+        b.succ_count = 1;
+        const span_idx: u32 = @intCast(self.edge_spans.items.len);
+        const start: u32 = @intCast(self.arg_pool.items.len);
+        if (!self.arg_pool.appendSlice(arena, args)) return null;
+        if (!self.edge_spans.append(arena, .{
+            .start = start,
+            .count = @intCast(args.len),
+            .target_block = @intCast(target.index()),
+        })) return null;
+        var flags = Opcode.br.defaultFlags();
+        flags.has_edge_args = true;
+        return self.appendInst(arena, blk, .{
+            .op = .br,
+            .ty = .void,
+            .flags = flags,
+            .aux = span_idx,
+        });
+    }
+
+    pub fn emitBrIfWithArgs(
+        self: *IrFunc,
+        arena: *arena_mod.PalArena,
+        blk: BlockId,
+        cond: ValueId,
+        true_target: BlockId,
+        false_target: BlockId,
+        true_args: []const ValueId,
+    ) ?ValueId {
+        const b = self.getBlockMut(blk);
+        b.succ0 = true_target;
+        b.succ1 = false_target;
+        b.succ_count = 2;
+        const span_idx: u32 = @intCast(self.edge_spans.items.len);
+        const start: u32 = @intCast(self.arg_pool.items.len);
+        if (!self.arg_pool.appendSlice(arena, true_args)) return null;
+        if (!self.edge_spans.append(arena, .{
+            .start = start,
+            .count = @intCast(true_args.len),
+            .target_block = @intCast(true_target.index()),
+        })) return null;
+        var flags = Opcode.br_if.defaultFlags();
+        flags.has_edge_args = true;
+        return self.appendInst(arena, blk, .{
+            .op = .br_if,
+            .ty = .void,
+            .flags = flags,
+            .arg0 = cond,
+            .aux = span_idx,
         });
     }
 

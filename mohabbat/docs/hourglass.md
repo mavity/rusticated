@@ -2,9 +2,9 @@
 
 Mohabbat's unified runtime consolidates WASM execution (`zwasm`), AArch64 Linux process emulation (`kwemu.wasm`), JavaScript/Node execution (`node.wasm`), and native scripting/systems execution (Bash, Python, Go) into a single **relocation-free, freestanding Zig engine** structured as a five-layer hourglass:
 
-- **Frontend Translators:** Six input languages and binary formats (**JavaScript**, **Python**, **Bash**, **Go**, **WASM**, **ARM64**) lower through thin, stateless translators into one shared intermediate representation.
-- **Optionally-Typed Waist IR:** One compact, flat SSA representation carrying unboxed machine types when statically known or guard-specialized, uniform NaN-boxed dynamic values when unknown, and implicit safepoint metadata for uncolored suspension.
-- **Dual Execution Engine:** A **Cold Interpreter** for zero-latency startup, heap-allocated frames, and profiling paired with a **Hot Optimizing JIT** (Go-SSA rewrite/CSE/proof/liveness/regalloc pipeline) sharing exact frame handoff through safepoint side-tables.
+- **Frontend Translators:** Six input languages and binary formats (**JavaScript**, **Python**, **Bash**, **Go**, **WASM**, **ARM64**) lower through thin, stateless translators into one shared intermediate representation, the **SSA Runtime Kernel**.
+- **SSA Runtime Kernel (the optionally-typed waist):** One compact, flat SSA representation carrying unboxed machine types when statically known or guard-specialized, uniform NaN-boxed dynamic values when unknown, and implicit safepoint metadata for uncolored suspension.
+- **Dual Execution Engine:** A **Cold Interpreter** for zero-latency startup, heap-allocated frames, and profiling paired with a **Dynamic Despatch Lowering JIT** (Go-SSA rewrite/CSE/proof/liveness/regalloc pipeline) sharing exact frame handoff through safepoint side-tables.
 - **Dual Memory Substrates:** Strictly isolated **Managed Heap Substrate** (precise tri-color GC fed by safepoint pointer bitmaps) and **Linear / Virtual Memory Substrate** (fixed-base slabs, explicit bounds checks, and software TLB completely invisible to GC).
 - **Target Backends:** Three execution targets (**ARM64 Native Backend**, **AMD64 Native Backend**, **WASM Target Backend**) sitting directly on Mohabbat's `PalAbiTable` (or embedded no-OS / kernel PAL implementations).
 
@@ -16,19 +16,19 @@ Mohabbat's unified runtime consolidates WASM execution (`zwasm`), AArch64 Linux 
         \          |         /           |            /           /
          v         v        v            v           v           v
       ┌─────────────────────────────────────────────────────────────┐
-      │                 Optionally-Typed Waist IR                   │
+      │                     SSA Runtime Kernel                      │
       │   Flat SSA  •  Unboxed + NaN-Boxed  •  Implicit Safepoints  │
       └─────────────────────────────────────────────────────────────┘
                          /                       \
                         v                         v
-      ┌───────────────────────────┐   ┌─────────────────────────────┐
-      │     Cold Interpreter      │◄─►│     Hot Optimizing JIT      │
-      │  Heap Frames • IC Counters│   │ .rules • CSE • Prove • Live │
-      └───────────────────────────┘   └─────────────────────────────┘
-      ┌───────────────────────────┐   ┌─────────────────────────────┐
-      │  Managed Heap Substrate   │   │  Linear / Virtual Substrate │
-      │  Precise GC • Write Barr. │   │  Fixed Slabs • Soft-TLB/MMU │
-      └───────────────────────────┘   └─────────────────────────────┘
+      ┌───────────────────────────┐   ┌───────────────────────────────┐
+      │     Cold Interpreter      │◄─►│ Dynamic Despatch Lowering JIT │
+      │  Heap Frames • IC Counters│   │  .rules • CSE • Prove • Live  │
+      └───────────────────────────┘   └───────────────────────────────┘
+      ┌───────────────────────────┐   ┌───────────────────────────────┐
+      │  Managed Heap Substrate   │   │   Linear / Virtual Substrate  │
+      │  Precise GC • Write Barr. │   │   Fixed Slabs • Soft-TLB/MMU  │
+      └───────────────────────────┘   └───────────────────────────────┘
                /                        |                        \
               v                         v                         v
   ┌─────────────────────┐   ┌─────────────────────┐   ┌─────────────────────┐
@@ -53,7 +53,7 @@ Native runtime slices (`runtime-x86_64`, `runtime-aarch64`, and future embedded/
 - **Dense integer error codes:** Internal failure paths use explicit `enum(u16)` error codes (`VmError`) formatted via a PC-relative byte table and offset index—never `@errorName(err)`.
 - **PC-relative static tables and vtables:** Static dispatch tables, opcode metadata, language type descriptors, and rewrite tables use either dense `switch` statements (compiled to PC-relative jump tables under `-fPIC`) or signed `i32` relative offsets (`entry_addr = table_base + rel_offset`) stored in `.rodata` with zero `R_X86_64_64` / `R_AARCH64_ABS64` entries.
 - **Zero mutable static globals:** Mutable state (`VmInstance`, scheduler queues, mount tables, allocator headers, JIT helper pointers) resides exclusively inside the PAL-supplied RW prefix (`[-0x10000 .. 0x00000)`) or PAL-allocated RW slabs (`PalAbiTable.alloc_mem` with `MEM_READWRITE`). The `.payload` section (`[0x00000 .. +N)`) contains only `.text` and `.rodata` and requires zero `.bss` or `.rwinit` sections.
-- **Runtime-populated `VmHelpers` table:** At cold boot, `VmInstance` populates a RAM-resident `VmHelpers` struct of native stub addresses computed via PC-relative `lea`/`adr` from `sliceOrigin()`. Emitted **Hot Optimizing JIT** code loads helper targets through a pinned `VmCtx` register—never baking absolute host addresses into code templates.
+- **Runtime-populated `VmHelpers` table:** At cold boot, `VmInstance` populates a RAM-resident `VmHelpers` struct of native stub addresses computed via PC-relative `lea`/`adr` from `sliceOrigin()`. Emitted **Dynamic Despatch Lowering JIT** code loads helper targets through a pinned `VmCtx` register—never baking absolute host addresses into code templates.
 
 ### Strictly Asynchronous Control Inversion
 
@@ -72,7 +72,7 @@ Because PAL workers, `io_uring` SQEs, IOCP overlapped buffers, and zero-copy ker
 
 ## Proposed Workspace Layout
 
-To preserve green builds and full test coverage (`go run . -t`) throughout development, the hourglass engine lives in `mohabbat/hourglass/` alongside `mohabbat/runtime/` until cutover:
+The hourglass engine lives in `mohabbat/hourglass/`, and the native `runtime-x86_64` and `runtime-aarch64` slices are now built from it. The tree below is the target layout, not an inventory: many listed files do not exist yet, and some existing files (such as `ir/ssa_builder.zig`, `jit/compile.zig`, `jit/code_cache.zig`, and `host/mount_user.zig`) are not listed.
 
 ```text
 mohabbat/
@@ -89,15 +89,15 @@ mohabbat/
       func.zig              # Arena-backed IrFunc, basic blocks, block params
       safepoint.zig         # SafepointTable, deopt slot maps, GC bitmaps
       verify.zig            # Dominance, SSA type, and safepoint invariants
-      print.zig             # Deterministic text/HTML IR dumper for tests
+      print.zig             # Deterministic text/HTML SSA Runtime Kernel dumper for tests
     interp/
-      bytecode.zig          # Register-allocated linear IR for Cold Interpreter
+      bytecode.zig          # Register-allocated linear bytecode for Cold Interpreter
       frame.zig             # Heap-allocated InterpFrame, v128 bank, root bitmap
       dispatch.zig          # PC-relative switch loop & profiling counters
       ic.zig                # Monomorphic/polymorphic inline cache records
       suspend.zig           # Safepoint capture, fiber park, & resume logic
     jit/
-      pipeline.zig          # Hot Optimizing JIT driver & compilation budget
+      pipeline.zig          # Dynamic Despatch Lowering JIT driver & compilation budget
       cse.zig               # Value-numbering common subexpression elimination
       prove.zig             # Dominator-tree range, tag, & bounds elimination
       liveness.zig          # Backward dataflow GC stack maps & deopt snapshots
@@ -123,7 +123,7 @@ mohabbat/
       wasm/                 # Streaming binary decoder & stack-to-SSA translator
       arm64/                # A64 basic-block decoder & NZCV flag lifter
       js/                   # ECMAScript parser, shapes, CJS/ESM, Node runtime
-      bash/                 # POSIX/Bash parser, word expansion, pipeline IR
+      bash/                 # POSIX/Bash parser, word expansion, pipeline lowering
       python/               # Python parser, slot/descriptor ICs, builtins
       go/                   # Typed Go AST/SSA translator, itab, goroutines
     host/
@@ -138,7 +138,7 @@ mohabbat/
 
 ---
 
-## Optionally-Typed Waist IR Specification
+## SSA Runtime Kernel Specification
 
 ### Value Representation & Type Lattice
 
@@ -184,7 +184,7 @@ comptime {
 }
 ```
 
-Basic blocks (`IrBlock`) store `(first_inst: u32, inst_count: u32, param_start: u32, param_count: u16, pred_start: u32, pred_count: u16)` using block parameters rather than variable-arity `phi` instruction nodes, keeping instruction width fixed at 16 bytes and simplifying critical-edge splitting prior to register allocation.
+Basic blocks (`IrBlock`) store `(first_inst: u32, inst_count: u32, param_start: u32, param_count: u16, succ_count: u16, succ0: BlockId, succ1: BlockId)` using block parameters rather than variable-arity `phi` instruction nodes, keeping instruction width fixed at 16 bytes and simplifying critical-edge splitting prior to register allocation.
 
 ### Opcode Families
 
@@ -197,7 +197,7 @@ Basic blocks (`IrBlock`) store `(first_inst: u32, inst_count: u32, param_start: 
 
 ### Implicitly Suspendable Safepoints
 
-Suspension is never encoded as colored `async`/`await` state machines in the IR. Instead, every point capable of pausing, allocating on the managed heap, faulting a virtual page, or deoptimizing (`safepoint_poll`, `call_host`, slow-path IC calls, `gc_alloc`, `tlb_load`/`tlb_store` misses, and `guard_*` exits) carries a `SafepointEntry` index:
+Suspension is never encoded as colored `async`/`await` state machines in the SSA Runtime Kernel. Instead, every point capable of pausing, allocating on the managed heap, faulting a virtual page, or deoptimizing (`safepoint_poll`, `call_host`, slow-path IC calls, `gc_alloc`, `tlb_load`/`tlb_store` misses, and `guard_*` exits) carries a `SafepointEntry` index:
 
 ```zig
 pub const SafepointEntry = extern struct {
@@ -224,9 +224,9 @@ The **Cold Interpreter** executes lowered `IrFunc` register bytecode immediately
 - **Frame layout:** Each frame holds a header (`prev_frame`, `func_id`, `pc`, `return_reg`, `hotness_ptr`), a contiguous `[]u64` slot file (storing scalars, compressed `gc_ref`s, and `dyn_val`s), an optional side `[]v128` vector bank for SIMD-using functions, and a compact type-tag bitvector so the GC identifies `gc_ref` and `dyn_val` slots precisely without conservative scanning.
 - **Dispatch & inline caches:** Opcode dispatch uses a single tight `switch` loop over dense `u8` bytecode ops (lowered by Zig `-fPIC` into a PC-relative jump table with zero relocations). Dynamic ops (`ic_get_prop`, `ic_set_prop`, `ic_call_dyn`) update per-callsite `InlineCacheSlot` records (tracking hidden-class `ShapeId`, slot offset, or monomorphic target `FuncId`) and increment a saturating `u16` hotness counter on function entry and loop back-edges.
 
-### Hot Optimizing JIT
+### Dynamic Despatch Lowering JIT
 
-When a function's entry or loop back-edge hotness counter crosses threshold (and the PAL supports executable code emission or dynamic Wasm compilation), the **Hot Optimizing JIT** compiles the `IrFunc` through a lean, compile-speed-first pipeline modeled on `external/go/src/cmd/compile/internal/ssa`:
+When a function's entry or loop back-edge hotness counter crosses threshold (and the PAL supports executable code emission or dynamic Wasm compilation), the **Dynamic Despatch Lowering JIT** compiles the `IrFunc` through a lean, compile-speed-first pipeline modeled on `external/go/src/cmd/compile/internal/ssa`:
 
 - **Inline-Cache Speculation & Inlining:** Reads recorded `InlineCacheSlot` shapes/types from the **Cold Interpreter**, inserts `guard_tag` / `guard_shape` / `guard_itab` checks, unboxes `dyn_val` loops into typed `i32`/`f64`/`gc_ref` SSA values, and inlines tiny monomorphic callees.
 - **Generic Algebraic & Guard Rewrite (`generic.rules`):** Runs build-time-generated Zig pattern matchers folding constants, strength-reducing multiplies/divides, simplifying `box(unbox(x))` / `unbox(box(x))` pairs, and canonicalizing comparisons.
@@ -256,7 +256,7 @@ All managed language allocations (**JavaScript**, **Python**, **Bash**, **Go**, 
 - **Block & size-class allocator:** Combines segregated 16/32/64/128/256-byte fast bump slabs with a 2-bit-per-block Allocation Table Byte (`ATB`, adapted from `external/micropython/py/gc.c`) for medium spans and dedicated PAL-backed regions for large arrays/strings, all anchored under a reserved `gc_heap_base` range so 40-bit compressed `gc_ref` offsets remain valid.
 - **Uniform 8-byte `GcHeader`:** Carries `(type_or_shape_id: u32, gc_color_and_flags: u8, layout_kind: u8, aux_u16: u16)`. `layout_kind` selects fast pointer-field traversal: pointer-free scalar blob (strings, byte buffers), dense `gc_ref`/`dyn_val` array, shape-indexed JS/Python object, or Go/WasmGC pointer-bitmap descriptor (resolved via PC-relative / heap-table descriptor IDs, never raw static function pointers).
 - **Incremental tri-color mark-sweep & write barrier:** Borrowed from `external/luajit/src/lj_gc.c`. Heap stores of `gc_ref` or `dyn_val` execute an inline `gc_barrier` check (`if ((obj.flags & BLACK) != 0 and (val_is_white)) call helpers.gc_barrier_slow`), pushing mutated black objects onto the gray worklist (`retraversing` backward barrier for tables/arrays, forward barrier for fixed structs) so incremental GC slices run at `safepoint_poll` in bounded microsecond quanta suitable for HFT and router workloads.
-- **Precise root scanning:** Scans only `InterpFrame` slot bitmaps of parked/active fibers, active **Hot Optimizing JIT** stack frames via `SafepointEntry.gc_bitmap_off`, and explicit persistent handle tables. Linear memory is **never** scanned.
+- **Precise root scanning:** Scans only `InterpFrame` slot bitmaps of parked/active fibers, active **Dynamic Despatch Lowering JIT** stack frames via `SafepointEntry.gc_bitmap_off`, and explicit persistent handle tables. Linear memory is **never** scanned.
 
 ### Linear / Virtual Memory Substrate
 
@@ -275,7 +275,7 @@ Raw byte memories (**WASM** linear memory and **ARM64** virtual address spaces) 
       if (@sizeOf(SoftTlbEntry) != 32) @compileError("SoftTlbEntry must be 32 bytes");
   }
   ```
-  In **Hot Optimizing JIT** code, a virtual load/store executes in 5–6 instructions (`idx = (va >> 12) & tlb_mask`, compare `va & ~0xFFF` against `entry.addr_read`/`addr_write`, load/store `[va + entry.addend]`), branching on miss to `VmCtx.helpers.tlb_fill_stub`. Demand-zero allocation, COW page splits (`PTE_COW`), and file-backed `mmap` page faults (via positional async `PalAbiTable.read` at the current safepoint!) execute transparently on the miss path.
+  In **Dynamic Despatch Lowering JIT** code, a virtual load/store executes in 5–6 instructions (`idx = (va >> 12) & tlb_mask`, compare `va & ~0xFFF` against `entry.addr_read`/`addr_write`, load/store `[va + entry.addend]`), branching on miss to `VmCtx.helpers.tlb_fill_stub`. Demand-zero allocation, COW page splits (`PTE_COW`), and file-backed `mmap` page faults (via positional async `PalAbiTable.read` at the current safepoint!) execute transparently on the miss path.
 - **Optional PAL Guard-Page Fastmem:** On 64-bit OS PALs that advertise an optional fault-recovery capability flag in `AbiPlatformInfo.flags`, 4 GiB + guard-zone reservations can elide explicit WASM bounds branches while keeping software bounds checks + soft-TLB as the universal zero-signal baseline for freestanding, kernel, embedded, and WASM targets.
 
 ---
@@ -310,7 +310,7 @@ Single-pass streaming binary validator and stack-to-SSA translator (modeled on `
 
 ### ARM64 Frontend (`frontend/arm64/`)
 
-Translates AArch64 userland basic blocks (`ET_EXEC` / `ET_DYN` ELF64 binaries loaded via `kwemu`'s ELF/interpreter loader) into typed `i32`/`i64`/`f32`/`f64`/`v128` Waist IR:
+Translates AArch64 userland basic blocks (`ET_EXEC` / `ET_DYN` ELF64 binaries loaded via `kwemu`'s ELF/interpreter loader) into typed `i32`/`i64`/`f32`/`f64`/`v128` SSA Runtime Kernel instructions:
 
 - **Lazy / elided `NZCV` flags:** Intra-block dead flag writes are eliminated by `cse.zig` and dead-code passes before emission.
 - **Virtual memory & atomics:** Guest loads, stores, and `ldxr`/`stxr`/LSE atomics lower to `tlb_load`/`tlb_store` ops backed by `sv48_mmu.zig`.
@@ -318,32 +318,32 @@ Translates AArch64 userland basic blocks (`ET_EXEC` / `ET_DYN` ELF64 binaries lo
 
 ### JavaScript Frontend (`frontend/js/`)
 
-Replaces the Rust/Boa `node.wasm` slice (`mohabbat/docs/node.md`) with a native Zig ECMAScript parser and Waist IR lowering layer (informed by `external/quickjs/quickjs.c`):
+Replaces the Rust/Boa `node.wasm` slice (`mohabbat/docs/node.md`) with a native Zig ECMAScript parser and SSA Runtime Kernel lowering layer (informed by `external/quickjs/quickjs.c`):
 
-- **Values & object model:** Lowers to `dyn_val` with hidden-class `Shape` transitions on the **Managed Heap**, lexical closure environments, generators/async functions (implemented directly via Waist IR safepoint frame capture!), and `RegExp` bytecode/JIT compilation.
-- **Inline caches & specialization:** Property reads/writes/calls emit `ic_get_prop` / `ic_set_prop` / `ic_call_dyn`; hot loops specialize shapes and unbox numeric `i32`/`f64` arrays and arithmetic in the **Hot Optimizing JIT**.
+- **Values & object model:** Lowers to `dyn_val` with hidden-class `Shape` transitions on the **Managed Heap**, lexical closure environments, generators/async functions (implemented directly via SSA Runtime Kernel safepoint frame capture!), and `RegExp` bytecode/JIT compilation.
+- **Inline caches & specialization:** Property reads/writes/calls emit `ic_get_prop` / `ic_set_prop` / `ic_call_dyn`; hot loops specialize shapes and unbox numeric `i32`/`f64` arrays and arithmetic in the **Dynamic Despatch Lowering JIT**.
 - **Node.js compatibility layer:** Preserves the exact CLI contract (`-e`, `-p`, `-r`, `-c`, `-i`, ESM/CommonJS resolution), deterministic turn ordering (`process.nextTick` → Promise microtasks → `setImmediate` → `Overlapped` I/O & timers → `'beforeExit'`/`'exit'`), and zero-Asyncify synchronous APIs (`fs.*Sync`, `require()`, `child_process.*Sync`) by suspending at the `call_host` safepoint until the underlying `Overlapped` completes.
 
 ### Bash Frontend (`frontend/bash/`)
 
-Adapts the grammar, word-expansion semantics, and runner model of `external/sh/syntax` and `external/sh/interp` directly into Waist IR:
+Adapts the grammar, word-expansion semantics, and runner model of `external/sh/syntax` and `external/sh/interp` directly into the SSA Runtime Kernel:
 
-- **Shell semantics in IR:** Parameter/tilde/brace/arithmetic/pathname expansions, quoting rules, `IFS` field splitting, arrays/associative maps (on the **Managed Heap**), functions, traps, and subshells compile into Waist IR.
+- **Shell semantics in the SSA Runtime Kernel:**  Parameter/tilde/brace/arithmetic/pathname expansions, quoting rules, `IFS` field splitting, arrays/associative maps (on the **Managed Heap**), functions, traps, and subshells compile into the SSA Runtime Kernel.
 - **Zero-blocking pipelines & command substitution:** Pipelines (`cmd1 | cmd2`), redirections, and `$(...)` substitutions wire directly into `virtual_io.zig` in-memory async ring buffers and format-driven executable dispatch (invoking in-process WASM, ARM64 ELF, JS, Python, Go, or Bash entrypoints as sibling fibers without host OS shell dependencies).
 
 ### Python Frontend (`frontend/python/`)
 
 Combines `external/micropython/py/{lexer,parse,compile}.c`'s compact compiler footprint with `external/cpython/Python/specialize.c`'s adaptive specialization rules:
 
-- **Lowering & object model:** Indentation-aware lexer/Pratt parser lowers Python 3 ASTs to Waist IR over `dyn_val`. Builtin types (`int` arbitrary-precision promotion on small-int overflow, `float`, `str`, `bytes`, `list`, `tuple`, `dict`, `set`, classes, bound methods, descriptors) allocate on the **Managed Heap**.
-- **Adaptive specialization:** Binary operators (`+`, `-`, `*`, `<`, `[]`), attribute loads (`LOAD_ATTR` descriptor/instance-dict split), and method calls record type pairs in `InlineCacheSlot`s so the **Hot Optimizing JIT** guards and unboxes `int`/`float` compute loops and direct slot reads.
+- **Lowering & object model:** Indentation-aware lexer/Pratt parser lowers Python 3 ASTs to the SSA Runtime Kernel over `dyn_val`. Builtin types (`int` arbitrary-precision promotion on small-int overflow, `float`, `str`, `bytes`, `list`, `tuple`, `dict`, `set`, classes, bound methods, descriptors) allocate on the **Managed Heap**.
+- **Adaptive specialization:** Binary operators (`+`, `-`, `*`, `<`, `[]`), attribute loads (`LOAD_ATTR` descriptor/instance-dict split), and method calls record type pairs in `InlineCacheSlot`s so the **Dynamic Despatch Lowering JIT** guards and unboxes `int`/`float` compute loops and direct slot reads.
 - **Uncolored generators & `asyncio`:** `yield`, `await`, and synchronous file/socket reads share the runtime's `InterpFrame` safepoint pause/resume mechanism over PAL `Overlapped` I/O.
 
 ### Go Frontend (`frontend/go/`)
 
 Combines `external/go/src/cmd/compile/internal/{types2,ssagen}` lowering principles with `external/yaegi/interp`'s direct source/package execution capability so Go packages and scripts run without an external `go` toolchain step when desired (while precompiled Go WASM/ELF binaries continue working via the **WASM** and **ARM64** frontends):
 
-- **Unboxed static lowering:** Statically typed primitives (`int`, `uint64`, `float64`), value structs, slices (`gc_ref` backing + `i64` len/cap), and strings lower directly to unboxed `i32`/`i64`/`f32`/`f64` and `gc_ref` IR ops—skipping `dyn_val` boxing completely on the fast path.
+- **Unboxed static lowering:** Statically typed primitives (`int`, `uint64`, `float64`), value structs, slices (`gc_ref` backing + `i64` len/cap), and strings lower directly to unboxed `i32`/`i64`/`f32`/`f64` and `gc_ref` SSA Runtime Kernel ops—skipping `dyn_val` boxing completely on the fast path.
 - **Interfaces, `defer` & goroutines:** Interface calls emit `guard_itab` + direct call or compact `itab` slot load; `defer`/`panic`/`recover` use frame-linked defer records visible to safepoint unwinding; `go f()` spawns lightweight `SuspendedFiber`s scheduled cooperatively at `safepoint_poll`, channel ops (`go_chan_send`/`go_chan_recv`/`go_select`), and async PAL calls.
 
 ---
@@ -353,9 +353,9 @@ Combines `external/go/src/cmd/compile/internal/{types2,ssagen}` lowering princip
 Every delivery unit is defined and tracked strictly by its semantic workstream name. No code modifications outside documentation occur until a workstream begins, and each workstream must leave all existing build and test suites green.
 
 ```text
-                ┌──────────────────────────────────────────┐
-                │ Relocation-Free Core & Waist IR Contract │
-                └──────────────────────────────────────────┘
+           ┌────────────────────────────────────────────────────┐
+           │ Relocation-Free Core & SSA Runtime Kernel Contract │
+           └────────────────────────────────────────────────────┘
                                      │
                                      ▼
             ┌──────────────────────────────────────────────────┐
@@ -364,8 +364,8 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
                /                     │                       \
               ▼                      ▼                        ▼
 ┌───────────────────────────┐ ┌───────────────────────────┐ ┌───────────────────────────┐
-│ WASM Frontend &           │ │ Hot Optimizing JIT &      │ │ Managed Heap GC           │
-│ zwasm Cutover             │ │ Native Encoders           │ │ Substrate                 │
+│ WASM Frontend &           │ │ Dynamic Despatch Lowering │ │ Managed Heap GC           │
+│ zwasm Cutover             │ │ JIT & Native Encoders     │ │ Substrate                 │
 └───────────────────────────┘ └───────────────────────────┘ └───────────────────────────┘
               │                 /            \                     │
               │                ▼              ▼                    ├───────────────────┬───────────────┬────────────┐
@@ -381,14 +381,14 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
                                                 └──────────────────────────────────────────────────┘
 ```
 
-### Relocation-Free Core & Waist IR Contract
+### Relocation-Free Core & SSA Runtime Kernel Contract
 
 - **Scope:**
   - Implement `hourglass/core/` (`PalArena`, `CodeBuf`, PC-relative `relptr.zig` tables, `VmError` integer codes, NaN-boxed `dyn_val` + 40-bit compressed `gc_ref` `value.zig`, and `VmInstance`/`VmHelpers`/`VmCtx` layout).
   - Implement `hourglass/ir/` (`IrType` lattice, 16-byte `IrInst`, `IrFunc` basic blocks with block parameters, `SafepointTable` binary format, SSA dominance/type verifier, and deterministic text printer).
   - Wire a standalone freestanding Zig build target in `mohabbat/build.zig` compiled for `x86_64-freestanding`, `aarch64-freestanding` (`reserve_x18`), and `wasm32-freestanding`.
 - **Verification Gates:**
-  - `zig test` unit suite covering `PalArena`, `dyn_val` edge cases (`-0.0`, signaling/quiet NaNs, 32-bit int extremes, 40-bit heap offsets), IR builder/verifier, and `SafepointTable` round-trips.
+  - `zig test` unit suite covering `PalArena`, `dyn_val` edge cases (`-0.0`, signaling/quiet NaNs, 32-bit int extremes, 40-bit heap offsets), SSA Runtime Kernel builder/verifier, and `SafepointTable` round-trips.
   - Strict ELF inspection gate via `validateFlatELF` (`mohabbat/build/elf_inspect.go`) with **zero exemptions**: 0 `.rela.*`/`.rel.*` sections, 0 `.got`/`.plt`/`.data`/`.bss`/`.rwinit`, 0 undefined symbols, and 0 direct `syscall`/`svc` instructions across both `x86_64` and `aarch64`.
 
 ### Cold Interpreter & Linear-Memory Substrate
@@ -397,7 +397,7 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
   - Implement `hourglass/interp/` (`InterpFrame` chunked heap arena, scalar + `v128` register banks, precise frame GC-root bitmaps, PC-relative `switch` dispatch loop, `InlineCacheSlot` array, and `SuspendedFiber` safepoint capture/resume).
   - Implement `hourglass/mem/linear_slab.zig` (`MEM_RESERVE_ONLY` fixed-base reservation, in-place `memory.grow` commit via `protect_mem`, checked software bounds helpers) and port `host/{pal_entry,virtual_io,mounts}.zig` onto concrete `PalArena` (zero `std` vtables).
 - **Verification Gates:**
-  - Deterministic unit and fuzz tests executing synthetic Waist IR programs exercising arithmetic, `v128` ops, deep recursive heap-frame calls, loop back-edge `safepoint_poll` yields, and concurrent simulated `Overlapped` completions while growing linear memory.
+  - Deterministic unit and fuzz tests executing synthetic SSA Runtime Kernel programs exercising arithmetic, `v128` ops, deep recursive heap-frame calls, loop back-edge `safepoint_poll` yields, and concurrent simulated `Overlapped` completions while growing linear memory.
   - Continued literal zero-relocation ELF verification on native slices.
 
 ### WASM Frontend & `zwasm` Cutover
@@ -411,14 +411,14 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
   - Full green pass of Rust (`rusticated-test`), Go (`demo-go`, `kabibi`), and Rust (`demo`, `kabibi-rust`) targets under `go run . -t`.
   - `build_test.go` artifact gate enforcing **literal zero relocations** on `runtime-x86_64.elf` and `runtime-aarch64.elf` with `.rwinit` completely gone.
 
-### Hot Optimizing JIT & Native Encoders
+### Dynamic Despatch Lowering JIT & Native Encoders
 
 - **Scope:**
   - Build `mohabbat/build/rulegen/` to compile `generic.rules`, `aarch64.rules`, and `x86_64.rules` into relocation-free Zig `switch` functions.
   - Implement `hourglass/jit/` (`cse.zig`, `prove.zig`, `liveness.zig`, single-pass `regalloc.zig`, OSR loop entry, and `deopt_stub.zig`).
   - Implement `hourglass/backend/{codebuf,aarch64,x86_64}.zig` emitting W^X native code through `PalAbiTable.{alloc_mem, protect_mem, flush_icache}` using pinned `*VmCtx` (`r15` / `x19`) and `VmHelpers`.
 - **Verification Gates:**
-  - Differential equivalence fuzzing: every IR test case and WASM benchmark runs under both forced **Cold Interpreter** mode and forced threshold-zero **Hot Optimizing JIT** mode with bit-identical outputs.
+  - Differential equivalence fuzzing: every SSA Runtime Kernel test case and WASM benchmark runs under both forced **Cold Interpreter** mode and forced threshold-zero **Dynamic Despatch Lowering JIT** mode with bit-identical outputs.
   - Forced deopt stress tests: trigger guard failures, simulated OOM, and async `Overlapped` suspensions on every safepoint inside JIT-compiled frames, verifying exact `InterpFrame` reconstruction and zero memory leaks.
   - Throughput and compile-time benchmarks against the prior `zwasm` JIT baseline on `x86_64` and `aarch64`.
 
@@ -445,12 +445,12 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
   - Implement `hourglass/mem/{gc_heap,gc_barrier}.zig` (reserved 40-bit compressed-offset heap arena, segregated small-object slabs + `ATB` medium-block allocator, incremental tri-color mark-sweep, hybrid write barrier stub in `VmHelpers`, and precise safepoint bitmap root scanner).
   - Extend `frontend/wasm/` with WasmGC (`struct.*`, `array.*`, `ref.test`, `ref.cast`, `br_on_cast`, `i31ref`) backed by `gc_heap.zig`.
 - **Verification Gates:**
-  - GC torture mode (triggering incremental and full collection at every `safepoint_poll` and `gc_alloc`) across deep **Cold Interpreter** + **Hot Optimizing JIT** mixed stacks, verifying zero dangling pointers, zero missed roots across deopts, and zero linear-memory scanning overhead.
+  - GC torture mode (triggering incremental and full collection at every `safepoint_poll` and `gc_alloc`) across deep **Cold Interpreter** + **Dynamic Despatch Lowering JIT** mixed stacks, verifying zero dangling pointers, zero missed roots across deopts, and zero linear-memory scanning overhead.
 
 ### JavaScript Frontend (`node.wasm` Retirement)
 
 - **Scope:**
-  - Implement `hourglass/frontend/js/` (ECMAScript lexer/parser, scope resolver, Waist IR emitter, hidden-class `Shape` transitions, prototype/accessor inline caches, Promises/microtasks, generators/async-await over safepoints, and UTF-8/UTF-16 string + `RegExp` engine).
+  - Implement `hourglass/frontend/js/` (ECMAScript lexer/parser, scope resolver, SSA Runtime Kernel emitter, hidden-class `Shape` transitions, prototype/accessor inline caches, Promises/microtasks, generators/async-await over safepoints, and UTF-8/UTF-16 string + `RegExp` engine).
   - Port the Node.js runtime surface (`process`, `Buffer`, `fs` + `fs/promises`, `path`, `url`, `events`, `stream`, `util`, `net`, `tls`, `http`/`https`, `dns`, `child_process`, `crypto`, `zlib`, `module` CommonJS/ESM, `npm`/`npx` CLI entrypoints) onto async PAL `Overlapped` safepoints.
   - Route `/.mohabbat/bin/{node,npm,npx}` and `#!/usr/bin/env node` directly into the hourglass **JavaScript Frontend**.
 - **Verification Gates:**
@@ -459,7 +459,7 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 ### Bash Frontend
 
 - **Scope:**
-  - Implement `hourglass/frontend/bash/` (POSIX/Bash parser, word/parameter/arithmetic/glob expansion, builtins, functions, traps, redirections, async virtual-pipe pipelines, and `$(...)` command substitutions) lowering to Waist IR over the **Managed Heap** and `virtual_io.zig`.
+  - Implement `hourglass/frontend/bash/` (POSIX/Bash parser, word/parameter/arithmetic/glob expansion, builtins, functions, traps, redirections, async virtual-pipe pipelines, and `$(...)` command substitutions) lowering to the SSA Runtime Kernel over the **Managed Heap** and `virtual_io.zig`.
   - Wire `/bin/sh`, `/bin/bash`, and `#!/bin/sh` / `#!/usr/bin/env bash` shebang dispatch directly to the **Bash Frontend** when no external guest binary override is mounted.
 - **Verification Gates:**
   - Conformance suite adapted from `external/sh/interp` test vectors plus multi-stage pipeline backpressure, signal cancellation (`SIGINT`/`SIGTERM`), and cross-language process spawning (`bash` piping `node`, `python`, WASM, and ARM64 ELF tools).
@@ -467,14 +467,14 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 ### Python Frontend
 
 - **Scope:**
-  - Implement `hourglass/frontend/python/` (Python 3 lexer/parser, Waist IR lowering, `int`/`float`/`str`/`bytes`/`list`/`tuple`/`dict`/`set`/class/descriptor object model on the **Managed Heap**, adaptive `InlineCacheSlot` type/attribute specialization, core freestanding stdlib modules `sys`, `os`, `io`, `json`, `re`, `math`, `collections`, `asyncio`, `pathlib`, `subprocess`, and safepoint-backed sync/async I/O).
+  - Implement `hourglass/frontend/python/` (Python 3 lexer/parser, SSA Runtime Kernel lowering, `int`/`float`/`str`/`bytes`/`list`/`tuple`/`dict`/`set`/class/descriptor object model on the **Managed Heap**, adaptive `InlineCacheSlot` type/attribute specialization, core freestanding stdlib modules `sys`, `os`, `io`, `json`, `re`, `math`, `collections`, `asyncio`, `pathlib`, `subprocess`, and safepoint-backed sync/async I/O).
 - **Verification Gates:**
-  - MicroPython / CPython core grammar, descriptor, generator, exception-unwinding, and numeric specialization test suites running identically under both **Cold Interpreter** and **Hot Optimizing JIT** with GC torture enabled.
+  - MicroPython / CPython core grammar, descriptor, generator, exception-unwinding, and numeric specialization test suites running identically under both **Cold Interpreter** and **Dynamic Despatch Lowering JIT** with GC torture enabled.
 
 ### Go Frontend
 
 - **Scope:**
-  - Implement `hourglass/frontend/go/` (Go parser, static type checker, direct unboxed SSA Waist IR lowering, slice/map/string/interface `itab` runtime descriptors on the **Managed Heap**, frame-linked `defer`/`panic`/`recover`, M:1 cooperative safepoint goroutines/channels/`select`, and core stdlib bindings bridged to async PAL `Overlapped` operations).
+  - Implement `hourglass/frontend/go/` (Go parser, static type checker, direct unboxed lowering to the SSA Runtime Kernel, slice/map/string/interface `itab` runtime descriptors on the **Managed Heap**, frame-linked `defer`/`panic`/`recover`, M:1 cooperative safepoint goroutines/channels/`select`, and core stdlib bindings bridged to async PAL `Overlapped` operations).
 - **Verification Gates:**
   - Direct execution of Go single-file scripts and multi-package modules (including `demo-go` equivalents, concurrent channel/goroutine workloads, and async network/filesystem tests) with zero `dyn_val` boxing on typed paths.
 
@@ -493,7 +493,7 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 
 - **Hidden compiler-emitted relocations in Zig upgrades:**
   - *Risk:* Subtle Zig patterns (slice literals of slices, `anyerror` formatting, `@typeName` arrays, or trait structs) silently emit `.data.rel.ro` `ABS64` entries.
-  - *Mitigation:* Enforce the zero-relocation `validateFlatELF` check on every `zig build` in CI from the very first commit of **Relocation-Free Core & Waist IR Contract**, disassembling and failing immediately with section + symbol names if any relocation entry appears.
+  - *Mitigation:* Enforce the zero-relocation `validateFlatELF` check on every `zig build` in CI from the very first commit of **Relocation-Free Core & SSA Runtime Kernel Contract**, disassembling and failing immediately with section + symbol names if any relocation entry appears.
 - **Dangling host pointers across `Overlapped` suspension:**
   - *Risk:* Passing a pointer into a movable **Managed Heap** `Uint8Array`/`bytes`/`[]byte` directly to an async `PalAbiTable.read`/`write` could corrupt memory if a moving GC ever relocated objects or swept an unrooted buffer while I/O was in flight.
   - *Mitigation:* **Managed Heap** objects are non-moving in place, and every pending `Overlapped` wrapper explicitly roots its guest I/O buffer (or uses pinned `linear_slab.zig` / `PalArena` bounce slabs for small dynamic-language I/O) until `FLAG_COMPLETED` is harvested—including across `cancel(ov)`.
@@ -506,3 +506,45 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 - **Unbounded JIT compile pauses in latency-sensitive / HFT workloads:**
   - *Risk:* Large auto-generated WASM or JS functions can cause quadratic blowup in naive SSA passes.
   - *Mitigation:* Enforce hard instruction/block caps in `pipeline.zig` (falling back to **Cold Interpreter** or per-loop region compilation for pathological mega-functions) and maintain strictly $O(N)$ / $O(N \log N)$ bounds in `cse.zig`, `prove.zig`, `liveness.zig`, and single-pass `regalloc.zig`.
+
+---
+
+## Implemented Status & Verified Checkpoints
+
+### Known Defects
+
+- **No preemption in compiled code:** the JIT emits nothing for `safepoint_poll`.
+
+*(Previously reported AMD64 OOB trap `r15` corruption, `i32` upper-32-bit zero-extension on AMD64 ALU/addressing, duplicate side effects on JIT trap fallback, unguarded >4 KiB JIT stack frames / ARM64 `u12` slot bounds, and missing AMD64 `global_get`/`global_set`/`lin_memory_size` have been fixed and covered by `zig build test-hourglass` plus `GOARCH=amd64` `TestNodeUpstreamCompatSuite` execution.)*
+
+### SSA Runtime Kernel (Partial)
+
+- **Not yet SSA end to end:** `frontend/wasm/translate.zig` still emits mutable `local_get`/`local_set`.
+- **Block-argument edges:** `InstFlags.has_edge_args`, `EdgeArgsSpan`, `emitBrWithArgs`, and `emitBrIfWithArgs` exist, and the **Cold Interpreter** performs parallel copies on `br`/`br_if`.
+- **`ir/ssa_builder.zig` is an unwired prototype:** it records phi operands in a side list but never attaches them to branch edges, so block parameters would receive no values at run time. Adding a parameter to a block other than the one being built also breaks its contiguous instruction range. Its unit test checks IR shape only.
+
+### Dynamic Despatch Lowering JIT (Partial)
+
+- **Entry ABI:** `fn(*VmCtx, [*]const u64) callconv(pal_cc) u64`, with `x19` (ARM64) or `r15` (AMD64) pinned to `*VmCtx`.
+- **Compiles (both ARM64 and AMD64):** functions of up to 4096 instructions using integer arithmetic, comparisons, `select`, shifts, `extend8_s`/`extend16_s`/`extend32_s`, `br`/`br_if`/`br_table`, `.trap`, locals, globals (`global_get`/`global_set`), `lin_memory_size`, 8/16/32/64-bit linear loads and stores, and `.call`/`.call_indirect`/`.call_host` via `VmCtx.helpers` bridges (with caller-saved register eviction across calls). ARM64 additionally compiles `clz`, `ctz`, `rotl`, `rotr`, `sdiv`, `udiv`, `srem`, `urem`, and `lin_memory_copy`/`lin_memory_fill`.
+- **Verified JIT speedups (`go/wasm-mohabbat` on ARM64):** `TestZstandardRoundTrip` `0.31s` → `0.07s` (**4.4×**), `TestAssembleRunnerInputDigestStamp` `0.81s` → `0.17s` (**4.8×**), `TestPolyglotHtmlTokenizer` `0.48s` → `0.09s` (**5.3×**), `kabibi.wasm --version` `~5.5s` → `1.89s` (**~3×**), and `TestZstdWasmMemoryFootprint` now passes in `72.79s` (previously timed out at 3m+).
+- **Static JIT-eligible coverage (ARM64):** `kabibi.wasm` **27,122 / 28,947 (93.7%)** (up from 15 / 0.05%); `mohabbat_mohabbat_build.wasm` **11,651 / 12,394 (94.0%)**.
+- **Falls back to the Cold Interpreter:** functions exceeding 4096 instructions (1.4%–1.8%, including `klauspost/compress/zstd`'s 13k–24k-instruction compression loops), `sign_ext` (`i32.extend8_s`/`16_s` etc. where not mapped, 3.4%), floating point (1.6%), SIMD, `popcnt`, `memory.grow`, and branches carrying edge arguments.
+- **Warmup & code cache:** `jit_threshold = 64` with loop back-edge hotness increments; `jit/code_cache.zig` no longer permanently latches `failed_alloc` on a single failure; `rewrite.zig`, `cse.zig`, and `liveness.zig` run in $O(N)$ time on WASM functions.
+- **Code cache and registers:** `jit/code_cache.zig` switches pages from `MEM_CODE_JIT_RW` to `MEM_CODE_EXEC_RX` and flushes the instruction cache (no RWX mappings). `jit/regalloc.zig` uses caller-saved registers only and never touches `x18`.
+- **Rewrite rules:** `build/rulegen/` generates `jit/rewrite.zig` from `jit/rules/generic.rules`.
+
+### Runtime Cutover
+
+- `runtime-x86_64` and `runtime-aarch64` are built from `hourglass/host/pal_entry.zig` with `IsRuntime: false`, and `TestHourglassZeroRelocationGate` passes with zero relocations.
+- Pooling interpreter frames in `interp/frame.zig` cut `kabibi` ConPTY `page_faults` from `581,514` to `3,930` and `kernel_cpu_ms` from `703.1` to `15.6`.
+- `host/mount_user.zig` serves userland mounts (`mount_open`/`mount_read`/`mount_reply`).
+- `demo-go`, `demo-go/trivial`, and `kabibi` (including zip `--mount`) ran successfully **before** the `VmCtx` ABI change. After it, only the Zig tests, the relocation gate, and `demo-go/trivial` were re-run, so the figures and checks above need repeating.
+
+### Remaining Work
+
+- Fix the known defects above.
+- Attach phi operands to branch edges in `ir/ssa_builder.zig`, move the WASM translator onto it, and lower edge copies, calls, and the other excluded operations in the JIT.
+- Port `virtual_io` and in-process `\x00asm` (`node.wasm`) / `\x7fELF` (`kwemu.wasm`) child dispatch.
+- Implement the **WASM Dynamic Emitter**, **Soft-TLB / Sv48 MMU & ARM64 Frontend**, and the JavaScript, Bash, Python, and Go frontends.
+

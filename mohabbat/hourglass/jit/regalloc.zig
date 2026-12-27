@@ -74,6 +74,18 @@ pub fn allocateRegisters(
             }
         }
 
+        // Calls and bulk-memory bridges clobber all caller-saved registers: spill any value live strictly across `idx`.
+        if (inst.op == .call or inst.op == .call_indirect or inst.op == .call_host or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) {
+            for (pool) |r| {
+                const owner = reg_owner[r];
+                if (owner != 0xFFFF_FFFF and live.last_use[owner] > idx) {
+                    locs[owner] = .{ .kind = .spill, .spill_slot = spill_count };
+                    spill_count += 1;
+                    reg_owner[r] = 0xFFFF_FFFF;
+                }
+            }
+        }
+
         if (inst.ty.isVoid() or inst.op == .nop) continue;
 
         // Find a free register in the pool.

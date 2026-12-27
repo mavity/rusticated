@@ -45,6 +45,8 @@ pub const InterpFrame = struct {
         return_slot: u32,
         has_return_slot: bool,
     ) ?*InterpFrame {
+        if (@constCast(func).ensureFrameMeta(arena) != .none) return null;
+
         const frame = arena.create(InterpFrame) orelse return null;
         const slot_count = func.insts.items.len;
         const slots = arena.allocSlice(u64, slot_count) orelse {
@@ -64,30 +66,9 @@ pub const InterpFrame = struct {
             break :blk l;
         } else &.{};
 
-        const bitmap_bytes = (slot_count + 7) / 8;
-        const gc_bitmap = arena.allocSlice(u8, bitmap_bytes) orelse {
-            arena.freeSlice(locals);
-            arena.freeSlice(slots);
-            arena.destroy(frame);
-            return null;
-        };
-        @memset(gc_bitmap, 0);
-
-        // Pre-populate precise GC-root bitmap from SSA types and count v128 slots.
-        var has_v128 = false;
-        for (func.insts.items, 0..) |inst, idx| {
-            if (inst.ty.isGcTraced()) {
-                gc_bitmap[idx >> 3] |= @as(u8, 1) << @as(u3, @truncate(idx));
-            }
-            if (inst.ty.isVector()) {
-                has_v128 = true;
-            }
-        }
-
         var v128_slots: [][2]u64 = &.{};
-        if (has_v128) {
+        if (func.has_v128) {
             v128_slots = arena.allocSlice([2]u64, slot_count) orelse {
-                arena.freeSlice(gc_bitmap);
                 arena.freeSlice(locals);
                 arena.freeSlice(slots);
                 arena.destroy(frame);
@@ -107,7 +88,7 @@ pub const InterpFrame = struct {
             .slots = slots,
             .locals = locals,
             .v128_slots = v128_slots,
-            .gc_root_bitmap = gc_bitmap,
+            .gc_root_bitmap = func.gc_root_bitmap.items,
             .pooled = false,
         };
         return frame;
@@ -116,15 +97,15 @@ pub const InterpFrame = struct {
     pub fn destroy(self: *InterpFrame, arena: *arena_mod.PalArena) void {
         if (self.pooled) return;
         arena.freeSlice(self.v128_slots);
-        arena.freeSlice(self.gc_root_bitmap);
         arena.freeSlice(self.locals);
         arena.freeSlice(self.slots);
         arena.destroy(self);
     }
 
     pub inline fn isSlotGcRoot(self: *const InterpFrame, slot_idx: usize) bool {
-        if (slot_idx >= self.slots.len) return false;
-        return ((self.gc_root_bitmap[slot_idx >> 3] >> @as(u3, @truncate(slot_idx))) & 1) != 0;
+        const byte_idx = slot_idx >> 3;
+        if (byte_idx >= self.gc_root_bitmap.len) return false;
+        return ((self.gc_root_bitmap[byte_idx] >> @as(u3, @truncate(slot_idx))) & 1) != 0;
     }
 };
 
@@ -224,26 +205,22 @@ pub const Fiber = struct {
     ) errors.VmError {
         if (self.call_depth >= self.max_call_depth) return .call_stack_overflow;
 
+        const meta_err = @constCast(func).ensureFrameMeta(arena);
+        if (meta_err != .none) return meta_err;
+
         const saved_slab = self.active_slab;
         const saved_used = if (saved_slab) |s| s.used else 0;
 
         // Compute total contiguous frame footprint (8-byte aligned sections).
         const slot_count = func.insts.items.len;
         const local_count: usize = @max(func.local_count, func.param_count);
-        const bitmap_bytes = std.mem.alignForward(usize, (slot_count + 7) / 8, 8);
-        var has_v128 = false;
-        for (func.insts.items) |inst| {
-            if (inst.ty.isVector()) {
-                has_v128 = true;
-                break;
-            }
-        }
+        const has_v128 = func.has_v128;
 
         const frame_bytes = std.mem.alignForward(usize, @sizeOf(InterpFrame), 8);
         const slots_bytes = slot_count * @sizeOf(u64);
         const locals_bytes = local_count * @sizeOf(u64);
         const v128_bytes: usize = if (has_v128) slot_count * @sizeOf([2]u64) else 0;
-        const total = frame_bytes + slots_bytes + locals_bytes + bitmap_bytes + v128_bytes;
+        const total = frame_bytes + slots_bytes + locals_bytes + v128_bytes;
 
         const raw = self.allocFromPool(arena, total, 8) orelse return .out_of_memory;
         const frame: *InterpFrame = @ptrCast(@alignCast(raw));
@@ -252,28 +229,13 @@ pub const Fiber = struct {
         const slots: []u64 = if (slot_count > 0) blk: {
             const p: [*]u64 = @ptrCast(@alignCast(cursor));
             cursor += slots_bytes;
-            const s = p[0..slot_count];
-            break :blk s;
+            break :blk p[0..slot_count];
         } else &.{};
 
         const locals: []u64 = if (local_count > 0) blk: {
             const p: [*]u64 = @ptrCast(@alignCast(cursor));
             cursor += locals_bytes;
-            const l = p[0..local_count];
-            @memset(l, 0);
-            break :blk l;
-        } else &.{};
-
-        const gc_bitmap: []u8 = if (bitmap_bytes > 0) blk: {
-            const b = cursor[0..bitmap_bytes];
-            cursor += bitmap_bytes;
-            @memset(b, 0);
-            for (func.insts.items, 0..) |inst, idx| {
-                if (inst.ty.isGcTraced()) {
-                    b[idx >> 3] |= @as(u8, 1) << @as(u3, @truncate(idx));
-                }
-            }
-            break :blk b;
+            break :blk p[0..local_count];
         } else &.{};
 
         const v128_slots: [][2]u64 = if (has_v128 and slot_count > 0) blk: {
@@ -294,7 +256,7 @@ pub const Fiber = struct {
             .slots = slots,
             .locals = locals,
             .v128_slots = v128_slots,
-            .gc_root_bitmap = gc_bitmap,
+            .gc_root_bitmap = func.gc_root_bitmap.items,
             .pooled = true,
             .saved_slab = saved_slab,
             .saved_used = saved_used,
@@ -311,6 +273,9 @@ pub const Fiber = struct {
         const local_copy = @min(args.len, frame.locals.len);
         for (0..local_copy) |i| {
             frame.locals[i] = args[i];
+        }
+        if (local_copy < frame.locals.len) {
+            @memset(frame.locals[local_copy..], 0);
         }
 
         self.top_frame = frame;

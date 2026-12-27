@@ -20,7 +20,19 @@ pub const VmHelpers = extern struct {
     host_call_bridge: usize = 0,
     safepoint_poll_slow: usize = 0,
     trap_handler: usize = 0,
+    jit_call_direct: usize = 0,
+    jit_call_indirect: usize = 0,
+    jit_mem_copy: usize = 0,
+    jit_mem_fill: usize = 0,
 };
+
+comptime {
+    if (@offsetOf(VmHelpers, "host_call_bridge") != 56) @compileError("host_call_bridge must be at offset 56");
+    if (@offsetOf(VmHelpers, "jit_call_direct") != 80) @compileError("jit_call_direct must be at offset 80");
+    if (@offsetOf(VmHelpers, "jit_call_indirect") != 88) @compileError("jit_call_indirect must be at offset 88");
+    if (@offsetOf(VmHelpers, "jit_mem_copy") != 96) @compileError("jit_mem_copy must be at offset 96");
+    if (@offsetOf(VmHelpers, "jit_mem_fill") != 104) @compileError("jit_mem_fill must be at offset 104");
+}
 
 /// Scratch save area populated by the shared deopt/suspend stub before
 /// reconstructing an `InterpFrame` from a `SafepointEntry`.
@@ -45,6 +57,15 @@ pub const VmCtx = extern struct {
     helpers: ?*const VmHelpers = null,
     active_frame: u64 = 0,
     scratch: *ScratchRegs = undefined,
+    globals_ptr: u64 = 0,
+    globals_len: u64 = 0,
+    func_table_ptr: u64 = 0,
+    func_table_len: u64 = 0,
+    trap_code: u32 = 0,
+    _pad_tail: u32 = 0,
+    env_ptr: u64 = 0,
+    jit_call_depth: u32 = 0,
+    _pad_depth: u32 = 0,
 };
 
 comptime {
@@ -55,6 +76,10 @@ comptime {
     if (@offsetOf(VmCtx, "soft_tlb_mask") != 32) @compileError("soft_tlb_mask must be at offset 32");
     if (@offsetOf(VmCtx, "safepoint_countdown") != 40) @compileError("safepoint_countdown must be at offset 40");
     if (@offsetOf(VmCtx, "helpers") != 48) @compileError("helpers must be at offset 48");
+    if (@offsetOf(VmCtx, "globals_ptr") != 72) @compileError("globals_ptr must be at offset 72");
+    if (@offsetOf(VmCtx, "globals_len") != 80) @compileError("globals_len must be at offset 80");
+    if (@offsetOf(VmCtx, "trap_code") != 104) @compileError("trap_code must be at offset 104");
+    if (@offsetOf(VmCtx, "env_ptr") != 112) @compileError("env_ptr must be at offset 112");
 }
 
 /// Top-level runtime state stored in the PAL-supplied RW globals prefix

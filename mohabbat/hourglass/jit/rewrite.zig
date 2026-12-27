@@ -26,7 +26,7 @@ fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
     for (f.insts.items) |*inst| {
         if (inst.arg0 == old_v) inst.arg0 = new_v;
         if (inst.arg1 == old_v) inst.arg1 = new_v;
-        if (inst.op == .select and inst.aux == @intFromEnum(old_v)) {
+        if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux == @intFromEnum(old_v)) {
             inst.aux = @intFromEnum(new_v);
         }
     }
@@ -35,15 +35,32 @@ fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
     }
 }
 
-/// Applies generated algebraic rewrite rules and constant folding in place.
+/// Applies generated algebraic rewrite rules and constant folding in place in O(N) time.
 /// Returns the number of rewrites performed.
 pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
+    const n = f.insts.items.len;
+    const use_remap = n <= 4096;
+    var remap_buf: [4096]ValueId = undefined;
+    if (use_remap) {
+        for (0..n) |k| remap_buf[k] = ValueId.fromIndex(@intCast(k));
+    }
+
     var total: u32 = 0;
+    var remapped: u32 = 0;
+    var pass: u32 = 0;
     var changed = true;
-    while (changed) {
+    while (changed and pass < 3) : (pass += 1) {
         changed = false;
         for (f.insts.items, 0..) |*inst, i| {
             const self_id = ValueId.fromIndex(@intCast(i));
+            if (use_remap and remapped > 0) {
+                if (!inst.arg0.isNone()) inst.arg0 = remap_buf[inst.arg0.index()];
+                if (!inst.arg1.isNone()) inst.arg1 = remap_buf[inst.arg1.index()];
+                if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
+                    const cv: ValueId = @enumFromInt(inst.aux);
+                    inst.aux = @intFromEnum(remap_buf[cv.index()]);
+                }
+            }
 
             // Constant folding for binary i32 ops
             if (inst.ty == .i32 and !inst.arg0.isNone() and !inst.arg1.isNone()) {
@@ -84,7 +101,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -95,7 +117,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -108,7 +135,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -132,7 +164,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -143,7 +180,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -209,7 +251,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -220,7 +267,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -233,7 +285,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -244,7 +301,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -255,7 +317,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -268,7 +335,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -303,7 +375,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -316,7 +393,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -329,7 +411,12 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                         inst.op = .nop;
                         inst.arg0 = .none;
                         inst.arg1 = .none;
-                        replaceAllUses(f, self_id, rep);
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
                         total += 1;
                         changed = true;
                         continue;
@@ -337,6 +424,19 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                 },
                 else => {},
             }
+        }
+    }
+    if (use_remap and remapped > 0) {
+        for (f.insts.items) |*inst| {
+            if (!inst.arg0.isNone()) inst.arg0 = remap_buf[inst.arg0.index()];
+            if (!inst.arg1.isNone()) inst.arg1 = remap_buf[inst.arg1.index()];
+            if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
+                const cv: ValueId = @enumFromInt(inst.aux);
+                inst.aux = @intFromEnum(remap_buf[cv.index()]);
+            }
+        }
+        for (f.arg_pool.items) |*arg| {
+            if (!arg.isNone()) arg.* = remap_buf[arg.index()];
         }
     }
     return total;
