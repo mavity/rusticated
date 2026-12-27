@@ -66,6 +66,8 @@ pub const VmCtx = extern struct {
     env_ptr: u64 = 0,
     jit_call_depth: u32 = 0,
     _pad_depth: u32 = 0,
+    jit_entries_ptr: u64 = 0,
+    jit_entries_len: u64 = 0,
 };
 
 comptime {
@@ -80,6 +82,8 @@ comptime {
     if (@offsetOf(VmCtx, "globals_len") != 80) @compileError("globals_len must be at offset 80");
     if (@offsetOf(VmCtx, "trap_code") != 104) @compileError("trap_code must be at offset 104");
     if (@offsetOf(VmCtx, "env_ptr") != 112) @compileError("env_ptr must be at offset 112");
+    if (@offsetOf(VmCtx, "jit_entries_ptr") != 128) @compileError("jit_entries_ptr must be at offset 128");
+    if (@offsetOf(VmCtx, "jit_entries_len") != 136) @compileError("jit_entries_len must be at offset 136");
 }
 
 /// Top-level runtime state stored in the PAL-supplied RW globals prefix

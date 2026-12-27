@@ -998,6 +998,7 @@ pub const WasmInstance = struct {
     funcs: []func_mod.IrFunc = &.{},
     translated: []bool = &.{},
     func_ptrs: []*const func_mod.IrFunc = &.{},
+    jit_entries: []usize = &.{},
     globals: []u64 = &.{},
     func_table: []u32 = &.{},
     linear_mem: ?linear_slab.LinearSlab = null,
@@ -1025,7 +1026,14 @@ pub const WasmInstance = struct {
                 arena.freeSlice(inst.funcs);
                 return .{ .err = .out_of_memory };
             };
+            inst.jit_entries = arena.allocSlice(usize, n_funcs) orelse {
+                arena.freeSlice(inst.func_ptrs);
+                arena.freeSlice(inst.translated);
+                arena.freeSlice(inst.funcs);
+                return .{ .err = .out_of_memory };
+            };
             @memset(inst.translated, false);
+            @memset(inst.jit_entries, 0);
             for (0..n_funcs) |i| {
                 inst.funcs[i] = .{};
                 inst.func_ptrs[i] = &inst.funcs[i];
@@ -1108,6 +1116,7 @@ pub const WasmInstance = struct {
         arena.freeSlice(self.func_table);
         arena.freeSlice(self.globals);
         for (self.funcs) |*f| f.deinit(arena);
+        arena.freeSlice(self.jit_entries);
         arena.freeSlice(self.func_ptrs);
         arena.freeSlice(self.translated);
         arena.freeSlice(self.funcs);

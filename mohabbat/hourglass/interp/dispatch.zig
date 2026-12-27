@@ -41,6 +41,7 @@ pub const InterpEnv = struct {
     linear_mem: ?*linear_slab.LinearSlab = null,
     host: HostBridge = .{},
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
+    jit_entries: []usize = &.{},
     jit_threshold: u32 = 64,
     active_fiber: ?*frame_mod.Fiber = null,
     jit_scratch: context_mod.ScratchRegs = .{},
@@ -65,6 +66,7 @@ const JitCallOutcome = union(enum) {
 fn invokeCalleeFromJit(
     vm_ctx: *context_mod.VmCtx,
     env: *InterpEnv,
+    func_idx: u32,
     callee: *const func_mod.IrFunc,
     args: []const u64,
 ) u64 {
@@ -75,7 +77,7 @@ fn invokeCalleeFromJit(
     vm_ctx.jit_call_depth += 1;
     defer vm_ctx.jit_call_depth -= 1;
 
-    switch (tryCallJitWithCtx(env, callee, args, vm_ctx)) {
+    switch (tryCallJitWithCtx(env, func_idx, callee, args, vm_ctx)) {
         .ok => |v| return v,
         .trap => |err| {
             vm_ctx.trap_code = @intFromEnum(err);
@@ -122,7 +124,7 @@ fn jitCallDirectBridge(
         vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_function_id);
         return 0;
     };
-    return invokeCalleeFromJit(vm_ctx, env, callee, args_ptr[0..arg_count]);
+    return invokeCalleeFromJit(vm_ctx, env, func_id, callee, args_ptr[0..arg_count]);
 }
 
 fn jitCallIndirectBridge(
@@ -141,7 +143,7 @@ fn jitCallIndirectBridge(
         vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_function_id);
         return 0;
     };
-    return invokeCalleeFromJit(vm_ctx, env, callee, args_ptr[0..arg_count]);
+    return invokeCalleeFromJit(vm_ctx, env, target_fn, callee, args_ptr[0..arg_count]);
 }
 
 fn jitCallHostBridge(
@@ -207,6 +209,7 @@ fn jitMemFillBridge(
 
 fn tryCallJitWithCtx(
     env: *InterpEnv,
+    func_idx: u32,
     callee_const: *const func_mod.IrFunc,
     args: []const u64,
     existing_ctx: ?*context_mod.VmCtx,
@@ -252,6 +255,9 @@ fn tryCallJitWithCtx(
         };
         callee.jit_entry = entry_addr;
         callee.jit_state = .compiled;
+        if (func_idx < env.jit_entries.len) {
+            env.jit_entries[func_idx] = entry_addr;
+        }
     }
 
     if (!env.jit_helpers_ready) {
@@ -277,6 +283,8 @@ fn tryCallJitWithCtx(
             .scratch = &env.jit_scratch,
             .trap_code = 0,
             .env_ptr = @intFromPtr(env),
+            .jit_entries_ptr = if (env.jit_entries.len > 0) @intFromPtr(env.jit_entries.ptr) else 0,
+            .jit_entries_len = env.jit_entries.len,
         };
         break :blk &local_ctx;
     };
@@ -294,10 +302,11 @@ fn tryCallJitWithCtx(
 
 fn tryCallJit(
     env: *InterpEnv,
+    func_idx: u32,
     callee_const: *const func_mod.IrFunc,
     args: []const u64,
 ) JitCallOutcome {
-    return tryCallJitWithCtx(env, callee_const, args, null);
+    return tryCallJitWithCtx(env, func_idx, callee_const, args, null);
 }
 
 inline fn asI32(v: u64) i32 {
@@ -1020,7 +1029,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
                 }
-                switch (tryCallJit(env, callee, arg_scratch[0..span.count])) {
+                switch (tryCallJit(env, target_fn, callee, arg_scratch[0..span.count])) {
                     .ok => |jit_out| {
                         if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
                     },
@@ -1048,7 +1057,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
                 }
-                switch (tryCallJit(env, callee, arg_scratch[0..span.count])) {
+                switch (tryCallJit(env, span.target_id, callee, arg_scratch[0..span.count])) {
                     .ok => |jit_out| {
                         if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
                     },

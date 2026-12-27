@@ -231,6 +231,10 @@ pub inline fn encodeBlr(rn: Reg) u32 {
     return 0xD63F_0000 | (@as(u32, @intFromEnum(rn)) << 5);
 }
 
+pub inline fn encodeBr(rn: Reg) u32 {
+    return 0xD61F_0000 | (@as(u32, @intFromEnum(rn)) << 5);
+}
+
 pub inline fn encodeRet() u32 {
     return 0xD65F_03C0;
 }
