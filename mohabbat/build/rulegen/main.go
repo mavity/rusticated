@@ -165,6 +165,9 @@ fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
     for (f.insts.items) |*inst| {
         if (inst.arg0 == old_v) inst.arg0 = new_v;
         if (inst.arg1 == old_v) inst.arg1 = new_v;
+        if (inst.op == .select and inst.aux == @intFromEnum(old_v)) {
+            inst.aux = @intFromEnum(new_v);
+        }
     }
     for (f.arg_pool.items) |*arg| {
         if (arg.* == old_v) arg.* = new_v;

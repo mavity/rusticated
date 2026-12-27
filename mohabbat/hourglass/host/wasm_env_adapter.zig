@@ -10,6 +10,7 @@ const relptr = @import("../core/relptr.zig");
 const linear_slab = @import("../mem/linear_slab.zig");
 const dispatch = @import("../interp/dispatch.zig");
 const wasm_decoder = @import("../frontend/wasm/decoder.zig");
+const mount_user = @import("mount_user.zig");
 
 pub const EnvImportId = enum(u8) {
     host_panic = 0,
@@ -122,8 +123,10 @@ pub fn resolveImportName(name: []const u8) ?EnvImportId {
 }
 
 pub const WasmEnvAdapter = struct {
+    arena: ?*arena_mod.PalArena = null,
     abi: ?*const pal_abi.PalAbiTable = null,
     linear_mem: ?*linear_slab.LinearSlab = null,
+    user_mounts: mount_user.UserMountTable = .{},
     /// Maps WASM imported func index -> `EnvImportId`.
     import_map: []EnvImportId = &.{},
     exited: bool = false,
@@ -158,6 +161,7 @@ pub const WasmEnvAdapter = struct {
 
         return .{
             .ok = .{
+                .arena = arena,
                 .abi = abi_ptr,
                 .linear_mem = slab,
                 .import_map = map,
@@ -166,6 +170,7 @@ pub const WasmEnvAdapter = struct {
     }
 
     pub fn deinit(self: *WasmEnvAdapter, arena: *arena_mod.PalArena) void {
+        self.user_mounts.deinit(arena);
         arena.freeSlice(self.import_map);
         self.import_map = &.{};
     }
@@ -273,16 +278,35 @@ pub const WasmEnvAdapter = struct {
             .cancel => {
                 if (args.len < 1) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.linear_mem) |slab| {
+                    if (self.user_mounts.cancelOp(slab, @truncate(args[0]))) return .completed;
+                }
                 if (self.abi) |a| a.cancel(ov);
                 return .completed;
             },
             .read => {
                 if (args.len < 4) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
-                if ((ov.flags & pal_abi.READ_FLAG_POSITIONAL) != 0) {
+                const is_pos = (ov.flags & pal_abi.READ_FLAG_POSITIONAL) != 0;
+                if (is_pos) {
                     _ = self.guestSlice(args[0], @sizeOf(pal_abi.Overlapped) + 8) orelse return .trap;
                 }
                 const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.arena) |ar| {
+                    if (self.linear_mem) |slab| {
+                        if (self.user_mounts.findOpenHandle(args[1])) |oh| {
+                            if (self.user_mounts.findByHandle(oh.mount_handle)) |m| {
+                                var off = oh.offset;
+                                if (is_pos) {
+                                    const pos_sl = slab.slice(args[0] + @sizeOf(pal_abi.Overlapped), 8) orelse return .trap;
+                                    off = std.mem.readInt(u64, pos_sl[0..8], .little);
+                                }
+                                self.user_mounts.sendRequestForHandle(ar, slab, m, pal_abi.MOUNT_OP_READ, oh.fid, oh.handle, is_pos, off, 0, @truncate(args[3]), &.{}, @truncate(args[0]), @truncate(args[2]), @truncate(args[3]));
+                                return .completed;
+                            }
+                        }
+                    }
+                }
                 if (self.abi) |a| a.read(ov, args[1], buf.ptr, buf.len);
                 return .completed;
             },
@@ -310,6 +334,11 @@ pub const WasmEnvAdapter = struct {
             },
             .handle_close => {
                 if (args.len < 1) return .trap;
+                if (self.arena) |ar| {
+                    if (self.linear_mem) |slab| {
+                        if (self.user_mounts.closeHandle(ar, slab, args[0])) return .completed;
+                    }
+                }
                 if (self.abi) |a| a.handle_close(args[0]);
                 return .completed;
             },
@@ -317,6 +346,14 @@ pub const WasmEnvAdapter = struct {
                 if (args.len < 4) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.arena) |ar| {
+                    if (self.linear_mem) |slab| {
+                        if (self.user_mounts.findForPath(path)) |hit| {
+                            self.user_mounts.sendRequest(ar, slab, hit.mount, pal_abi.MOUNT_OP_OPEN, 0, 0, @truncate(args[3]), 0, hit.rel, @truncate(args[0]), 0, 0);
+                            return .completed;
+                        }
+                    }
+                }
                 if (self.abi) |a| a.path_open(ov, path.ptr, path.len, @truncate(args[3]));
                 return .completed;
             },
@@ -324,6 +361,16 @@ pub const WasmEnvAdapter = struct {
                 if (args.len < 4) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.arena) |ar| {
+                    if (self.linear_mem) |slab| {
+                        if (self.user_mounts.findOpenHandle(args[1])) |oh| {
+                            if (self.user_mounts.findByHandle(oh.mount_handle)) |m| {
+                                self.user_mounts.sendRequestForHandle(ar, slab, m, pal_abi.MOUNT_OP_READDIR, oh.fid, oh.handle, false, oh.offset, 0, @truncate(args[3]), &.{}, @truncate(args[0]), @truncate(args[2]), @truncate(args[3]));
+                                return .completed;
+                            }
+                        }
+                    }
+                }
                 if (self.abi) |a| a.dir_read(ov, args[1], buf.ptr, buf.len);
                 return .completed;
             },
@@ -332,6 +379,14 @@ pub const WasmEnvAdapter = struct {
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
                 const buf = self.guestSlice(args[4], args[5]) orelse return .trap;
+                if (self.arena) |ar| {
+                    if (self.linear_mem) |slab| {
+                        if (self.user_mounts.findForPath(path)) |hit| {
+                            self.user_mounts.sendRequest(ar, slab, hit.mount, pal_abi.MOUNT_OP_STAT, 0, 0, @truncate(args[3]), @truncate(args[5]), hit.rel, @truncate(args[0]), @truncate(args[4]), @truncate(args[5]));
+                            return .completed;
+                        }
+                    }
+                }
                 if (self.abi) |a| a.path_stat(ov, path.ptr, path.len, @truncate(args[3]), buf.ptr, buf.len);
                 return .completed;
             },
@@ -489,13 +544,34 @@ pub const WasmEnvAdapter = struct {
                 if (self.abi) |a| a.watch_read(ov, args[1], buf.ptr, buf.len);
                 return .completed;
             },
-            .mount_open, .mount_read, .mount_reply => {
-                if (args.len >= 1) {
-                    if (self.guestOverlapped(args[0])) |ov| {
-                        ov.@"error" = pal_abi.ERROR_UNSUPPORTED;
-                        ov.flags = pal_abi.FLAG_COMPLETED;
-                    }
-                }
+            .mount_open => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const ar = self.arena orelse {
+                    mount_user.completeOv(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+                    return .completed;
+                };
+                self.user_mounts.mountOpen(ar, ov, path, @truncate(args[3]));
+                return .completed;
+            },
+            .mount_read => {
+                if (args.len < 4) return .trap;
+                const ar = self.arena orelse return .completed;
+                const slab = self.linear_mem orelse return .trap;
+                self.user_mounts.mountRead(ar, slab, @truncate(args[0]), args[1], @truncate(args[2]), @truncate(args[3]));
+                return .completed;
+            },
+            .mount_reply => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                const ar = self.arena orelse {
+                    mount_user.completeOv(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+                    return .completed;
+                };
+                const slab = self.linear_mem orelse return .trap;
+                self.user_mounts.mountReply(ar, slab, ov, args[1], buf);
                 return .completed;
             },
         }

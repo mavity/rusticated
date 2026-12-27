@@ -35,6 +35,7 @@ pub const jit_compile = @import("jit/compile.zig");
 
 pub const wasm_decoder = @import("frontend/wasm/decoder.zig");
 pub const wasm_translate = @import("frontend/wasm/translate.zig");
+pub const mount_user = @import("host/mount_user.zig");
 pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
 
 test {
@@ -67,5 +68,6 @@ test {
     _ = jit_compile;
     _ = wasm_decoder;
     _ = wasm_translate;
+    _ = mount_user;
     _ = wasm_env_adapter;
 }

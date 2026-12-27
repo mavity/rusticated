@@ -47,6 +47,11 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?L
             const u = inst.arg1.index();
             if (u < n and idx > last_use[u]) last_use[u] = idx;
         }
+        if (inst.op == .select and inst.aux != 0) {
+            const cond_v: op_mod.ValueId = @enumFromInt(inst.aux);
+            const u = cond_v.index();
+            if (u < n and idx > last_use[u]) last_use[u] = idx;
+        }
         if (inst.op == .call or inst.op == .call_host or inst.op == .call_indirect) {
             if (inst.aux < f.call_spans.items.len) {
                 const span = f.call_spans.items[inst.aux];

@@ -175,12 +175,6 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
 
     const entry_fn = guest.inst.ensureTranslated(guest.entry_local_idx) orelse panicMsg("hourglass: failed to translate entry");
 
-    guest.fiber.budget_remaining = std.math.maxInt(i64);
-    guest.fiber.top_frame = null;
-    guest.fiber.call_depth = 0;
-    const push_err = guest.fiber.pushFrame(&g.arena, entry_fn, &.{}, 0, false);
-    if (push_err != .none) panicMsg(push_err.message());
-
     const slab_ptr: ?*hg.linear_slab.LinearSlab = if (guest.inst.linear_mem != null)
         &guest.inst.linear_mem.?
     else
@@ -199,20 +193,33 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         .jit_threshold = 32,
     };
 
-    const state = hg.dispatch.runFiber(&env, &guest.fiber);
-    if (state == .trapped) {
-        if (guest.inst.last_translate_err != .none) {
-            panicMsg(guest.inst.last_translate_err.message());
-        }
-        panicMsg(guest.fiber.last_error.message());
-    }
+    var iter: u32 = 0;
+    while (iter < 1024) : (iter += 1) {
+        guest.env_adapter.user_mounts.did_complete = false;
+        guest.fiber.budget_remaining = std.math.maxInt(i64);
+        guest.fiber.top_frame = null;
+        guest.fiber.call_depth = 0;
+        const push_err = guest.fiber.pushFrame(&g.arena, entry_fn, &.{}, 0, false);
+        if (push_err != .none) panicMsg(push_err.message());
 
-    if (entry_fn.result_type == .i32) {
-        const ret_i32: i32 = @bitCast(@as(u32, @truncate(guest.fiber.return_value)));
-        if (ret_i32 >= 0) {
-            guest.exited = true;
-            _ = hg.context.abi().process_exit(ret_i32, null);
-            while (true) {}
+        const state = hg.dispatch.runFiber(&env, &guest.fiber);
+        if (state == .trapped) {
+            if (guest.inst.last_translate_err != .none) {
+                panicMsg(guest.inst.last_translate_err.message());
+            }
+            panicMsg(guest.fiber.last_error.message());
+        }
+
+        if (entry_fn.result_type == .i32) {
+            const ret_i32: i32 = @bitCast(@as(u32, @truncate(guest.fiber.return_value)));
+            if (ret_i32 >= 0) {
+                guest.exited = true;
+                _ = hg.context.abi().process_exit(ret_i32, null);
+                while (true) {}
+            }
+        }
+        if (guest.exited or guest.env_adapter.exited or guest.entry_kind != .run or !guest.env_adapter.user_mounts.did_complete) {
+            break;
         }
     }
 }

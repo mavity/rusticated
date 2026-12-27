@@ -271,6 +271,17 @@ pub fn emitStoreBase0(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: 
         buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
 }
 
+/// `shl`/`shr`/`sar dst, cl` (32-bit or 64-bit)
+/// reg_op: 4 = shl, 5 = shr (logical), 7 = sar (arithmetic)
+pub fn emitShiftCl(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, dst: Reg, reg_op: u3) bool {
+    const r = rex(if (is_64) 1 else 0, .rax, dst);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0xD3) and
+        buf.emitU8(arena, modrm(0b11, reg_op, @truncate(dst.low3())));
+}
+
 /// `ret`
 pub fn emitRet(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) bool {
     return buf.emitU8(arena, 0xC3);

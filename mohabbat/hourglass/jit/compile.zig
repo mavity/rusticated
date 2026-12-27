@@ -513,6 +513,31 @@ fn emitX86_64(
                     const err = x64StoreLoc(out, arena, dloc, n_locals, .rax);
                     if (err != .none) return err;
                 },
+                .shl, .shr_u, .shr_s => {
+                    const is_64 = inst.ty != .i32;
+                    const reg_op: u3 = switch (inst.op) {
+                        .shl => 4,
+                        .shr_u => 5,
+                        .shr_s => 7,
+                        else => unreachable,
+                    };
+                    const r0_res = x64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .rax);
+                    if (r0_res.isErr()) return r0_res.err;
+                    if (r0_res.ok != .rax) {
+                        if (!x64.emitMov64(out, arena, .rax, r0_res.ok)) return .out_of_memory;
+                    }
+                    const r1_res = x64LoadLoc(out, arena, ra.locs[inst.arg1.index()], n_locals, .r10);
+                    if (r1_res.isErr()) return r1_res.err;
+                    // Save rcx (may hold an allocated live value), load shift count into rcx, shift rax by cl, restore rcx.
+                    if (!x64.emitStoreRspDisp32(out, arena, .rcx, scratch_slot)) return .out_of_memory;
+                    if (r1_res.ok != .rcx) {
+                        if (!x64.emitMov64(out, arena, .rcx, r1_res.ok)) return .out_of_memory;
+                    }
+                    if (!x64.emitShiftCl(out, arena, is_64, .rax, reg_op)) return .out_of_memory;
+                    if (!x64.emitLoadRspDisp32(out, arena, .rcx, scratch_slot)) return .out_of_memory;
+                    const err = x64StoreLoc(out, arena, dloc, n_locals, .rax);
+                    if (err != .none) return err;
+                },
                 .icmp_eq, .icmp_ne, .icmp_slt, .icmp_sle, .icmp_sgt, .icmp_sge, .icmp_ult, .icmp_ule, .icmp_ugt, .icmp_uge => {
                     const r0_res = x64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .rax);
                     if (r0_res.isErr()) return r0_res.err;
@@ -739,11 +764,14 @@ pub fn canJitCompileLeaf(f: *const func_mod.IrFunc, arch: regalloc.TargetArch) b
             .trunc,
             .extend8_s,
             .extend16_s,
+            .select,
+            .shl,
+            .shr_u,
+            .shr_s,
             .br,
             .br_if,
             .ret,
             => true,
-            .shl, .shr_u, .shr_s => arch == .aarch64,
             else => false,
         };
         if (!ok) return false;
@@ -916,5 +944,37 @@ test "Hot Optimizing JIT compiles bounds-checked lin_load, lin_store, select, an
 
     var c_x64 = compileFunc(&arena, &f, .x86_64).ok;
     defer c_x64.deinit(&arena);
+    try std.testing.expect(c_x64.code.len() > 0);
+}
+
+test "canJitCompileLeaf accepts select and shifts on both aarch64 and x86_64" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var f: func_mod.IrFunc = .{ .id = 3, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    defer f.deinit(&arena);
+    const b0 = f.createBlock(&arena).?;
+    const x = f.emitBlockParam(&arena, b0, .i32).?;
+    const y = f.emitBlockParam(&arena, b0, .i32).?;
+    const sh = f.emitBinary(&arena, b0, .shl, .i32, x, y).?;
+    const sr = f.emitBinary(&arena, b0, .shr_u, .i32, sh, y).?;
+    const sel = f.appendInst(&arena, b0, .{
+        .op = .select,
+        .ty = .i32,
+        .flags = op_mod.Opcode.select.defaultFlags(),
+        .arg0 = sr,
+        .arg1 = x,
+        .aux = @intFromEnum(y),
+    }).?;
+    _ = f.emitRet(&arena, b0, sel).?;
+
+    try std.testing.expect(canJitCompileLeaf(&f, .aarch64));
+    try std.testing.expect(canJitCompileLeaf(&f, .x86_64));
+
+    var c_a64 = compileFunc(&arena, &f, .aarch64).ok;
+    defer c_a64.deinit(&arena);
+    var c_x64 = compileFunc(&arena, &f, .x86_64).ok;
+    defer c_x64.deinit(&arena);
+    try std.testing.expect(c_a64.code.len() > 0);
     try std.testing.expect(c_x64.code.len() > 0);
 }
