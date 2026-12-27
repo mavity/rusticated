@@ -49,6 +49,8 @@ pub const js_lexer = @import("frontend/js/lexer.zig");
 pub const js_parser = @import("frontend/js/parser.zig");
 pub const js_runtime = @import("frontend/js/runtime.zig");
 pub const linux_abi = @import("host/linux_abi_adapter.zig");
+pub const virtual_io = @import("host/virtual_io.zig");
+pub const spawn_dispatch = @import("host/spawn_dispatch.zig");
 pub const mount_user = @import("host/mount_user.zig");
 pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
 
@@ -96,6 +98,8 @@ test {
     _ = js_parser;
     _ = js_runtime;
     _ = linux_abi;
+    _ = virtual_io;
+    _ = spawn_dispatch;
     _ = mount_user;
     _ = wasm_env_adapter;
 }
