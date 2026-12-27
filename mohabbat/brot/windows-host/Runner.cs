@@ -143,13 +143,16 @@ internal static class Runner
             string architecture = GetArchitecture();
             byte[] platform = ReadComponent("platform-windows-" + architecture);
             byte[] runtime = ReadComponent("runtime-" + architecture);
-            byte[] kwemu = ReadComponent("kwemu.wasm");
+            byte[] kwemu = TryReadComponent("kwemu.wasm");
             byte[] node = TryReadComponent("node.wasm");
 
             platformPin = GCHandle.Alloc(platform, GCHandleType.Pinned);
             runtimePin = GCHandle.Alloc(runtime, GCHandleType.Pinned);
             wasmPin = GCHandle.Alloc(wasm, GCHandleType.Pinned);
-            kwemuPin = GCHandle.Alloc(kwemu, GCHandleType.Pinned);
+            if (kwemu != null && kwemu.Length > 0)
+            {
+                kwemuPin = GCHandle.Alloc(kwemu, GCHandleType.Pinned);
+            }
             if (node != null && node.Length > 0)
             {
                 nodePin = GCHandle.Alloc(node, GCHandleType.Pinned);
@@ -190,8 +193,8 @@ internal static class Runner
                 Argc = argumentCount,
                 WasmPayload = wasmPin.AddrOfPinnedObject(),
                 WasmPayloadSize = new UIntPtr((uint)wasm.Length),
-                KwemuPayload = kwemuPin.AddrOfPinnedObject(),
-                KwemuPayloadSize = new UIntPtr((uint)kwemu.Length),
+                KwemuPayload = kwemuPin.IsAllocated ? kwemuPin.AddrOfPinnedObject() : IntPtr.Zero,
+                KwemuPayloadSize = kwemu != null ? new UIntPtr((uint)kwemu.Length) : UIntPtr.Zero,
                 NodePayload = nodePin.IsAllocated ? nodePin.AddrOfPinnedObject() : IntPtr.Zero,
                 NodePayloadSize = node != null ? new UIntPtr((uint)node.Length) : UIntPtr.Zero,
             };

@@ -552,8 +552,7 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 
 ### Remaining Work
 
-- Retire `kwemu.wasm` from `MHBTPOOL` assembly (`mohabbat/build/`, `mohabbat/kwemu/`, `mohabbat/patch_kwemu.go`) after running broader AArch64 Linux binary suites. (Completed and verified live inside `target/kabibi-hourglass.exe` with a real static `aarch64-linux-musl` `printf` + `double` binary: async `Overlapped` PAL I/O, `VirtualIoTable` + `ChildProcManager` `\x7fELF` dispatch with deferred inherited-FD close, async `PT_INTERP`, AArch64 scalar FP + NEON `v128` + widening/high multiply/`adc`/`ccmp`, `CLONE_VM` threads + `futex` wait/wake, COW `fork` + `wait4`, async `execve`, `[sigpage]` signal delivery + `rt_sigreturn`, and async PAL-backed sockets.)
-- Finish `node` parity in `frontend/js/`: add strings, arrays, closures, multi-function modules, Promises/async-await over safepoints, `RegExp`, and async-PAL Node.js runtime modules (`process`, `fs`, `path`, `http`, `child_process`, CommonJS/ESM) before retiring `node.wasm`.
+- Finish `node` parity in `frontend/js/`: add strings, arrays, closures, multi-function modules, Promises/async-await over safepoints, `RegExp`, and async-PAL Node.js runtime modules (`process`, `fs`, `path`, `http`, `child_process`, CommonJS/ESM) before retiring `node.wasm`. (`kwemu.wasm` is now retired from native `MHBTPOOL` vegetables and runners—replaced in-engine by Hourglass's ARM64 frontend + `LinuxGuest` + `ChildProcManager`; `mohabbat/kwemu/` remains only for legacy browser-JS tests until `hourglass-wasm32.wasm` takes over.)
 - Wire `ir/ssa_builder.zig` into `frontend/wasm/translate.zig` and lower parallel edge copies + floating-point ops in `jit/compile.zig` and `backend/wasm_emit.zig`.
 - Wire `backend/wasm_emit.zig` `env.jit_install` hook into `mohabbat/js/browser/` and `mohabbat/js/node/`.
 - Add cooperative `safepoint_poll` preemption emission inside JIT-compiled loops.

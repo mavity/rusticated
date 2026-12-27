@@ -199,9 +199,6 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 	if assets.BrainWasm == "" {
 		return nil, fmt.Errorf("application brain WASM is required")
 	}
-	if assets.KwemuWasm == "" {
-		return nil, fmt.Errorf("kwemu WASM is required")
-	}
 
 	brainItem := poolItem{name: "brain.wasm", path: assets.BrainWasm}
 	if assets.AppConfigJson != "" {
@@ -226,7 +223,9 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "runtime-x86_64", path: assets.RuntimeX86_64},
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
 		brainItem,
-		{name: "kwemu.wasm", path: assets.KwemuWasm},
+	}
+	if assets.KwemuWasm != "" {
+		items = append(items, poolItem{name: "kwemu.wasm", path: assets.KwemuWasm})
 	}
 	if assets.NodeWasm != "" {
 		items = append(items, poolItem{name: "node.wasm", path: assets.NodeWasm})
@@ -263,16 +262,14 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 }
 
 func buildRunnerSharedPool(assets AssemblyAssets) ([]byte, error) {
-	if assets.KwemuWasm == "" {
-		return nil, fmt.Errorf("kwemu WASM is required")
-	}
-
 	items := []poolItem{
 		{name: "platform-windows-x86_64", path: assets.PlatformWindowsX86_64},
 		{name: "platform-windows-aarch64", path: assets.PlatformWindowsAarch64},
 		{name: "runtime-x86_64", path: assets.RuntimeX86_64},
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
-		{name: "kwemu.wasm", path: assets.KwemuWasm},
+	}
+	if assets.KwemuWasm != "" {
+		items = append(items, poolItem{name: "kwemu.wasm", path: assets.KwemuWasm})
 	}
 	if assets.NodeWasm != "" {
 		items = append(items, poolItem{name: "node.wasm", path: assets.NodeWasm})
@@ -281,7 +278,7 @@ func buildRunnerSharedPool(assets AssemblyAssets) ([]byte, error) {
 	return encodeSharedPool(items)
 }
 
-// computeRunnerInputDigest hashes the 6 payload-free runner inputs so
+// computeRunnerInputDigest hashes the payload-free runner inputs so
 // assembleRunner can skip zstd recompression when only a guest project changes.
 func computeRunnerInputDigest(windowsRunnerExe string, assets AssemblyAssets) (string, error) {
 	inputs := []struct {
@@ -293,7 +290,12 @@ func computeRunnerInputDigest(windowsRunnerExe string, assets AssemblyAssets) (s
 		{"platform-windows-aarch64", assets.PlatformWindowsAarch64},
 		{"runtime-x86_64", assets.RuntimeX86_64},
 		{"runtime-aarch64", assets.RuntimeAarch64},
-		{"kwemu.wasm", assets.KwemuWasm},
+	}
+	if assets.KwemuWasm != "" {
+		inputs = append(inputs, struct {
+			name string
+			path string
+		}{"kwemu.wasm", assets.KwemuWasm})
 	}
 	if assets.NodeWasm != "" {
 		inputs = append(inputs, struct {
