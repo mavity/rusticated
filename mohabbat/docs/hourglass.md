@@ -552,8 +552,10 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 
 ### Remaining Work
 
-- Fix the known defects above.
-- Attach phi operands to branch edges in `ir/ssa_builder.zig`, move the WASM translator onto it, and lower edge copies, calls, and the other excluded operations in the JIT.
-- Port `virtual_io` and in-process `\x00asm` (`node.wasm`) / `\x7fELF` (`kwemu.wasm`) child dispatch.
-- Implement the **WASM Dynamic Emitter**, **Soft-TLB / Sv48 MMU & ARM64 Frontend**, and the JavaScript, Bash, Python, and Go frontends.
+- Finish `kwemu` parity in `host/linux_abi_adapter.zig` and `frontend/arm64/`: wire `HostFsVtable` to async `PalAbiTable` `Overlapped` I/O, add `PT_INTERP` dynamic linker loading, `clone`/`execve`/`wait4`/`futex`/`epoll_pwait`, signal delivery, sockets, scalar FP + NEON `v128`, and route `\x7fELF` spawns in `host/pal_entry.zig` into `LinuxGuest` before retiring `kwemu.wasm`.
+- Finish `node` parity in `frontend/js/`: add strings, arrays, closures, multi-function modules, Promises/async-await over safepoints, `RegExp`, and async-PAL Node.js runtime modules (`process`, `fs`, `path`, `http`, `child_process`, CommonJS/ESM) before retiring `node.wasm`.
+- Wire `ir/ssa_builder.zig` into `frontend/wasm/translate.zig` and lower parallel edge copies + floating-point ops in `jit/compile.zig` and `backend/wasm_emit.zig`.
+- Wire `backend/wasm_emit.zig` `env.jit_install` hook into `mohabbat/js/browser/` and `mohabbat/js/node/`.
+- Add cooperative `safepoint_poll` preemption emission inside JIT-compiled loops.
+- Implement **Bash**, **Python**, and **Go** frontends.
 

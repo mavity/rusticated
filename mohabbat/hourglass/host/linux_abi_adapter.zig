@@ -85,6 +85,16 @@ const EBADF: u64 = @bitCast(@as(i64, -9));
 pub const WriteCallback = *const fn (?*anyopaque, u32, []const u8) isize;
 pub const ReadCallback = *const fn (?*anyopaque, u32, []u8) isize;
 
+/// Optional host-file backend (wired to `PalAbiTable` or in-memory mounts).
+pub const HostFsVtable = struct {
+    ctx: ?*anyopaque = null,
+    open_fn: *const fn (?*anyopaque, []const u8, u32) isize,
+    read_fn: *const fn (?*anyopaque, u32, u64, []u8) isize,
+    write_fn: *const fn (?*anyopaque, u32, u64, []const u8) isize,
+    size_fn: *const fn (?*anyopaque, u32) isize,
+    close_fn: *const fn (?*anyopaque, u32) void,
+};
+
 pub const FdKind = enum(u8) {
     closed = 0,
     stdio = 1,
@@ -92,6 +102,9 @@ pub const FdKind = enum(u8) {
     dev_zero = 3,
     pipe_read = 4,
     pipe_write = 5,
+    host_file = 6,
+    proc_version = 7,
+    proc_maps = 8,
 };
 
 pub const FdEntry = struct {
@@ -99,6 +112,7 @@ pub const FdEntry = struct {
     host_fd: u32 = 0,
     pipe_idx: u16 = 0,
     flags: u32 = 0,
+    offset: u64 = 0,
 };
 
 pub const PipeBuf = struct {
@@ -130,6 +144,7 @@ pub const LinuxGuest = struct {
     write_fn: ?WriteCallback = null,
     read_ctx: ?*anyopaque = null,
     read_fn: ?ReadCallback = null,
+    host_fs: ?HostFsVtable = null,
     fds: [64]FdEntry = initFds(),
     pipes: [8]PipeBuf = @splat(.{}),
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
@@ -152,13 +167,19 @@ pub const LinuxGuest = struct {
 
     fn writeToFd(self: *LinuxGuest, fd_num: u64, data: []const u8) isize {
         if (fd_num >= self.fds.len) return -9;
-        const entry = self.fds[@intCast(fd_num)];
+        const entry = &self.fds[@intCast(fd_num)];
         switch (entry.kind) {
-            .closed, .pipe_read => return -9,
+            .closed, .pipe_read, .proc_version, .proc_maps => return -9,
             .dev_null, .dev_zero => return @intCast(data.len),
             .stdio => {
                 if (self.write_fn) |wf| return wf(self.write_ctx, entry.host_fd, data);
                 return @intCast(data.len);
+            },
+            .host_file => {
+                const fs = self.host_fs orelse return -9;
+                const r = fs.write_fn(fs.ctx, entry.host_fd, entry.offset, data);
+                if (r > 0) entry.offset += @intCast(r);
+                return r;
             },
             .pipe_write => {
                 const p = &self.pipes[entry.pipe_idx];
@@ -176,7 +197,7 @@ pub const LinuxGuest = struct {
 
     fn readFromFd(self: *LinuxGuest, fd_num: u64, out: []u8) isize {
         if (fd_num >= self.fds.len) return -9;
-        const entry = self.fds[@intCast(fd_num)];
+        const entry = &self.fds[@intCast(fd_num)];
         switch (entry.kind) {
             .closed, .pipe_write => return -9,
             .dev_null => return 0,
@@ -184,9 +205,33 @@ pub const LinuxGuest = struct {
                 @memset(out, 0);
                 return @intCast(out.len);
             },
+            .proc_version => {
+                const text = "Linux version 6.12.0-hourglass (mohabbat@srk) (zig 0.17.1)\n";
+                if (entry.offset >= text.len) return 0;
+                const rem = text[@intCast(entry.offset)..];
+                const n = @min(rem.len, out.len);
+                @memcpy(out[0..n], rem[0..n]);
+                entry.offset += n;
+                return @intCast(n);
+            },
+            .proc_maps => {
+                const text = "00400000-00800000 r-xp 00000000 00:00 0 [image]\n";
+                if (entry.offset >= text.len) return 0;
+                const rem = text[@intCast(entry.offset)..];
+                const n = @min(rem.len, out.len);
+                @memcpy(out[0..n], rem[0..n]);
+                entry.offset += n;
+                return @intCast(n);
+            },
             .stdio => {
                 if (self.read_fn) |rf| return rf(self.read_ctx, entry.host_fd, out);
                 return 0;
+            },
+            .host_file => {
+                const fs = self.host_fs orelse return -9;
+                const r = fs.read_fn(fs.ctx, entry.host_fd, entry.offset, out);
+                if (r > 0) entry.offset += @intCast(r);
+                return r;
             },
             .pipe_read => {
                 const p = &self.pipes[entry.pipe_idx];
@@ -379,11 +424,43 @@ pub const LinuxGuest = struct {
                     self.cpu[0] = EBADF;
                     return;
                 }
-                const kind = self.fds[@intCast(a0)].kind;
-                if (kind == .dev_null or kind == .dev_zero) {
-                    self.cpu[0] = 0;
-                } else {
-                    self.cpu[0] = ESPIPE;
+                const entry = &self.fds[@intCast(a0)];
+                switch (entry.kind) {
+                    .dev_null, .dev_zero => self.cpu[0] = 0,
+                    .host_file, .proc_version, .proc_maps => {
+                        const off: i64 = @bitCast(a1);
+                        const base: i64 = switch (a2) {
+                            0 => 0, // SEEK_SET
+                            1 => @intCast(entry.offset), // SEEK_CUR
+                            2 => blk_end: { // SEEK_END
+                                if (entry.kind == .host_file) {
+                                    const fs = self.host_fs orelse {
+                                        self.cpu[0] = EBADF;
+                                        return;
+                                    };
+                                    const sz = fs.size_fn(fs.ctx, entry.host_fd);
+                                    if (sz < 0) {
+                                        self.cpu[0] = @bitCast(@as(i64, sz));
+                                        return;
+                                    }
+                                    break :blk_end @intCast(sz);
+                                }
+                                break :blk_end 0;
+                            },
+                            else => {
+                                self.cpu[0] = EINVAL;
+                                return;
+                            },
+                        };
+                        const next = base + off;
+                        if (next < 0) {
+                            self.cpu[0] = EINVAL;
+                            return;
+                        }
+                        entry.offset = @intCast(next);
+                        self.cpu[0] = entry.offset;
+                    },
+                    else => self.cpu[0] = ESPIPE,
                 }
             },
             SYS_fstat => {
@@ -391,15 +468,23 @@ pub const LinuxGuest = struct {
                     self.cpu[0] = EBADF;
                     return;
                 }
+                const entry = self.fds[@intCast(a0)];
                 var st: [128]u8 = @splat(0);
-                const mode: u32 = switch (self.fds[@intCast(a0)].kind) {
+                const mode: u32 = switch (entry.kind) {
                     .pipe_read, .pipe_write => 0o010666, // S_IFIFO
+                    .host_file, .proc_version, .proc_maps => 0o100644, // S_IFREG
                     else => 0o020666, // S_IFCHR
                 };
                 std.mem.writeInt(u32, st[16..20], mode, .little); // st_mode (arm64 asm-generic)
                 std.mem.writeInt(u32, st[20..24], 1, .little); // st_nlink
                 std.mem.writeInt(u32, st[24..28], 1000, .little); // st_uid
                 std.mem.writeInt(u32, st[28..32], 1000, .little); // st_gid
+                if (entry.kind == .host_file) {
+                    if (self.host_fs) |fs| {
+                        const sz = fs.size_fn(fs.ctx, entry.host_fd);
+                        if (sz >= 0) std.mem.writeInt(i64, st[48..56], @intCast(sz), .little);
+                    }
+                }
                 std.mem.writeInt(i64, st[56..64], 4096, .little); // st_blksize
                 self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &st) == .none) 0 else EFAULT;
             },
@@ -428,6 +513,33 @@ pub const LinuxGuest = struct {
                         return;
                     };
                     self.fds[fd] = .{ .kind = if (std.mem.eql(u8, path, "/dev/null")) .dev_null else .dev_zero };
+                    self.cpu[0] = fd;
+                } else if (std.mem.eql(u8, path, "/proc/version")) {
+                    const fd = self.allocFd(3) orelse {
+                        self.cpu[0] = EMFILE;
+                        return;
+                    };
+                    self.fds[fd] = .{ .kind = .proc_version };
+                    self.cpu[0] = fd;
+                } else if (std.mem.eql(u8, path, "/proc/self/maps")) {
+                    const fd = self.allocFd(3) orelse {
+                        self.cpu[0] = EMFILE;
+                        return;
+                    };
+                    self.fds[fd] = .{ .kind = .proc_maps };
+                    self.cpu[0] = fd;
+                } else if (self.host_fs) |fs| {
+                    const hfd = fs.open_fn(fs.ctx, path, @truncate(a2));
+                    if (hfd < 0) {
+                        self.cpu[0] = @bitCast(@as(i64, hfd));
+                        return;
+                    }
+                    const fd = self.allocFd(3) orelse {
+                        fs.close_fn(fs.ctx, @intCast(hfd));
+                        self.cpu[0] = EMFILE;
+                        return;
+                    };
+                    self.fds[fd] = .{ .kind = .host_file, .host_fd = @intCast(hfd), .flags = @truncate(a2) };
                     self.cpu[0] = fd;
                 } else {
                     self.cpu[0] = ENOENT;
@@ -614,6 +726,8 @@ pub const LinuxGuest = struct {
                         const p = &self.pipes[e.pipe_idx];
                         if (p.writers > 0) p.writers -= 1;
                         if (p.readers == 0 and p.writers == 0) p.used = false;
+                    } else if (e.kind == .host_file) {
+                        if (self.host_fs) |fs| fs.close_fn(fs.ctx, e.host_fd);
                     }
                     self.fds[@intCast(a0)] = .{};
                     self.cpu[0] = 0;
