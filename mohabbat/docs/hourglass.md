@@ -552,7 +552,7 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 
 ### Remaining Work
 
-- Finish `kwemu` parity in `host/linux_abi_adapter.zig` and `frontend/arm64/`: wire `HostFsVtable` to async `PalAbiTable` `Overlapped` I/O, add `PT_INTERP` dynamic linker loading, `clone`/`execve`/`wait4`/`futex`/`epoll_pwait`, signal delivery, sockets, scalar FP + NEON `v128`, and route `\x7fELF` spawns in `host/pal_entry.zig` into `LinuxGuest` before retiring `kwemu.wasm`.
+- Finish `kwemu` parity in `host/linux_abi_adapter.zig` and `frontend/arm64/`: add `clone`/`clone3` (COW `fork` + `CLONE_VM` threads), `execve`, `wait4`, real guest signal frame delivery (`[sigpage]`), PAL-backed sockets (`socket`/`connect`/`bind`/`listen`/`accept4`/`sendto`/`recvfrom`), and verify real AArch64 Linux binaries through `target/kabibi-hourglass.exe` before retiring `kwemu.wasm`. (Completed so far: async `Overlapped` PAL I/O in `LinuxGuest`, `VirtualIoTable` + `ChildProcManager` `\x7fELF` dispatch wired into `WasmEnvAdapter`/`pal_entry.zig`, async `PT_INTERP` dynamic linker loading, AArch64 scalar FP `f32`/`f64` + NEON `v128` decoding/lifting, and async PAL FS/poll/epoll/signal/futex syscalls.)
 - Finish `node` parity in `frontend/js/`: add strings, arrays, closures, multi-function modules, Promises/async-await over safepoints, `RegExp`, and async-PAL Node.js runtime modules (`process`, `fs`, `path`, `http`, `child_process`, CommonJS/ESM) before retiring `node.wasm`.
 - Wire `ir/ssa_builder.zig` into `frontend/wasm/translate.zig` and lower parallel edge copies + floating-point ops in `jit/compile.zig` and `backend/wasm_emit.zig`.
 - Wire `backend/wasm_emit.zig` `env.jit_install` hook into `mohabbat/js/browser/` and `mohabbat/js/node/`.
