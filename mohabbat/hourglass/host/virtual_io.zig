@@ -197,6 +197,18 @@ pub const VirtualIoTable = struct {
         return true;
     }
 
+    pub fn tryRead(self: *VirtualIoTable, h: u64, dst: []u8) isize {
+        if ((h & (3 << 60)) != (1 << 60)) return -9; // EBADF
+        const p = self.pipeFor(h) orelse return 0;
+        const n = p.readRing(dst);
+        if (n > 0) {
+            p.drain();
+            return @intCast(n);
+        }
+        if (p.writers == 0) return 0; // EOF
+        return -11; // EAGAIN
+    }
+
     pub fn write(self: *VirtualIoTable, arena: *arena_mod.PalArena, ov: *pal_abi.Overlapped, h: u64, src: []const u8) bool {
         if ((h & (3 << 60)) != (2 << 60)) return false;
         const p = self.pipeFor(h) orelse {

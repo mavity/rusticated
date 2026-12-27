@@ -57,10 +57,12 @@ pub const SYS_nanosleep: u64 = 101;
 pub const SYS_clock_gettime: u64 = 113;
 pub const SYS_clock_getres: u64 = 114;
 pub const SYS_sched_yield: u64 = 124;
+pub const SYS_kill: u64 = 129;
 pub const SYS_tgkill: u64 = 131;
 pub const SYS_sigaltstack: u64 = 132;
 pub const SYS_rt_sigaction: u64 = 134;
 pub const SYS_rt_sigprocmask: u64 = 135;
+pub const SYS_rt_sigreturn: u64 = 139;
 pub const SYS_setpgid: u64 = 154;
 pub const SYS_getpgid: u64 = 155;
 pub const SYS_getsid: u64 = 156;
@@ -78,25 +80,52 @@ pub const SYS_getgid: u64 = 176;
 pub const SYS_getegid: u64 = 177;
 pub const SYS_gettid: u64 = 178;
 pub const SYS_sysinfo: u64 = 179;
+pub const SYS_socket: u64 = 198;
+pub const SYS_bind: u64 = 200;
+pub const SYS_listen: u64 = 201;
+pub const SYS_accept: u64 = 202;
+pub const SYS_connect: u64 = 203;
+pub const SYS_getsockname: u64 = 204;
+pub const SYS_getpeername: u64 = 205;
+pub const SYS_sendto: u64 = 206;
+pub const SYS_recvfrom: u64 = 207;
+pub const SYS_setsockopt: u64 = 208;
+pub const SYS_getsockopt: u64 = 209;
+pub const SYS_shutdown: u64 = 210;
 pub const SYS_brk: u64 = 214;
 pub const SYS_munmap: u64 = 215;
+pub const SYS_clone: u64 = 220;
+pub const SYS_execve: u64 = 221;
 pub const SYS_mmap: u64 = 222;
 pub const SYS_mprotect: u64 = 226;
 pub const SYS_madvise: u64 = 233;
+pub const SYS_accept4: u64 = 242;
+pub const SYS_wait4: u64 = 260;
 pub const SYS_prlimit64: u64 = 261;
 pub const SYS_renameat2: u64 = 276;
 pub const SYS_getrandom: u64 = 278;
+pub const SYS_clone3: u64 = 435;
+
+pub const SIGPAGE_VA: u64 = 0x0000_7FFF_F000_0000;
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_SETTLS: u64 = 0x0008_0000;
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
 const ENOENT: u64 = @bitCast(@as(i64, -2));
+const EBADF: u64 = @bitCast(@as(i64, -9));
+const ECHILD: u64 = @bitCast(@as(i64, -10));
 const EAGAIN: u64 = @bitCast(@as(i64, -11));
-const ENOSYS: u64 = @bitCast(@as(i64, -38));
+const ENOMEM: u64 = @bitCast(@as(i64, -12));
 const EFAULT: u64 = @bitCast(@as(i64, -14));
 const EINVAL: u64 = @bitCast(@as(i64, -22));
 const EMFILE: u64 = @bitCast(@as(i64, -24));
 const ENOTTY: u64 = @bitCast(@as(i64, -25));
 const ESPIPE: u64 = @bitCast(@as(i64, -29));
-const ENOMEM: u64 = @bitCast(@as(i64, -12));
-const EBADF: u64 = @bitCast(@as(i64, -9));
+const ENOSYS: u64 = @bitCast(@as(i64, -38));
+const ENOTSOCK: u64 = @bitCast(@as(i64, -88));
+const EAFNOSUPPORT: u64 = @bitCast(@as(i64, -97));
 
 pub const WriteCallback = *const fn (?*anyopaque, u32, []const u8) isize;
 pub const ReadCallback = *const fn (?*anyopaque, u32, []u8) isize;
@@ -105,6 +134,17 @@ pub const ThreadState = enum(u8) {
     runnable = 0,
     waiting_io = 1,
     exited = 2,
+    waiting_futex = 3,
+    waiting_child = 4,
+};
+
+pub const GuestThread = struct {
+    active: bool = false,
+    tid: u32 = 1,
+    state: ThreadState = .runnable,
+    futex_addr: u64 = 0,
+    clear_child_tid: u64 = 0,
+    cpu: [CpuSlots.TOTAL_SLOTS]u64 = @splat(0),
 };
 
 pub const StepStatus = enum(u8) {
@@ -124,6 +164,12 @@ const PendingIoKind = enum(u8) {
     status_only = 6, // mkdirat, unlinkat, renameat2, ftruncate
     readlink = 7,
     getdents = 8,
+    net_open = 9,
+    net_accept = 10,
+    exec_open = 11,
+    exec_read = 12,
+    exec_interp_open = 13,
+    exec_interp_read = 14,
 };
 
 pub const PendingIo = struct {
@@ -136,6 +182,11 @@ pub const PendingIo = struct {
     io_buf: [4096]u8 = undefined,
     io_buf2: [512]u8 = undefined,
     stat_buf: pal_abi.AbiStat = .{},
+    exec_file_h: u64 = 0,
+    exec_elf: arena_mod.PalVec(u8) = .{},
+    exec_interp: arena_mod.PalVec(u8) = .{},
+    exec_prog: [256]u8 = @splat(0),
+    exec_prog_len: usize = 0,
 };
 
 pub const FdKind = enum(u8) {
@@ -149,6 +200,7 @@ pub const FdKind = enum(u8) {
     proc_version = 7,
     proc_maps = 8,
     epoll = 9,
+    pal_socket = 10,
 };
 
 pub const FdEntry = struct {
@@ -157,6 +209,9 @@ pub const FdEntry = struct {
     pipe_idx: u16 = 0,
     flags: u32 = 0,
     offset: u64 = 0,
+    sock_addr: [64]u8 = @splat(0),
+    sock_addr_len: u8 = 0,
+    sock_port: u16 = 0,
 };
 
 fn palErrToLinux(err: u32) u64 {
@@ -219,6 +274,21 @@ const CachedBlock = struct {
     func: func_mod.IrFunc = .{},
 };
 
+pub const ForkedChild = struct {
+    pid: u32 = 0,
+    exited: bool = false,
+    exit_code: i32 = 0,
+    mmu: sv48.AddressSpace,
+    tlb_storage: []soft_tlb.SoftTlbEntry,
+    tlb: soft_tlb.SoftTlb,
+    cpu: [CpuSlots.TOTAL_SLOTS]u64 = @splat(0),
+    fds: [64]FdEntry = @splat(.{}),
+    sig_handlers: [64]u64 = @splat(0),
+    sig_mask: u64 = 0,
+    cwd_buf: [256]u8 = @splat(0),
+    cwd_len: usize = 1,
+};
+
 pub const LinuxGuest = struct {
     arena: *arena_mod.PalArena,
     phys: sv48.PhysAlloc,
@@ -227,6 +297,8 @@ pub const LinuxGuest = struct {
     tlb: soft_tlb.SoftTlb,
     cpu: [CpuSlots.TOTAL_SLOTS]u64 = @splat(0),
     blocks: arena_mod.PalVec(CachedBlock) = .{},
+    pid: u32 = 1,
+    ppid: u32 = 0,
     exited: bool = false,
     exit_code: i32 = 0,
     thread_state: ThreadState = .runnable,
@@ -246,7 +318,20 @@ pub const LinuxGuest = struct {
     sig_handlers: [64]u64 = @splat(0),
     sig_mask: u64 = 0,
     epoll_fds: [16]struct { used: bool = false, fd: u32 = 0, events: u32 = 0, data: u64 = 0 } = @splat(.{}),
+    threads: [8]GuestThread = initThreads(),
+    cur_tid_idx: usize = 0,
+    next_tid: u32 = 2,
+    forked_children: arena_mod.PalVec(*ForkedChild) = .{},
+    next_child_pid: u32 = 2,
+    wait_wstatus_va: u64 = 0,
+    wait_target_pid: i32 = -1,
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
+
+    fn initThreads() [8]GuestThread {
+        var t: [8]GuestThread = @splat(.{});
+        t[0] = .{ .active = true, .tid = 1, .state = .runnable };
+        return t;
+    }
 
     fn initCwd() [256]u8 {
         var b: [256]u8 = @splat(0);
@@ -286,7 +371,7 @@ pub const LinuxGuest = struct {
         if (fd_num >= self.fds.len) return -9;
         const entry = &self.fds[@intCast(fd_num)];
         switch (entry.kind) {
-            .closed, .pipe_read, .proc_version, .proc_maps, .pal_file, .epoll => return -9,
+            .closed, .pipe_read, .proc_version, .proc_maps, .pal_file, .epoll, .pal_socket => return -9,
             .dev_null, .dev_zero => return @intCast(data.len),
             .stdio => {
                 if (self.write_fn) |wf| return wf(self.write_ctx, @truncate(entry.host_fd), data);
@@ -310,7 +395,7 @@ pub const LinuxGuest = struct {
         if (fd_num >= self.fds.len) return -9;
         const entry = &self.fds[@intCast(fd_num)];
         switch (entry.kind) {
-            .closed, .pipe_write, .epoll => return -9,
+            .closed, .pipe_write, .epoll, .pal_socket => return -9,
             .dev_null => return 0,
             .dev_zero => {
                 @memset(out, 0);
@@ -375,11 +460,116 @@ pub const LinuxGuest = struct {
     }
 
     pub fn deinit(self: *LinuxGuest) void {
+        self.pending_io.exec_elf.deinit(self.arena);
+        self.pending_io.exec_interp.deinit(self.arena);
+        for (self.forked_children.items) |ch| {
+            ch.mmu.deinit(self.arena, &self.phys, &ch.tlb);
+            self.arena.freeSlice(ch.tlb_storage);
+            self.arena.destroy(ch);
+        }
+        self.forked_children.deinit(self.arena);
         for (self.blocks.items) |*b| b.func.deinit(self.arena);
         self.blocks.deinit(self.arena);
         self.mmu.deinit(self.arena, &self.phys, &self.tlb);
         self.arena.freeSlice(self.tlb_storage);
         self.phys.deinit();
+    }
+
+    /// Maps the 4 KiB `[sigpage]` sigreturn trampoline at `SIGPAGE_VA`:
+    ///   mov x8, #139 (SYS_rt_sigreturn)
+    ///   svc #0
+    fn mapSigPage(self: *LinuxGuest) void {
+        if (!self.mmu.mapAnonRange(&self.phys, &self.tlb, SIGPAGE_VA, sv48.PAGE, sv48.PTE_R | sv48.PTE_W | sv48.PTE_X)) return;
+        var tramp: [8]u8 = undefined;
+        std.mem.writeInt(u32, tramp[0..4], 0xD280_1168, .little); // mov x8, #139
+        std.mem.writeInt(u32, tramp[4..8], 0xD400_0001, .little); // svc #0
+        _ = self.mmu.copyIn(&self.phys, &self.tlb, SIGPAGE_VA, &tramp);
+    }
+
+    /// Delivers `sig` to a registered guest user signal handler via `[sigpage]`,
+    /// saving the full `cpu` register file onto the guest stack.
+    pub fn deliverSignal(self: *LinuxGuest, sig: u32) bool {
+        if (sig == 0 or sig >= 64) return false;
+        const handler = self.sig_handlers[sig];
+        if (handler == 1) return true; // SIG_IGN
+        if (handler == 0) return false; // SIG_DFL
+        const frame_size: u64 = @sizeOf(@TypeOf(self.cpu)); // 102 * 8 = 816 (16-byte aligned)
+        const new_sp = (self.cpu[CpuSlots.SP] -% frame_size) & ~@as(u64, 15);
+        const raw: [*]const u8 = @ptrCast(&self.cpu);
+        if (self.mmu.copyIn(&self.phys, &self.tlb, new_sp, raw[0..frame_size]) != .none) return false;
+        self.cpu[CpuSlots.SP] = new_sp;
+        self.cpu[0] = sig;
+        self.cpu[30] = SIGPAGE_VA; // LR -> rt_sigreturn trampoline
+        self.cpu[CpuSlots.PC] = handler;
+        return true;
+    }
+
+    /// Switches to the next runnable `CLONE_VM` guest thread, if any.
+    fn switchToNextRunnableThread(self: *LinuxGuest) bool {
+        self.threads[self.cur_tid_idx].cpu = self.cpu;
+        self.threads[self.cur_tid_idx].state = self.thread_state;
+        const n = self.threads.len;
+        for (1..n + 1) |step_i| {
+            const idx = (self.cur_tid_idx + step_i) % n;
+            if (self.threads[idx].active and self.threads[idx].state == .runnable) {
+                self.cur_tid_idx = idx;
+                self.cpu = self.threads[idx].cpu;
+                self.thread_state = .runnable;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn wakeFutex(self: *LinuxGuest, uaddr: u64, max_wake: u32) u32 {
+        var woken: u32 = 0;
+        for (&self.threads) |*t| {
+            if (t.active and t.state == .waiting_futex and t.futex_addr == uaddr) {
+                t.state = .runnable;
+                t.futex_addr = 0;
+                t.cpu[0] = 0;
+                woken += 1;
+                if (woken >= max_wake) break;
+            }
+        }
+        return woken;
+    }
+
+    fn formatIpv4Port(ip: [4]u8, port: u16, out: []u8) usize {
+        var pos: usize = 0;
+        for (ip, 0..) |oct, oi| {
+            if (oi > 0 and pos < out.len) {
+                out[pos] = '.';
+                pos += 1;
+            }
+            pos += writeDecU16(oct, out[pos..]);
+        }
+        if (pos < out.len) {
+            out[pos] = ':';
+            pos += 1;
+        }
+        pos += writeDecU16(port, out[pos..]);
+        return pos;
+    }
+
+    fn writeDecU16(val: u16, out: []u8) usize {
+        var tmp: [5]u8 = undefined;
+        var n: usize = 0;
+        var v = val;
+        if (v == 0) {
+            if (out.len > 0) {
+                out[0] = '0';
+                return 1;
+            }
+            return 0;
+        }
+        while (v > 0) : (v /= 10) {
+            tmp[n] = @as(u8, @intCast(v % 10)) + '0';
+            n += 1;
+        }
+        const cp = @min(n, out.len);
+        for (0..cp) |i| out[i] = tmp[n - 1 - i];
+        return cp;
     }
 
     pub fn loadElf(
@@ -415,11 +605,16 @@ pub const LinuxGuest = struct {
         }
         const sp_res = elf_loader.setupInitialStack(&self.mmu, &self.phys, &self.tlb, &lres.ok, interp_base, argv, envp, @splat(0x42));
         if (sp_res.isErr()) return sp_res.err;
+        self.mapSigPage();
         @memset(&self.cpu, 0);
         self.cpu[CpuSlots.SP] = sp_res.ok;
         self.cpu[CpuSlots.PC] = entry_pc;
         self.exited = false;
         self.exit_code = 0;
+        self.thread_state = .runnable;
+        self.threads = initThreads();
+        self.cur_tid_idx = 0;
+        self.threads[0].cpu = self.cpu;
         return .none;
     }
 
@@ -431,7 +626,7 @@ pub const LinuxGuest = struct {
     fn svcCallback(ctx: ?*anyopaque, _: u16, _: []const u64, _: *u64) dispatch.HostCallOutcome {
         const self: *LinuxGuest = @ptrCast(@alignCast(ctx.?));
         self.handleSyscall();
-        if (self.thread_state == .waiting_io) return .suspend_fiber;
+        if (self.thread_state == .waiting_io or self.thread_state == .waiting_child) return .suspend_fiber;
         return .completed;
     }
 
@@ -539,11 +734,139 @@ pub const LinuxGuest = struct {
                     if (self.cpu[0] != EFAULT) self.cpu[0] = out_off;
                 }
             },
+            .net_open => {
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else {
+                    self.fds[self.pending_io.fd_slot].host_fd = cont;
+                    self.cpu[0] = 0;
+                }
+            },
+            .net_accept => {
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else {
+                    const nfd = self.allocFd(3) orelse {
+                        if (self.abi) |a| a.handle_close(cont);
+                        self.cpu[0] = EMFILE;
+                        self.pending_io.kind = .none;
+                        self.thread_state = .runnable;
+                        return true;
+                    };
+                    self.fds[nfd] = .{ .kind = .pal_socket, .host_fd = cont };
+                    self.cpu[0] = nfd;
+                }
+            },
+            .exec_open => {
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOENT;
+                    self.pending_io.kind = .none;
+                    self.thread_state = .runnable;
+                    return true;
+                };
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else {
+                    self.pending_io.exec_file_h = cont;
+                    self.pending_io.exec_elf.items.len = 0;
+                    self.pending_io.exec_interp.items.len = 0;
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .exec_read;
+                    a.read(&self.pending_io.ov, cont, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                    return self.pollPendingIo();
+                }
+            },
+            .exec_read => {
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOENT;
+                    self.pending_io.kind = .none;
+                    self.thread_state = .runnable;
+                    return true;
+                };
+                const n: usize = @intCast(@min(cont, self.pending_io.io_buf.len));
+                if (err != 0) {
+                    a.handle_close(self.pending_io.exec_file_h);
+                    self.cpu[0] = palErrToLinux(err);
+                } else if (n > 0) {
+                    _ = self.pending_io.exec_elf.appendSlice(self.arena, self.pending_io.io_buf[0..n]);
+                    self.pending_io.ov = .{};
+                    a.read(&self.pending_io.ov, self.pending_io.exec_file_h, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                    return self.pollPendingIo();
+                } else {
+                    a.handle_close(self.pending_io.exec_file_h);
+                    if (elf_loader.extractInterpPath(self.pending_io.exec_elf.items)) |ipath| {
+                        const cp = @min(ipath.len, self.pending_io.io_buf2.len);
+                        @memcpy(self.pending_io.io_buf2[0..cp], ipath[0..cp]);
+                        self.pending_io.ov = .{};
+                        self.pending_io.kind = .exec_interp_open;
+                        a.path_open(&self.pending_io.ov, &self.pending_io.io_buf2, cp, 0);
+                        return self.pollPendingIo();
+                    } else {
+                        self.finishExecve();
+                    }
+                }
+            },
+            .exec_interp_open => {
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOENT;
+                    self.pending_io.kind = .none;
+                    self.thread_state = .runnable;
+                    return true;
+                };
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else {
+                    self.pending_io.exec_file_h = cont;
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .exec_interp_read;
+                    a.read(&self.pending_io.ov, cont, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                    return self.pollPendingIo();
+                }
+            },
+            .exec_interp_read => {
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOENT;
+                    self.pending_io.kind = .none;
+                    self.thread_state = .runnable;
+                    return true;
+                };
+                const n: usize = @intCast(@min(cont, self.pending_io.io_buf.len));
+                if (err != 0) {
+                    a.handle_close(self.pending_io.exec_file_h);
+                    self.cpu[0] = palErrToLinux(err);
+                } else if (n > 0) {
+                    _ = self.pending_io.exec_interp.appendSlice(self.arena, self.pending_io.io_buf[0..n]);
+                    self.pending_io.ov = .{};
+                    a.read(&self.pending_io.ov, self.pending_io.exec_file_h, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                    return self.pollPendingIo();
+                } else {
+                    a.handle_close(self.pending_io.exec_file_h);
+                    self.finishExecve();
+                }
+            },
             .none => {},
         }
         self.pending_io.kind = .none;
         self.thread_state = .runnable;
         return true;
+    }
+
+    fn finishExecve(self: *LinuxGuest) void {
+        const new_mmu = sv48.AddressSpace.init(&self.phys) orelse {
+            self.cpu[0] = ENOMEM;
+            return;
+        };
+        for (self.blocks.items) |*b| b.func.deinit(self.arena);
+        self.blocks.items.len = 0;
+        self.mmu.deinit(self.arena, &self.phys, &self.tlb);
+        self.mmu = new_mmu;
+        const prog = self.pending_io.exec_prog[0..self.pending_io.exec_prog_len];
+        const argv = [_][]const u8{prog};
+        const interp: ?[]const u8 = if (self.pending_io.exec_interp.items.len > 0) self.pending_io.exec_interp.items else null;
+        if (self.loadElfWithInterp(self.pending_io.exec_elf.items, interp, &argv, &.{}) != .none) {
+            self.exited = true;
+            self.exit_code = 127;
+        }
     }
 
     fn handleSyscall(self: *LinuxGuest) void {
@@ -552,14 +875,31 @@ pub const LinuxGuest = struct {
         const a1 = self.cpu[1];
         const a2 = self.cpu[2];
         const a3 = self.cpu[3];
+        const a4 = self.cpu[4];
 
         switch (nr) {
-            SYS_exit, SYS_exit_group => {
+            SYS_exit => {
+                const cur = &self.threads[self.cur_tid_idx];
+                if (cur.clear_child_tid != 0) {
+                    const zero4 = [_]u8{ 0, 0, 0, 0 };
+                    _ = self.mmu.copyIn(&self.phys, &self.tlb, cur.clear_child_tid, &zero4);
+                    _ = self.wakeFutex(cur.clear_child_tid, 1);
+                }
+                cur.active = false;
+                cur.state = .exited;
+                self.thread_state = .exited;
+                if (!self.switchToNextRunnableThread()) {
+                    self.exit_code = @bitCast(@as(u32, @truncate(a0)));
+                    self.exited = true;
+                }
+            },
+            SYS_exit_group => {
                 self.exit_code = @bitCast(@as(u32, @truncate(a0)));
                 self.exited = true;
+                self.thread_state = .exited;
             },
             SYS_write => {
-                if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .pal_file) {
+                if (a0 < self.fds.len and (self.fds[@intCast(a0)].kind == .pal_file or self.fds[@intCast(a0)].kind == .pal_socket)) {
                     const a = self.abi orelse {
                         self.cpu[0] = EBADF;
                         return;
@@ -628,7 +968,7 @@ pub const LinuxGuest = struct {
                 self.cpu[0] = total;
             },
             SYS_read => {
-                if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .pal_file) {
+                if (a0 < self.fds.len and (self.fds[@intCast(a0)].kind == .pal_file or self.fds[@intCast(a0)].kind == .pal_socket)) {
                     const a = self.abi orelse {
                         self.cpu[0] = EBADF;
                         return;
@@ -916,10 +1256,318 @@ pub const LinuxGuest = struct {
                         return;
                     }
                     const cur = std.mem.readInt(u32, &cur_b, .little);
-                    self.cpu[0] = if (cur != @as(u32, @truncate(a2))) EAGAIN else 0;
+                    if (cur != @as(u32, @truncate(a2))) {
+                        self.cpu[0] = EAGAIN;
+                    } else {
+                        self.threads[self.cur_tid_idx].futex_addr = a0;
+                        self.thread_state = .waiting_futex;
+                        if (!self.switchToNextRunnableThread()) {
+                            // Single runnable thread left: avoid deadlock by returning 0.
+                            self.threads[self.cur_tid_idx].futex_addr = 0;
+                            self.thread_state = .runnable;
+                            self.cpu[0] = 0;
+                        }
+                    }
+                } else if (op == 1) { // FUTEX_WAKE
+                    self.cpu[0] = self.wakeFutex(a0, @truncate(a2));
                 } else {
                     self.cpu[0] = 0;
                 }
+            },
+            SYS_clone, SYS_clone3 => {
+                var flags: u64 = a0;
+                var stack: u64 = a1;
+                var parent_tid_va: u64 = a2;
+                var tls: u64 = a3;
+                var child_tid_va: u64 = a4;
+                if (nr == SYS_clone3) {
+                    var cl: [64]u8 = @splat(0);
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a0, &cl) != .none) {
+                        self.cpu[0] = EFAULT;
+                        return;
+                    }
+                    flags = std.mem.readInt(u64, cl[0..8], .little);
+                    child_tid_va = std.mem.readInt(u64, cl[16..24], .little);
+                    parent_tid_va = std.mem.readInt(u64, cl[24..32], .little);
+                    const stack_base = std.mem.readInt(u64, cl[40..48], .little);
+                    const stack_size = std.mem.readInt(u64, cl[48..56], .little);
+                    stack = stack_base +% stack_size;
+                    tls = std.mem.readInt(u64, cl[56..64], .little);
+                }
+                if ((flags & CLONE_VM) != 0) {
+                    // Spawn a cooperative CLONE_VM thread sharing `mmu` and `fds`.
+                    var slot_opt: ?usize = null;
+                    for (self.threads, 0..) |t, ti| {
+                        if (!t.active) {
+                            slot_opt = ti;
+                            break;
+                        }
+                    }
+                    const slot = slot_opt orelse {
+                        self.cpu[0] = ENOMEM;
+                        return;
+                    };
+                    const tid = self.next_tid;
+                    self.next_tid += 1;
+                    var child_cpu = self.cpu;
+                    child_cpu[0] = 0;
+                    if (stack != 0) child_cpu[CpuSlots.SP] = stack;
+                    if ((flags & CLONE_SETTLS) != 0) child_cpu[CpuSlots.TPIDR_EL0] = tls;
+                    self.threads[slot] = .{
+                        .active = true,
+                        .tid = tid,
+                        .state = .runnable,
+                        .clear_child_tid = if ((flags & CLONE_CHILD_CLEARTID) != 0) child_tid_va else 0,
+                        .cpu = child_cpu,
+                    };
+                    var tid_b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &tid_b, tid, .little);
+                    if ((flags & CLONE_PARENT_SETTID) != 0 and parent_tid_va != 0) {
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, parent_tid_va, &tid_b);
+                    }
+                    if ((flags & CLONE_CHILD_SETTID) != 0 and child_tid_va != 0) {
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, child_tid_va, &tid_b);
+                    }
+                    self.cpu[0] = tid;
+                } else {
+                    // POSIX fork via Sv48Mmu COW clone!
+                    const child_mmu = self.mmu.cloneCow(&self.phys, &self.tlb) orelse {
+                        self.cpu[0] = ENOMEM;
+                        return;
+                    };
+                    const ch_tlb_storage = self.arena.allocSlice(soft_tlb.SoftTlbEntry, 256) orelse {
+                        var m = child_mmu;
+                        m.deinit(self.arena, &self.phys, null);
+                        self.cpu[0] = ENOMEM;
+                        return;
+                    };
+                    const ch = self.arena.create(ForkedChild) orelse {
+                        var m = child_mmu;
+                        m.deinit(self.arena, &self.phys, null);
+                        self.arena.freeSlice(ch_tlb_storage);
+                        self.cpu[0] = ENOMEM;
+                        return;
+                    };
+                    const cpid = self.next_child_pid;
+                    self.next_child_pid += 1;
+                    var child_cpu = self.cpu;
+                    child_cpu[0] = 0;
+                    if (stack != 0) child_cpu[CpuSlots.SP] = stack;
+                    ch.* = .{
+                        .pid = cpid,
+                        .mmu = child_mmu,
+                        .tlb_storage = ch_tlb_storage,
+                        .tlb = soft_tlb.SoftTlb.init(ch_tlb_storage).?,
+                        .cpu = child_cpu,
+                        .fds = self.fds,
+                        .sig_handlers = self.sig_handlers,
+                        .sig_mask = self.sig_mask,
+                        .cwd_buf = self.cwd_buf,
+                        .cwd_len = self.cwd_len,
+                    };
+                    if (!self.forked_children.append(self.arena, ch)) {
+                        ch.mmu.deinit(self.arena, &self.phys, &ch.tlb);
+                        self.arena.freeSlice(ch.tlb_storage);
+                        self.arena.destroy(ch);
+                        self.cpu[0] = ENOMEM;
+                        return;
+                    }
+                    self.cpu[0] = cpid;
+                }
+            },
+            SYS_wait4 => {
+                // a0=pid, a1=wstatus_va, a2=options (WNOHANG=1)
+                const target_pid: i32 = @bitCast(@as(u32, @truncate(a0)));
+                const wnohang = (a2 & 1) != 0;
+                if (self.forked_children.items.len == 0) {
+                    self.cpu[0] = ECHILD;
+                    return;
+                }
+                if (self.tryReapChild(target_pid, a1)) return;
+                if (wnohang) {
+                    self.cpu[0] = 0;
+                } else {
+                    self.wait_target_pid = target_pid;
+                    self.wait_wstatus_va = a1;
+                    self.thread_state = .waiting_child;
+                }
+            },
+            SYS_execve => {
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOSYS;
+                    return;
+                };
+                var pbuf: [256]u8 = undefined;
+                const plen = self.readGuestCString(a0, &pbuf) orelse {
+                    self.cpu[0] = EFAULT;
+                    return;
+                };
+                @memcpy(self.pending_io.exec_prog[0..plen], pbuf[0..plen]);
+                self.pending_io.exec_prog_len = plen;
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .exec_open;
+                self.thread_state = .waiting_io;
+                a.path_open(&self.pending_io.ov, &self.pending_io.exec_prog, plen, 0);
+                _ = self.pollPendingIo();
+            },
+            SYS_socket => {
+                // a0=domain (AF_INET=2, AF_INET6=10, AF_UNIX=1), a1=type
+                const domain: u32 = @truncate(a0);
+                if (domain != 2 and domain != 10 and domain != 1) {
+                    self.cpu[0] = EAFNOSUPPORT;
+                    return;
+                }
+                const fd = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[fd] = .{ .kind = .pal_socket, .flags = @truncate(a1) };
+                self.cpu[0] = fd;
+            },
+            SYS_bind => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                var sa: [16]u8 = @splat(0);
+                const cp = @min(@as(usize, @intCast(a2)), sa.len);
+                if (cp < 8 or self.mmu.copyOut(&self.phys, &self.tlb, a1, sa[0..cp]) != .none) {
+                    self.cpu[0] = EFAULT;
+                    return;
+                }
+                const port = std.mem.readInt(u16, sa[2..4], .big);
+                const ip = [4]u8{ sa[4], sa[5], sa[6], sa[7] };
+                const e = &self.fds[@intCast(a0)];
+                e.sock_port = port;
+                e.sock_addr_len = @intCast(formatIpv4Port(ip, port, &e.sock_addr));
+                self.cpu[0] = 0;
+            },
+            SYS_listen => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                const a = self.abi orelse {
+                    self.cpu[0] = 0;
+                    return;
+                };
+                const e = &self.fds[@intCast(a0)];
+                const len = e.sock_addr_len;
+                @memcpy(self.pending_io.io_buf[0..len], e.sock_addr[0..len]);
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .net_open;
+                self.pending_io.fd_slot = @intCast(a0);
+                self.thread_state = .waiting_io;
+                // mode=1 => TCP listen
+                a.net_open(&self.pending_io.ov, &self.pending_io.io_buf, len, 1, 0);
+                _ = self.pollPendingIo();
+            },
+            SYS_connect => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOSYS;
+                    return;
+                };
+                var sa: [16]u8 = @splat(0);
+                const cp = @min(@as(usize, @intCast(a2)), sa.len);
+                if (cp < 8 or self.mmu.copyOut(&self.phys, &self.tlb, a1, sa[0..cp]) != .none) {
+                    self.cpu[0] = EFAULT;
+                    return;
+                }
+                const port = std.mem.readInt(u16, sa[2..4], .big);
+                const ip = [4]u8{ sa[4], sa[5], sa[6], sa[7] };
+                const len = formatIpv4Port(ip, port, &self.pending_io.io_buf);
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .net_open;
+                self.pending_io.fd_slot = @intCast(a0);
+                self.thread_state = .waiting_io;
+                // mode=0 => TCP connect
+                a.net_open(&self.pending_io.ov, &self.pending_io.io_buf, len, 0, 0);
+                _ = self.pollPendingIo();
+            },
+            SYS_accept, SYS_accept4 => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOSYS;
+                    return;
+                };
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .net_accept;
+                self.pending_io.fd_slot = @intCast(a0);
+                self.thread_state = .waiting_io;
+                a.net_accept(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd);
+                _ = self.pollPendingIo();
+            },
+            SYS_sendto => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOSYS;
+                    return;
+                };
+                const chunk: usize = @intCast(@min(a2, self.pending_io.io_buf.len));
+                if (chunk > 0 and self.mmu.copyOut(&self.phys, &self.tlb, a1, self.pending_io.io_buf[0..chunk]) != .none) {
+                    self.cpu[0] = EFAULT;
+                    return;
+                }
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .write;
+                self.pending_io.fd_slot = @intCast(a0);
+                self.thread_state = .waiting_io;
+                a.write(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd, &self.pending_io.io_buf, chunk);
+                _ = self.pollPendingIo();
+            },
+            SYS_recvfrom => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                const a = self.abi orelse {
+                    self.cpu[0] = ENOSYS;
+                    return;
+                };
+                const cap: usize = @intCast(@min(a2, self.pending_io.io_buf.len));
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .read;
+                self.pending_io.fd_slot = @intCast(a0);
+                self.pending_io.guest_buf_va = a1;
+                self.pending_io.guest_len = cap;
+                self.thread_state = .waiting_io;
+                a.read(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd, &self.pending_io.io_buf, cap);
+                _ = self.pollPendingIo();
+            },
+            SYS_setsockopt, SYS_getsockopt, SYS_shutdown => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                } else {
+                    self.cpu[0] = 0;
+                }
+            },
+            SYS_getsockname, SYS_getpeername => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind != .pal_socket) {
+                    self.cpu[0] = ENOTSOCK;
+                    return;
+                }
+                var sa: [16]u8 = @splat(0);
+                std.mem.writeInt(u16, sa[0..2], 2, .little); // AF_INET
+                std.mem.writeInt(u16, sa[2..4], self.fds[@intCast(a0)].sock_port, .big);
+                sa[4] = 127;
+                sa[7] = 1;
+                _ = self.mmu.copyIn(&self.phys, &self.tlb, a1, &sa);
+                if (a2 != 0) {
+                    var sz: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &sz, 16, .little);
+                    _ = self.mmu.copyIn(&self.phys, &self.tlb, a2, &sz);
+                }
+                self.cpu[0] = 0;
             },
             SYS_mkdirat => {
                 const a = self.abi orelse {
@@ -1265,21 +1913,36 @@ pub const LinuxGuest = struct {
                 }
                 self.cpu[0] = 0;
             },
-            SYS_tgkill => {
-                // Self-signal (e.g., abort() sends SIGABRT=6) terminates cleanly with 128+sig.
-                const sig: i32 = @intCast(a2 & 0x3F);
+            SYS_kill, SYS_tgkill => {
+                const sig: u32 = @truncate((if (nr == SYS_kill) a1 else a2) & 0x3F);
                 if (sig != 0) {
+                    if (self.deliverSignal(sig)) {
+                        return; // PC redirected to guest signal handler; x0 = sig
+                    }
                     self.exited = true;
-                    self.exit_code = 128 + sig;
+                    self.exit_code = 128 + @as(i32, @intCast(sig));
                     self.thread_state = .exited;
                 }
                 self.cpu[0] = 0;
             },
-            SYS_set_tid_address => {
-                self.cpu[0] = 1; // tid = 1
+            SYS_rt_sigreturn => {
+                const frame_size: usize = @sizeOf(@TypeOf(self.cpu));
+                var saved: [CpuSlots.TOTAL_SLOTS]u64 = undefined;
+                const dst: [*]u8 = @ptrCast(&saved);
+                if (self.mmu.copyOut(&self.phys, &self.tlb, self.cpu[CpuSlots.SP], dst[0..frame_size]) != .none) {
+                    self.exited = true;
+                    self.exit_code = 139;
+                    return;
+                }
+                self.cpu = saved;
             },
-            SYS_getpid, SYS_gettid => self.cpu[0] = 1,
-            SYS_getppid => self.cpu[0] = 0,
+            SYS_set_tid_address => {
+                self.threads[self.cur_tid_idx].clear_child_tid = a0;
+                self.cpu[0] = self.threads[self.cur_tid_idx].tid;
+            },
+            SYS_getpid => self.cpu[0] = self.pid,
+            SYS_gettid => self.cpu[0] = self.threads[self.cur_tid_idx].tid,
+            SYS_getppid => self.cpu[0] = self.ppid,
             SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid => self.cpu[0] = 1000,
             SYS_getrandom => {
                 const len: usize = @intCast(@min(a1, 256));
@@ -1321,8 +1984,10 @@ pub const LinuxGuest = struct {
                         const p = &self.pipes[e.pipe_idx];
                         if (p.writers > 0) p.writers -= 1;
                         if (p.readers == 0 and p.writers == 0) p.used = false;
-                    } else if (e.kind == .pal_file) {
-                        if (self.abi) |a| a.handle_close(e.host_fd);
+                    } else if (e.kind == .pal_file or e.kind == .pal_socket) {
+                        if (self.abi) |a| {
+                            if (e.host_fd != 0) a.handle_close(e.host_fd);
+                        }
                     }
                     self.fds[@intCast(a0)] = .{};
                     self.cpu[0] = 0;
@@ -1349,11 +2014,138 @@ pub const LinuxGuest = struct {
         return &self.blocks.items[self.blocks.items.len - 1].func;
     }
 
-    /// Non-blocking step: harvests any completed async `Overlapped` I/O, then
-    /// executes up to `max_blocks` lifted AArch64 basic blocks. Immediately
-    /// returns `.suspended` whenever a syscall parks on an async PAL `Overlapped`.
+    fn tryReapChild(self: *LinuxGuest, target_pid: i32, wstatus_va: u64) bool {
+        for (self.forked_children.items, 0..) |ch, idx| {
+            if (!ch.exited) continue;
+            if (target_pid > 0 and ch.pid != @as(u32, @intCast(target_pid))) continue;
+            const cpid = ch.pid;
+            const wstatus: u32 = (@as(u32, @bitCast(ch.exit_code)) & 0xFF) << 8;
+            if (wstatus_va != 0) {
+                var ws: [4]u8 = undefined;
+                std.mem.writeInt(u32, &ws, wstatus, .little);
+                _ = self.mmu.copyIn(&self.phys, &self.tlb, wstatus_va, &ws);
+            }
+            ch.mmu.deinit(self.arena, &self.phys, &ch.tlb);
+            self.arena.freeSlice(ch.tlb_storage);
+            self.arena.destroy(ch);
+            const last = self.forked_children.items.len - 1;
+            self.forked_children.items[idx] = self.forked_children.items[last];
+            self.forked_children.items.len = last;
+            self.cpu[0] = cpid;
+            return true;
+        }
+        return false;
+    }
+
+    fn stepForkedChildren(self: *LinuxGuest, child_blocks: usize) void {
+        for (self.forked_children.items) |ch| {
+            if (ch.exited) continue;
+            // Swap parent/child address space & CPU state, step child, then swap back.
+            const p_mmu = self.mmu;
+            const p_tlb = self.tlb;
+            const p_cpu = self.cpu;
+            const p_fds = self.fds;
+            const p_pid = self.pid;
+            const p_ppid = self.ppid;
+            const p_exited = self.exited;
+            const p_exit_code = self.exit_code;
+            const p_tstate = self.thread_state;
+            const p_sig_h = self.sig_handlers;
+            const p_sig_m = self.sig_mask;
+            const p_cwd = self.cwd_buf;
+            const p_cwd_l = self.cwd_len;
+
+            self.mmu = ch.mmu;
+            self.tlb = ch.tlb;
+            self.cpu = ch.cpu;
+            self.fds = ch.fds;
+            self.pid = ch.pid;
+            self.ppid = p_pid;
+            self.exited = false;
+            self.exit_code = 0;
+            self.thread_state = .runnable;
+            self.sig_handlers = ch.sig_handlers;
+            self.sig_mask = ch.sig_mask;
+            self.cwd_buf = ch.cwd_buf;
+            self.cwd_len = ch.cwd_len;
+
+            // Invalidate parent cached blocks if child ran at different mapping; lift fresh blocks.
+            var env: dispatch.InterpEnv = .{
+                .arena = self.arena,
+                .globals = &self.cpu,
+                .soft_tlb = &self.tlb,
+                .tlb_fill_ctx = self,
+                .tlb_fill_fn = tlbFillCallback,
+                .host = .{ .ctx = self, .call_fn = svcCallback },
+                .jit_cache = self.jit_cache,
+            };
+            var fiber: frame_mod.Fiber = .{};
+            defer fiber.deinit(self.arena);
+            var cnt: usize = 0;
+            while (!self.exited and self.thread_state == .runnable and cnt < child_blocks) : (cnt += 1) {
+                const pc = self.cpu[CpuSlots.PC];
+                const blk_fn = self.getOrLiftBlock(pc) orelse {
+                    self.exited = true;
+                    self.exit_code = 139;
+                    break;
+                };
+                fiber.top_frame = null;
+                fiber.call_depth = 0;
+                if (fiber.pushFrame(self.arena, blk_fn, &.{}, 0, false) != .none) break;
+                const st = dispatch.runFiber(&env, &fiber);
+                if (st == .trapped) {
+                    self.exited = true;
+                    self.exit_code = 139;
+                    break;
+                }
+                if (st == .suspended) break;
+            }
+
+            ch.mmu = self.mmu;
+            ch.tlb = self.tlb;
+            ch.cpu = self.cpu;
+            ch.fds = self.fds;
+            ch.exited = self.exited;
+            ch.exit_code = self.exit_code;
+            ch.sig_handlers = self.sig_handlers;
+            ch.sig_mask = self.sig_mask;
+            ch.cwd_buf = self.cwd_buf;
+            ch.cwd_len = self.cwd_len;
+
+            self.mmu = p_mmu;
+            self.tlb = p_tlb;
+            self.cpu = p_cpu;
+            self.fds = p_fds;
+            self.pid = p_pid;
+            self.ppid = p_ppid;
+            self.exited = p_exited;
+            self.exit_code = p_exit_code;
+            self.thread_state = p_tstate;
+            self.sig_handlers = p_sig_h;
+            self.sig_mask = p_sig_m;
+            self.cwd_buf = p_cwd;
+            self.cwd_len = p_cwd_l;
+        }
+    }
+
+    /// Non-blocking step: harvests any completed async `Overlapped` I/O, steps
+    /// any COW-forked children, then executes up to `max_blocks` lifted AArch64
+    /// basic blocks across cooperative `CLONE_VM` threads.
     pub fn step(self: *LinuxGuest, max_blocks: usize) StepStatus {
         if (self.exited) return .exited;
+        if (self.forked_children.items.len > 0) {
+            self.stepForkedChildren(@max(max_blocks / 2, 16));
+        }
+        if (self.thread_state == .waiting_child) {
+            if (self.tryReapChild(self.wait_target_pid, self.wait_wstatus_va)) {
+                self.thread_state = .runnable;
+            } else if (self.forked_children.items.len == 0) {
+                self.cpu[0] = ECHILD;
+                self.thread_state = .runnable;
+            } else {
+                return .yielded;
+            }
+        }
         if (!self.pollPendingIo()) return .suspended;
 
         var env: dispatch.InterpEnv = .{
@@ -1388,7 +2180,14 @@ pub const LinuxGuest = struct {
                 self.last_error = fiber.last_error;
                 return .trapped;
             }
-            if (st == .suspended) return .suspended;
+            if (st == .suspended) {
+                if (self.thread_state == .waiting_child) return .yielded;
+                return .suspended;
+            }
+            // Cooperative time-slice rotation across CLONE_VM threads every 8 blocks.
+            if ((count & 7) == 7) {
+                _ = self.switchToNextRunnableThread();
+            }
         }
         return if (self.exited) .exited else .yielded;
     }
@@ -1605,4 +2404,142 @@ test "LinuxGuest parks on incomplete async PalAbiTable Overlapped and resumes on
     try std.testing.expect(fd >= 3);
     try std.testing.expectEqual(FdKind.pal_file, guest.fds[@intCast(fd)].kind);
     try std.testing.expectEqual(@as(u64, 99), guest.fds[@intCast(fd)].host_fd);
+}
+
+test "LinuxGuest supports COW fork + wait4, [sigpage] signal delivery + rt_sigreturn, and CLONE_VM + futex" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var guest = LinuxGuest.init(&arena, arena_mod.TestBacking.vtable(), 4 * 1024 * 1024).?;
+    defer guest.deinit();
+
+    const code_va: u64 = 0x0040_0000;
+    const stack_va: u64 = 0x0080_0000;
+    try std.testing.expect(guest.mmu.mapAnonRange(&guest.phys, &guest.tlb, code_va, sv48.PAGE, sv48.PTE_R | sv48.PTE_W | sv48.PTE_X));
+    try std.testing.expect(guest.mmu.mapAnonRange(&guest.phys, &guest.tlb, stack_va, sv48.PAGE * 2, sv48.PTE_R | sv48.PTE_W));
+    guest.mapSigPage();
+
+    // 1) Signal delivery + [sigpage] rt_sigreturn:
+    //   handler at code_va + 0x00:
+    //     str x0, [x20, #0]  (0xF9000280) ; record received signum at [x20]
+    //     ret                (0xD65F03C0) ; returns to SIGPAGE_VA -> rt_sigreturn
+    //   main at code_va + 0x10:
+    //     mov x0, #1         (0xD2800020)
+    //     mov x1, #1         (0xD2800021)
+    //     mov x2, #10        (0xD2800142) ; SIGUSR1
+    //     mov x8, #131       (0xD2801068) ; SYS_tgkill
+    //     svc #0             (0xD4000001)
+    //     mov x0, #55        (0xD28006E0)
+    //     mov x8, #94        (0xD2800BC8) ; SYS_exit_group
+    //     svc #0             (0xD4000001)
+    const sig_insns = [_]u32{
+        0xF900_0280, // str x0, [x20]
+        0xD65F_03C0, // ret
+        0xD503_201F, // nop
+        0xD503_201F, // nop
+        0xD280_0020, // mov x0, #1
+        0xD280_0021, // mov x1, #1
+        0xD280_0142, // mov x2, #10
+        0xD280_1068, // mov x8, #131 (SYS_tgkill)
+        0xD400_0001, // svc #0
+        0xD280_06E0, // mov x0, #55
+        0xD280_0BC8, // mov x8, #94 (SYS_exit_group)
+        0xD400_0001, // svc #0
+    };
+    var sig_bytes: [sig_insns.len * 4]u8 = undefined;
+    for (sig_insns, 0..) |w, i| std.mem.writeInt(u32, sig_bytes[i * 4 ..][0..4], w, .little);
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, code_va, &sig_bytes));
+
+    guest.sig_handlers[10] = code_va; // SIGUSR1 -> handler
+    guest.cpu[20] = stack_va; // scratch addr for handler
+    guest.cpu[CpuSlots.SP] = stack_va + 4096;
+    guest.cpu[CpuSlots.PC] = code_va + 0x10;
+    try std.testing.expectEqual(StepStatus.exited, guest.step(32));
+    try std.testing.expectEqual(@as(i32, 55), guest.exit_code);
+    var got_sig: [8]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, stack_va, &got_sig));
+    try std.testing.expectEqual(@as(u64, 10), std.mem.readInt(u64, &got_sig, .little));
+
+    // 2) COW fork + wait4:
+    //   code_va + 0x100:
+    //     mov x0, #17        (0xD2800220) ; SIGCHLD (no CLONE_VM -> COW fork)
+    //     mov x1, #0         (0xD2800001)
+    //     mov x8, #220       (0xD2801B88) ; SYS_clone
+    //     svc #0             (0xD4000001)
+    //     cbnz x0, +12       (0xB5000060) ; parent -> +12 (wait4)
+    //     mov x0, #77        (0xD28009A0) ; child exit code 77
+    //     mov x8, #94        (0xD2800BC8) ; SYS_exit_group
+    //     svc #0             (0xD4000001)
+    //     mov x1, x20        (0xAA1403E1) ; parent: wstatus_va = x20
+    //     mov x2, #0         (0xD2800002)
+    //     mov x8, #260       (0xD2802088) ; SYS_wait4
+    //     svc #0             (0xD4000001)
+    //     mov x8, #94        (0xD2800BC8) ; exit_group(reaped_pid)
+    //     svc #0             (0xD4000001)
+    const fork_insns = [_]u32{
+        0xD280_0220, // mov x0, #17
+        0xD280_0001, // mov x1, #0
+        0xD280_1B88, // mov x8, #220 (SYS_clone)
+        0xD400_0001, // svc #0
+        0xB500_0080, // cbnz x0, +16 -> parent at +0x120
+        0xD280_09A0, // mov x0, #77
+        0xD280_0BC8, // mov x8, #94
+        0xD400_0001, // svc #0
+        0xAA14_03E1, // mov x1, x20 (wstatus_va)
+        0xD280_0002, // mov x2, #0
+        0xD280_2088, // mov x8, #260 (SYS_wait4)
+        0xD400_0001, // svc #0
+        0xD280_0BC8, // mov x8, #94 (exit_group(reaped_pid))
+        0xD400_0001, // svc #0
+    };
+    var fork_bytes: [fork_insns.len * 4]u8 = undefined;
+    for (fork_insns, 0..) |w, i| std.mem.writeInt(u32, fork_bytes[i * 4 ..][0..4], w, .little);
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, code_va + 0x100, &fork_bytes));
+
+    guest.exited = false;
+    guest.exit_code = 0;
+    guest.thread_state = .runnable;
+    guest.cpu[20] = stack_va + 64;
+    guest.cpu[CpuSlots.SP] = stack_va + 4096;
+    guest.cpu[CpuSlots.PC] = code_va + 0x100;
+    var steps: usize = 0;
+    while (!guest.exited and steps < 16) : (steps += 1) {
+        _ = guest.step(32);
+    }
+    try std.testing.expect(guest.exited);
+    try std.testing.expectEqual(@as(i32, 2), guest.exit_code); // reaped child pid == 2
+    var ws_b: [4]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, stack_va + 64, &ws_b));
+    try std.testing.expectEqual(@as(u32, 77 << 8), std.mem.readInt(u32, &ws_b, .little));
+
+    // 3) CLONE_VM thread + FUTEX_WAIT / FUTEX_WAKE:
+    guest.exited = false;
+    guest.thread_state = .runnable;
+    guest.threads = LinuxGuest.initThreads();
+    guest.cur_tid_idx = 0;
+    guest.cpu[8] = SYS_clone;
+    guest.cpu[0] = CLONE_VM;
+    guest.cpu[1] = stack_va + 6000;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 2), guest.cpu[0]);
+    try std.testing.expect(guest.threads[1].active);
+    const f_va = stack_va + 128;
+    const one4 = [_]u8{ 1, 0, 0, 0 };
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, f_va, &one4));
+    // Thread 0 waits on futex -> parks and switches to thread 1.
+    guest.cpu[8] = SYS_futex;
+    guest.cpu[0] = f_va;
+    guest.cpu[1] = 0; // FUTEX_WAIT
+    guest.cpu[2] = 1;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(usize, 1), guest.cur_tid_idx);
+    try std.testing.expectEqual(ThreadState.waiting_futex, guest.threads[0].state);
+    // Thread 1 wakes thread 0.
+    guest.cpu[8] = SYS_futex;
+    guest.cpu[0] = f_va;
+    guest.cpu[1] = 1; // FUTEX_WAKE
+    guest.cpu[2] = 1;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 1), guest.cpu[0]);
+    try std.testing.expectEqual(ThreadState.runnable, guest.threads[0].state);
 }

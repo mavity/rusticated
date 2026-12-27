@@ -143,6 +143,7 @@ const ChildLinuxProc = struct {
     guest: linux_abi.LinuxGuest,
     vio: *virtual_io.VirtualIoTable,
     arena: *arena_mod.PalArena,
+    in_read_h: u64 = 0,
     out_write_h: u64 = 0,
     err_write_h: u64 = 0,
     wait_ov: ?*pal_abi.Overlapped = null,
@@ -155,6 +156,12 @@ const ChildLinuxProc = struct {
         var tmp_ov: pal_abi.Overlapped = .{};
         _ = self.vio.write(self.arena, &tmp_ov, h, data);
         return @intCast(data.len);
+    }
+
+    fn onGuestRead(ctx: ?*anyopaque, fd: u32, out: []u8) isize {
+        const self: *ChildLinuxProc = @ptrCast(@alignCast(ctx.?));
+        if (fd != 0 or self.in_read_h == 0) return 0;
+        return self.vio.tryRead(self.in_read_h, out);
     }
 };
 
@@ -283,6 +290,8 @@ pub const ChildProcManager = struct {
         child.guest.abi = abi;
         child.guest.write_ctx = child;
         child.guest.write_fn = ChildLinuxProc.onGuestWrite;
+        child.guest.read_ctx = child;
+        child.guest.read_fn = ChildLinuxProc.onGuestRead;
 
         var parsed = parseSpawnConfig(arena, probe.cfg_copy) orelse {
             child.guest.deinit();
@@ -305,13 +314,23 @@ pub const ChildProcManager = struct {
             return;
         }
 
+        const in_pipe = self.vio.createPipe(arena) orelse {
+            child.guest.deinit();
+            arena.destroy(child);
+            virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
         const out_pipe = self.vio.createPipe(arena) orelse {
+            _ = self.vio.close(arena, in_pipe.read_h);
+            _ = self.vio.close(arena, in_pipe.write_h);
             child.guest.deinit();
             arena.destroy(child);
             virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
         const err_pipe = self.vio.createPipe(arena) orelse {
+            _ = self.vio.close(arena, in_pipe.read_h);
+            _ = self.vio.close(arena, in_pipe.write_h);
             _ = self.vio.close(arena, out_pipe.read_h);
             _ = self.vio.close(arena, out_pipe.write_h);
             child.guest.deinit();
@@ -319,11 +338,14 @@ pub const ChildProcManager = struct {
             virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
+        child.in_read_h = in_pipe.read_h;
         child.out_write_h = out_pipe.write_h;
         child.err_write_h = err_pipe.write_h;
 
         const idx: u64 = @intCast(self.children.items.len);
         if (!self.children.append(arena, child)) {
+            _ = self.vio.close(arena, in_pipe.read_h);
+            _ = self.vio.close(arena, in_pipe.write_h);
             _ = self.vio.close(arena, out_pipe.read_h);
             _ = self.vio.close(arena, out_pipe.write_h);
             _ = self.vio.close(arena, err_pipe.read_h);
@@ -335,9 +357,9 @@ pub const ChildProcManager = struct {
         }
 
         probe.parent_ov.child_handle = virtual_io.CHILD_PROC_TAG | idx;
+        probe.parent_ov.in_handle = in_pipe.write_h;
         probe.parent_ov.out_handle = out_pipe.read_h;
         probe.parent_ov.err_handle = err_pipe.read_h;
-        probe.parent_ov.in_handle = 0;
         probe.parent_ov.pty_handle = 0;
         virtual_io.completeOverlapped(&probe.parent_ov.header, 0, 0, 0);
         self.did_progress = true;
@@ -459,6 +481,10 @@ pub const ChildProcManager = struct {
             }
             if (c.guest.exited and !c.finished_notified) {
                 c.finished_notified = true;
+                if (c.in_read_h != 0) {
+                    _ = self.vio.close(arena, c.in_read_h);
+                    c.in_read_h = 0;
+                }
                 if (c.out_write_h != 0) {
                     _ = self.vio.close(arena, c.out_write_h);
                     c.out_write_h = 0;
@@ -625,6 +651,7 @@ test "ChildProcManager spawns AArch64 ELF64 asynchronously, captures stdout pipe
     try std.testing.expect((wait_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
     try std.testing.expectEqual(@as(u64, 42), wait_ov.continued);
 
+    try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
     try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));
     try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.err_handle));
     try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.child_handle));
