@@ -92,6 +92,30 @@ pub const A64Insn = union(enum) {
         rn: u5,
         rd: u5,
     },
+    mul_wide: struct {
+        kind: enum(u3) { smaddl = 0, smsubl = 1, umaddl = 2, umsubl = 3, smulh = 4, umulh = 5 },
+        rm: u5,
+        ra: u5,
+        rn: u5,
+        rd: u5,
+    },
+    adc_sbc: struct {
+        sf: u1,
+        is_sub: bool,
+        set_flags: bool,
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    ccmp: struct {
+        sf: u1,
+        is_cmn: bool,
+        is_imm: bool,
+        rm_or_imm: u5,
+        cond: u4,
+        rn: u5,
+        nzcv: u4,
+    },
     shift_reg: struct {
         sf: u1,
         kind: ShiftKind,
@@ -693,6 +717,53 @@ pub fn decode(word: u32) A64Insn {
         } };
     }
 
+    // Widening & high multiply: SMADDL / SMSUBL / UMADDL / UMSUBL / SMULH / UMULH
+    if ((word & 0xFF00_0000) == 0x9B00_0000) {
+        const op31: u3 = @truncate((word >> 21) & 7);
+        const o0: u1 = @truncate((word >> 15) & 1);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "mul_wide"), "kind") = switch (op31) {
+            1 => if (o0 == 0) .smaddl else .smsubl,
+            5 => if (o0 == 0) .umaddl else .umsubl,
+            2 => if (o0 == 0) .smulh else null,
+            6 => if (o0 == 0) .umulh else null,
+            else => null,
+        };
+        if (kind_opt) |k| {
+            return .{ .mul_wide = .{
+                .kind = k,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .ra = @truncate((word >> 10) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // ADC / ADCS / SBC / SBCS: sf op S 11010000 rm 000000 rn rd
+    if ((word & 0x1FE0_FC00) == 0x1A00_0000) {
+        return .{ .adc_sbc = .{
+            .sf = @truncate(word >> 31),
+            .is_sub = ((word >> 30) & 1) != 0,
+            .set_flags = ((word >> 29) & 1) != 0,
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // CCMP / CCMN (reg & imm): sf op 1 11010010 rm/imm5 cond is_imm 0 rn 0 nzcv
+    if ((word & 0x3FE0_0410) == 0x3A40_0000) {
+        return .{ .ccmp = .{
+            .sf = @truncate(word >> 31),
+            .is_cmn = ((word >> 30) & 1) == 0,
+            .is_imm = ((word >> 11) & 1) != 0,
+            .rm_or_imm = @truncate((word >> 16) & 0x1F),
+            .cond = @truncate((word >> 12) & 0xF),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .nzcv = @truncate(word & 0xF),
+        } };
+    }
+
     // Conditional select: CSEL / CSINC / CSINV / CSNEG
     if ((word & 0x1FE0_0800) == 0x1A80_0000) {
         return .{ .csel = .{
@@ -723,23 +794,21 @@ pub fn decode(word: u32) A64Insn {
         } };
     }
 
-    // Load/Store register pair (LDP / STP): opc 101 0 mode L imm7 rt2 rn rt
+    // Load/Store register pair (LDP / STP / LDNP / STNP): opc 101 0 mode L imm7 rt2 rn rt
     if ((word & 0x3E00_0000) == 0x2800_0000) {
         const mode_raw: u2 = @truncate((word >> 23) & 3);
-        if (mode_raw >= 1) {
-            const is_64 = (word >> 31) != 0;
-            const scale: i32 = if (is_64) 8 else 4;
-            const imm7: i32 = @intCast(sext(7, word >> 15));
-            return .{ .ldp_stp = .{
-                .is_load = ((word >> 22) & 1) != 0,
-                .is_64 = is_64,
-                .mode = @enumFromInt(mode_raw),
-                .offset = imm7 * scale,
-                .rn = @truncate((word >> 5) & 0x1F),
-                .rt = @truncate(word & 0x1F),
-                .rt2 = @truncate((word >> 10) & 0x1F),
-            } };
-        }
+        const is_64 = (word >> 31) != 0;
+        const scale: i32 = if (is_64) 8 else 4;
+        const imm7: i32 = @intCast(sext(7, word >> 15));
+        return .{ .ldp_stp = .{
+            .is_load = ((word >> 22) & 1) != 0,
+            .is_64 = is_64,
+            .mode = if (mode_raw == 0) .signed_off else @enumFromInt(mode_raw),
+            .offset = imm7 * scale,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rt = @truncate(word & 0x1F),
+            .rt2 = @truncate((word >> 10) & 0x1F),
+        } };
     }
 
     // SIMD/FP Load/Store unsigned offset: size 111 1 01 opc imm12 rn rt
@@ -796,17 +865,17 @@ pub fn decode(word: u32) A64Insn {
         } };
     }
 
-    // SIMD/FP Load/Store pair (LDP / STP S/D/Q): opc 101 1 mode L imm7 rt2 rn rt
+    // SIMD/FP Load/Store pair (LDP / STP / LDNP / STNP S/D/Q): opc 101 1 mode L imm7 rt2 rn rt
     if ((word & 0x3E00_0000) == 0x2C00_0000) {
         const mode_raw: u2 = @truncate((word >> 23) & 3);
         const opc: u2 = @truncate(word >> 30);
-        if (mode_raw >= 1 and opc <= 2) {
+        if (opc <= 2) {
             const width: u8 = @as(u8, 4) << opc;
             const imm7: i32 = @intCast(sext(7, word >> 15));
             return .{ .fp_ldp_stp = .{
                 .is_load = ((word >> 22) & 1) != 0,
                 .width = width,
-                .mode = @enumFromInt(mode_raw),
+                .mode = if (mode_raw == 0) .signed_off else @enumFromInt(mode_raw),
                 .offset = imm7 * @as(i32, width),
                 .rn = @truncate((word >> 5) & 0x1F),
                 .rt = @truncate(word & 0x1F),

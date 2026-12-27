@@ -638,7 +638,8 @@ pub const LinuxGuest = struct {
         if ((flags & pal_abi.FLAG_COMPLETED) == 0) return false;
 
         const err = self.pending_io.ov.@"error";
-        const cont = self.pending_io.ov.continued;
+        const ext = self.pending_io.ov.result_ext;
+        const cont = ext;
         switch (self.pending_io.kind) {
             .openat => {
                 if (err != 0) {
@@ -647,7 +648,7 @@ pub const LinuxGuest = struct {
                     const slot = self.pending_io.fd_slot;
                     self.fds[slot] = .{
                         .kind = .pal_file,
-                        .host_fd = cont,
+                        .host_fd = ext,
                         .flags = self.pending_io.flags,
                         .offset = 0,
                     };
@@ -738,7 +739,7 @@ pub const LinuxGuest = struct {
                 if (err != 0) {
                     self.cpu[0] = palErrToLinux(err);
                 } else {
-                    self.fds[self.pending_io.fd_slot].host_fd = cont;
+                    self.fds[self.pending_io.fd_slot].host_fd = ext;
                     self.cpu[0] = 0;
                 }
             },
@@ -747,13 +748,13 @@ pub const LinuxGuest = struct {
                     self.cpu[0] = palErrToLinux(err);
                 } else {
                     const nfd = self.allocFd(3) orelse {
-                        if (self.abi) |a| a.handle_close(cont);
+                        if (self.abi) |a| a.handle_close(ext);
                         self.cpu[0] = EMFILE;
                         self.pending_io.kind = .none;
                         self.thread_state = .runnable;
                         return true;
                     };
-                    self.fds[nfd] = .{ .kind = .pal_socket, .host_fd = cont };
+                    self.fds[nfd] = .{ .kind = .pal_socket, .host_fd = ext };
                     self.cpu[0] = nfd;
                 }
             },
@@ -767,12 +768,12 @@ pub const LinuxGuest = struct {
                 if (err != 0) {
                     self.cpu[0] = palErrToLinux(err);
                 } else {
-                    self.pending_io.exec_file_h = cont;
+                    self.pending_io.exec_file_h = ext;
                     self.pending_io.exec_elf.items.len = 0;
                     self.pending_io.exec_interp.items.len = 0;
                     self.pending_io.ov = .{};
                     self.pending_io.kind = .exec_read;
-                    a.read(&self.pending_io.ov, cont, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                    a.read(&self.pending_io.ov, ext, &self.pending_io.io_buf, self.pending_io.io_buf.len);
                     return self.pollPendingIo();
                 }
             },
@@ -816,10 +817,10 @@ pub const LinuxGuest = struct {
                 if (err != 0) {
                     self.cpu[0] = palErrToLinux(err);
                 } else {
-                    self.pending_io.exec_file_h = cont;
+                    self.pending_io.exec_file_h = ext;
                     self.pending_io.ov = .{};
                     self.pending_io.kind = .exec_interp_read;
-                    a.read(&self.pending_io.ov, cont, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                    a.read(&self.pending_io.ov, ext, &self.pending_io.io_buf, self.pending_io.io_buf.len);
                     return self.pollPendingIo();
                 }
             },
@@ -938,6 +939,41 @@ pub const LinuxGuest = struct {
             },
             SYS_writev => {
                 const iov_cnt: usize = @intCast(@min(a2, 16));
+                if (a0 < self.fds.len and (self.fds[@intCast(a0)].kind == .pal_file or self.fds[@intCast(a0)].kind == .pal_socket)) {
+                    const a = self.abi orelse {
+                        self.cpu[0] = EBADF;
+                        return;
+                    };
+                    var total: usize = 0;
+                    for (0..iov_cnt) |vi| {
+                        var iov: [16]u8 = undefined;
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a1 + vi * 16, &iov) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        const base = std.mem.readInt(u64, iov[0..8], .little);
+                        const vlen: usize = @intCast(@min(std.mem.readInt(u64, iov[8..16], .little), self.pending_io.io_buf.len - total));
+                        if (vlen > 0) {
+                            if (self.mmu.copyOut(&self.phys, &self.tlb, base, self.pending_io.io_buf[total .. total + vlen]) != .none) {
+                                self.cpu[0] = EFAULT;
+                                return;
+                            }
+                            total += vlen;
+                        }
+                        if (total >= self.pending_io.io_buf.len) break;
+                    }
+                    if (total == 0) {
+                        self.cpu[0] = 0;
+                        return;
+                    }
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .write;
+                    self.pending_io.fd_slot = @intCast(a0);
+                    self.thread_state = .waiting_io;
+                    a.write(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd, &self.pending_io.io_buf, total);
+                    _ = self.pollPendingIo();
+                    return;
+                }
                 var total: usize = 0;
                 var tmp: [1024]u8 = undefined;
                 for (0..iov_cnt) |vi| {
@@ -2395,7 +2431,7 @@ test "LinuxGuest parks on incomplete async PalAbiTable Overlapped and resumes on
 
     // Simulate PAL async completion with host handle 99.
     MockPal.last_ov.?.@"error" = 0;
-    MockPal.last_ov.?.continued = 99;
+    MockPal.last_ov.?.result_ext = 99;
     @atomicStore(u32, &MockPal.last_ov.?.flags, pal_abi.FLAG_COMPLETED, .release);
 
     try std.testing.expect(guest.pollPendingIo());

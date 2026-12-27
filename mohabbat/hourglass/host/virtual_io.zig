@@ -7,14 +7,17 @@ const std = @import("std");
 const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
 
-/// High-bit tag distinguishing in-runtime virtual handles from OS PAL handles.
-pub const VIRTUAL_HANDLE_BIT: u64 = 1 << 62;
-pub const PIPE_READ_TAG: u64 = VIRTUAL_HANDLE_BIT | (1 << 60);
-pub const PIPE_WRITE_TAG: u64 = VIRTUAL_HANDLE_BIT | (2 << 60);
-pub const CHILD_PROC_TAG: u64 = VIRTUAL_HANDLE_BIT | (3 << 60);
+/// Positive 31-bit `i32`-safe tag distinguishing in-runtime virtual handles
+/// from OS PAL handles (safe even when `wasm32` guests store `child_handle` in `int`/`i32`).
+pub const VIRTUAL_HANDLE_BIT: u64 = 0x4000_0000;
+pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000;
+pub const HANDLE_INDEX_MASK: u64 = 0x00FF_FFFF;
+pub const PIPE_READ_TAG: u64 = 0x4100_0000;
+pub const PIPE_WRITE_TAG: u64 = 0x4200_0000;
+pub const CHILD_PROC_TAG: u64 = 0x4300_0000;
 
 pub inline fn isVirtualHandle(h: u64) bool {
-    return (h & VIRTUAL_HANDLE_BIT) != 0;
+    return (h & 0xFC00_0000) == VIRTUAL_HANDLE_BIT and (h >> 32) == 0;
 }
 
 pub inline fn completeOverlapped(ov: *pal_abi.Overlapped, err: u32, continued: u64, result_ext: u64) void {
@@ -80,7 +83,7 @@ pub const VirtualPipe = struct {
             if (self.len > 0) {
                 const n = self.readRing(op.buf_ptr[0..op.buf_len]);
                 shiftLeft(&self.pending_reads);
-                completeOverlapped(op.ov, 0, n, 0);
+                completeOverlapped(op.ov, 0, 0, n);
             } else if (self.writers == 0) {
                 shiftLeft(&self.pending_reads);
                 completeOverlapped(op.ov, 0, 0, 0); // EOF
@@ -96,7 +99,7 @@ pub const VirtualPipe = struct {
             } else if (self.len < CAP) {
                 const n = self.writeRing(op.buf_ptr[0..op.buf_len]);
                 shiftLeft(&self.pending_writes);
-                completeOverlapped(op.ov, 0, n, 0);
+                completeOverlapped(op.ov, 0, 0, n);
             } else {
                 break;
             }
@@ -114,7 +117,7 @@ pub const VirtualPipe = struct {
     pub fn submitRead(self: *VirtualPipe, arena: *arena_mod.PalArena, ov: *pal_abi.Overlapped, dst: []u8) void {
         if (self.len > 0) {
             const n = self.readRing(dst);
-            completeOverlapped(ov, 0, n, 0);
+            completeOverlapped(ov, 0, 0, n);
             self.drain();
             return;
         }
@@ -132,7 +135,7 @@ pub const VirtualPipe = struct {
         }
         if (self.len < CAP or src.len == 0) {
             const n = self.writeRing(src);
-            completeOverlapped(ov, 0, n, 0);
+            completeOverlapped(ov, 0, 0, n);
             self.drain();
             return;
         }
@@ -182,13 +185,13 @@ pub const VirtualIoTable = struct {
     }
 
     fn pipeFor(self: *VirtualIoTable, h: u64) ?*VirtualPipe {
-        const idx: usize = @intCast(h & 0x0FFF_FFFF_FFFF_FFFF);
+        const idx: usize = @intCast(h & HANDLE_INDEX_MASK);
         if (idx >= self.pipes.items.len) return null;
         return self.pipes.items[idx];
     }
 
     pub fn read(self: *VirtualIoTable, arena: *arena_mod.PalArena, ov: *pal_abi.Overlapped, h: u64, dst: []u8) bool {
-        if ((h & (3 << 60)) != (1 << 60)) return false;
+        if ((h & HANDLE_TAG_MASK) != PIPE_READ_TAG) return false;
         const p = self.pipeFor(h) orelse {
             completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
             return true;
@@ -198,7 +201,7 @@ pub const VirtualIoTable = struct {
     }
 
     pub fn tryRead(self: *VirtualIoTable, h: u64, dst: []u8) isize {
-        if ((h & (3 << 60)) != (1 << 60)) return -9; // EBADF
+        if ((h & HANDLE_TAG_MASK) != PIPE_READ_TAG) return -9; // EBADF
         const p = self.pipeFor(h) orelse return 0;
         const n = p.readRing(dst);
         if (n > 0) {
@@ -210,7 +213,7 @@ pub const VirtualIoTable = struct {
     }
 
     pub fn write(self: *VirtualIoTable, arena: *arena_mod.PalArena, ov: *pal_abi.Overlapped, h: u64, src: []const u8) bool {
-        if ((h & (3 << 60)) != (2 << 60)) return false;
+        if ((h & HANDLE_TAG_MASK) != PIPE_WRITE_TAG) return false;
         const p = self.pipeFor(h) orelse {
             completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
             return true;
@@ -221,11 +224,11 @@ pub const VirtualIoTable = struct {
 
     pub fn close(self: *VirtualIoTable, arena: *arena_mod.PalArena, h: u64) bool {
         if (!isVirtualHandle(h)) return false;
-        const tag = h & (3 << 60);
-        const idx: usize = @intCast(h & 0x0FFF_FFFF_FFFF_FFFF);
+        const tag = h & HANDLE_TAG_MASK;
+        const idx: usize = @intCast(h & HANDLE_INDEX_MASK);
         if (idx >= self.pipes.items.len) return true;
         const p = self.pipes.items[idx] orelse return true;
-        if (tag == (1 << 60)) p.closeReader() else if (tag == (2 << 60)) p.closeWriter();
+        if (tag == PIPE_READ_TAG) p.closeReader() else if (tag == PIPE_WRITE_TAG) p.closeWriter();
         if (p.readers == 0 and p.writers == 0) {
             p.deinit(arena);
             arena.destroy(p);
@@ -256,9 +259,9 @@ test "VirtualPipe completes async parked Overlapped reads when writer pushes dat
     var w_ov: pal_abi.Overlapped = .{};
     try std.testing.expect(vio.write(&arena, &w_ov, pair.write_h, "ASYNC"));
     try std.testing.expect((w_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
-    try std.testing.expectEqual(@as(u64, 5), w_ov.continued);
+    try std.testing.expectEqual(@as(u64, 5), w_ov.result_ext);
     try std.testing.expect((r_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
-    try std.testing.expectEqual(@as(u64, 5), r_ov.continued);
+    try std.testing.expectEqual(@as(u64, 5), r_ov.result_ext);
     try std.testing.expectEqualStrings("ASYNC", r_buf[0..5]);
 
     // Closing writer delivers EOF (0 bytes) to parked reader.
@@ -267,6 +270,6 @@ test "VirtualPipe completes async parked Overlapped reads when writer pushes dat
     try std.testing.expectEqual(@as(u32, 0), eof_ov.flags & pal_abi.FLAG_COMPLETED);
     try std.testing.expect(vio.close(&arena, pair.write_h));
     try std.testing.expect((eof_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
-    try std.testing.expectEqual(@as(u64, 0), eof_ov.continued);
+    try std.testing.expectEqual(@as(u64, 0), eof_ov.result_ext);
     try std.testing.expect(vio.close(&arena, pair.read_h));
 }

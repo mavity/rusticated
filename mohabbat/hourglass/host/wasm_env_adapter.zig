@@ -353,6 +353,7 @@ pub const WasmEnvAdapter = struct {
                         if (self.child_mgr.closeHandle(ar, args[0])) return .completed;
                     }
                 }
+                if (self.child_mgr.deferCloseIfChildFd(args[0])) return .completed;
                 if (self.arena) |ar| {
                     if (self.linear_mem) |slab| {
                         if (self.user_mounts.closeHandle(ar, slab, args[0])) return .completed;
