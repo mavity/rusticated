@@ -25,6 +25,7 @@ pub const codebuf = @import("backend/codebuf.zig");
 pub const aarch64 = @import("backend/aarch64.zig");
 pub const x86_64 = @import("backend/x86_64.zig");
 
+pub const jit_ssa_promote = @import("jit/ssa_promote.zig");
 pub const jit_rewrite = @import("jit/rewrite.zig");
 pub const jit_cse = @import("jit/cse.zig");
 pub const jit_prove = @import("jit/prove.zig");
@@ -60,6 +61,7 @@ test {
     _ = codebuf;
     _ = aarch64;
     _ = x86_64;
+    _ = jit_ssa_promote;
     _ = jit_rewrite;
     _ = jit_cse;
     _ = jit_prove;

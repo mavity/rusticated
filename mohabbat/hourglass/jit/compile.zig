@@ -14,6 +14,7 @@ const safepoint = @import("../ir/safepoint.zig");
 const codebuf = @import("../backend/codebuf.zig");
 const a64 = @import("../backend/aarch64.zig");
 const x64 = @import("../backend/x86_64.zig");
+const ssa_promote = @import("ssa_promote.zig");
 const rewrite = @import("rewrite.zig");
 const cse = @import("cse.zig");
 const prove = @import("prove.zig");
@@ -1469,11 +1470,13 @@ fn compileFuncInner(
     use_vmctx_abi: bool,
 ) errors.Result(CompiledFunc) {
     var stats: CompileStats = .{};
+    _ = ssa_promote.promoteLocals(arena, f);
     if (f.insts.items.len <= 4096) {
         stats.rewrites = rewrite.applyGenericRules(f);
         stats.cse_eliminated = cse.runCse(f);
     }
     stats.guards_eliminated = prove.runProve(f);
+    _ = ssa_promote.eliminateDeadCode(arena, f);
 
     var live = liveness.analyzeLiveness(arena, f) orelse return .{ .err = .out_of_memory };
     var alloc_res = regalloc.allocateRegisters(arena, f, &live, arch) orelse {

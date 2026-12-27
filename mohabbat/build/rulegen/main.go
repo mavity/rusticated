@@ -161,6 +161,14 @@ fn getConstI32(f: *const func_mod.IrFunc, v: ValueId) ?i32 {
     return @bitCast(inst.aux);
 }
 
+fn getConstI64(f: *const func_mod.IrFunc, v: ValueId) ?u64 {
+    if (v.isNone()) return null;
+    const inst = f.getInst(v);
+    if (inst.op != .const_i64) return null;
+    if (inst.aux >= f.const_u64.items.len) return null;
+    return f.const_u64.items[inst.aux];
+}
+
 fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
     for (f.insts.items) |*inst| {
         if (inst.arg0 == old_v) inst.arg0 = new_v;
@@ -198,6 +206,100 @@ pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
                 if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
                     const cv: ValueId = @enumFromInt(inst.aux);
                     inst.aux = @intFromEnum(remap_buf[cv.index()]);
+                }
+            }
+
+            // Constant folding & algebraic identities for binary i64 ops (Go int on WASM)
+            if (inst.ty == .i64 and !inst.arg0.isNone() and !inst.arg1.isNone()) {
+                if (getConstI64(f, inst.arg1)) |c1| {
+                    // Algebraic identities for i64 with RHS constant
+                    if ((inst.op == .add or inst.op == .sub or inst.op == .bit_or or inst.op == .bit_xor or inst.op == .shl or inst.op == .shr_u or inst.op == .shr_s) and c1 == 0) {
+                        const rep = inst.arg0;
+                        inst.op = .nop;
+                        inst.arg0 = .none;
+                        inst.arg1 = .none;
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
+                        total += 1;
+                        changed = true;
+                        continue;
+                    }
+                    if (inst.op == .mul and c1 == 1) {
+                        const rep = inst.arg0;
+                        inst.op = .nop;
+                        inst.arg0 = .none;
+                        inst.arg1 = .none;
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
+                        total += 1;
+                        changed = true;
+                        continue;
+                    }
+                    if (inst.op == .mul and c1 == 2) {
+                        inst.op = .add;
+                        inst.arg1 = inst.arg0;
+                        inst.flags = op_mod.Opcode.add.defaultFlags();
+                        total += 1;
+                        changed = true;
+                        continue;
+                    }
+                    if (inst.op == .bit_and and c1 == 0xFFFF_FFFF_FFFF_FFFF) {
+                        const rep = inst.arg0;
+                        inst.op = .nop;
+                        inst.arg0 = .none;
+                        inst.arg1 = .none;
+                        if (use_remap) {
+                            remap_buf[i] = rep;
+                            remapped += 1;
+                        } else {
+                            replaceAllUses(f, self_id, rep);
+                        }
+                        total += 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+                if (getConstI64(f, inst.arg0)) |c0| {
+                    if (getConstI64(f, inst.arg1)) |c1| {
+                        const folded: ?u64 = switch (inst.op) {
+                            .add => c0 +% c1,
+                            .sub => c0 -% c1,
+                            .mul => c0 *% c1,
+                            .bit_and => c0 & c1,
+                            .bit_or => c0 | c1,
+                            .bit_xor => c0 ^ c1,
+                            .shl => c0 << @as(u6, @truncate(c1)),
+                            .shr_u => c0 >> @as(u6, @truncate(c1)),
+                            else => null,
+                        };
+                        if (folded) |res| {
+                            if (inst.aux < f.const_u64.items.len and inst.op == .const_i64) {
+                                f.const_u64.items[inst.aux] = res;
+                            } else if (f.getInst(inst.arg0).aux < f.const_u64.items.len and c0 == res) {
+                                const rep = inst.arg0;
+                                inst.op = .nop;
+                                inst.arg0 = .none;
+                                inst.arg1 = .none;
+                                if (use_remap) {
+                                    remap_buf[i] = rep;
+                                    remapped += 1;
+                                } else {
+                                    replaceAllUses(f, self_id, rep);
+                                }
+                                total += 1;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
 
