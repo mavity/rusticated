@@ -234,6 +234,40 @@ pub const AddressSpace = struct {
         return true;
     }
 
+    /// Updates protection bits on mapped pages in `[va, va+len)` and invalidates SoftTlb.
+    pub fn protectRange(self: *AddressSpace, phys: *PhysAlloc, tlb: ?*soft_tlb.SoftTlb, va: u64, len: u64, prot: u64) void {
+        var cur = va & PAGE_MASK;
+        const end = std.mem.alignForward(u64, va + len, PAGE);
+        const mask = prot & PROT_BITS;
+        while (cur < end) : (cur += PAGE) {
+            if (self.walkPte(phys, cur, false)) |pte_ptr| {
+                const pte = pte_ptr.*;
+                if ((pte & PTE_V) == 0) continue;
+                var new_pte = (pte & ~PROT_BITS) | mask;
+                if ((mask & PTE_W) == 0) new_pte &= ~PTE_COW;
+                pte_ptr.* = new_pte;
+                if (tlb) |t| t.invalidatePage(cur);
+            }
+        }
+    }
+
+    /// Unmaps pages in `[va, va+len)`, decrementing physical frame refcounts and flushing SoftTlb.
+    pub fn unmapRange(self: *AddressSpace, phys: *PhysAlloc, tlb: ?*soft_tlb.SoftTlb, va: u64, len: u64) void {
+        var cur = va & PAGE_MASK;
+        const end = std.mem.alignForward(u64, va + len, PAGE);
+        while (cur < end) : (cur += PAGE) {
+            if (self.walkPte(phys, cur, false)) |pte_ptr| {
+                const pte = pte_ptr.*;
+                if ((pte & PTE_V) == 0) continue;
+                if ((pte & PTE_RESV) == 0) {
+                    phys.decRef(ptePa(pte));
+                }
+                pte_ptr.* = 0;
+                if (tlb) |t| t.invalidatePage(cur);
+            }
+        }
+    }
+
     /// Resolves a Soft-TLB miss at `va` for `access`, performing demand-zero allocation
     /// or Copy-on-Write split as needed, and fills `tlb` on success.
     /// Returns the host address of `va` or `null` on page fault (`SIGSEGV`).

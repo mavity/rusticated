@@ -398,7 +398,63 @@ pub fn liftBasicBlock(
                         const c32 = out_func.appendInst(arena, b0, .{ .op = .clz, .ty = .i32, .flags = Opcode.clz.defaultFlags(), .arg0 = t32 }) orelse return .out_of_memory;
                         break :blk_c32 out_func.appendInst(arena, b0, .{ .op = .zext, .ty = .i64, .flags = Opcode.zext.defaultFlags(), .arg0 = c32 }) orelse return .out_of_memory;
                     },
-                    else => return .unimplemented,
+                    .rev16 => blk_r16: {
+                        const m_lo = out_func.emitConstI64(arena, b0, @bitCast(@as(u64, 0x00FF_00FF_00FF_00FF))) orelse return .out_of_memory;
+                        const m_hi = out_func.emitConstI64(arena, b0, @bitCast(@as(u64, 0xFF00_FF00_FF00_FF00))) orelse return .out_of_memory;
+                        const s8 = out_func.emitConstI64(arena, b0, 8) orelse return .out_of_memory;
+                        const lo = out_func.emitBinary(arena, b0, .bit_and, .i64, rn, m_lo) orelse return .out_of_memory;
+                        const hi = out_func.emitBinary(arena, b0, .bit_and, .i64, rn, m_hi) orelse return .out_of_memory;
+                        const shl8 = out_func.emitBinary(arena, b0, .shl, .i64, lo, s8) orelse return .out_of_memory;
+                        const shr8 = out_func.emitBinary(arena, b0, .shr_u, .i64, hi, s8) orelse return .out_of_memory;
+                        break :blk_r16 out_func.emitBinary(arena, b0, .bit_or, .i64, shl8, shr8) orelse return .out_of_memory;
+                    },
+                    .rev32 => blk_r32: {
+                        const m1 = out_func.emitConstI64(arena, b0, @bitCast(@as(u64, 0x00FF_00FF_00FF_00FF))) orelse return .out_of_memory;
+                        const m2 = out_func.emitConstI64(arena, b0, @bitCast(@as(u64, 0x0000_FFFF_0000_FFFF))) orelse return .out_of_memory;
+                        const s8 = out_func.emitConstI64(arena, b0, 8) orelse return .out_of_memory;
+                        const s16 = out_func.emitConstI64(arena, b0, 16) orelse return .out_of_memory;
+                        const a = out_func.emitBinary(arena, b0, .bit_and, .i64, out_func.emitBinary(arena, b0, .shr_u, .i64, rn, s8) orelse return .out_of_memory, m1) orelse return .out_of_memory;
+                        const b = out_func.emitBinary(arena, b0, .shl, .i64, out_func.emitBinary(arena, b0, .bit_and, .i64, rn, m1) orelse return .out_of_memory, s8) orelse return .out_of_memory;
+                        const sw1 = out_func.emitBinary(arena, b0, .bit_or, .i64, a, b) orelse return .out_of_memory;
+                        const c = out_func.emitBinary(arena, b0, .bit_and, .i64, out_func.emitBinary(arena, b0, .shr_u, .i64, sw1, s16) orelse return .out_of_memory, m2) orelse return .out_of_memory;
+                        const e = out_func.emitBinary(arena, b0, .shl, .i64, out_func.emitBinary(arena, b0, .bit_and, .i64, sw1, m2) orelse return .out_of_memory, s16) orelse return .out_of_memory;
+                        break :blk_r32 out_func.emitBinary(arena, b0, .bit_or, .i64, c, e) orelse return .out_of_memory;
+                    },
+                    .rev => blk_rv: {
+                        const m1 = out_func.emitConstI64(arena, b0, @bitCast(@as(u64, 0x00FF_00FF_00FF_00FF))) orelse return .out_of_memory;
+                        const m2 = out_func.emitConstI64(arena, b0, @bitCast(@as(u64, 0x0000_FFFF_0000_FFFF))) orelse return .out_of_memory;
+                        const s8 = out_func.emitConstI64(arena, b0, 8) orelse return .out_of_memory;
+                        const s16 = out_func.emitConstI64(arena, b0, 16) orelse return .out_of_memory;
+                        const a = out_func.emitBinary(arena, b0, .bit_and, .i64, out_func.emitBinary(arena, b0, .shr_u, .i64, rn, s8) orelse return .out_of_memory, m1) orelse return .out_of_memory;
+                        const b = out_func.emitBinary(arena, b0, .shl, .i64, out_func.emitBinary(arena, b0, .bit_and, .i64, rn, m1) orelse return .out_of_memory, s8) orelse return .out_of_memory;
+                        const sw1 = out_func.emitBinary(arena, b0, .bit_or, .i64, a, b) orelse return .out_of_memory;
+                        const c = out_func.emitBinary(arena, b0, .bit_and, .i64, out_func.emitBinary(arena, b0, .shr_u, .i64, sw1, s16) orelse return .out_of_memory, m2) orelse return .out_of_memory;
+                        const e = out_func.emitBinary(arena, b0, .shl, .i64, out_func.emitBinary(arena, b0, .bit_and, .i64, sw1, m2) orelse return .out_of_memory, s16) orelse return .out_of_memory;
+                        const sw2 = out_func.emitBinary(arena, b0, .bit_or, .i64, c, e) orelse return .out_of_memory;
+                        if (d.sf == 0) break :blk_rv sw2;
+                        const s32 = out_func.emitConstI64(arena, b0, 32) orelse return .out_of_memory;
+                        break :blk_rv out_func.emitBinary(arena, b0, .rotr, .i64, sw2, s32) orelse return .out_of_memory;
+                    },
+                    .rbit => blk_rb: {
+                        const pairs = [_]struct { mask: u64, shift: u6 }{
+                            .{ .mask = 0x5555_5555_5555_5555, .shift = 1 },
+                            .{ .mask = 0x3333_3333_3333_3333, .shift = 2 },
+                            .{ .mask = 0x0F0F_0F0F_0F0F_0F0F, .shift = 4 },
+                            .{ .mask = 0x00FF_00FF_00FF_00FF, .shift = 8 },
+                            .{ .mask = 0x0000_FFFF_0000_FFFF, .shift = 16 },
+                        };
+                        var cur = rn;
+                        for (pairs) |pr| {
+                            const mc = out_func.emitConstI64(arena, b0, @bitCast(pr.mask)) orelse return .out_of_memory;
+                            const sc = out_func.emitConstI64(arena, b0, pr.shift) orelse return .out_of_memory;
+                            const lo = out_func.emitBinary(arena, b0, .bit_and, .i64, out_func.emitBinary(arena, b0, .shr_u, .i64, cur, sc) orelse return .out_of_memory, mc) orelse return .out_of_memory;
+                            const hi = out_func.emitBinary(arena, b0, .shl, .i64, out_func.emitBinary(arena, b0, .bit_and, .i64, cur, mc) orelse return .out_of_memory, sc) orelse return .out_of_memory;
+                            cur = out_func.emitBinary(arena, b0, .bit_or, .i64, lo, hi) orelse return .out_of_memory;
+                        }
+                        if (d.sf == 0) break :blk_rb cur;
+                        const s32 = out_func.emitConstI64(arena, b0, 32) orelse return .out_of_memory;
+                        break :blk_rb out_func.emitBinary(arena, b0, .rotr, .i64, cur, s32) orelse return .out_of_memory;
+                    },
                 };
                 if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, false)) return .out_of_memory;
             },

@@ -19,19 +19,27 @@ const CpuSlots = arm64_tr.CpuSlots;
 
 // Linux arm64 (asm-generic) syscall numbers
 pub const SYS_getcwd: u64 = 17;
+pub const SYS_dup: u64 = 23;
+pub const SYS_dup3: u64 = 24;
 pub const SYS_fcntl: u64 = 25;
 pub const SYS_ioctl: u64 = 29;
+pub const SYS_openat: u64 = 56;
 pub const SYS_close: u64 = 57;
+pub const SYS_pipe2: u64 = 59;
 pub const SYS_read: u64 = 63;
 pub const SYS_write: u64 = 64;
+pub const SYS_readv: u64 = 65;
 pub const SYS_writev: u64 = 66;
 pub const SYS_exit: u64 = 93;
 pub const SYS_exit_group: u64 = 94;
 pub const SYS_set_tid_address: u64 = 96;
+pub const SYS_set_robust_list: u64 = 99;
 pub const SYS_clock_gettime: u64 = 113;
+pub const SYS_sched_yield: u64 = 124;
 pub const SYS_rt_sigaction: u64 = 134;
 pub const SYS_rt_sigprocmask: u64 = 135;
 pub const SYS_uname: u64 = 160;
+pub const SYS_getrlimit: u64 = 163;
 pub const SYS_getpid: u64 = 172;
 pub const SYS_getppid: u64 = 173;
 pub const SYS_getuid: u64 = 174;
@@ -39,6 +47,7 @@ pub const SYS_geteuid: u64 = 175;
 pub const SYS_getgid: u64 = 176;
 pub const SYS_getegid: u64 = 177;
 pub const SYS_gettid: u64 = 178;
+pub const SYS_sysinfo: u64 = 179;
 pub const SYS_brk: u64 = 214;
 pub const SYS_munmap: u64 = 215;
 pub const SYS_mmap: u64 = 222;
@@ -46,13 +55,43 @@ pub const SYS_mprotect: u64 = 226;
 pub const SYS_prlimit64: u64 = 261;
 pub const SYS_getrandom: u64 = 278;
 
+const ENOENT: u64 = @bitCast(@as(i64, -2));
 const ENOSYS: u64 = @bitCast(@as(i64, -38));
 const EFAULT: u64 = @bitCast(@as(i64, -14));
 const EINVAL: u64 = @bitCast(@as(i64, -22));
+const EMFILE: u64 = @bitCast(@as(i64, -24));
+const ENOTTY: u64 = @bitCast(@as(i64, -25));
 const ENOMEM: u64 = @bitCast(@as(i64, -12));
 const EBADF: u64 = @bitCast(@as(i64, -9));
 
 pub const WriteCallback = *const fn (?*anyopaque, u32, []const u8) isize;
+pub const ReadCallback = *const fn (?*anyopaque, u32, []u8) isize;
+
+pub const FdKind = enum(u8) {
+    closed = 0,
+    stdio = 1,
+    dev_null = 2,
+    dev_zero = 3,
+    pipe_read = 4,
+    pipe_write = 5,
+};
+
+pub const FdEntry = struct {
+    kind: FdKind = .closed,
+    host_fd: u32 = 0,
+    pipe_idx: u16 = 0,
+    flags: u32 = 0,
+};
+
+pub const PipeBuf = struct {
+    used: bool = false,
+    data: [4096]u8 = undefined,
+    rpos: usize = 0,
+    wpos: usize = 0,
+    len: usize = 0,
+    writers: u16 = 0,
+    readers: u16 = 0,
+};
 
 const CachedBlock = struct {
     pc: u64 = 0,
@@ -71,7 +110,78 @@ pub const LinuxGuest = struct {
     exit_code: i32 = 0,
     write_ctx: ?*anyopaque = null,
     write_fn: ?WriteCallback = null,
+    read_ctx: ?*anyopaque = null,
+    read_fn: ?ReadCallback = null,
+    fds: [64]FdEntry = initFds(),
+    pipes: [8]PipeBuf = @splat(.{}),
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
+
+    fn initFds() [64]FdEntry {
+        var fds: [64]FdEntry = @splat(.{});
+        fds[0] = .{ .kind = .stdio, .host_fd = 0 };
+        fds[1] = .{ .kind = .stdio, .host_fd = 1 };
+        fds[2] = .{ .kind = .stdio, .host_fd = 2 };
+        return fds;
+    }
+
+    fn allocFd(self: *LinuxGuest, min_fd: usize) ?usize {
+        var i = min_fd;
+        while (i < self.fds.len) : (i += 1) {
+            if (self.fds[i].kind == .closed) return i;
+        }
+        return null;
+    }
+
+    fn writeToFd(self: *LinuxGuest, fd_num: u64, data: []const u8) isize {
+        if (fd_num >= self.fds.len) return -9;
+        const entry = self.fds[@intCast(fd_num)];
+        switch (entry.kind) {
+            .closed, .pipe_read => return -9,
+            .dev_null, .dev_zero => return @intCast(data.len),
+            .stdio => {
+                if (self.write_fn) |wf| return wf(self.write_ctx, entry.host_fd, data);
+                return @intCast(data.len);
+            },
+            .pipe_write => {
+                const p = &self.pipes[entry.pipe_idx];
+                const avail = p.data.len - p.len;
+                const n = @min(data.len, avail);
+                for (0..n) |i| {
+                    p.data[p.wpos] = data[i];
+                    p.wpos = (p.wpos + 1) % p.data.len;
+                }
+                p.len += n;
+                return @intCast(n);
+            },
+        }
+    }
+
+    fn readFromFd(self: *LinuxGuest, fd_num: u64, out: []u8) isize {
+        if (fd_num >= self.fds.len) return -9;
+        const entry = self.fds[@intCast(fd_num)];
+        switch (entry.kind) {
+            .closed, .pipe_write => return -9,
+            .dev_null => return 0,
+            .dev_zero => {
+                @memset(out, 0);
+                return @intCast(out.len);
+            },
+            .stdio => {
+                if (self.read_fn) |rf| return rf(self.read_ctx, entry.host_fd, out);
+                return 0;
+            },
+            .pipe_read => {
+                const p = &self.pipes[entry.pipe_idx];
+                const n = @min(out.len, p.len);
+                for (0..n) |i| {
+                    out[i] = p.data[p.rpos];
+                    p.rpos = (p.rpos + 1) % p.data.len;
+                }
+                p.len -= n;
+                return @intCast(n);
+            },
+        }
+    }
 
     pub fn init(arena: *arena_mod.PalArena, phys_backing: arena_mod.BackingVtable, phys_bytes: usize) ?LinuxGuest {
         var phys = sv48.PhysAlloc.init(phys_backing, phys_bytes) orelse return null;
@@ -145,7 +255,6 @@ pub const LinuxGuest = struct {
                 self.exited = true;
             },
             SYS_write => {
-                const fd: u32 = @truncate(a0);
                 const len: usize = @intCast(@min(a2, 65536));
                 var tmp: [4096]u8 = undefined;
                 var written: usize = 0;
@@ -155,19 +264,168 @@ pub const LinuxGuest = struct {
                         self.cpu[0] = EFAULT;
                         return;
                     }
-                    if (self.write_fn) |wf| {
-                        const r = wf(self.write_ctx, fd, tmp[0..chunk]);
+                    const r = self.writeToFd(a0, tmp[0..chunk]);
+                    if (r < 0) {
+                        self.cpu[0] = @bitCast(@as(i64, r));
+                        return;
+                    }
+                    written += @intCast(r);
+                    if (@as(usize, @intCast(r)) < chunk) break;
+                }
+                self.cpu[0] = written;
+            },
+            SYS_writev => {
+                const iov_cnt: usize = @intCast(@min(a2, 16));
+                var total: usize = 0;
+                var tmp: [1024]u8 = undefined;
+                for (0..iov_cnt) |vi| {
+                    var iov: [16]u8 = undefined;
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a1 + vi * 16, &iov) != .none) {
+                        self.cpu[0] = EFAULT;
+                        return;
+                    }
+                    const base = std.mem.readInt(u64, iov[0..8], .little);
+                    const vlen: usize = @intCast(@min(std.mem.readInt(u64, iov[8..16], .little), 65536));
+                    var off: usize = 0;
+                    while (off < vlen) {
+                        const chunk = @min(vlen - off, tmp.len);
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, base + off, tmp[0..chunk]) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        const r = self.writeToFd(a0, tmp[0..chunk]);
                         if (r < 0) {
                             self.cpu[0] = @bitCast(@as(i64, r));
                             return;
                         }
-                        written += @intCast(r);
+                        off += @intCast(r);
+                        total += @intCast(r);
                         if (@as(usize, @intCast(r)) < chunk) break;
-                    } else {
-                        written += chunk;
                     }
                 }
-                self.cpu[0] = written;
+                self.cpu[0] = total;
+            },
+            SYS_read => {
+                const len: usize = @intCast(@min(a2, 65536));
+                var tmp: [4096]u8 = undefined;
+                const chunk = @min(len, tmp.len);
+                const r = self.readFromFd(a0, tmp[0..chunk]);
+                if (r < 0) {
+                    self.cpu[0] = @bitCast(@as(i64, r));
+                    return;
+                }
+                const n: usize = @intCast(r);
+                if (n > 0 and self.mmu.copyIn(&self.phys, &self.tlb, a1, tmp[0..n]) != .none) {
+                    self.cpu[0] = EFAULT;
+                    return;
+                }
+                self.cpu[0] = n;
+            },
+            SYS_openat => {
+                var pbuf: [256]u8 = @splat(0);
+                var plen: usize = 0;
+                while (plen < pbuf.len) : (plen += 1) {
+                    var ch: [1]u8 = undefined;
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a1 + plen, &ch) != .none) {
+                        self.cpu[0] = EFAULT;
+                        return;
+                    }
+                    if (ch[0] == 0) break;
+                    pbuf[plen] = ch[0];
+                }
+                const path = pbuf[0..plen];
+                if (std.mem.eql(u8, path, "/dev/null") or std.mem.eql(u8, path, "/dev/zero")) {
+                    const fd = self.allocFd(3) orelse {
+                        self.cpu[0] = EMFILE;
+                        return;
+                    };
+                    self.fds[fd] = .{ .kind = if (std.mem.eql(u8, path, "/dev/null")) .dev_null else .dev_zero };
+                    self.cpu[0] = fd;
+                } else {
+                    self.cpu[0] = ENOENT;
+                }
+            },
+            SYS_pipe2 => {
+                var pidx: ?u16 = null;
+                for (self.pipes, 0..) |p, pi| {
+                    if (!p.used) {
+                        pidx = @intCast(pi);
+                        break;
+                    }
+                }
+                const p_i = pidx orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                const rfd = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[rfd] = .{ .kind = .pipe_read, .pipe_idx = p_i };
+                const wfd = self.allocFd(rfd + 1) orelse {
+                    self.fds[rfd] = .{};
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[wfd] = .{ .kind = .pipe_write, .pipe_idx = p_i };
+                self.pipes[p_i] = .{ .used = true, .readers = 1, .writers = 1 };
+                var out: [8]u8 = undefined;
+                std.mem.writeInt(u32, out[0..4], @intCast(rfd), .little);
+                std.mem.writeInt(u32, out[4..8], @intCast(wfd), .little);
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a0, &out) == .none) 0 else EFAULT;
+            },
+            SYS_dup => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind == .closed) {
+                    self.cpu[0] = EBADF;
+                    return;
+                }
+                const nfd = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[nfd] = self.fds[@intCast(a0)];
+                self.cpu[0] = nfd;
+            },
+            SYS_dup3 => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind == .closed or a1 >= self.fds.len or a0 == a1) {
+                    self.cpu[0] = EINVAL;
+                    return;
+                }
+                self.fds[@intCast(a1)] = self.fds[@intCast(a0)];
+                self.cpu[0] = a1;
+            },
+            SYS_fcntl, SYS_sched_yield, SYS_set_robust_list => {
+                self.cpu[0] = 0;
+            },
+            SYS_ioctl => {
+                self.cpu[0] = ENOTTY;
+            },
+            SYS_clock_gettime => {
+                const ts: [16]u8 = @splat(0);
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &ts) == .none) 0 else EFAULT;
+            },
+            SYS_prlimit64 => {
+                if (a3 != 0) {
+                    var rl: [16]u8 = undefined;
+                    std.mem.writeInt(u64, rl[0..8], 8 << 20, .little);
+                    std.mem.writeInt(u64, rl[8..16], 8 << 20, .little);
+                    self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a3, &rl) == .none) 0 else EFAULT;
+                } else {
+                    self.cpu[0] = 0;
+                }
+            },
+            SYS_getrlimit => {
+                var rl: [16]u8 = undefined;
+                std.mem.writeInt(u64, rl[0..8], 8 << 20, .little);
+                std.mem.writeInt(u64, rl[8..16], 8 << 20, .little);
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &rl) == .none) 0 else EFAULT;
+            },
+            SYS_sysinfo => {
+                var si: [112]u8 = @splat(0);
+                std.mem.writeInt(u64, si[32..40], self.phys.mem.len, .little); // totalram
+                std.mem.writeInt(u64, si[40..48], self.phys.mem.len - self.phys.next_frame, .little); // freeram
+                std.mem.writeInt(u32, si[104..108], 1, .little); // mem_unit
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a0, &si) == .none) 0 else EFAULT;
             },
             SYS_brk => {
                 if (a0 == 0 or a0 < self.mmu.brk_start) {
@@ -204,7 +462,19 @@ pub const LinuxGuest = struct {
                 }
                 self.cpu[0] = va;
             },
-            SYS_munmap, SYS_mprotect, SYS_rt_sigaction, SYS_rt_sigprocmask => {
+            SYS_munmap => {
+                self.mmu.unmapRange(&self.phys, &self.tlb, a0, a1);
+                self.cpu[0] = 0;
+            },
+            SYS_mprotect => {
+                var prot: u64 = 0;
+                if ((a2 & 1) != 0) prot |= sv48.PTE_R;
+                if ((a2 & 2) != 0) prot |= sv48.PTE_W;
+                if ((a2 & 4) != 0) prot |= sv48.PTE_X;
+                self.mmu.protectRange(&self.phys, &self.tlb, a0, a1, prot);
+                self.cpu[0] = 0;
+            },
+            SYS_rt_sigaction, SYS_rt_sigprocmask => {
                 self.cpu[0] = 0;
             },
             SYS_set_tid_address => {
@@ -235,7 +505,24 @@ pub const LinuxGuest = struct {
                     self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a0, cwd) == .none) cwd.len else EFAULT;
                 }
             },
-            SYS_close => self.cpu[0] = if (a0 <= 2) 0 else EBADF,
+            SYS_close => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind == .closed) {
+                    self.cpu[0] = EBADF;
+                } else {
+                    const e = self.fds[@intCast(a0)];
+                    if (e.kind == .pipe_read) {
+                        const p = &self.pipes[e.pipe_idx];
+                        if (p.readers > 0) p.readers -= 1;
+                        if (p.readers == 0 and p.writers == 0) p.used = false;
+                    } else if (e.kind == .pipe_write) {
+                        const p = &self.pipes[e.pipe_idx];
+                        if (p.writers > 0) p.writers -= 1;
+                        if (p.readers == 0 and p.writers == 0) p.used = false;
+                    }
+                    self.fds[@intCast(a0)] = .{};
+                    self.cpu[0] = 0;
+                }
+            },
             else => self.cpu[0] = ENOSYS,
         }
     }
