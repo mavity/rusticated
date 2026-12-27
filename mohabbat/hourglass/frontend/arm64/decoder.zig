@@ -39,6 +39,44 @@ pub const A64Insn = union(enum) {
         rn: u5,
         rd: u5,
     },
+    logical_imm: struct {
+        sf: u1,
+        opc: u2, // 0=and, 1=orr, 2=eor, 3=ands
+        imm: u64,
+        rn: u5,
+        rd: u5,
+    },
+    add_sub_ext: struct {
+        sf: u1,
+        is_sub: bool,
+        set_flags: bool,
+        option: u3, // 0..3 uxtb/h/w/x, 4..7 sxtb/h/w/x
+        shift_amt: u3,
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    bitfield: struct {
+        sf: u1,
+        opc: u2, // 0=sbfm, 1=bfm, 2=ubfm
+        immr: u6,
+        imms: u6,
+        rn: u5,
+        rd: u5,
+    },
+    extr: struct {
+        sf: u1,
+        rm: u5,
+        imms: u6,
+        rn: u5,
+        rd: u5,
+    },
+    data1: struct {
+        sf: u1,
+        kind: enum(u3) { rbit = 0, rev16 = 1, rev32 = 2, rev = 3, clz = 4 },
+        rn: u5,
+        rd: u5,
+    },
     mov_wide: struct {
         sf: u1,
         opc: u2, // 0=movn, 2=movz, 3=movk
@@ -99,6 +137,48 @@ pub const A64Insn = union(enum) {
         rn: u5,
         rt: u5,
     },
+    ldr_str_imm9: struct {
+        is_load: bool,
+        is_signed: bool,
+        width: u8,
+        dst_64: bool,
+        mode: enum(u2) { unscaled = 0, post = 1, pre = 3 },
+        offset: i32,
+        rn: u5,
+        rt: u5,
+    },
+    ldr_str_reg: struct {
+        is_load: bool,
+        is_signed: bool,
+        width: u8,
+        dst_64: bool,
+        option: u3,
+        scale_shift: u3,
+        rm: u5,
+        rn: u5,
+        rt: u5,
+    },
+    ldr_literal: struct {
+        is_signed: bool,
+        width: u8,
+        offset: i64,
+        rt: u5,
+    },
+    exclusive: struct {
+        is_load: bool,
+        is_exclusive: bool,
+        width: u8,
+        rs: u5, // status reg for stxr/stlxr
+        rn: u5,
+        rt: u5,
+    },
+    lse_atomic: struct {
+        kind: enum(u3) { add = 0, clr = 1, eor = 2, set = 3, swp = 4, cas = 5 },
+        width: u8,
+        rs: u5,
+        rn: u5,
+        rt: u5,
+    },
     ldp_stp: struct {
         is_load: bool,
         is_64: bool,
@@ -133,6 +213,36 @@ pub const A64Insn = union(enum) {
 inline fn sext(comptime bits: comptime_int, raw: u32) i64 {
     const shift: u6 = 64 - bits;
     return @as(i64, @bitCast(@as(u64, raw) << shift)) >> shift;
+}
+
+/// ARMv8-A `DecodeBitMasks(N, imms, immr)` -> 64-bit bitmask immediate.
+pub fn decodeBitmask(sf: u1, n_bit: u1, imms: u6, immr: u6) ?u64 {
+    if (sf == 0 and n_bit != 0) return null;
+    const len: u6 = if (n_bit == 1) 6 else blk: {
+        const inv: u6 = ~imms;
+        if (inv == 0) return null;
+        break :blk @intCast(5 - @clz(inv));
+    };
+    if (len < 1) return null;
+    const esize: u7 = @as(u7, 1) << @as(u3, @intCast(len));
+    const levels: u6 = @truncate(esize - 1);
+    const s = imms & levels;
+    const r = immr & levels;
+    if (s == levels) return null;
+    const ones: u64 = (@as(u64, 1) << @as(u6, @truncate(s + 1))) - 1;
+    // Rotate `ones` right within `esize` bits by `r`.
+    var elem: u64 = if (r == 0) ones else blk_r: {
+        const sh_r: u6 = @truncate(r);
+        const sh_l: u6 = @truncate(esize - r);
+        const emask: u64 = if (esize == 64) ~@as(u64, 0) else ((@as(u64, 1) << @as(u6, @truncate(esize))) - 1);
+        break :blk_r ((ones >> sh_r) | (ones << sh_l)) & emask;
+    };
+    // Replicate `elem` across 64 bits.
+    var sz: u7 = esize;
+    while (sz < 64) : (sz <<= 1) {
+        elem |= elem << @as(u6, @truncate(sz));
+    }
+    return if (sf == 0) (elem & 0xFFFF_FFFF) else elem;
 }
 
 pub fn decode(word: u32) A64Insn {
@@ -222,6 +332,183 @@ pub fn decode(word: u32) A64Insn {
             .imm = if (sh == 1) imm12 << 12 else imm12,
             .rn = @truncate((word >> 5) & 0x1F),
             .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // Logical (immediate): sf opc 100100 N immr imms rn rd
+    if ((word & 0x1F80_0000) == 0x1200_0000) {
+        const sf: u1 = @truncate(word >> 31);
+        const n_bit: u1 = @truncate((word >> 22) & 1);
+        const immr: u6 = @truncate((word >> 16) & 0x3F);
+        const imms: u6 = @truncate((word >> 10) & 0x3F);
+        if (decodeBitmask(sf, n_bit, imms, immr)) |imm| {
+            return .{ .logical_imm = .{
+                .sf = sf,
+                .opc = @truncate((word >> 29) & 3),
+                .imm = imm,
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Bitfield (SBFM / BFM / UBFM): sf opc 100110 N immr imms rn rd
+    if ((word & 0x1F80_0000) == 0x1300_0000) {
+        const opc: u2 = @truncate((word >> 29) & 3);
+        if (opc <= 2) {
+            return .{ .bitfield = .{
+                .sf = @truncate(word >> 31),
+                .opc = opc,
+                .immr = @truncate((word >> 16) & 0x3F),
+                .imms = @truncate((word >> 10) & 0x3F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Extract (EXTR): sf 00 100111 N 0 rm imms rn rd
+    if ((word & 0x7FA0_0000) == 0x1380_0000) {
+        return .{ .extr = .{
+            .sf = @truncate(word >> 31),
+            .rm = @truncate((word >> 16) & 0x1F),
+            .imms = @truncate((word >> 10) & 0x3F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // ADD/SUB (extended register): sf op S 01011 00 1 rm option imm3 rn rd
+    if ((word & 0x1FE0_0000) == 0x0B20_0000) {
+        return .{ .add_sub_ext = .{
+            .sf = @truncate(word >> 31),
+            .is_sub = ((word >> 30) & 1) != 0,
+            .set_flags = ((word >> 29) & 1) != 0,
+            .option = @truncate((word >> 13) & 7),
+            .shift_amt = @truncate((word >> 10) & 7),
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // Data-processing (1 source): RBIT / REV16 / REV32 / REV / CLZ
+    if ((word & 0x5FFF_E000) == 0x5AC0_0000) {
+        const sf: u1 = @truncate(word >> 31);
+        const opc: u6 = @truncate((word >> 10) & 0x3F);
+        const rn: u5 = @truncate((word >> 5) & 0x1F);
+        const rd: u5 = @truncate(word & 0x1F);
+        switch (opc) {
+            0x00 => return .{ .data1 = .{ .sf = sf, .kind = .rbit, .rn = rn, .rd = rd } },
+            0x01 => return .{ .data1 = .{ .sf = sf, .kind = .rev16, .rn = rn, .rd = rd } },
+            0x02 => return .{ .data1 = .{ .sf = sf, .kind = if (sf == 0) .rev else .rev32, .rn = rn, .rd = rd } },
+            0x03 => return .{ .data1 = .{ .sf = sf, .kind = .rev, .rn = rn, .rd = rd } },
+            0x04 => return .{ .data1 = .{ .sf = sf, .kind = .clz, .rn = rn, .rd = rd } },
+            else => {},
+        }
+    }
+
+    // Load register (literal): opc 011 0 00 imm19 rt
+    if ((word & 0x3B00_0000) == 0x1800_0000) {
+        const opc: u2 = @truncate(word >> 30);
+        if (opc <= 2) {
+            return .{ .ldr_literal = .{
+                .is_signed = (opc == 2),
+                .width = if (opc == 1) 8 else 4,
+                .offset = sext(19, word >> 5) << 2,
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Load/Store unscaled (LDUR/STUR) and pre/post-indexed imm9: size 111 0 00 opc 0 imm9 mode rn rt
+    if ((word & 0x3B20_0000) == 0x3800_0000) {
+        const mode_bits: u2 = @truncate((word >> 10) & 3);
+        if (mode_bits == 0 or mode_bits == 1 or mode_bits == 3) {
+            const size: u2 = @truncate(word >> 30);
+            const opc: u2 = @truncate((word >> 22) & 3);
+            const width: u8 = @as(u8, 1) << size;
+            return .{ .ldr_str_imm9 = .{
+                .is_load = opc != 0,
+                .is_signed = opc >= 2,
+                .width = width,
+                .dst_64 = (size == 3) or (opc == 2),
+                .mode = @enumFromInt(mode_bits),
+                .offset = @intCast(sext(9, word >> 12)),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Load/Store register offset: size 111 0 00 opc 1 rm option S 10 rn rt
+    if ((word & 0x3B20_0C00) == 0x3820_0800) {
+        const size: u2 = @truncate(word >> 30);
+        const opc: u2 = @truncate((word >> 22) & 3);
+        const width: u8 = @as(u8, 1) << size;
+        const s_bit: u1 = @truncate((word >> 12) & 1);
+        return .{ .ldr_str_reg = .{
+            .is_load = opc != 0,
+            .is_signed = opc >= 2,
+            .width = width,
+            .dst_64 = (size == 3) or (opc == 2),
+            .option = @truncate((word >> 13) & 7),
+            .scale_shift = if (s_bit == 1) @as(u3, size) else 0,
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rt = @truncate(word & 0x1F),
+        } };
+    }
+
+    // Load/Store exclusive & acquire/release (LDXR/LDAXR/LDAR, STXR/STLXR/STLR)
+    if ((word & 0x3F00_0000) == 0x0800_0000) {
+        const size: u2 = @truncate(word >> 30);
+        const o2: u1 = @truncate((word >> 23) & 1);
+        const l_bit: u1 = @truncate((word >> 22) & 1);
+        const o1: u1 = @truncate((word >> 21) & 1);
+        if (o1 == 0) {
+            return .{ .exclusive = .{
+                .is_load = (l_bit == 1),
+                .is_exclusive = (o2 == 0),
+                .width = @as(u8, 1) << size,
+                .rs = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // LSE Atomics: LDADD/LDCLR/LDEOR/LDSET/SWP (size 111 0 00 A R 1 rs 0 opc 00 rn rt)
+    if ((word & 0x3F20_0C00) == 0x3820_0000) {
+        const size: u2 = @truncate(word >> 30);
+        const opc: u3 = @truncate((word >> 12) & 7);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "lse_atomic"), "kind") = switch (opc) {
+            0 => .add,
+            1 => .clr,
+            2 => .eor,
+            3 => .set,
+            else => if ((word & 0x0000_FC00) == 0x0000_8000) .swp else null,
+        };
+        if (kind_opt) |k| {
+            return .{ .lse_atomic = .{
+                .kind = k,
+                .width = @as(u8, 1) << size,
+                .rs = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // LSE CAS: size 001000 1 L 1 rs o0 11111 rn rt
+    if ((word & 0x3FA0_7C00) == 0x08A0_7C00) {
+        const size: u2 = @truncate(word >> 30);
+        return .{ .lse_atomic = .{
+            .kind = .cas,
+            .width = @as(u8, 1) << size,
+            .rs = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rt = @truncate(word & 0x1F),
         } };
     }
 
@@ -361,4 +648,19 @@ test "A64 decoder decodes ALU, branches, loads/stores, and SVC accurately" {
     const d3 = decode(ldr_w);
     try std.testing.expect(d3.ldr_str_uoff.is_load);
     try std.testing.expectEqual(@as(u32, 24), d3.ldr_str_uoff.offset);
+
+    // Logical immediate: `and x0, x1, #0xFF` -> sf=1, opc=0, N=1, immr=0, imms=7
+    try std.testing.expectEqual(@as(?u64, 0xFF), decodeBitmask(1, 1, 7, 0));
+    try std.testing.expectEqual(@as(?u64, 0xFFFF_FFFF_FFFF_F000), decodeBitmask(1, 1, 51, 52));
+
+    // Bitfield: `lsr x0, x1, #16` = UBFM x0, x1, #16, #63 = 0xD350FC20
+    const d_bf = decode(0xD350_FC20);
+    try std.testing.expectEqual(@as(u2, 2), d_bf.bitfield.opc);
+    try std.testing.expectEqual(@as(u6, 16), d_bf.bitfield.immr);
+    try std.testing.expectEqual(@as(u6, 63), d_bf.bitfield.imms);
+
+    // Pre-index store: `str x19, [sp, #-16]!` = 0xF81F0FF3
+    const d_pre = decode(0xF81F_0FF3);
+    try std.testing.expect(!d_pre.ldr_str_imm9.is_load);
+    try std.testing.expectEqual(@as(i32, -16), d_pre.ldr_str_imm9.offset);
 }

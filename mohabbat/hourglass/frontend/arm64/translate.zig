@@ -184,6 +184,33 @@ fn emitApplyShift(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId,
     return f.emitBinary(arena, blk, op, .i64, val, c);
 }
 
+fn emitExtend(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, val: ValueId, option: u3, shift_amt: u3) ?ValueId {
+    var v: ValueId = switch (option) {
+        0 => blk_0: { // UXTB
+            const m = f.emitConstI64(arena, blk, 0xFF) orelse return null;
+            break :blk_0 f.emitBinary(arena, blk, .bit_and, .i64, val, m) orelse return null;
+        },
+        1 => blk_1: { // UXTH
+            const m = f.emitConstI64(arena, blk, 0xFFFF) orelse return null;
+            break :blk_1 f.emitBinary(arena, blk, .bit_and, .i64, val, m) orelse return null;
+        },
+        2 => blk_2: { // UXTW
+            const m = f.emitConstI64(arena, blk, 0xFFFF_FFFF) orelse return null;
+            break :blk_2 f.emitBinary(arena, blk, .bit_and, .i64, val, m) orelse return null;
+        },
+        3 => val, // UXTX
+        4 => f.appendInst(arena, blk, .{ .op = .extend8_s, .ty = .i64, .flags = Opcode.extend8_s.defaultFlags(), .arg0 = val }) orelse return null,
+        5 => f.appendInst(arena, blk, .{ .op = .extend16_s, .ty = .i64, .flags = Opcode.extend16_s.defaultFlags(), .arg0 = val }) orelse return null,
+        6 => f.appendInst(arena, blk, .{ .op = .extend32_s, .ty = .i64, .flags = Opcode.extend32_s.defaultFlags(), .arg0 = val }) orelse return null,
+        7 => val, // SXTX
+    };
+    if (shift_amt > 0) {
+        const sh = f.emitConstI64(arena, blk, shift_amt) orelse return null;
+        v = f.emitBinary(arena, blk, .shl, .i64, v, sh) orelse return null;
+    }
+    return v;
+}
+
 /// Lifts a single AArch64 basic block starting at `start_pc` from `mmu` into
 /// `out_func` (which takes 0 params and returns the next guest `pc` as `i64`).
 pub fn liftBasicBlock(
@@ -258,6 +285,121 @@ pub fn liftBasicBlock(
                     const zero = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
                     if (!emitUpdateFlagsAddSub(arena, out_func, b0, d.sf, false, res, zero, res)) return .out_of_memory;
                 }
+                if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, false)) return .out_of_memory;
+            },
+            .logical_imm => |d| {
+                const rn = emitReadReg(arena, out_func, b0, d.rn, false) orelse return .out_of_memory;
+                const imm = out_func.emitConstI64(arena, b0, @bitCast(d.imm)) orelse return .out_of_memory;
+                const op: Opcode = switch (d.opc) {
+                    0, 3 => .bit_and,
+                    1 => .bit_or,
+                    2 => .bit_xor,
+                };
+                const res = out_func.emitBinary(arena, b0, op, .i64, rn, imm) orelse return .out_of_memory;
+                if (d.opc == 3) {
+                    const zero = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
+                    if (!emitUpdateFlagsAddSub(arena, out_func, b0, d.sf, false, res, zero, res)) return .out_of_memory;
+                }
+                if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, d.opc != 3)) return .out_of_memory;
+            },
+            .add_sub_ext => |d| {
+                const rn = emitReadReg(arena, out_func, b0, d.rn, true) orelse return .out_of_memory;
+                const rm0 = emitReadReg(arena, out_func, b0, d.rm, false) orelse return .out_of_memory;
+                const rm = emitExtend(arena, out_func, b0, rm0, d.option, d.shift_amt) orelse return .out_of_memory;
+                const op: Opcode = if (d.is_sub) .sub else .add;
+                const res = out_func.emitBinary(arena, b0, op, .i64, rn, rm) orelse return .out_of_memory;
+                if (d.set_flags) {
+                    if (!emitUpdateFlagsAddSub(arena, out_func, b0, d.sf, d.is_sub, rn, rm, res)) return .out_of_memory;
+                }
+                if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, !d.set_flags)) return .out_of_memory;
+            },
+            .bitfield => |d| {
+                const bits: u7 = if (d.sf == 1) 64 else 32;
+                const rn = emitReadReg(arena, out_func, b0, d.rn, false) orelse return .out_of_memory;
+                const r: u7 = d.immr;
+                const s: u7 = d.imms;
+                var res: ValueId = undefined;
+                if (s >= r) {
+                    // Extract bits [r .. s] (width = s - r + 1), shifted right by r.
+                    const width: u7 = s - r + 1;
+                    var shifted = rn;
+                    if (r > 0) {
+                        const rc = out_func.emitConstI64(arena, b0, r) orelse return .out_of_memory;
+                        shifted = out_func.emitBinary(arena, b0, .shr_u, .i64, rn, rc) orelse return .out_of_memory;
+                    }
+                    const wmask: u64 = if (width >= 64) ~@as(u64, 0) else ((@as(u64, 1) << @as(u6, @truncate(width))) - 1);
+                    if (d.opc == 2) { // UBFM
+                        const mc = out_func.emitConstI64(arena, b0, @bitCast(wmask)) orelse return .out_of_memory;
+                        res = out_func.emitBinary(arena, b0, .bit_and, .i64, shifted, mc) orelse return .out_of_memory;
+                    } else if (d.opc == 0) { // SBFM
+                        const shl_amt: u6 = @truncate(64 - width);
+                        const sc = out_func.emitConstI64(arena, b0, shl_amt) orelse return .out_of_memory;
+                        const up = out_func.emitBinary(arena, b0, .shl, .i64, shifted, sc) orelse return .out_of_memory;
+                        res = out_func.emitBinary(arena, b0, .shr_s, .i64, up, sc) orelse return .out_of_memory;
+                    } else { // BFM: insert into rd
+                        const cur = emitReadReg(arena, out_func, b0, d.rd, false) orelse return .out_of_memory;
+                        const mc = out_func.emitConstI64(arena, b0, @bitCast(wmask)) orelse return .out_of_memory;
+                        const nmc = out_func.emitConstI64(arena, b0, @bitCast(~wmask)) orelse return .out_of_memory;
+                        const lo = out_func.emitBinary(arena, b0, .bit_and, .i64, shifted, mc) orelse return .out_of_memory;
+                        const hi = out_func.emitBinary(arena, b0, .bit_and, .i64, cur, nmc) orelse return .out_of_memory;
+                        res = out_func.emitBinary(arena, b0, .bit_or, .i64, hi, lo) orelse return .out_of_memory;
+                    }
+                } else {
+                    // Left-shift insert: width = s + 1, lshift = bits - r.
+                    const width: u7 = s + 1;
+                    const lshift: u7 = bits - r;
+                    const wmask: u64 = if (width >= 64) ~@as(u64, 0) else ((@as(u64, 1) << @as(u6, @truncate(width))) - 1);
+                    const mc = out_func.emitConstI64(arena, b0, @bitCast(wmask)) orelse return .out_of_memory;
+                    const masked = out_func.emitBinary(arena, b0, .bit_and, .i64, rn, mc) orelse return .out_of_memory;
+                    const lsc = out_func.emitConstI64(arena, b0, lshift) orelse return .out_of_memory;
+                    const shifted = out_func.emitBinary(arena, b0, .shl, .i64, masked, lsc) orelse return .out_of_memory;
+                    if (d.opc == 2) {
+                        res = shifted;
+                    } else if (d.opc == 0) {
+                        const top_sh: u6 = @truncate(64 - (lshift + width));
+                        if (top_sh == 0) {
+                            res = shifted;
+                        } else {
+                            const tsc = out_func.emitConstI64(arena, b0, top_sh) orelse return .out_of_memory;
+                            const up = out_func.emitBinary(arena, b0, .shl, .i64, shifted, tsc) orelse return .out_of_memory;
+                            res = out_func.emitBinary(arena, b0, .shr_s, .i64, up, tsc) orelse return .out_of_memory;
+                        }
+                    } else {
+                        const cur = emitReadReg(arena, out_func, b0, d.rd, false) orelse return .out_of_memory;
+                        const ins_mask: u64 = wmask << @as(u6, @truncate(lshift));
+                        const nmc = out_func.emitConstI64(arena, b0, @bitCast(~ins_mask)) orelse return .out_of_memory;
+                        const cleared = out_func.emitBinary(arena, b0, .bit_and, .i64, cur, nmc) orelse return .out_of_memory;
+                        res = out_func.emitBinary(arena, b0, .bit_or, .i64, cleared, shifted) orelse return .out_of_memory;
+                    }
+                }
+                if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, false)) return .out_of_memory;
+            },
+            .extr => |d| {
+                const rn = emitReadReg(arena, out_func, b0, d.rn, false) orelse return .out_of_memory;
+                const rm = emitReadReg(arena, out_func, b0, d.rm, false) orelse return .out_of_memory;
+                const bits: u7 = if (d.sf == 1) 64 else 32;
+                const sh: u7 = d.imms;
+                const res: ValueId = if (sh == 0) rm else blk_e: {
+                    const rc = out_func.emitConstI64(arena, b0, sh) orelse return .out_of_memory;
+                    const lc = out_func.emitConstI64(arena, b0, bits - sh) orelse return .out_of_memory;
+                    const lo = out_func.emitBinary(arena, b0, .shr_u, .i64, rm, rc) orelse return .out_of_memory;
+                    const hi = out_func.emitBinary(arena, b0, .shl, .i64, rn, lc) orelse return .out_of_memory;
+                    break :blk_e out_func.emitBinary(arena, b0, .bit_or, .i64, hi, lo) orelse return .out_of_memory;
+                };
+                if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, false)) return .out_of_memory;
+            },
+            .data1 => |d| {
+                const rn = emitReadReg(arena, out_func, b0, d.rn, false) orelse return .out_of_memory;
+                const res: ValueId = switch (d.kind) {
+                    .clz => if (d.sf == 1)
+                        (out_func.appendInst(arena, b0, .{ .op = .clz, .ty = .i64, .flags = Opcode.clz.defaultFlags(), .arg0 = rn }) orelse return .out_of_memory)
+                    else blk_c32: {
+                        const t32 = out_func.appendInst(arena, b0, .{ .op = .trunc, .ty = .i32, .flags = Opcode.trunc.defaultFlags(), .arg0 = rn }) orelse return .out_of_memory;
+                        const c32 = out_func.appendInst(arena, b0, .{ .op = .clz, .ty = .i32, .flags = Opcode.clz.defaultFlags(), .arg0 = t32 }) orelse return .out_of_memory;
+                        break :blk_c32 out_func.appendInst(arena, b0, .{ .op = .zext, .ty = .i64, .flags = Opcode.zext.defaultFlags(), .arg0 = c32 }) orelse return .out_of_memory;
+                    },
+                    else => return .unimplemented,
+                };
                 if (!emitWriteReg(arena, out_func, b0, d.rd, res, d.sf, false)) return .out_of_memory;
             },
             .mov_wide => |d| {
@@ -358,6 +500,86 @@ pub fn liftBasicBlock(
                         .arg1 = sv,
                         .aux = d.width,
                     }) orelse return .out_of_memory;
+                }
+            },
+            .ldr_str_imm9 => |d| {
+                const base = emitReadReg(arena, out_func, b0, d.rn, true) orelse return .out_of_memory;
+                const off_v = out_func.emitConstI64(arena, b0, @as(i64, d.offset)) orelse return .out_of_memory;
+                const ea = if (d.mode == .post) base else (out_func.emitBinary(arena, b0, .add, .i64, base, off_v) orelse return .out_of_memory);
+                const aux: u32 = @as(u32, d.width) | (if (d.is_signed) @as(u32, 0x100) else 0);
+                if (d.is_load) {
+                    const lv = out_func.appendInst(arena, b0, .{ .op = .tlb_load, .ty = .i64, .flags = Opcode.tlb_load.defaultFlags(), .arg0 = ea, .aux = aux }) orelse return .out_of_memory;
+                    if (!emitWriteReg(arena, out_func, b0, d.rt, lv, if (d.dst_64) 1 else 0, false)) return .out_of_memory;
+                } else {
+                    const sv = emitReadReg(arena, out_func, b0, d.rt, false) orelse return .out_of_memory;
+                    _ = out_func.appendInst(arena, b0, .{ .op = .tlb_store, .ty = .void, .flags = Opcode.tlb_store.defaultFlags(), .arg0 = ea, .arg1 = sv, .aux = d.width }) orelse return .out_of_memory;
+                }
+                if (d.mode == .pre or d.mode == .post) {
+                    const wb = out_func.emitBinary(arena, b0, .add, .i64, base, off_v) orelse return .out_of_memory;
+                    if (!emitWriteReg(arena, out_func, b0, d.rn, wb, 1, true)) return .out_of_memory;
+                }
+            },
+            .ldr_str_reg => |d| {
+                const base = emitReadReg(arena, out_func, b0, d.rn, true) orelse return .out_of_memory;
+                const rm0 = emitReadReg(arena, out_func, b0, d.rm, false) orelse return .out_of_memory;
+                const idx_v = emitExtend(arena, out_func, b0, rm0, d.option, d.scale_shift) orelse return .out_of_memory;
+                const ea = out_func.emitBinary(arena, b0, .add, .i64, base, idx_v) orelse return .out_of_memory;
+                const aux: u32 = @as(u32, d.width) | (if (d.is_signed) @as(u32, 0x100) else 0);
+                if (d.is_load) {
+                    const lv = out_func.appendInst(arena, b0, .{ .op = .tlb_load, .ty = .i64, .flags = Opcode.tlb_load.defaultFlags(), .arg0 = ea, .aux = aux }) orelse return .out_of_memory;
+                    if (!emitWriteReg(arena, out_func, b0, d.rt, lv, if (d.dst_64) 1 else 0, false)) return .out_of_memory;
+                } else {
+                    const sv = emitReadReg(arena, out_func, b0, d.rt, false) orelse return .out_of_memory;
+                    _ = out_func.appendInst(arena, b0, .{ .op = .tlb_store, .ty = .void, .flags = Opcode.tlb_store.defaultFlags(), .arg0 = ea, .arg1 = sv, .aux = d.width }) orelse return .out_of_memory;
+                }
+            },
+            .ldr_literal => |d| {
+                const target_va = cur_pc +% @as(u64, @bitCast(d.offset));
+                const ea = out_func.emitConstI64(arena, b0, @bitCast(target_va)) orelse return .out_of_memory;
+                const aux: u32 = @as(u32, d.width) | (if (d.is_signed) @as(u32, 0x100) else 0);
+                const lv = out_func.appendInst(arena, b0, .{ .op = .tlb_load, .ty = .i64, .flags = Opcode.tlb_load.defaultFlags(), .arg0 = ea, .aux = aux }) orelse return .out_of_memory;
+                if (!emitWriteReg(arena, out_func, b0, d.rt, lv, if (d.width == 8 or d.is_signed) 1 else 0, false)) return .out_of_memory;
+            },
+            .exclusive => |d| {
+                const ea = emitReadReg(arena, out_func, b0, d.rn, true) orelse return .out_of_memory;
+                if (d.is_load) {
+                    const lv = out_func.appendInst(arena, b0, .{ .op = .tlb_load, .ty = .i64, .flags = Opcode.tlb_load.defaultFlags(), .arg0 = ea, .aux = d.width }) orelse return .out_of_memory;
+                    if (!emitWriteReg(arena, out_func, b0, d.rt, lv, if (d.width == 8) 1 else 0, false)) return .out_of_memory;
+                } else {
+                    const sv = emitReadReg(arena, out_func, b0, d.rt, false) orelse return .out_of_memory;
+                    _ = out_func.appendInst(arena, b0, .{ .op = .tlb_store, .ty = .void, .flags = Opcode.tlb_store.defaultFlags(), .arg0 = ea, .arg1 = sv, .aux = d.width }) orelse return .out_of_memory;
+                    if (d.is_exclusive) {
+                        const ok0 = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
+                        if (!emitWriteReg(arena, out_func, b0, d.rs, ok0, 0, false)) return .out_of_memory;
+                    }
+                }
+            },
+            .lse_atomic => |d| {
+                const ea = emitReadReg(arena, out_func, b0, d.rn, true) orelse return .out_of_memory;
+                const old = out_func.appendInst(arena, b0, .{ .op = .tlb_load, .ty = .i64, .flags = Opcode.tlb_load.defaultFlags(), .arg0 = ea, .aux = d.width }) orelse return .out_of_memory;
+                const rs_v = emitReadReg(arena, out_func, b0, d.rs, false) orelse return .out_of_memory;
+                const sf: u1 = if (d.width == 8) 1 else 0;
+                if (d.kind == .cas) {
+                    const rt_v = emitReadReg(arena, out_func, b0, d.rt, false) orelse return .out_of_memory;
+                    const eq = out_func.emitBinary(arena, b0, .icmp_eq, .i32, old, rs_v) orelse return .out_of_memory;
+                    const new_v = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = rt_v, .arg1 = old, .aux = @intFromEnum(eq) }) orelse return .out_of_memory;
+                    _ = out_func.appendInst(arena, b0, .{ .op = .tlb_store, .ty = .void, .flags = Opcode.tlb_store.defaultFlags(), .arg0 = ea, .arg1 = new_v, .aux = d.width }) orelse return .out_of_memory;
+                    if (!emitWriteReg(arena, out_func, b0, d.rs, old, sf, false)) return .out_of_memory;
+                } else {
+                    const new_v: ValueId = switch (d.kind) {
+                        .add => out_func.emitBinary(arena, b0, .add, .i64, old, rs_v) orelse return .out_of_memory,
+                        .clr => blk_cl: {
+                            const all1 = out_func.emitConstI64(arena, b0, -1) orelse return .out_of_memory;
+                            const nrs = out_func.emitBinary(arena, b0, .bit_xor, .i64, rs_v, all1) orelse return .out_of_memory;
+                            break :blk_cl out_func.emitBinary(arena, b0, .bit_and, .i64, old, nrs) orelse return .out_of_memory;
+                        },
+                        .eor => out_func.emitBinary(arena, b0, .bit_xor, .i64, old, rs_v) orelse return .out_of_memory,
+                        .set => out_func.emitBinary(arena, b0, .bit_or, .i64, old, rs_v) orelse return .out_of_memory,
+                        .swp => rs_v,
+                        .cas => unreachable,
+                    };
+                    _ = out_func.appendInst(arena, b0, .{ .op = .tlb_store, .ty = .void, .flags = Opcode.tlb_store.defaultFlags(), .arg0 = ea, .arg1 = new_v, .aux = d.width }) orelse return .out_of_memory;
+                    if (!emitWriteReg(arena, out_func, b0, d.rt, old, sf, false)) return .out_of_memory;
                 }
             },
             .ldp_stp => |d| {
