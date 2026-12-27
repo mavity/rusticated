@@ -47,6 +47,7 @@ pub const js_atom = @import("frontend/js/atom.zig");
 pub const js_shape = @import("frontend/js/shape.zig");
 pub const js_lexer = @import("frontend/js/lexer.zig");
 pub const js_parser = @import("frontend/js/parser.zig");
+pub const js_runtime = @import("frontend/js/runtime.zig");
 pub const linux_abi = @import("host/linux_abi_adapter.zig");
 pub const mount_user = @import("host/mount_user.zig");
 pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
@@ -93,6 +94,7 @@ test {
     _ = js_shape;
     _ = js_lexer;
     _ = js_parser;
+    _ = js_runtime;
     _ = linux_abi;
     _ = mount_user;
     _ = wasm_env_adapter;

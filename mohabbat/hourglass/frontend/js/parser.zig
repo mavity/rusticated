@@ -327,6 +327,57 @@ pub const Parser = struct {
                 self.had_return = saved_ret;
                 return .none;
             },
+            .kw_for => {
+                _ = self.advance();
+                if (!self.expect(.lparen)) return .invalid_ir;
+                if (self.cur.kind != .semi) {
+                    const e_init = self.parseStmt();
+                    if (e_init != .none) return e_init;
+                } else {
+                    _ = self.advance();
+                }
+                const b_hdr = self.func.createBlock(self.arena) orelse return .out_of_memory;
+                const b_body = self.func.createBlock(self.arena) orelse return .out_of_memory;
+                const b_step = self.func.createBlock(self.arena) orelse return .out_of_memory;
+                const b_exit = self.func.createBlock(self.arena) orelse return .out_of_memory;
+                _ = self.func.emitBr(self.arena, self.cur_blk, b_hdr) orelse return .out_of_memory;
+
+                self.func.beginBlock(b_hdr);
+                self.cur_blk = b_hdr;
+                _ = self.func.emitSafepointPoll(self.arena, b_hdr) orelse return .out_of_memory;
+                const cond_v: ValueId = if (self.cur.kind == .semi)
+                    (self.func.emitConstI32(self.arena, self.cur_blk, 1) orelse return .out_of_memory)
+                else blk_fc: {
+                    const cr = self.parseExpr(0);
+                    if (cr.isErr()) return cr.err;
+                    break :blk_fc cr.ok;
+                };
+                if (!self.expect(.semi)) return .invalid_ir;
+                _ = self.func.emitBrIf(self.arena, self.cur_blk, cond_v, b_body, b_exit) orelse return .out_of_memory;
+
+                // Emit step block now, then body branches to step and step branches to hdr.
+                self.func.beginBlock(b_step);
+                self.cur_blk = b_step;
+                if (self.cur.kind != .rparen) {
+                    const sr = self.parseExpr(0);
+                    if (sr.isErr()) return sr.err;
+                }
+                if (!self.expect(.rparen)) return .invalid_ir;
+                _ = self.func.emitBr(self.arena, self.cur_blk, b_hdr) orelse return .out_of_memory;
+
+                self.func.beginBlock(b_body);
+                self.cur_blk = b_body;
+                const saved_ret = self.had_return;
+                self.had_return = false;
+                const eb = self.parseStmt();
+                if (eb != .none) return eb;
+                if (!self.had_return) _ = self.func.emitBr(self.arena, self.cur_blk, b_step) orelse return .out_of_memory;
+
+                self.func.beginBlock(b_exit);
+                self.cur_blk = b_exit;
+                self.had_return = saved_ret;
+                return .none;
+            },
             else => {
                 const r = self.parseExpr(0);
                 if (r.isErr()) return r.err;
@@ -352,6 +403,46 @@ pub const Parser = struct {
         var lhs = self.parsePrimary();
         if (lhs.isErr()) return lhs;
 
+        // Postfix member access `obj.prop` (and property assignment `obj.prop = rhs`)
+        while (self.cur.kind == .dot) {
+            _ = self.advance();
+            if (self.cur.kind != .ident) return .{ .err = .invalid_ir };
+            const pname = self.advance().text;
+            const atom = self.atoms.intern(pname) orelse return .{ .err = .out_of_memory };
+            if (min_prec == 0 and self.cur.kind == .assign) {
+                _ = self.advance();
+                const rhs = self.parseExpr(0);
+                if (rhs.isErr()) return rhs;
+                const boxed = if (self.func.getInst(rhs.ok).ty == .i32)
+                    (self.func.appendInst(self.arena, self.cur_blk, .{ .op = .box_i32, .ty = .dyn_val, .flags = Opcode.box_i32.defaultFlags(), .arg0 = rhs.ok }) orelse return .{ .err = .out_of_memory })
+                else
+                    rhs.ok;
+                _ = self.func.appendInst(self.arena, self.cur_blk, .{
+                    .op = .ic_set_prop,
+                    .ty = .void,
+                    .flags = Opcode.ic_set_prop.defaultFlags(),
+                    .arg0 = lhs.ok,
+                    .arg1 = boxed,
+                    .aux = atom.raw(),
+                }) orelse return .{ .err = .out_of_memory };
+                return rhs;
+            }
+            const raw_prop = self.func.appendInst(self.arena, self.cur_blk, .{
+                .op = .ic_get_prop,
+                .ty = .dyn_val,
+                .flags = Opcode.ic_get_prop.defaultFlags(),
+                .arg0 = lhs.ok,
+                .aux = atom.raw(),
+            }) orelse return .{ .err = .out_of_memory };
+            const unboxed = self.func.appendInst(self.arena, self.cur_blk, .{
+                .op = .unbox_i32,
+                .ty = .i32,
+                .flags = Opcode.unbox_i32.defaultFlags(),
+                .arg0 = raw_prop,
+            }) orelse return .{ .err = .out_of_memory };
+            lhs = .{ .ok = unboxed };
+        }
+
         // Handle assignment `ident = expr`
         if (min_prec == 0 and self.cur.kind == .assign) {
             const l_inst = self.func.getInst(lhs.ok);
@@ -376,6 +467,24 @@ pub const Parser = struct {
                 _ = self.advance();
                 self.skipTypeExpr();
                 continue;
+            }
+            // Ternary `cond ? a : b`
+            if (min_prec == 0 and self.cur.kind == .question) {
+                _ = self.advance();
+                const t_val = self.parseExpr(0);
+                if (t_val.isErr()) return t_val;
+                if (!self.expect(.colon)) return .{ .err = .invalid_ir };
+                const f_val = self.parseExpr(0);
+                if (f_val.isErr()) return f_val;
+                const sel = self.func.appendInst(self.arena, self.cur_blk, .{
+                    .op = .select,
+                    .ty = .i32,
+                    .flags = Opcode.select.defaultFlags(),
+                    .arg0 = t_val.ok,
+                    .arg1 = f_val.ok,
+                    .aux = @intFromEnum(lhs.ok),
+                }) orelse return .{ .err = .out_of_memory };
+                return .{ .ok = sel };
             }
             const p = prec(self.cur.kind);
             if (p == 0 or p < min_prec) break;
@@ -443,6 +552,39 @@ pub const Parser = struct {
                 const z = self.func.emitConstI32(self.arena, self.cur_blk, 0) orelse return .{ .err = .out_of_memory };
                 const v = self.func.emitBinary(self.arena, self.cur_blk, .sub, .i32, z, inner.ok) orelse return .{ .err = .out_of_memory };
                 return .{ .ok = v };
+            },
+            .lbrace => {
+                // Object literal `{ k1: v1, k2: v2 }` on Managed Heap (`gc_alloc` + `ic_set_prop`)
+                _ = self.advance();
+                const obj = self.func.appendInst(self.arena, self.cur_blk, .{
+                    .op = .gc_alloc,
+                    .ty = .dyn_val,
+                    .flags = Opcode.gc_alloc.defaultFlags(),
+                    .aux = 8,
+                }) orelse return .{ .err = .out_of_memory };
+                while (self.cur.kind != .rbrace and self.cur.kind != .eof) {
+                    if (self.cur.kind != .ident) return .{ .err = .invalid_ir };
+                    const kname = self.advance().text;
+                    const katom = self.atoms.intern(kname) orelse return .{ .err = .out_of_memory };
+                    if (!self.expect(.colon)) return .{ .err = .invalid_ir };
+                    const vr = self.parseExpr(0);
+                    if (vr.isErr()) return vr;
+                    const boxed = if (self.func.getInst(vr.ok).ty == .i32)
+                        (self.func.appendInst(self.arena, self.cur_blk, .{ .op = .box_i32, .ty = .dyn_val, .flags = Opcode.box_i32.defaultFlags(), .arg0 = vr.ok }) orelse return .{ .err = .out_of_memory })
+                    else
+                        vr.ok;
+                    _ = self.func.appendInst(self.arena, self.cur_blk, .{
+                        .op = .ic_set_prop,
+                        .ty = .void,
+                        .flags = Opcode.ic_set_prop.defaultFlags(),
+                        .arg0 = obj,
+                        .arg1 = boxed,
+                        .aux = katom.raw(),
+                    }) orelse return .{ .err = .out_of_memory };
+                    if (self.cur.kind == .comma) _ = self.advance();
+                }
+                if (!self.expect(.rbrace)) return .{ .err = .invalid_ir };
+                return .{ .ok = obj };
             },
             .lparen => {
                 _ = self.advance();

@@ -15,6 +15,8 @@ const op_mod = @import("../ir/opcode.zig");
 const frame_mod = @import("frame.zig");
 const linear_slab = @import("../mem/linear_slab.zig");
 const soft_tlb_mod = @import("../mem/soft_tlb.zig");
+const gc_heap_mod = @import("../mem/gc_heap.zig");
+const gc_barrier_mod = @import("../mem/gc_barrier.zig");
 const jit_compile = @import("../jit/compile.zig");
 const jit_regalloc = @import("../jit/regalloc.zig");
 const jit_code_cache = @import("../jit/code_cache.zig");
@@ -32,6 +34,8 @@ pub const HostBridge = struct {
 
 pub const LazyResolveFn = *const fn (?*anyopaque, u32) ?*const func_mod.IrFunc;
 pub const TlbFillFn = *const fn (?*anyopaque, u64, soft_tlb_mod.AccessKind) ?u64;
+pub const IcGetPropFn = *const fn (?*anyopaque, u64, u32) u64;
+pub const IcSetPropFn = *const fn (?*anyopaque, u64, u32, u64) bool;
 
 pub const InterpEnv = struct {
     arena: *arena_mod.PalArena,
@@ -41,6 +45,10 @@ pub const InterpEnv = struct {
     globals: []u64 = &.{},
     func_table: []const u32 = &.{},
     linear_mem: ?*linear_slab.LinearSlab = null,
+    gc_heap: ?*gc_heap_mod.GcHeap = null,
+    ic_ctx: ?*anyopaque = null,
+    ic_get_prop_fn: ?IcGetPropFn = null,
+    ic_set_prop_fn: ?IcSetPropFn = null,
     soft_tlb: ?*soft_tlb_mod.SoftTlb = null,
     tlb_fill_ctx: ?*anyopaque = null,
     tlb_fill_fn: ?TlbFillFn = null,
@@ -1052,6 +1060,75 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
             },
             .tlb_ic_ivau => {
                 if (env.soft_tlb) |tlb| tlb.invalidatePage(a0);
+            },
+
+            // Managed Heap GC & Inline Caches
+            .guard_shape => {
+                const heap = env.gc_heap orelse return trapFiber(fiber, .guard_failed);
+                const dv: value_mod.DynVal = .{ .bits = a0 };
+                const ref = dv.asGcRef() orelse return trapFiber(fiber, .guard_failed);
+                const hdr = heap.headerPtr(ref) orelse return trapFiber(fiber, .guard_failed);
+                if (hdr.shape_or_type != inst.aux) return trapFiber(fiber, .guard_failed);
+            },
+            .gc_alloc => {
+                const heap = env.gc_heap orelse return trapFiber(fiber, .gc_heap_exhausted);
+                const cap: u16 = @intCast(@max(inst.aux, 4));
+                const ref = heap.allocObject(@as(usize, cap) * @sizeOf(value_mod.DynVal), .shape_obj, 0, cap) orelse
+                    return trapFiber(fiber, .gc_heap_exhausted);
+                if (heap.payloadBytes(ref)) |raw| {
+                    const slots_ptr: [*]value_mod.DynVal = @ptrCast(@alignCast(raw));
+                    for (0..cap) |si| slots_ptr[si] = value_mod.DynVal.undefined_val;
+                }
+                frame.slots[idx] = value_mod.DynVal.fromGcRef(ref).bits;
+            },
+            .gc_alloc_array => {
+                const heap = env.gc_heap orelse return trapFiber(fiber, .gc_heap_exhausted);
+                const count: u16 = @intCast(@min(asU32(a0), 65535));
+                const ref = heap.allocObject(@as(usize, count) * @sizeOf(value_mod.DynVal), .dyn_array, 0, count) orelse
+                    return trapFiber(fiber, .gc_heap_exhausted);
+                if (heap.payloadBytes(ref)) |raw| {
+                    const slots_ptr: [*]value_mod.DynVal = @ptrCast(@alignCast(raw));
+                    for (0..count) |si| slots_ptr[si] = value_mod.DynVal.undefined_val;
+                }
+                frame.slots[idx] = value_mod.DynVal.fromGcRef(ref).bits;
+            },
+            .gc_load_field => {
+                const heap = env.gc_heap orelse return trapFiber(fiber, .type_mismatch);
+                const dv: value_mod.DynVal = .{ .bits = a0 };
+                const ref = dv.asGcRef() orelse return trapFiber(fiber, .type_mismatch);
+                const hdr = heap.headerPtr(ref) orelse return trapFiber(fiber, .type_mismatch);
+                if (inst.aux >= hdr.slot_count) return trapFiber(fiber, .bounds_out_of_range);
+                const raw = heap.payloadBytes(ref) orelse return trapFiber(fiber, .type_mismatch);
+                const slots_ptr: [*]value_mod.DynVal = @ptrCast(@alignCast(raw));
+                frame.slots[idx] = slots_ptr[inst.aux].bits;
+            },
+            .gc_store_field => {
+                const heap = env.gc_heap orelse return trapFiber(fiber, .type_mismatch);
+                const dv: value_mod.DynVal = .{ .bits = a0 };
+                const ref = dv.asGcRef() orelse return trapFiber(fiber, .type_mismatch);
+                const hdr = heap.headerPtr(ref) orelse return trapFiber(fiber, .type_mismatch);
+                if (inst.aux >= hdr.slot_count) return trapFiber(fiber, .bounds_out_of_range);
+                const raw = heap.payloadBytes(ref) orelse return trapFiber(fiber, .type_mismatch);
+                const slots_ptr: [*]value_mod.DynVal = @ptrCast(@alignCast(raw));
+                const val_dv: value_mod.DynVal = .{ .bits = a1 };
+                slots_ptr[inst.aux] = val_dv;
+                gc_barrier_mod.barrierDynVal(heap, env.arena, ref, val_dv);
+            },
+            .gc_barrier => {
+                if (env.gc_heap) |heap| {
+                    const parent_dv: value_mod.DynVal = .{ .bits = a0 };
+                    if (parent_dv.asGcRef()) |pref| {
+                        gc_barrier_mod.barrierDynVal(heap, env.arena, pref, .{ .bits = a1 });
+                    }
+                }
+            },
+            .ic_get_prop => {
+                const cb = env.ic_get_prop_fn orelse return trapFiber(fiber, .unimplemented);
+                frame.slots[idx] = cb(env.ic_ctx, a0, inst.aux);
+            },
+            .ic_set_prop => {
+                const cb = env.ic_set_prop_fn orelse return trapFiber(fiber, .unimplemented);
+                if (!cb(env.ic_ctx, a0, inst.aux, a1)) return trapFiber(fiber, .gc_heap_exhausted);
             },
 
             // Control flow & safepoints (with atomic SSA block-arg parallel copies)
