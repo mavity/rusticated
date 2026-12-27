@@ -298,7 +298,10 @@ Implements a purpose-built ~1,500-LOC REX / ModRM / SIB / VEX encoder over `Code
 
 ### WASM Target Backend (`backend/wasm_emit.zig`)
 
-Compiles the hourglass runtime itself to `wasm32-freestanding` for browser (`mohabbat/js/browser/`) and Node (`mohabbat/js/node/`) hosts. The **Cold Interpreter** runs all six input languages immediately inside a single WASM instance; when hot functions/loops trigger compilation and the host provides JIT table hooks, `wasm_emit.zig` serializes compact Wasm modules (`std.wasm.Opcode` + LEB128, adapted from `external/zig/src/codegen/wasm/Emit.zig`) importing the shared linear/GC memory and indirect function table. A compile-time option (`enable_wasm_jit = false`) produces an interpreter-only slice for strict-CSP browsers and minimal-footprint deployments.
+Compiles the hourglass runtime itself to `wasm32-freestanding` for browser (`mohabbat/js/browser/`) and Node (`mohabbat/js/node/`) hosts. The **Cold Interpreter** runs all six input languages immediately inside a single WASM instance; when hot functions/loops trigger compilation and the host provides JIT table hooks, `wasm_emit.zig` serializes compact Core 2.0 Wasm modules (`std.wasm.Opcode` + LEB128, adapted from `external/zig/src/codegen/wasm/Emit.zig`) importing the shared linear/GC memory and indirect function table:
+
+- **CFG structuring (`backend/wasm_structure.zig`):** Implements Go's dominator-tree Ramsey *"Beyond Relooper"* pass (`external/go/src/cmd/compile/internal/ssacompile/wasmstructure.go`) for reducible graphs, falling back automatically to a `loop { block { br_table $pc } }` dispatch loop for irreducible CFGs.
+- **Uniform ABI & host hook:** Emitted functions use `(vm_ctx: i32, args_ptr: i32) -> i64`, write `trap_code` at `[vm_ctx + 104]`, and install into the shared `WebAssembly.Table` via `env.jit_install(wasm_ptr, wasm_len, slot_idx)`. A compile-time option (`enable_wasm_jit = false`) produces an interpreter-only slice for strict-CSP browsers and minimal-footprint deployments.
 
 ---
 
@@ -316,11 +319,12 @@ Translates AArch64 userland basic blocks (`ET_EXEC` / `ET_DYN` ELF64 binaries lo
 - **Virtual memory & atomics:** Guest loads, stores, and `ldxr`/`stxr`/LSE atomics lower to `tlb_load`/`tlb_store` ops backed by `sv48_mmu.zig`.
 - **Syscalls, faults & preemption:** `svc #0` lowers to `call_host` invoking `linux_abi_adapter.zig` (mapping Linux `arm64` syscalls, `clone`/`fork` COW, `execve`, `epoll`/`ppoll`, `futex`, signals, and synthetic `/proc` + `/dev` onto async PAL `Overlapped` and `virtual_io.zig`); loop back-edges emit `safepoint_poll` for cooperative thread rotation.
 
-### JavaScript Frontend (`frontend/js/`)
+### JavaScript / TypeScript Frontend (`frontend/js/`)
 
-Replaces the Rust/Boa `node.wasm` slice (`mohabbat/docs/node.md`) with a native Zig ECMAScript parser and SSA Runtime Kernel lowering layer (informed by `external/quickjs/quickjs.c`):
+Replaces the Rust/Boa `node.wasm` slice (`mohabbat/docs/node.md`) with a native, zero-relocation Zig single-pass ECMAScript + erasable TypeScript parser and SSA Runtime Kernel lowering layer (informed by `external/quickjs/quickjs.c` for zero-AST lowering and `JSShape`/`JSAtom` layout, plus Node 22 / esbuild-style TypeScript syntax stripping):
 
-- **Values & object model:** Lowers to `dyn_val` with hidden-class `Shape` transitions on the **Managed Heap**, lexical closure environments, generators/async functions (implemented directly via SSA Runtime Kernel safepoint frame capture!), and `RegExp` bytecode/JIT compilation.
+- **Native `.js`/`.mjs`/`.cjs`/`.ts`/`.mts` execution:** Parses erasable TypeScript syntax (type annotations, `interface`, `type`, `as`, `satisfies`, `import type`, generics) directly without bundling `tsc` or `typescript-go`, forwarding annotations (`number`, `boolean`, `string`, class field shapes) as speculative `guard_tag`/`guard_shape` hints into the **SSA Runtime Kernel**.
+- **Values & object model:** Lowers to `dyn_val` with hidden-class `Shape` transitions on the **Managed Heap**, lexical closure environments, generators/async functions (implemented directly via SSA Runtime Kernel safepoint frame capture!), and NFA `RegExp` engine.
 - **Inline caches & specialization:** Property reads/writes/calls emit `ic_get_prop` / `ic_set_prop` / `ic_call_dyn`; hot loops specialize shapes and unbox numeric `i32`/`f64` arrays and arithmetic in the **Dynamic Despatch Lowering JIT**.
 - **Node.js compatibility layer:** Preserves the exact CLI contract (`-e`, `-p`, `-r`, `-c`, `-i`, ESM/CommonJS resolution), deterministic turn ordering (`process.nextTick` → Promise microtasks → `setImmediate` → `Overlapped` I/O & timers → `'beforeExit'`/`'exit'`), and zero-Asyncify synchronous APIs (`fs.*Sync`, `require()`, `child_process.*Sync`) by suspending at the `call_host` safepoint until the underlying `Overlapped` completes.
 

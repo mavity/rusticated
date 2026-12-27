@@ -349,6 +349,10 @@ pub fn build(b: *std.Build) void {
             hourglass_step.dependOn(&install_pre.step);
         }
 
+        const enable_wasm_jit = b.option(bool, "enable-wasm-jit", "Enable dynamic WASM module emission in hourglass-wasm32") orelse true;
+        const hg_opts = b.addOptions();
+        hg_opts.addOption(bool, "enable_wasm_jit", enable_wasm_jit);
+
         const hg_wasm_mod = b.createModule(.{
             .root_source_file = b.path("hourglass/host/wasm_entry.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
@@ -357,7 +361,8 @@ pub fn build(b: *std.Build) void {
         });
         hg_wasm_mod.addImport("pal_abi", pal_abi_x86);
         hg_wasm_mod.addImport("hourglass", hg_mod);
-        hg_wasm_mod.export_symbol_names = &.{"hourglass_wasm_selfcheck"};
+        hg_wasm_mod.addOptions("build_options", hg_opts);
+        hg_wasm_mod.export_symbol_names = &.{ "hourglass_wasm_selfcheck", "hourglass_wasm_emit_ptr", "hourglass_wasm_emit_factorial" };
         const hg_wasm_exe = b.addExecutable(.{
             .name = "hourglass-wasm32",
             .root_module = hg_wasm_mod,

@@ -154,4 +154,13 @@ func TestHourglassZeroRelocationGate(t *testing.T) {
 		t.Fatalf("%s is not a valid WebAssembly module", wasmPath)
 	}
 	t.Logf("hourglass-wasm32.wasm: verified valid wasm module (%d bytes)", len(wasmBytes))
+
+	if nodePath, err := exec.LookPath("node"); err == nil {
+		script := `const fs=require('fs');(async()=>{const {instance:hg}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{});if(hg.exports.hourglass_wasm_selfcheck()!==1234)throw new Error('selfcheck');const n=hg.exports.hourglass_wasm_emit_factorial();if(n<=0)throw new Error('emit '+n);const b=new Uint8Array(hg.exports.memory.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,n).slice();if(!WebAssembly.validate(b))throw new Error('invalid');const {instance:d}=await WebAssembly.instantiate(b,{});if(d.exports.f(7)!==5040)throw new Error('f(7)');})().catch(e=>{console.error(e);process.exit(1);});`
+		ncmd := exec.Command(nodePath, "-e", script, wasmPath)
+		if out, err := ncmd.CombinedOutput(); err != nil {
+			t.Fatalf("node V8 dynamic wasm emit verification failed: %v\n%s", err, string(out))
+		}
+		t.Logf("hourglass-wasm32.wasm: V8 WebAssembly.validate & dynamic f(7)==5040 verified")
+	}
 }

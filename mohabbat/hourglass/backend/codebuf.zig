@@ -19,6 +19,10 @@ pub const CodeBuf = struct {
         return self.bytes.append(arena, b);
     }
 
+    pub inline fn emitSlice(self: *CodeBuf, arena: *arena_mod.PalArena, slice: []const u8) bool {
+        return self.bytes.appendSlice(arena, slice);
+    }
+
     pub inline fn emitU32(self: *CodeBuf, arena: *arena_mod.PalArena, v: u32) bool {
         var tmp: [4]u8 = undefined;
         std.mem.writeInt(u32, &tmp, v, .little);
