@@ -7,6 +7,7 @@ const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
 const virtual_io = @import("virtual_io.zig");
 const linux_abi = @import("linux_abi_adapter.zig");
+const elf_loader = @import("../frontend/arm64/elf_loader.zig");
 
 pub const StdioKind = enum(u8) {
     inherit = 0,
@@ -113,7 +114,9 @@ const ProbeState = enum(u8) {
     opening = 0,
     reading_hdr = 1,
     reading_elf = 2,
-    done = 3,
+    opening_interp = 3,
+    reading_interp = 4,
+    done = 5,
 };
 
 const AsyncSpawnProbe = struct {
@@ -126,8 +129,11 @@ const AsyncSpawnProbe = struct {
     hdr: [20]u8 = @splat(0),
     chunk: [16384]u8 = undefined,
     elf_buf: arena_mod.PalVec(u8) = .{},
+    interp_path: [256]u8 = @splat(0),
+    interp_buf: arena_mod.PalVec(u8) = .{},
 
     fn deinit(self: *AsyncSpawnProbe, arena: *arena_mod.PalArena) void {
+        self.interp_buf.deinit(arena);
         self.elf_buf.deinit(arena);
         arena.freeSlice(self.cfg_copy);
     }
@@ -291,7 +297,8 @@ pub const ChildProcManager = struct {
         const extra = @min(parsed.args.items.len, argv_buf.len - 1);
         for (0..extra) |i| argv_buf[i + 1] = parsed.args.items[i];
 
-        if (child.guest.loadElf(probe.elf_buf.items, argv_buf[0 .. 1 + extra], parsed.env_vars.items) != .none) {
+        const interp_slice: ?[]const u8 = if (probe.interp_buf.items.len > 0) probe.interp_buf.items else null;
+        if (child.guest.loadElfWithInterp(probe.elf_buf.items, interp_slice, argv_buf[0 .. 1 + extra], parsed.env_vars.items) != .none) {
             child.guest.deinit();
             arena.destroy(child);
             abi.process_spawn(&probe.parent_ov.header, probe.cfg_copy.ptr, probe.cfg_copy.len);
@@ -380,6 +387,42 @@ pub const ChildProcManager = struct {
                         p.state = .done;
                     } else if (n > 0) {
                         _ = p.elf_buf.appendSlice(arena, p.chunk[0..n]);
+                        p.ov = .{};
+                        abi.read(&p.ov, p.file_handle, &p.chunk, p.chunk.len);
+                    } else {
+                        abi.handle_close(p.file_handle);
+                        if (elf_loader.extractInterpPath(p.elf_buf.items)) |ipath| {
+                            const cp = @min(ipath.len, p.interp_path.len);
+                            @memcpy(p.interp_path[0..cp], ipath[0..cp]);
+                            p.ov = .{};
+                            p.state = .opening_interp;
+                            abi.path_open(&p.ov, &p.interp_path, cp, 0);
+                        } else {
+                            self.launchElfChild(arena, abi, p);
+                            p.state = .done;
+                        }
+                    }
+                },
+                .opening_interp => {
+                    if (p.ov.@"error" != 0) {
+                        // Missing dynamic linker: fall back to host process_spawn.
+                        abi.process_spawn(&p.parent_ov.header, p.cfg_copy.ptr, p.cfg_copy.len);
+                        p.state = .done;
+                    } else {
+                        p.file_handle = p.ov.continued;
+                        p.ov = .{};
+                        p.state = .reading_interp;
+                        abi.read(&p.ov, p.file_handle, &p.chunk, p.chunk.len);
+                    }
+                },
+                .reading_interp => {
+                    const n: usize = @intCast(@min(p.ov.continued, p.chunk.len));
+                    if (p.ov.@"error" != 0) {
+                        abi.handle_close(p.file_handle);
+                        abi.process_spawn(&p.parent_ov.header, p.cfg_copy.ptr, p.cfg_copy.len);
+                        p.state = .done;
+                    } else if (n > 0) {
+                        _ = p.interp_buf.appendSlice(arena, p.chunk[0..n]);
                         p.ov = .{};
                         abi.read(&p.ov, p.file_handle, &p.chunk, p.chunk.len);
                     } else {

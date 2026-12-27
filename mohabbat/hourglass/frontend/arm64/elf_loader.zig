@@ -68,6 +68,31 @@ pub fn isElf64AArch64(bytes: []const u8) bool {
     return (e_type == ET_EXEC or e_type == ET_DYN) and e_machine == EM_AARCH64;
 }
 
+/// Extracts the `PT_INTERP` path (without trailing NUL) from an ELF64 AArch64 image, if present.
+pub fn extractInterpPath(bytes: []const u8) ?[]const u8 {
+    if (!isElf64AArch64(bytes)) return null;
+    const e_phoff = std.mem.readInt(u64, bytes[32..40], .little);
+    const e_phentsize = std.mem.readInt(u16, bytes[54..56], .little);
+    const e_phnum = std.mem.readInt(u16, bytes[56..58], .little);
+    if (e_phentsize < 56) return null;
+    const ph_end = std.math.add(u64, e_phoff, @as(u64, e_phentsize) * @as(u64, e_phnum)) catch return null;
+    if (ph_end > bytes.len) return null;
+    for (0..e_phnum) |i| {
+        const off: usize = @intCast(e_phoff + @as(u64, @intCast(i)) * @as(u64, e_phentsize));
+        const ph = bytes[off .. off + 56];
+        const p_type = std.mem.readInt(u32, ph[0..4], .little);
+        if (p_type == PT_INTERP) {
+            const p_offset = std.mem.readInt(u64, ph[8..16], .little);
+            const p_filesz = std.mem.readInt(u64, ph[32..40], .little);
+            if (p_filesz == 0 or p_offset + p_filesz > bytes.len) return null;
+            var sl = bytes[@intCast(p_offset)..@intCast(p_offset + p_filesz)];
+            while (sl.len > 0 and sl[sl.len - 1] == 0) sl = sl[0 .. sl.len - 1];
+            return if (sl.len > 0) sl else null;
+        }
+    }
+    return null;
+}
+
 /// Loads an ELF64 AArch64 image into `mmu` at `base_override` (for `ET_DYN` PIE/interp).
 pub fn loadElf64(
     mmu: *sv48.AddressSpace,
