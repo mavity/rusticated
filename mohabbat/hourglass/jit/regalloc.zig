@@ -76,9 +76,9 @@ pub fn allocateRegisters(
             }
         }
 
-        // Calls and bulk-memory bridges clobber caller-saved registers only:
-        // spill caller-saved values live strictly across `idx`, keeping callee-saved (`x20..x28`) intact!
-        if (inst.op == .call or inst.op == .call_indirect or inst.op == .call_host or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill or inst.op == .lin_memory_grow) {
+        // Calls, bulk-memory, and SoftTlb miss bridges clobber caller-saved registers only:
+        // spill caller-saved values live strictly across `idx`, keeping callee-saved intact!
+        if (inst.op == .call or inst.op == .call_indirect or inst.op == .call_host or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill or inst.op == .lin_memory_grow or inst.op == .tlb_load or inst.op == .tlb_store) {
             for (pool) |r| {
                 const is_callee_saved = (arch == .aarch64 and r >= 20) or (arch == .x86_64 and (r == 3 or r == 6 or r == 7 or r >= 12));
                 if (is_callee_saved) continue;

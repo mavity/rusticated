@@ -41,6 +41,8 @@ pub const wasm_decoder = @import("frontend/wasm/decoder.zig");
 pub const wasm_translate = @import("frontend/wasm/translate.zig");
 pub const arm64_decoder = @import("frontend/arm64/decoder.zig");
 pub const arm64_translate = @import("frontend/arm64/translate.zig");
+pub const arm64_elf = @import("frontend/arm64/elf_loader.zig");
+pub const linux_abi = @import("host/linux_abi_adapter.zig");
 pub const mount_user = @import("host/mount_user.zig");
 pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
 
@@ -80,6 +82,8 @@ test {
     _ = wasm_translate;
     _ = arm64_decoder;
     _ = arm64_translate;
+    _ = arm64_elf;
+    _ = linux_abi;
     _ = mount_user;
     _ = wasm_env_adapter;
 }

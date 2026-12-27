@@ -243,6 +243,14 @@ pub fn emitShrImm64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg,
         buf.emitU8(arena, imm);
 }
 
+/// `shl dst, imm8` (64-bit)
+pub fn emitShlImm64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, imm: u8) bool {
+    return buf.emitU8(arena, rex(1, .rax, dst)) and
+        buf.emitU8(arena, 0xC1) and
+        buf.emitU8(arena, modrm(0b11, 4, @truncate(dst.low3()))) and
+        buf.emitU8(arena, imm);
+}
+
 /// `sub rsp, imm32`
 pub fn emitSubRspImm32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, imm: u32) bool {
     return buf.emitU8(arena, 0x48) and buf.emitU8(arena, 0x81) and buf.emitU8(arena, 0xEC) and buf.emitU32(arena, imm);

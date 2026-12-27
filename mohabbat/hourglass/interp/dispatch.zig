@@ -224,6 +224,27 @@ fn jitMemGrowBridge(
     return @as(u64, prev);
 }
 
+fn jitTlbFillSlowBridge(
+    vm_ctx: *context_mod.VmCtx,
+    va: u64,
+    access_raw: u32,
+) callconv(pal_abi.pal_cc) u64 {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const ff = env.tlb_fill_fn orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.tlb_fault);
+        return 0;
+    };
+    const access: soft_tlb_mod.AccessKind = switch (access_raw) {
+        1 => .write,
+        2 => .exec,
+        else => .read,
+    };
+    return ff(env.tlb_fill_ctx, va, access) orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.tlb_fault);
+        return 0;
+    };
+}
+
 fn tryCallJitWithCtx(
     env: *InterpEnv,
     func_idx: u32,
@@ -279,6 +300,7 @@ fn tryCallJitWithCtx(
 
     if (!env.jit_helpers_ready) {
         env.jit_helpers = .{
+            .tlb_fill_slow = @intFromPtr(&jitTlbFillSlowBridge),
             .host_call_bridge = @intFromPtr(&jitCallHostBridge),
             .jit_call_direct = @intFromPtr(&jitCallDirectBridge),
             .jit_call_indirect = @intFromPtr(&jitCallIndirectBridge),
@@ -293,6 +315,8 @@ fn tryCallJitWithCtx(
         local_ctx = .{
             .linear_mem_base = if (env.linear_mem) |m| (if (m.base_ptr) |p| @intFromPtr(p) else 0) else 0,
             .linear_mem_len = if (env.linear_mem) |m| m.committed_bytes else 0,
+            .soft_tlb_table = if (env.soft_tlb) |t| @intFromPtr(t.entries.ptr) else 0,
+            .soft_tlb_mask = if (env.soft_tlb) |t| t.index_mask else 0,
             .helpers = &env.jit_helpers,
             .globals_ptr = if (env.globals.len > 0) @intFromPtr(env.globals.ptr) else 0,
             .globals_len = env.globals.len,
