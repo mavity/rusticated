@@ -16,6 +16,7 @@ pub const ssa_builder = @import("ir/ssa_builder.zig");
 
 pub const linear_slab = @import("mem/linear_slab.zig");
 pub const soft_tlb = @import("mem/soft_tlb.zig");
+pub const sv48_mmu = @import("mem/sv48_mmu.zig");
 pub const gc_heap = @import("mem/gc_heap.zig");
 pub const ic = @import("interp/ic.zig");
 pub const frame = @import("interp/frame.zig");
@@ -38,6 +39,8 @@ pub const jit_compile = @import("jit/compile.zig");
 
 pub const wasm_decoder = @import("frontend/wasm/decoder.zig");
 pub const wasm_translate = @import("frontend/wasm/translate.zig");
+pub const arm64_decoder = @import("frontend/arm64/decoder.zig");
+pub const arm64_translate = @import("frontend/arm64/translate.zig");
 pub const mount_user = @import("host/mount_user.zig");
 pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
 
@@ -55,6 +58,7 @@ test {
     _ = ssa_builder;
     _ = linear_slab;
     _ = soft_tlb;
+    _ = sv48_mmu;
     _ = gc_heap;
     _ = ic;
     _ = frame;
@@ -74,6 +78,8 @@ test {
     _ = jit_compile;
     _ = wasm_decoder;
     _ = wasm_translate;
+    _ = arm64_decoder;
+    _ = arm64_translate;
     _ = mount_user;
     _ = wasm_env_adapter;
 }

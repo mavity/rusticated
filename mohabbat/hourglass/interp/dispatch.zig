@@ -14,6 +14,7 @@ const func_mod = @import("../ir/func.zig");
 const op_mod = @import("../ir/opcode.zig");
 const frame_mod = @import("frame.zig");
 const linear_slab = @import("../mem/linear_slab.zig");
+const soft_tlb_mod = @import("../mem/soft_tlb.zig");
 const jit_compile = @import("../jit/compile.zig");
 const jit_regalloc = @import("../jit/regalloc.zig");
 const jit_code_cache = @import("../jit/code_cache.zig");
@@ -30,6 +31,7 @@ pub const HostBridge = struct {
 };
 
 pub const LazyResolveFn = *const fn (?*anyopaque, u32) ?*const func_mod.IrFunc;
+pub const TlbFillFn = *const fn (?*anyopaque, u64, soft_tlb_mod.AccessKind) ?u64;
 
 pub const InterpEnv = struct {
     arena: *arena_mod.PalArena,
@@ -39,6 +41,9 @@ pub const InterpEnv = struct {
     globals: []u64 = &.{},
     func_table: []const u32 = &.{},
     linear_mem: ?*linear_slab.LinearSlab = null,
+    soft_tlb: ?*soft_tlb_mod.SoftTlb = null,
+    tlb_fill_ctx: ?*anyopaque = null,
+    tlb_fill_fn: ?TlbFillFn = null,
     host: HostBridge = .{},
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
     jit_entries: []usize = &.{},
@@ -965,6 +970,64 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 const len_v = if (len_id.isNone()) 0 else asU32(frame.slots[len_id.index()]);
                 const err = slab.fill(asU32(a0), @truncate(a1), len_v);
                 if (err != .none) return trapFiber(fiber, err);
+            },
+            .tlb_load => {
+                const tlb = env.soft_tlb orelse return trapFiber(fiber, .tlb_fault);
+                const width: usize = if ((inst.aux & 0xFF) != 0) @intCast(inst.aux & 0xFF) else (if (inst.ty == .i32 or inst.ty == .f32) 4 else 8);
+                const is_signed = (inst.aux & 0x100) != 0;
+                const va = a0;
+                var tmp: [8]u8 = @splat(0);
+                // Fast path: within a single 4 KiB page.
+                if ((va & 0xFFF) + width <= 4096) {
+                    const haddr = tlb.lookup(va, .read) orelse
+                        (if (env.tlb_fill_fn) |ff| ff(env.tlb_fill_ctx, va, .read) else null) orelse
+                        return trapFiber(fiber, .tlb_fault);
+                    const p: [*]const u8 = @ptrFromInt(@as(usize, @intCast(haddr)));
+                    @memcpy(tmp[0..width], p[0..width]);
+                } else {
+                    for (0..width) |bi| {
+                        const bva = va +% bi;
+                        const haddr = tlb.lookup(bva, .read) orelse
+                            (if (env.tlb_fill_fn) |ff| ff(env.tlb_fill_ctx, bva, .read) else null) orelse
+                            return trapFiber(fiber, .tlb_fault);
+                        const p: [*]const u8 = @ptrFromInt(@as(usize, @intCast(haddr)));
+                        tmp[bi] = p[0];
+                    }
+                }
+                const raw64 = std.mem.readInt(u64, &tmp, .little);
+                frame.slots[idx] = if (!is_signed) raw64 else switch (width) {
+                    1 => @bitCast(@as(i64, @as(i8, @bitCast(tmp[0])))),
+                    2 => @bitCast(@as(i64, std.mem.readInt(i16, tmp[0..2], .little))),
+                    4 => @bitCast(@as(i64, std.mem.readInt(i32, tmp[0..4], .little))),
+                    else => raw64,
+                };
+            },
+            .tlb_store => {
+                const tlb = env.soft_tlb orelse return trapFiber(fiber, .tlb_fault);
+                const val_ty = func.getInst(inst.arg1).ty;
+                const width: usize = if ((inst.aux & 0xFF) != 0) @intCast(inst.aux & 0xFF) else (if (val_ty == .i32 or val_ty == .f32) 4 else 8);
+                const va = a0;
+                var tmp: [8]u8 = undefined;
+                std.mem.writeInt(u64, &tmp, a1, .little);
+                if ((va & 0xFFF) + width <= 4096) {
+                    const haddr = tlb.lookup(va, .write) orelse
+                        (if (env.tlb_fill_fn) |ff| ff(env.tlb_fill_ctx, va, .write) else null) orelse
+                        return trapFiber(fiber, .tlb_fault);
+                    const p: [*]u8 = @ptrFromInt(@as(usize, @intCast(haddr)));
+                    @memcpy(p[0..width], tmp[0..width]);
+                } else {
+                    for (0..width) |bi| {
+                        const bva = va +% bi;
+                        const haddr = tlb.lookup(bva, .write) orelse
+                            (if (env.tlb_fill_fn) |ff| ff(env.tlb_fill_ctx, bva, .write) else null) orelse
+                            return trapFiber(fiber, .tlb_fault);
+                        const p: [*]u8 = @ptrFromInt(@as(usize, @intCast(haddr)));
+                        p[0] = tmp[bi];
+                    }
+                }
+            },
+            .tlb_ic_ivau => {
+                if (env.soft_tlb) |tlb| tlb.invalidatePage(a0);
             },
 
             // Control flow & safepoints (with atomic SSA block-arg parallel copies)
