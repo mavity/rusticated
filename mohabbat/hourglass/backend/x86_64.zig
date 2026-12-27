@@ -78,6 +78,36 @@ pub fn emitImul64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, s
         buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
 }
 
+/// `mov dst, [base + disp32]` (64-bit)
+pub fn emitLoad64Disp32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, base: Reg, disp32: i32) bool {
+    if (!buf.emitU8(arena, rex(1, dst, base))) return false;
+    if (!buf.emitU8(arena, 0x8B)) return false;
+    if (!buf.emitU8(arena, modrm(0b10, @truncate(dst.low3()), @truncate(base.low3())))) return false;
+    if (base.low3() == 4) { // rsp / r12 require SIB byte
+        if (!buf.emitU8(arena, 0x24)) return false;
+    }
+    return buf.emitU32(arena, @bitCast(disp32));
+}
+
+/// `push reg` (64-bit)
+pub fn emitPushReg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, reg: Reg) bool {
+    if (reg.ext() != 0 and !buf.emitU8(arena, 0x41)) return false;
+    return buf.emitU8(arena, 0x50 | reg.low3());
+}
+
+/// `pop reg` (64-bit)
+pub fn emitPopReg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, reg: Reg) bool {
+    if (reg.ext() != 0 and !buf.emitU8(arena, 0x41)) return false;
+    return buf.emitU8(arena, 0x58 | reg.low3());
+}
+
+/// `test reg64, reg64`
+pub fn emitTest64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, reg: Reg) bool {
+    return buf.emitU8(arena, rex(1, reg, reg)) and
+        buf.emitU8(arena, 0x85) and
+        buf.emitU8(arena, modrm(0b11, @truncate(reg.low3()), @truncate(reg.low3())));
+}
+
 /// `mov dst, [base + disp8]` (64-bit, e.g. loading from pinned `r15_vmctx`)
 pub fn emitLoad64Disp8(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, base: Reg, disp8: i8) bool {
     if (!buf.emitU8(arena, rex(1, dst, base))) return false;

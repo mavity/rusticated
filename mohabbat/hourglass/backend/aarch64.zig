@@ -122,6 +122,45 @@ pub inline fn encodeCmpReg(sf: u1, rn: Reg, rm: Reg) u32 {
     return (@as(u32, sf) << 31) | (0b1101011 << 24) | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | 31;
 }
 
+pub inline fn encodeCmpImm(sf: u1, rn: Reg, imm12: u12) u32 {
+    // subs xzr/wzr, rn, #imm12
+    return (@as(u32, sf) << 31) | (0b111000100 << 22) | (@as(u32, imm12) << 10) | (@as(u32, @intFromEnum(rn)) << 5) | 31;
+}
+
+pub inline fn encodeLslImm(sf: u1, rd: Reg, rn: Reg, shift: u6) u32 {
+    if (sf == 0) {
+        const k: u32 = shift & 31;
+        const immr: u32 = (32 - k) & 31;
+        const imms: u32 = 31 - k;
+        return 0x5300_0000 | (immr << 16) | (imms << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+    } else {
+        const k: u32 = shift;
+        const immr: u32 = (64 - k) & 63;
+        const imms: u32 = 63 - k;
+        return 0xD340_0000 | (immr << 16) | (imms << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+    }
+}
+
+pub inline fn encodeLsrImm(sf: u1, rd: Reg, rn: Reg, shift: u6) u32 {
+    if (sf == 0) {
+        const k: u32 = shift & 31;
+        return 0x5300_7C00 | (k << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+    } else {
+        const k: u32 = shift;
+        return 0xD340_FC00 | (k << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+    }
+}
+
+pub inline fn encodeAsrImm(sf: u1, rd: Reg, rn: Reg, shift: u6) u32 {
+    if (sf == 0) {
+        const k: u32 = shift & 31;
+        return 0x1300_7C00 | (k << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+    } else {
+        const k: u32 = shift;
+        return 0x9340_FC00 | (k << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+    }
+}
+
 pub inline fn encodeCset(sf: u1, rd: Reg, cond: Cond) u32 {
     // csinc rd, xzr, xzr, invert(cond)
     const inv: u4 = @intFromEnum(cond) ^ 1;
