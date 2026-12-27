@@ -206,6 +206,118 @@ pub const A64Insn = union(enum) {
     msr_tpidr: struct {
         rt: u5,
     },
+    // SIMD & Floating-Point Load/Store
+    fp_ldr_str_uoff: struct {
+        is_load: bool,
+        width: u8, // 1, 2, 4, 8, 16
+        offset: u32,
+        rn: u5,
+        rt: u5,
+    },
+    fp_ldr_str_imm9: struct {
+        is_load: bool,
+        width: u8, // 1, 2, 4, 8, 16
+        mode: enum(u2) { unscaled = 0, post = 1, pre = 3 },
+        offset: i32,
+        rn: u5,
+        rt: u5,
+    },
+    fp_ldr_str_reg: struct {
+        is_load: bool,
+        width: u8, // 1, 2, 4, 8, 16
+        option: u3,
+        scale_shift: u3,
+        rm: u5,
+        rn: u5,
+        rt: u5,
+    },
+    fp_ldp_stp: struct {
+        is_load: bool,
+        width: u8, // 4, 8, 16
+        mode: enum(u2) { post = 1, signed_off = 2, pre = 3 },
+        offset: i32,
+        rn: u5,
+        rt: u5,
+        rt2: u5,
+    },
+    // Scalar Floating-Point (f32 / f64)
+    fp_binop: struct {
+        is_f64: bool,
+        kind: enum(u3) { fmul = 0, fdiv = 1, fadd = 2, fsub = 3, fmax = 4, fmin = 5 },
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    fp_unop: struct {
+        is_f64: bool,
+        kind: enum(u3) { fmov = 0, fabs = 1, fneg = 2, fsqrt = 3, fcvt_to_s = 4, fcvt_to_d = 5 },
+        rn: u5,
+        rd: u5,
+    },
+    fp_cmp: struct {
+        is_f64: bool,
+        is_zero: bool,
+        rm: u5,
+        rn: u5,
+    },
+    fp_csel: struct {
+        is_f64: bool,
+        cond: u4,
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    fp_int_cvt: struct {
+        sf: u1,
+        is_f64: bool,
+        kind: enum(u3) { scvtf = 0, ucvtf = 1, fcvtzs = 2, fcvtzu = 3, fmov_to_gpr = 4, fmov_to_fp = 5 },
+        rn: u5,
+        rd: u5,
+    },
+    fp_madd: struct {
+        is_f64: bool,
+        is_sub: bool,
+        rm: u5,
+        ra: u5,
+        rn: u5,
+        rd: u5,
+    },
+    // Core NEON Vector Ops (v128)
+    neon_bitwise: struct {
+        is_128: bool,
+        kind: enum(u3) { bit_and = 0, bic = 1, orr = 2, orn = 3, eor = 4 },
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_arith: struct {
+        is_128: bool,
+        size: u2, // 0=8b/16b, 1=4h/8h, 2=2s/4s, 3=2d
+        kind: enum(u2) { add = 0, sub = 1, cmeq = 2, cmeq_zero = 3 },
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_dup_umov: struct {
+        is_128: bool,
+        is_umov: bool,
+        imm5: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_movi: struct {
+        is_128: bool,
+        is_64_mask: bool,
+        imm8: u8,
+        rd: u5,
+    },
+    neon_across: struct {
+        is_128: bool,
+        size: u2,
+        is_min: bool, // false = umaxv, true = uminv
+        rn: u5,
+        rd: u5,
+    },
     nop,
     unknown: u32,
 };
@@ -409,7 +521,7 @@ pub fn decode(word: u32) A64Insn {
     }
 
     // Load register (literal): opc 011 0 00 imm19 rt
-    if ((word & 0x3B00_0000) == 0x1800_0000) {
+    if ((word & 0x3F00_0000) == 0x1800_0000) {
         const opc: u2 = @truncate(word >> 30);
         if (opc <= 2) {
             return .{ .ldr_literal = .{
@@ -422,7 +534,7 @@ pub fn decode(word: u32) A64Insn {
     }
 
     // Load/Store unscaled (LDUR/STUR) and pre/post-indexed imm9: size 111 0 00 opc 0 imm9 mode rn rt
-    if ((word & 0x3B20_0000) == 0x3800_0000) {
+    if ((word & 0x3F20_0000) == 0x3800_0000) {
         const mode_bits: u2 = @truncate((word >> 10) & 3);
         if (mode_bits == 0 or mode_bits == 1 or mode_bits == 3) {
             const size: u2 = @truncate(word >> 30);
@@ -442,7 +554,7 @@ pub fn decode(word: u32) A64Insn {
     }
 
     // Load/Store register offset: size 111 0 00 opc 1 rm option S 10 rn rt
-    if ((word & 0x3B20_0C00) == 0x3820_0800) {
+    if ((word & 0x3F20_0C00) == 0x3820_0800) {
         const size: u2 = @truncate(word >> 30);
         const opc: u2 = @truncate((word >> 22) & 3);
         const width: u8 = @as(u8, 1) << size;
@@ -595,7 +707,7 @@ pub fn decode(word: u32) A64Insn {
     }
 
     // Load/Store unsigned offset: size 111 0 01 opc imm12 rn rt
-    if ((word & 0x3B00_0000) == 0x3900_0000) {
+    if ((word & 0x3F00_0000) == 0x3900_0000) {
         const size: u2 = @truncate(word >> 30);
         const opc: u2 = @truncate((word >> 22) & 3);
         const width: u8 = @as(u8, 1) << size;
@@ -612,7 +724,7 @@ pub fn decode(word: u32) A64Insn {
     }
 
     // Load/Store register pair (LDP / STP): opc 101 0 mode L imm7 rt2 rn rt
-    if ((word & 0x3A00_0000) == 0x2800_0000) {
+    if ((word & 0x3E00_0000) == 0x2800_0000) {
         const mode_raw: u2 = @truncate((word >> 23) & 3);
         if (mode_raw >= 1) {
             const is_64 = (word >> 31) != 0;
@@ -628,6 +740,265 @@ pub fn decode(word: u32) A64Insn {
                 .rt2 = @truncate((word >> 10) & 0x1F),
             } };
         }
+    }
+
+    // SIMD/FP Load/Store unsigned offset: size 111 1 01 opc imm12 rn rt
+    if ((word & 0x3F00_0000) == 0x3D00_0000) {
+        const size: u2 = @truncate(word >> 30);
+        const opc: u2 = @truncate((word >> 22) & 3);
+        const is_q = (size == 0) and ((opc & 2) != 0);
+        const width: u8 = if (is_q) 16 else (@as(u8, 1) << size);
+        const imm12: u32 = (word >> 10) & 0xFFF;
+        return .{ .fp_ldr_str_uoff = .{
+            .is_load = (opc & 1) != 0,
+            .width = width,
+            .offset = imm12 * width,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rt = @truncate(word & 0x1F),
+        } };
+    }
+
+    // SIMD/FP Load/Store imm9 (unscaled / pre / post): size 111 1 00 opc 0 imm9 mode rn rt
+    if ((word & 0x3F20_0000) == 0x3C00_0000) {
+        const mode_bits: u2 = @truncate((word >> 10) & 3);
+        if (mode_bits == 0 or mode_bits == 1 or mode_bits == 3) {
+            const size: u2 = @truncate(word >> 30);
+            const opc: u2 = @truncate((word >> 22) & 3);
+            const is_q = (size == 0) and ((opc & 2) != 0);
+            const width: u8 = if (is_q) 16 else (@as(u8, 1) << size);
+            return .{ .fp_ldr_str_imm9 = .{
+                .is_load = (opc & 1) != 0,
+                .width = width,
+                .mode = @enumFromInt(mode_bits),
+                .offset = @intCast(sext(9, word >> 12)),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // SIMD/FP Load/Store register offset: size 111 1 00 opc 1 rm option S 10 rn rt
+    if ((word & 0x3F20_0C00) == 0x3C20_0800) {
+        const size: u2 = @truncate(word >> 30);
+        const opc: u2 = @truncate((word >> 22) & 3);
+        const is_q = (size == 0) and ((opc & 2) != 0);
+        const width: u8 = if (is_q) 16 else (@as(u8, 1) << size);
+        const s_bit: u1 = @truncate((word >> 12) & 1);
+        const shift: u3 = if (s_bit == 1) (if (is_q) 4 else @as(u3, size)) else 0;
+        return .{ .fp_ldr_str_reg = .{
+            .is_load = (opc & 1) != 0,
+            .width = width,
+            .option = @truncate((word >> 13) & 7),
+            .scale_shift = shift,
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rt = @truncate(word & 0x1F),
+        } };
+    }
+
+    // SIMD/FP Load/Store pair (LDP / STP S/D/Q): opc 101 1 mode L imm7 rt2 rn rt
+    if ((word & 0x3E00_0000) == 0x2C00_0000) {
+        const mode_raw: u2 = @truncate((word >> 23) & 3);
+        const opc: u2 = @truncate(word >> 30);
+        if (mode_raw >= 1 and opc <= 2) {
+            const width: u8 = @as(u8, 4) << opc;
+            const imm7: i32 = @intCast(sext(7, word >> 15));
+            return .{ .fp_ldp_stp = .{
+                .is_load = ((word >> 22) & 1) != 0,
+                .width = width,
+                .mode = @enumFromInt(mode_raw),
+                .offset = imm7 * @as(i32, width),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+                .rt2 = @truncate((word >> 10) & 0x1F),
+            } };
+        }
+    }
+
+    // Scalar FP 2-source: FMUL / FDIV / FADD / FSUB / FMAX / FMIN
+    if ((word & 0xFF20_0C00) == 0x1E20_0800) {
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        const opcode: u4 = @truncate((word >> 12) & 0xF);
+        if (ftype <= 1 and opcode <= 5) {
+            return .{ .fp_binop = .{
+                .is_f64 = (ftype == 1),
+                .kind = @enumFromInt(@as(u3, @truncate(opcode))),
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Scalar FP 1-source: FMOV / FABS / FNEG / FSQRT / FCVT
+    if ((word & 0xFF20_7C00) == 0x1E20_4000) {
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        const opcode: u6 = @truncate((word >> 15) & 0x3F);
+        if (ftype <= 1 and opcode <= 5) {
+            return .{ .fp_unop = .{
+                .is_f64 = (ftype == 1),
+                .kind = @enumFromInt(@as(u3, @truncate(opcode))),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Scalar FP Compare: FCMP / FCMPE
+    if ((word & 0xFF20_FC07) == 0x1E20_2000) {
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        if (ftype <= 1) {
+            return .{ .fp_cmp = .{
+                .is_f64 = (ftype == 1),
+                .is_zero = ((word >> 3) & 1) != 0,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+            } };
+        }
+    }
+
+    // Scalar FP Conditional Select: FCSEL
+    if ((word & 0xFF20_0C00) == 0x1E20_0C00) {
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        if (ftype <= 1) {
+            return .{ .fp_csel = .{
+                .is_f64 = (ftype == 1),
+                .cond = @truncate((word >> 12) & 0xF),
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Scalar FP <-> Integer Convert & Move: SCVTF / UCVTF / FCVTZS / FCVTZU / FMOV
+    if ((word & 0x7F20_FC00) == 0x1E20_0000) {
+        const sf: u1 = @truncate(word >> 31);
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        const rmode: u2 = @truncate((word >> 19) & 3);
+        const opcode: u3 = @truncate((word >> 16) & 7);
+        if (ftype <= 1) {
+            const kind_opt: ?@FieldType(@FieldType(A64Insn, "fp_int_cvt"), "kind") =
+                if (rmode == 0 and opcode == 2) .scvtf else if (rmode == 0 and opcode == 3) .ucvtf else if (rmode == 3 and opcode == 0) .fcvtzs else if (rmode == 3 and opcode == 1) .fcvtzu else if (rmode == 0 and opcode == 6) .fmov_to_gpr else if (rmode == 0 and opcode == 7) .fmov_to_fp else null;
+            if (kind_opt) |k| {
+                return .{ .fp_int_cvt = .{
+                    .sf = sf,
+                    .is_f64 = (ftype == 1),
+                    .kind = k,
+                    .rn = @truncate((word >> 5) & 0x1F),
+                    .rd = @truncate(word & 0x1F),
+                } };
+            }
+        }
+    }
+
+    // Scalar FP 3-source: FMADD / FMSUB
+    if ((word & 0xFFA0_0000) == 0x1F00_0000) {
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        if (ftype <= 1) {
+            return .{ .fp_madd = .{
+                .is_f64 = (ftype == 1),
+                .is_sub = ((word >> 15) & 1) != 0,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .ra = @truncate((word >> 10) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON Bitwise: AND / BIC / ORR (MOV) / ORN / EOR
+    if ((word & 0x9F20_FC00) == 0x0E20_1C00) {
+        const q: u1 = @truncate((word >> 30) & 1);
+        const u_bit: u1 = @truncate((word >> 29) & 1);
+        const size: u2 = @truncate((word >> 22) & 3);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_bitwise"), "kind") =
+            if (u_bit == 0 and size == 0) .bit_and else if (u_bit == 0 and size == 1) .bic else if (u_bit == 0 and size == 2) .orr else if (u_bit == 0 and size == 3) .orn else if (u_bit == 1 and size == 0) .eor else null;
+        if (kind_opt) |k| {
+            return .{ .neon_bitwise = .{
+                .is_128 = (q == 1),
+                .kind = k,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON ADD / SUB / CMEQ (vector)
+    if ((word & 0xBF20_FC00) == 0x0E20_8400) {
+        return .{ .neon_arith = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .kind = .add,
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    if ((word & 0xBF20_FC00) == 0x2E20_8400) {
+        return .{ .neon_arith = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .kind = .sub,
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    if ((word & 0xBF20_FC00) == 0x2E20_8C00) {
+        return .{ .neon_arith = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .kind = .cmeq,
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    if ((word & 0xBF3F_FC00) == 0x0E20_9800) {
+        return .{ .neon_arith = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .kind = .cmeq_zero,
+            .rm = 0,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON DUP (general) & UMOV
+    if ((word & 0xBFE0_FC00) == 0x0E00_0C00 or (word & 0xBFE0_FC00) == 0x0E00_3C00) {
+        return .{ .neon_dup_umov = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .is_umov = ((word >> 12) & 3) == 3,
+            .imm5 = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON MOVI (8-bit splat cmode=1110 op=0, or 64-bit byte-mask cmode=1110 op=1)
+    if ((word & 0x9FF8_FC00) == 0x0F00_E400) {
+        const abc: u8 = @truncate((word >> 16) & 7);
+        const defgh: u8 = @truncate((word >> 5) & 0x1F);
+        return .{ .neon_movi = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .is_64_mask = ((word >> 29) & 1) != 0,
+            .imm8 = (abc << 5) | defgh,
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON UMINV / UMAXV (across vector)
+    if ((word & 0xBF3F_FC00) == 0x2E31_A800 or (word & 0xBF3F_FC00) == 0x2E30_A800) {
+        return .{ .neon_across = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .is_min = ((word >> 16) & 1) != 0,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
     }
 
     return .{ .unknown = word };
