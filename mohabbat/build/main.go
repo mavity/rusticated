@@ -318,8 +318,6 @@ func Build(opts Options) (string, error) {
 
 	darwinStubTbd := filepath.Join(nextDir, "brot", "unix", "darwin-stubs", "libSystem.tbd")
 	palAbiPath := filepath.Join(nextDir, "pal", "abi", "guest.zig")
-	zwasmOptsPath := filepath.Join(nextDir, "runtime", "src", "build_options.zig")
-	runtimeDir := filepath.Join(nextDir, "runtime")
 
 	var (
 		compileWg         sync.WaitGroup
@@ -384,35 +382,31 @@ func Build(opts Options) (string, error) {
 	}
 
 	palAbiDep := ZigDep{Name: "pal_abi", Path: palAbiPath}
-	zwasmDep := ZigDep{
-		Name: "zwasm",
-		Deps: []ZigDep{{Name: "build_options", Path: zwasmOptsPath}},
-	}
 
 	flatDefs := []ZigFlatConfig{
-		// Movable zwasm Runtime Slice (ISA-shared)
+		// Movable literal zero-relocation Hourglass Runtime Slice (ISA-shared)
 		{
 			Name:         "runtime-x86_64",
-			RootFile:     filepath.Join(runtimeDir, "src", "main.zig"),
-			Deps:         []ZigDep{palAbiDep, zwasmDep},
+			RootFile:     filepath.Join(nextDir, "hourglass", "host", "pal_entry.zig"),
+			Deps:         []ZigDep{palAbiDep},
 			Arch:         "x86_64",
 			Optimize:     "ReleaseFast",
-			LinkerScript: filepath.Join(runtimeDir, "runtime.ld"),
-			EntrySymbol:  "runtime_code_start",
+			LinkerScript: filepath.Join(nextDir, "hourglass", "hourglass.ld"),
+			EntrySymbol:  "hourglass_entry",
 			MaxSize:      8 * 1024 * 1024,
-			IsRuntime:    true,
+			IsRuntime:    false,
 			OutFileName:  "runtime-x86_64",
 		},
 		{
 			Name:         "runtime-aarch64",
-			RootFile:     filepath.Join(runtimeDir, "src", "main.zig"),
-			Deps:         []ZigDep{palAbiDep, zwasmDep},
+			RootFile:     filepath.Join(nextDir, "hourglass", "host", "pal_entry.zig"),
+			Deps:         []ZigDep{palAbiDep},
 			Arch:         "aarch64",
 			Optimize:     "ReleaseFast",
-			LinkerScript: filepath.Join(runtimeDir, "runtime.ld"),
-			EntrySymbol:  "runtime_code_start",
+			LinkerScript: filepath.Join(nextDir, "hourglass", "hourglass.ld"),
+			EntrySymbol:  "hourglass_entry",
 			MaxSize:      8 * 1024 * 1024,
-			IsRuntime:    true,
+			IsRuntime:    false,
 			OutFileName:  "runtime-aarch64",
 		},
 		// Windows PAL

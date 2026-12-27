@@ -89,6 +89,188 @@ pub fn emitCallReg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, target: Re
         buf.emitU8(arena, modrm(0b11, 2, @truncate(target.low3())));
 }
 
+pub const Cond = enum(u8) {
+    e = 0x94,
+    ne = 0x95,
+    l = 0x9C,
+    ge = 0x9D,
+    le = 0x9E,
+    g = 0x9F,
+    b = 0x92,
+    ae = 0x93,
+    be = 0x96,
+    a = 0x97,
+};
+
+/// `mov dst, imm64`
+pub fn emitMovImm64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, imm: u64) bool {
+    return buf.emitU8(arena, 0x48 | dst.ext()) and
+        buf.emitU8(arena, 0xB8 | dst.low3()) and
+        buf.emitU64(arena, imm);
+}
+
+/// `and dst, src` (64-bit)
+pub fn emitAnd64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, src, dst)) and
+        buf.emitU8(arena, 0x21) and
+        buf.emitU8(arena, modrm(0b11, @truncate(src.low3()), @truncate(dst.low3())));
+}
+
+/// `or dst, src` (64-bit)
+pub fn emitOr64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, src, dst)) and
+        buf.emitU8(arena, 0x09) and
+        buf.emitU8(arena, modrm(0b11, @truncate(src.low3()), @truncate(dst.low3())));
+}
+
+/// `xor dst, src` (64-bit)
+pub fn emitXor64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, src, dst)) and
+        buf.emitU8(arena, 0x31) and
+        buf.emitU8(arena, modrm(0b11, @truncate(src.low3()), @truncate(dst.low3())));
+}
+
+/// `cmp lhs, rhs` (32-bit or 64-bit)
+pub fn emitCmp(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, lhs: Reg, rhs: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, rhs, lhs);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x39) and
+        buf.emitU8(arena, modrm(0b11, @truncate(rhs.low3()), @truncate(lhs.low3())));
+}
+
+/// `setcc al; movzx dst, al`
+pub fn emitSetccToReg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, cond: Cond, dst: Reg) bool {
+    // setcc al -> 0F <cond> C0
+    if (!buf.emitU8(arena, 0x0F) or !buf.emitU8(arena, @intFromEnum(cond)) or !buf.emitU8(arena, 0xC0)) return false;
+    // movzx dst, al -> [REX] 0F B6 ModRM(dst, al)
+    const r = rex(0, dst, .rax);
+    if (r != 0x40 and !buf.emitU8(arena, r)) return false;
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0xB6) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), 0));
+}
+
+/// `test reg32, reg32`
+pub fn emitTest32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, reg: Reg) bool {
+    const r = rex(0, reg, reg);
+    if (r != 0x40 and !buf.emitU8(arena, r)) return false;
+    return buf.emitU8(arena, 0x85) and
+        buf.emitU8(arena, modrm(0b11, @truncate(reg.low3()), @truncate(reg.low3())));
+}
+
+/// `jmp rel32` -> returns offset of the 4-byte displacement for later patching.
+pub fn emitJmpRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) ?u32 {
+    if (!buf.emitU8(arena, 0xE9)) return null;
+    const patch_off = buf.len();
+    if (!buf.emitU32(arena, 0)) return null;
+    return patch_off;
+}
+
+/// `jne rel32` -> returns offset of the 4-byte displacement for later patching.
+pub fn emitJneRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) ?u32 {
+    if (!buf.emitU8(arena, 0x0F) or !buf.emitU8(arena, 0x85)) return null;
+    const patch_off = buf.len();
+    if (!buf.emitU32(arena, 0)) return null;
+    return patch_off;
+}
+
+/// `sub rsp, imm32`
+pub fn emitSubRspImm32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, imm: u32) bool {
+    return buf.emitU8(arena, 0x48) and buf.emitU8(arena, 0x81) and buf.emitU8(arena, 0xEC) and buf.emitU32(arena, imm);
+}
+
+/// `add rsp, imm32`
+pub fn emitAddRspImm32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, imm: u32) bool {
+    return buf.emitU8(arena, 0x48) and buf.emitU8(arena, 0x81) and buf.emitU8(arena, 0xC4) and buf.emitU32(arena, imm);
+}
+
+/// `mov dst, [rsp + disp32]` (64-bit)
+pub fn emitLoadRspDisp32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, disp: i32) bool {
+    return buf.emitU8(arena, rex(1, dst, .rsp)) and
+        buf.emitU8(arena, 0x8B) and
+        buf.emitU8(arena, modrm(0b10, @truncate(dst.low3()), 4)) and
+        buf.emitU8(arena, 0x24) and
+        buf.emitU32(arena, @bitCast(disp));
+}
+
+/// `mov [rsp + disp32], src` (64-bit)
+pub fn emitStoreRspDisp32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, src: Reg, disp: i32) bool {
+    return buf.emitU8(arena, rex(1, src, .rsp)) and
+        buf.emitU8(arena, 0x89) and
+        buf.emitU8(arena, modrm(0b10, @truncate(src.low3()), 4)) and
+        buf.emitU8(arena, 0x24) and
+        buf.emitU32(arena, @bitCast(disp));
+}
+
+/// `mov dst, [rsp + disp32]` (32-bit zero-extended to 64-bit)
+pub fn emitLoadRsp32Disp32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, disp: i32) bool {
+    if (dst.ext() != 0 and !buf.emitU8(arena, rex(0, dst, .rsp))) return false;
+    return buf.emitU8(arena, 0x8B) and
+        buf.emitU8(arena, modrm(0b10, @truncate(dst.low3()), 4)) and
+        buf.emitU8(arena, 0x24) and
+        buf.emitU32(arena, @bitCast(disp));
+}
+
+/// `movsxd dst, src32` (sign-extend 32 -> 64)
+pub fn emitMovsxd64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, dst, src)) and
+        buf.emitU8(arena, 0x63) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `movsx dst, src8` (sign-extend 8 -> 64)
+pub fn emitMovsx8To64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, dst, src)) and
+        buf.emitU8(arena, 0x0F) and
+        buf.emitU8(arena, 0xBE) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `movsx dst, src16` (sign-extend 16 -> 64)
+pub fn emitMovsx16To64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, dst, src)) and
+        buf.emitU8(arena, 0x0F) and
+        buf.emitU8(arena, 0xBF) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `cmovne dst, src` (64-bit)
+pub fn emitCmovne64(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, src: Reg) bool {
+    return buf.emitU8(arena, rex(1, dst, src)) and
+        buf.emitU8(arena, 0x0F) and
+        buf.emitU8(arena, 0x45) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `jbe rel32` -> returns offset of 4-byte displacement for patching.
+pub fn emitJbeRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) ?u32 {
+    if (!buf.emitU8(arena, 0x0F) or !buf.emitU8(arena, 0x86)) return null;
+    const patch_off = buf.len();
+    if (!buf.emitU32(arena, 0)) return null;
+    return patch_off;
+}
+
+/// `mov dst, [base]` (32-bit zero-extended or 64-bit; base != rsp/rbp/r12/r13)
+pub fn emitLoadBase0(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, dst: Reg, base: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, dst, base);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x8B) and
+        buf.emitU8(arena, modrm(0b00, @truncate(dst.low3()), @truncate(base.low3())));
+}
+
+/// `mov [base], src` (32-bit or 64-bit; base != rsp/rbp/r12/r13)
+pub fn emitStoreBase0(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, base: Reg, src: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, src, base);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x89) and
+        buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
+}
+
 /// `ret`
 pub fn emitRet(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) bool {
     return buf.emitU8(arena, 0xC3);

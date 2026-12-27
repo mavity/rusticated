@@ -58,17 +58,36 @@ pub const DataSegment = struct {
     bytes: []const u8,
 };
 
+pub const GlobalEntry = struct {
+    val_type: ValType,
+    mutable: bool,
+    init_bits: u64,
+};
+
+pub const ElemSegment = struct {
+    table_idx: u32,
+    offset: u32,
+    func_start: u32,
+    func_count: u32,
+};
+
 pub const WasmModule = struct {
     types: arena_mod.PalVec(FuncType) = .{},
     val_types: arena_mod.PalVec(ValType) = .{},
     imports: arena_mod.PalVec(ImportEntry) = .{},
     func_type_indices: arena_mod.PalVec(u32) = .{},
+    globals: arena_mod.PalVec(GlobalEntry) = .{},
     exports: arena_mod.PalVec(ExportEntry) = .{},
+    elems: arena_mod.PalVec(ElemSegment) = .{},
+    elem_funcs: arena_mod.PalVec(u32) = .{},
     codes: arena_mod.PalVec(CodeBody) = .{},
     data_segments: arena_mod.PalVec(DataSegment) = .{},
     has_memory: bool = false,
     mem_initial_pages: u32 = 0,
-    mem_max_pages: u32 = 1024,
+    mem_max_pages: u32 = 4096,
+    table_initial: u32 = 0,
+    has_start: bool = false,
+    start_func: u32 = 0,
     imported_func_count: u32 = 0,
 
     pub fn deinit(self: *WasmModule, arena: *arena_mod.PalArena) void {
@@ -76,7 +95,10 @@ pub const WasmModule = struct {
         self.val_types.deinit(arena);
         self.imports.deinit(arena);
         self.func_type_indices.deinit(arena);
+        self.globals.deinit(arena);
         self.exports.deinit(arena);
+        self.elems.deinit(arena);
+        self.elem_funcs.deinit(arena);
         self.codes.deinit(arena);
         self.data_segments.deinit(arena);
     }
@@ -170,6 +192,16 @@ pub const Reader = struct {
     pub fn readName(self: *Reader) ?[]const u8 {
         const len = self.readU32Leb() orelse return null;
         return self.readSlice(len);
+    }
+
+    pub fn readF32Bits(self: *Reader) ?u32 {
+        const s = self.readSlice(4) orelse return null;
+        return std.mem.readInt(u32, s[0..4], .little);
+    }
+
+    pub fn readF64Bits(self: *Reader) ?u64 {
+        const s = self.readSlice(8) orelse return null;
+        return std.mem.readInt(u64, s[0..8], .little);
     }
 
     pub fn readValType(self: *Reader) ?ValType {
@@ -270,6 +302,15 @@ pub fn decodeModule(arena: *arena_mod.PalArena, bytes: []const u8, out: *WasmMod
                     if (!out.func_type_indices.append(arena, tidx)) return .out_of_memory;
                 }
             },
+            4 => { // Table section
+                const count = sr.readU32Leb() orelse return .wasm_decode_failed;
+                if (count > 0) {
+                    _ = sr.readByte() orelse return .wasm_decode_failed; // elemtype
+                    const flags = sr.readByte() orelse return .wasm_decode_failed;
+                    out.table_initial = sr.readU32Leb() orelse return .wasm_decode_failed;
+                    if ((flags & 1) != 0) _ = sr.readU32Leb() orelse return .wasm_decode_failed;
+                }
+            },
             5 => { // Memory section
                 const count = sr.readU32Leb() orelse return .wasm_decode_failed;
                 if (count > 0) {
@@ -279,6 +320,28 @@ pub fn decodeModule(arena: *arena_mod.PalArena, bytes: []const u8, out: *WasmMod
                     if ((flags & 1) != 0) {
                         out.mem_max_pages = sr.readU32Leb() orelse return .wasm_decode_failed;
                     }
+                }
+            },
+            6 => { // Global section
+                const count = sr.readU32Leb() orelse return .wasm_decode_failed;
+                for (0..count) |_| {
+                    const vt = sr.readValType() orelse return .wasm_decode_failed;
+                    const mut_flag = sr.readByte() orelse return .wasm_decode_failed;
+                    const init_op = sr.readByte() orelse return .wasm_decode_failed;
+                    const init_bits: u64 = switch (init_op) {
+                        0x41 => @as(u64, @as(u32, @bitCast(sr.readI32Leb() orelse return .wasm_decode_failed))),
+                        0x42 => @bitCast(sr.readI64Leb() orelse return .wasm_decode_failed),
+                        0x43 => @as(u64, sr.readF32Bits() orelse return .wasm_decode_failed),
+                        0x44 => sr.readF64Bits() orelse return .wasm_decode_failed,
+                        else => return .wasm_decode_failed,
+                    };
+                    const end_op = sr.readByte() orelse return .wasm_decode_failed;
+                    if (end_op != 0x0B) return .wasm_decode_failed;
+                    if (!out.globals.append(arena, .{
+                        .val_type = vt,
+                        .mutable = mut_flag != 0,
+                        .init_bits = init_bits,
+                    })) return .out_of_memory;
                 }
             },
             7 => { // Export section
@@ -292,6 +355,37 @@ pub fn decodeModule(arena: *arena_mod.PalArena, bytes: []const u8, out: *WasmMod
                         .kind = kind,
                         .index = idx,
                     })) return .out_of_memory;
+                }
+            },
+            8 => { // Start section
+                out.has_start = true;
+                out.start_func = sr.readU32Leb() orelse return .wasm_decode_failed;
+            },
+            9 => { // Element section (active table 0 func index segments)
+                const count = sr.readU32Leb() orelse return .wasm_decode_failed;
+                for (0..count) |_| {
+                    const mode = sr.readU32Leb() orelse return .wasm_decode_failed;
+                    if (mode == 0) {
+                        const op = sr.readByte() orelse return .wasm_decode_failed;
+                        if (op != 0x41) return .wasm_decode_failed;
+                        const off: u32 = @bitCast(sr.readI32Leb() orelse return .wasm_decode_failed);
+                        const end_op = sr.readByte() orelse return .wasm_decode_failed;
+                        if (end_op != 0x0B) return .wasm_decode_failed;
+                        const fcount = sr.readU32Leb() orelse return .wasm_decode_failed;
+                        const fstart: u32 = @intCast(out.elem_funcs.items.len);
+                        for (0..fcount) |_| {
+                            const fidx = sr.readU32Leb() orelse return .wasm_decode_failed;
+                            if (!out.elem_funcs.append(arena, fidx)) return .out_of_memory;
+                        }
+                        if (!out.elems.append(arena, .{
+                            .table_idx = 0,
+                            .offset = off,
+                            .func_start = fstart,
+                            .func_count = fcount,
+                        })) return .out_of_memory;
+                    } else {
+                        return .unimplemented;
+                    }
                 }
             },
             10 => { // Code section

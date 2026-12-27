@@ -3,6 +3,7 @@
 //! literal zero relocations, zero `.bss`, and zero `.rwinit`.
 
 const builtin = @import("builtin");
+const std = @import("std");
 const pal_abi = @import("pal_abi");
 const hg = @import("hourglass");
 
@@ -10,7 +11,84 @@ comptime {
     hg.memops.register();
 }
 
+const EntryKind = enum(u8) {
+    none = 0,
+    run = 1,
+    initialize = 2,
+    start = 3,
+};
+
+const RootGuest = struct {
+    mod: hg.wasm_decoder.WasmModule = .{},
+    inst: hg.wasm_translate.WasmInstance = .{},
+    env_adapter: hg.wasm_env_adapter.WasmEnvAdapter = .{},
+    jit_cache: hg.jit_code_cache.JitCodeCache = undefined,
+    fiber: hg.frame.Fiber = .{
+        .budget_remaining = std.math.maxInt(i64),
+    },
+    entry_kind: EntryKind = .none,
+    entry_local_idx: u32 = 0,
+    started: bool = false,
+    exited: bool = false,
+};
+
+fn palJitAllocRw(_: ?*anyopaque, size: usize) ?[*]u8 {
+    return hg.context.abi().alloc_mem(size, 4096, pal_abi.MEM_CODE_JIT_RW);
+}
+
+fn palJitProtectRw(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+    return hg.context.abi().protect_mem(ptr, size, pal_abi.MEM_CODE_JIT_RW) == 0;
+}
+
+fn palJitProtectRx(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+    return hg.context.abi().protect_mem(ptr, size, pal_abi.MEM_CODE_EXEC_RX) == 0;
+}
+
+fn palJitFlushIcache(_: ?*anyopaque, ptr: [*]const u8, size: usize) void {
+    hg.context.abi().flush_icache(ptr, size);
+}
+
+fn palJitFree(_: ?*anyopaque, ptr: [*]u8, size: usize) void {
+    hg.context.abi().free_mem(ptr, size);
+}
+
+fn makePalJitBacking() hg.jit_code_cache.ExecBacking {
+    var b: hg.jit_code_cache.ExecBacking = undefined;
+    b.ctx = null;
+    b.alloc_rw_fn = &palJitAllocRw;
+    b.protect_rw_fn = &palJitProtectRw;
+    b.protect_rx_fn = &palJitProtectRx;
+    b.flush_icache_fn = &palJitFlushIcache;
+    b.free_fn = &palJitFree;
+    return b;
+}
+
 fn defaultStub() callconv(.c) void {}
+
+fn panicMsg(msg: []const u8) noreturn {
+    hg.context.abi().host_panic(msg.ptr, msg.len);
+}
+
+fn palSlabReserve(_: ?*anyopaque, size: usize) ?[*]u8 {
+    return hg.context.abi().alloc_mem(size, 65536, pal_abi.MEM_RESERVE_ONLY);
+}
+
+fn palSlabCommit(_: ?*anyopaque, ptr: [*]u8, size: usize) bool {
+    return hg.context.abi().protect_mem(ptr, size, pal_abi.MEM_READWRITE) == 0;
+}
+
+fn palSlabRelease(_: ?*anyopaque, ptr: [*]u8, size: usize) void {
+    hg.context.abi().free_mem(ptr, size);
+}
+
+fn makePalSlabBacking() hg.linear_slab.SlabBacking {
+    var b: hg.linear_slab.SlabBacking = undefined;
+    b.ctx = null;
+    b.reserve_fn = &palSlabReserve;
+    b.commit_fn = &palSlabCommit;
+    b.release_fn = &palSlabRelease;
+    return b;
+}
 
 fn initRuntime(g: *hg.context.RuntimeGlobals) void {
     g.arena = hg.arena.PalArena.init(hg.context.palBackingVtable());
@@ -30,81 +108,124 @@ fn initRuntime(g: *hg.context.RuntimeGlobals) void {
         .helpers = &g.helpers,
         .scratch = &g.scratch,
     };
+    g.root_guest = null;
     g.tick_count = 0;
     g.initialized = true;
 }
 
-/// Exercises the core IR builder, verifier, WASM frontend, Cold Interpreter,
-/// Soft-TLB, Managed Heap GC, and native encoder on cold boot to confirm full
-/// relocation-free codegen across `.text` and `.rodata`.
-fn selfCheckCore(g: *hg.context.RuntimeGlobals) hg.errors.VmError {
-    const calc_wasm = [_]u8{
-        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,
-        0x03, 0x02, 0x01, 0x00,
-        0x07, 0x08, 0x01, 0x04, 'c', 'a', 'l', 'c', 0x00, 0x00,
-        0x0A, 0x0C, 0x01, 0x0A, 0x00,
-        0x20, 0x00, 0x20, 0x01, 0x6A, 0x41, 0x03, 0x6C, 0x0B,
-    };
-
-    var mod: hg.wasm_decoder.WasmModule = .{};
-    defer mod.deinit(&g.arena);
-    const dec_err = hg.wasm_decoder.decodeModule(&g.arena, &calc_wasm, &mod);
-    if (dec_err != .none) return dec_err;
-
-    var f: hg.ir_func.IrFunc = .{};
-    defer f.deinit(&g.arena);
-    const tr_err = hg.wasm_translate.translateFunction(&g.arena, &mod, 0, &f);
-    if (tr_err != .none) return tr_err;
-
-    if (hg.ir_verify.verifyFunc(&f)) |fail| {
-        return fail.err;
+fn selectEntry(mod: *const hg.wasm_decoder.WasmModule) struct { kind: EntryKind, local_idx: u32 } {
+    if (mod.findExportFunc("run")) |raw_idx| {
+        if (raw_idx >= mod.imported_func_count) {
+            return .{ .kind = .run, .local_idx = raw_idx - mod.imported_func_count };
+        }
     }
+    if (mod.findExportFunc("_initialize")) |raw_idx| {
+        if (raw_idx >= mod.imported_func_count) {
+            return .{ .kind = .initialize, .local_idx = raw_idx - mod.imported_func_count };
+        }
+    }
+    if (mod.findExportFunc("_start")) |raw_idx| {
+        if (raw_idx >= mod.imported_func_count) {
+            return .{ .kind = .start, .local_idx = raw_idx - mod.imported_func_count };
+        }
+    }
+    return .{ .kind = .none, .local_idx = 0 };
+}
 
-    var fiber: hg.frame.Fiber = .{};
-    defer fiber.deinit(&g.arena);
-    const push_err = fiber.pushFrame(&g.arena, &f, &.{ 5, 9 }, 0, false);
-    if (push_err != .none) return push_err;
+fn bootRootGuest(g: *hg.context.RuntimeGlobals) void {
+    const a = hg.context.abi();
+    const wasm_ptr = a.wasm_bytes orelse panicMsg("hourglass: wasm_bytes is null");
+    const wasm_len = a.wasm_len;
+    if (wasm_len == 0) panicMsg("hourglass: wasm_len is 0");
 
-    const funcs = [_]*const hg.ir_func.IrFunc{&f};
+    const guest = g.arena.create(RootGuest) orelse panicMsg("hourglass: OOM RootGuest");
+    guest.* = .{};
+
+    const dec_err = hg.wasm_decoder.decodeModule(&g.arena, wasm_ptr[0..wasm_len], &guest.mod);
+    if (dec_err != .none) panicMsg(dec_err.message());
+
+    const inst_res = hg.wasm_translate.WasmInstance.init(&g.arena, &guest.mod, makePalSlabBacking());
+    if (inst_res.isErr()) panicMsg(inst_res.err.message());
+    guest.inst = inst_res.ok;
+
+    const slab_ptr: ?*hg.linear_slab.LinearSlab = if (guest.inst.linear_mem != null)
+        &guest.inst.linear_mem.?
+    else
+        null;
+
+    const env_res = hg.wasm_env_adapter.WasmEnvAdapter.bindModule(&g.arena, &guest.mod, a, slab_ptr);
+    if (env_res.isErr()) panicMsg(env_res.err.message());
+    guest.env_adapter = env_res.ok;
+    guest.jit_cache = hg.jit_code_cache.JitCodeCache.init(makePalJitBacking());
+
+    const sel = selectEntry(&guest.mod);
+    guest.entry_kind = sel.kind;
+    guest.entry_local_idx = sel.local_idx;
+    g.root_guest = guest;
+}
+
+fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
+    if (guest.exited or guest.env_adapter.exited) {
+        guest.exited = true;
+        return;
+    }
+    if (guest.entry_kind == .none) return;
+    if (guest.entry_kind != .run and guest.started) return;
+    guest.started = true;
+
+    const entry_fn = guest.inst.ensureTranslated(guest.entry_local_idx) orelse panicMsg("hourglass: failed to translate entry");
+
+    guest.fiber.budget_remaining = std.math.maxInt(i64);
+    guest.fiber.top_frame = null;
+    guest.fiber.call_depth = 0;
+    const push_err = guest.fiber.pushFrame(&g.arena, entry_fn, &.{}, 0, false);
+    if (push_err != .none) panicMsg(push_err.message());
+
+    const slab_ptr: ?*hg.linear_slab.LinearSlab = if (guest.inst.linear_mem != null)
+        &guest.inst.linear_mem.?
+    else
+        null;
+
     var env: hg.dispatch.InterpEnv = .{
         .arena = &g.arena,
-        .funcs = &funcs,
+        .funcs = guest.inst.func_ptrs,
+        .lazy_ctx = &guest.inst,
+        .lazy_resolve_fn = &hg.wasm_translate.WasmInstance.lazyResolveCallback,
+        .globals = guest.inst.globals,
+        .func_table = guest.inst.func_table,
+        .linear_mem = slab_ptr,
+        .host = guest.env_adapter.hostBridge(),
+        .jit_cache = &guest.jit_cache,
+        .jit_threshold = 32,
     };
-    const state = hg.dispatch.runFiber(&env, &fiber);
-    if (state != .completed or fiber.return_value != 42) return .invalid_ir;
 
-    var tlb_storage: [16]hg.soft_tlb.SoftTlbEntry = undefined;
-    var tlb = hg.soft_tlb.SoftTlb.init(&tlb_storage) orelse return .invalid_ir;
-    tlb.fill(0x2000, 0x8000, true, true, false);
-    if (tlb.lookup(0x2004, .read) != 0x8004) return .tlb_fault;
-
-    var code: hg.codebuf.CodeBuf = .{};
-    defer code.deinit(&g.arena);
-    switch (builtin.cpu.arch) {
-        .x86_64 => {
-            if (!hg.x86_64.emitAdd64(&code, &g.arena, .rax, .rcx)) return .out_of_memory;
-            if (!hg.x86_64.emitRet(&code, &g.arena)) return .out_of_memory;
-        },
-        .aarch64 => {
-            if (!hg.aarch64.emitAddX(&code, &g.arena, .x0, .x0, .x1)) return .out_of_memory;
-            if (!hg.aarch64.emitRet(&code, &g.arena)) return .out_of_memory;
-        },
-        else => {},
+    const state = hg.dispatch.runFiber(&env, &guest.fiber);
+    if (state == .trapped) {
+        if (guest.inst.last_translate_err != .none) {
+            panicMsg(guest.inst.last_translate_err.message());
+        }
+        panicMsg(guest.fiber.last_error.message());
     }
-    if (code.len() == 0) return .jit_compile_failed;
-    return .none;
+
+    if (entry_fn.result_type == .i32) {
+        const ret_i32: i32 = @bitCast(@as(u32, @truncate(guest.fiber.return_value)));
+        if (ret_i32 >= 0) {
+            guest.exited = true;
+            _ = hg.context.abi().process_exit(ret_i32, null);
+            while (true) {}
+        }
+    }
 }
 
 export fn hourglass_entry() linksection(".text.hourglass_entry") callconv(pal_abi.pal_cc) void {
     const g = hg.context.globals();
     if (!g.initialized) {
         initRuntime(g);
-        const err = selfCheckCore(g);
-        if (err != .none) {
-            const msg = err.message();
-            hg.context.abi().host_panic(msg.ptr, msg.len);
-        }
+        bootRootGuest(g);
     }
     g.tick_count += 1;
+    if (g.root_guest) |ptr| {
+        const guest: *RootGuest = @ptrCast(@alignCast(ptr));
+        stepRootGuest(g, guest);
+    }
 }

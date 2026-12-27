@@ -24,8 +24,18 @@ pub const codebuf = @import("backend/codebuf.zig");
 pub const aarch64 = @import("backend/aarch64.zig");
 pub const x86_64 = @import("backend/x86_64.zig");
 
+pub const jit_rewrite = @import("jit/rewrite.zig");
+pub const jit_cse = @import("jit/cse.zig");
+pub const jit_prove = @import("jit/prove.zig");
+pub const jit_liveness = @import("jit/liveness.zig");
+pub const jit_regalloc = @import("jit/regalloc.zig");
+pub const jit_deopt = @import("jit/deopt_stub.zig");
+pub const jit_code_cache = @import("jit/code_cache.zig");
+pub const jit_compile = @import("jit/compile.zig");
+
 pub const wasm_decoder = @import("frontend/wasm/decoder.zig");
 pub const wasm_translate = @import("frontend/wasm/translate.zig");
+pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
 
 test {
     _ = errors;
@@ -47,6 +57,15 @@ test {
     _ = codebuf;
     _ = aarch64;
     _ = x86_64;
+    _ = jit_rewrite;
+    _ = jit_cse;
+    _ = jit_prove;
+    _ = jit_liveness;
+    _ = jit_regalloc;
+    _ = jit_deopt;
+    _ = jit_code_cache;
+    _ = jit_compile;
     _ = wasm_decoder;
     _ = wasm_translate;
+    _ = wasm_env_adapter;
 }

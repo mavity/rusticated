@@ -29,16 +29,34 @@ pub const CallArgsSpan = extern struct {
     target_id: u16,
 };
 
+pub const BrTableSpan = extern struct {
+    start: u32,
+    count: u32,
+    default_target: u32,
+};
+
+pub const JitState = enum(u8) {
+    cold = 0,
+    compiled = 1,
+    rejected = 2,
+};
+
 pub const IrFunc = struct {
     id: u32 = 0,
     param_count: u16 = 0,
+    local_count: u16 = 0,
     result_type: IrType = .void,
+    jit_state: JitState = .cold,
+    jit_hits: u32 = 0,
+    jit_entry: usize = 0,
     insts: arena_mod.PalVec(IrInst) = .{},
     blocks: arena_mod.PalVec(IrBlock) = .{},
     const_u64: arena_mod.PalVec(u64) = .{},
     const_v128: arena_mod.PalVec([2]u64) = .{},
     arg_pool: arena_mod.PalVec(ValueId) = .{},
     call_spans: arena_mod.PalVec(CallArgsSpan) = .{},
+    br_tables: arena_mod.PalVec(BrTableSpan) = .{},
+    br_targets: arena_mod.PalVec(u32) = .{},
     safepoints: arena_mod.PalVec(safepoint.SafepointEntry) = .{},
 
     pub fn deinit(self: *IrFunc, arena: *arena_mod.PalArena) void {
@@ -48,6 +66,8 @@ pub const IrFunc = struct {
         self.const_v128.deinit(arena);
         self.arg_pool.deinit(arena);
         self.call_spans.deinit(arena);
+        self.br_tables.deinit(arena);
+        self.br_targets.deinit(arena);
         self.safepoints.deinit(arena);
     }
 

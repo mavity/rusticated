@@ -1,0 +1,512 @@
+//! Relocation-free 46-import Rusticated `"env"` host adapter bridging WASM
+//! `call_host` safepoints directly to `PalAbiTable` over `LinearSlab`.
+//! Uses `PackedStringTable` so name resolution emits zero `.data.rel.ro` pointers.
+
+const std = @import("std");
+const pal_abi = @import("pal_abi");
+const arena_mod = @import("../core/arena.zig");
+const errors = @import("../core/errors.zig");
+const relptr = @import("../core/relptr.zig");
+const linear_slab = @import("../mem/linear_slab.zig");
+const dispatch = @import("../interp/dispatch.zig");
+const wasm_decoder = @import("../frontend/wasm/decoder.zig");
+
+pub const EnvImportId = enum(u8) {
+    host_panic = 0,
+    rusticated_debug = 1,
+    process_exit = 2,
+    get_time = 3,
+    get_random = 4,
+    get_args = 5,
+    get_env = 6,
+    get_cwd = 7,
+    set_cwd = 8,
+    get_platform_info = 9,
+    timer_set = 10,
+    cancel = 11,
+    read = 12,
+    write = 13,
+    seek = 14,
+    handle_truncate = 15,
+    handle_close = 16,
+    path_open = 17,
+    dir_read = 18,
+    path_stat = 19,
+    path_link = 20,
+    path_symlink = 21,
+    path_readlink = 22,
+    path_chmod = 23,
+    path_set_times = 24,
+    path_remove = 25,
+    path_mkdir = 26,
+    path_rename = 27,
+    net_open = 28,
+    net_accept = 29,
+    net_lookup = 30,
+    net_cert_verify = 31,
+    process_spawn = 32,
+    process_pipe = 33,
+    process_wait = 34,
+    process_signal = 35,
+    signal_wait = 36,
+    tty_set_mode = 37,
+    tty_get_size = 38,
+    tty_set_size = 39,
+    fd_isatty = 40,
+    system_info_wait = 41,
+    watch_read = 42,
+    mount_open = 43,
+    mount_read = 44,
+    mount_reply = 45,
+
+    pub const count: usize = 46;
+};
+
+const EnvNames = relptr.PackedStringTable(&.{
+    "host_panic",
+    "rusticated_debug",
+    "process_exit",
+    "get_time",
+    "get_random",
+    "get_args",
+    "get_env",
+    "get_cwd",
+    "set_cwd",
+    "get_platform_info",
+    "timer_set",
+    "cancel",
+    "read",
+    "write",
+    "seek",
+    "handle_truncate",
+    "handle_close",
+    "path_open",
+    "dir_read",
+    "path_stat",
+    "path_link",
+    "path_symlink",
+    "path_readlink",
+    "path_chmod",
+    "path_set_times",
+    "path_remove",
+    "path_mkdir",
+    "path_rename",
+    "net_open",
+    "net_accept",
+    "net_lookup",
+    "net_cert_verify",
+    "process_spawn",
+    "process_pipe",
+    "process_wait",
+    "process_signal",
+    "signal_wait",
+    "tty_set_mode",
+    "tty_get_size",
+    "tty_set_size",
+    "fd_isatty",
+    "system_info_wait",
+    "watch_read",
+    "mount_open",
+    "mount_read",
+    "mount_reply",
+});
+
+/// Resolves a Rusticated `"env"` import name with zero pointer relocations.
+pub fn resolveImportName(name: []const u8) ?EnvImportId {
+    for (0..EnvNames.count) |i| {
+        if (std.mem.eql(u8, EnvNames.get(i), name)) {
+            return @enumFromInt(@as(u8, @intCast(i)));
+        }
+    }
+    return null;
+}
+
+pub const WasmEnvAdapter = struct {
+    abi: ?*const pal_abi.PalAbiTable = null,
+    linear_mem: ?*linear_slab.LinearSlab = null,
+    /// Maps WASM imported func index -> `EnvImportId`.
+    import_map: []EnvImportId = &.{},
+    exited: bool = false,
+    exit_code: i32 = 0,
+    last_debug_code: i32 = 0,
+
+    pub fn bindModule(
+        arena: *arena_mod.PalArena,
+        mod: *const wasm_decoder.WasmModule,
+        abi_ptr: ?*const pal_abi.PalAbiTable,
+        slab: ?*linear_slab.LinearSlab,
+    ) errors.Result(WasmEnvAdapter) {
+        const n = mod.imported_func_count;
+        const map: []EnvImportId = if (n > 0)
+            arena.allocSlice(EnvImportId, n) orelse return .{ .err = .out_of_memory }
+        else
+            &.{};
+
+        var idx: usize = 0;
+        for (mod.imports.items) |imp| {
+            if (imp.kind != 0) continue;
+            if (!std.mem.eql(u8, imp.module_name, "env")) {
+                arena.freeSlice(map);
+                return .{ .err = .host_import_rejected };
+            }
+            map[idx] = resolveImportName(imp.field_name) orelse {
+                arena.freeSlice(map);
+                return .{ .err = .host_import_rejected };
+            };
+            idx += 1;
+        }
+
+        return .{
+            .ok = .{
+                .abi = abi_ptr,
+                .linear_mem = slab,
+                .import_map = map,
+            },
+        };
+    }
+
+    pub fn deinit(self: *WasmEnvAdapter, arena: *arena_mod.PalArena) void {
+        arena.freeSlice(self.import_map);
+        self.import_map = &.{};
+    }
+
+    pub fn hostBridge(self: *WasmEnvAdapter) dispatch.HostBridge {
+        return .{
+            .ctx = self,
+            .call_fn = dispatchCallback,
+        };
+    }
+
+    fn guestSlice(self: *const WasmEnvAdapter, ptr_u64: u64, len_u64: u64) ?[]u8 {
+        const slab = self.linear_mem orelse return null;
+        const ptr_i32: i32 = @bitCast(@as(u32, @truncate(ptr_u64)));
+        const len_i32: i32 = @bitCast(@as(u32, @truncate(len_u64)));
+        if (ptr_i32 < 0 or len_i32 < 0) return null;
+        return slab.slice(@intCast(ptr_i32), @intCast(len_i32));
+    }
+
+    fn guestOverlapped(self: *const WasmEnvAdapter, ov_u64: u64) ?*pal_abi.Overlapped {
+        const bytes = self.guestSlice(ov_u64, @sizeOf(pal_abi.Overlapped)) orelse return null;
+        if ((@intFromPtr(bytes.ptr) & (@alignOf(pal_abi.Overlapped) - 1)) != 0) return null;
+        return @ptrCast(@alignCast(bytes.ptr));
+    }
+
+    fn dispatchCallback(
+        ctx_ptr: ?*anyopaque,
+        host_id: u16,
+        args: []const u64,
+        out_val: *u64,
+    ) dispatch.HostCallOutcome {
+        const self: *WasmEnvAdapter = @ptrCast(@alignCast(ctx_ptr orelse return .trap));
+        if (host_id >= self.import_map.len) return .trap;
+        const imp = self.import_map[host_id];
+
+        switch (imp) {
+            .rusticated_debug => {
+                if (args.len < 1) return .trap;
+                const code: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                self.last_debug_code = code;
+                if (self.abi) |a| a.rusticated_debug(code);
+                return .completed;
+            },
+            .process_exit => {
+                if (args.len < 1) return .trap;
+                const code: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                self.exited = true;
+                self.exit_code = code;
+                out_val.* = if (self.abi) |a| a.process_exit(code, null) else 0;
+                return .completed;
+            },
+            .host_panic => {
+                if (args.len < 2) return .trap;
+                const msg = self.guestSlice(args[0], args[1]) orelse return .trap;
+                if (self.abi) |a| a.host_panic(msg.ptr, msg.len);
+                return .trap;
+            },
+            .get_time => {
+                out_val.* = if (self.abi) |a| a.get_time() else 0;
+                return .completed;
+            },
+            .get_random => {
+                if (args.len < 2) return .trap;
+                const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
+                if (self.abi) |a| a.get_random(buf.ptr, buf.len);
+                return .completed;
+            },
+            .get_args => {
+                if (args.len < 2) return .trap;
+                const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
+                out_val.* = if (self.abi) |a| a.get_args(buf.ptr, buf.len) else 0;
+                return .completed;
+            },
+            .get_env => {
+                if (args.len < 2) return .trap;
+                const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
+                out_val.* = if (self.abi) |a| a.get_env(buf.ptr, buf.len) else 0;
+                return .completed;
+            },
+            .get_cwd => {
+                if (args.len < 2) return .trap;
+                const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
+                out_val.* = if (self.abi) |a| a.get_cwd(buf.ptr, buf.len) else 0;
+                return .completed;
+            },
+            .set_cwd => {
+                if (args.len < 2) return .trap;
+                const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
+                out_val.* = if (self.abi) |a| a.set_cwd(buf.ptr, buf.len) else 0;
+                return .completed;
+            },
+            .get_platform_info => {
+                if (args.len < 2) return .trap;
+                const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
+                out_val.* = if (self.abi) |a| a.get_platform_info(buf.ptr, buf.len) else 0;
+                return .completed;
+            },
+            .timer_set => {
+                if (args.len < 2) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const ms: u32 = @truncate(args[1]);
+                if (self.abi) |a| a.timer_set(ov, ms);
+                return .completed;
+            },
+            .cancel => {
+                if (args.len < 1) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.cancel(ov);
+                return .completed;
+            },
+            .read => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if ((ov.flags & pal_abi.READ_FLAG_POSITIONAL) != 0) {
+                    _ = self.guestSlice(args[0], @sizeOf(pal_abi.Overlapped) + 8) orelse return .trap;
+                }
+                const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.abi) |a| a.read(ov, args[1], buf.ptr, buf.len);
+                return .completed;
+            },
+            .write => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if ((ov.flags & pal_abi.WRITE_FLAG_POSITIONAL) != 0) {
+                    _ = self.guestSlice(args[0], @sizeOf(pal_abi.Overlapped) + 8) orelse return .trap;
+                }
+                const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.abi) |a| a.write(ov, args[1], buf.ptr, buf.len);
+                return .completed;
+            },
+            .seek => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.seek(ov, args[1], @bitCast(args[2]), @truncate(args[3]));
+                return .completed;
+            },
+            .handle_truncate => {
+                if (args.len < 3) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.handle_truncate(ov, args[1], @bitCast(args[2]));
+                return .completed;
+            },
+            .handle_close => {
+                if (args.len < 1) return .trap;
+                if (self.abi) |a| a.handle_close(args[0]);
+                return .completed;
+            },
+            .path_open => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.path_open(ov, path.ptr, path.len, @truncate(args[3]));
+                return .completed;
+            },
+            .dir_read => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.abi) |a| a.dir_read(ov, args[1], buf.ptr, buf.len);
+                return .completed;
+            },
+            .path_stat => {
+                if (args.len < 6) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const buf = self.guestSlice(args[4], args[5]) orelse return .trap;
+                if (self.abi) |a| a.path_stat(ov, path.ptr, path.len, @truncate(args[3]), buf.ptr, buf.len);
+                return .completed;
+            },
+            .path_link => {
+                if (args.len < 6) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const src = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const dst = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.abi) |a| a.path_link(ov, src.ptr, src.len, dst.ptr, dst.len, @truncate(args[5]));
+                return .completed;
+            },
+            .path_symlink => {
+                if (args.len < 6) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const src = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const dst = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.abi) |a| a.path_symlink(ov, src.ptr, src.len, dst.ptr, dst.len, @truncate(args[5]));
+                return .completed;
+            },
+            .path_readlink => {
+                if (args.len < 5) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const buf = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.abi) |a| a.path_readlink(ov, path.ptr, path.len, buf.ptr, buf.len);
+                return .completed;
+            },
+            .path_chmod => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.path_chmod(ov, path.ptr, path.len, @truncate(args[3]));
+                return .completed;
+            },
+            .path_set_times => {
+                if (args.len < 8) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.path_set_times(ov, path.ptr, path.len, @bitCast(args[3]), @truncate(args[4]), @bitCast(args[5]), @truncate(args[6]), @truncate(args[7]));
+                return .completed;
+            },
+            .path_remove => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.path_remove(ov, path.ptr, path.len, @truncate(args[3]));
+                return .completed;
+            },
+            .path_mkdir => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const path = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.path_mkdir(ov, path.ptr, path.len, @truncate(args[3]));
+                return .completed;
+            },
+            .path_rename => {
+                if (args.len < 5) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const old_p = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const new_p = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.abi) |a| a.path_rename(ov, old_p.ptr, old_p.len, new_p.ptr, new_p.len);
+                return .completed;
+            },
+            .net_open => {
+                if (args.len < 5) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const host = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.net_open(ov, host.ptr, host.len, @truncate(args[3]), @truncate(args[4]));
+                return .completed;
+            },
+            .net_accept => {
+                if (args.len < 2) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.net_accept(ov, args[1]);
+                return .completed;
+            },
+            .net_lookup => {
+                if (args.len < 5) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const host = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const buf = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.abi) |a| a.net_lookup(ov, host.ptr, host.len, buf.ptr, buf.len);
+                return .completed;
+            },
+            .net_cert_verify => {
+                if (args.len < 5) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const host = self.guestSlice(args[1], args[2]) orelse return .trap;
+                const der = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.abi) |a| a.net_cert_verify(ov, host.ptr, host.len, der.ptr, der.len);
+                return .completed;
+            },
+            .process_spawn => {
+                if (args.len < 3) return .trap;
+                const ov_bytes = self.guestSlice(args[0], @sizeOf(pal_abi.ProcessSpawnOverlapped)) orelse return .trap;
+                if ((@intFromPtr(ov_bytes.ptr) & (@alignOf(pal_abi.Overlapped) - 1)) != 0) return .trap;
+                const ov: *pal_abi.Overlapped = @ptrCast(@alignCast(ov_bytes.ptr));
+                const cfg = self.guestSlice(args[1], args[2]) orelse return .trap;
+                if (self.abi) |a| a.process_spawn(ov, cfg.ptr, cfg.len);
+                return .completed;
+            },
+            .process_pipe => {
+                if (args.len < 1) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.process_pipe(ov);
+                return .completed;
+            },
+            .process_wait => {
+                if (args.len < 2) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.process_wait(ov, args[1]);
+                return .completed;
+            },
+            .process_signal => {
+                if (args.len < 2) return .trap;
+                if (self.abi) |a| a.process_signal(args[0], @truncate(args[1]));
+                return .completed;
+            },
+            .signal_wait => {
+                if (args.len < 2) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.signal_wait(ov, @truncate(args[1]));
+                return .completed;
+            },
+            .tty_set_mode => {
+                if (args.len < 2) return .trap;
+                if (self.abi) |a| a.tty_set_mode(args[0], @truncate(args[1]));
+                return .completed;
+            },
+            .tty_get_size => {
+                if (args.len < 1) return .trap;
+                out_val.* = if (self.abi) |a| a.tty_get_size(args[0]) else 0;
+                return .completed;
+            },
+            .tty_set_size => {
+                if (args.len < 3) return .trap;
+                out_val.* = if (self.abi) |a| a.tty_set_size(args[0], @truncate(args[1]), @truncate(args[2])) else 0;
+                return .completed;
+            },
+            .fd_isatty => {
+                if (args.len < 1) return .trap;
+                out_val.* = if (self.abi) |a| a.fd_isatty(@truncate(args[0])) else 0;
+                return .completed;
+            },
+            .system_info_wait => {
+                if (args.len < 1) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.abi) |a| a.system_info_wait(ov);
+                return .completed;
+            },
+            .watch_read => {
+                if (args.len < 4) return .trap;
+                const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.abi) |a| a.watch_read(ov, args[1], buf.ptr, buf.len);
+                return .completed;
+            },
+            .mount_open, .mount_read, .mount_reply => {
+                if (args.len >= 1) {
+                    if (self.guestOverlapped(args[0])) |ov| {
+                        ov.@"error" = pal_abi.ERROR_UNSUPPORTED;
+                        ov.flags = pal_abi.FLAG_COMPLETED;
+                    }
+                }
+                return .completed;
+            },
+        }
+    }
+};
+
+test "WasmEnvAdapter resolves all 46 Rusticated env imports and rejects unknown ones" {
+    try std.testing.expectEqual(@as(usize, 46), EnvImportId.count);
+    try std.testing.expectEqual(EnvImportId.host_panic, resolveImportName("host_panic").?);
+    try std.testing.expectEqual(EnvImportId.read, resolveImportName("read").?);
+    try std.testing.expectEqual(EnvImportId.net_cert_verify, resolveImportName("net_cert_verify").?);
+    try std.testing.expectEqual(EnvImportId.mount_reply, resolveImportName("mount_reply").?);
+    try std.testing.expect(resolveImportName("fd_write") == null); // WASI rejected!
+}

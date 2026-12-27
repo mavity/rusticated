@@ -67,6 +67,7 @@ pub const RuntimeGlobals = struct {
     ctx: VmCtx = .{
         .scratch = undefined,
     },
+    root_guest: ?*anyopaque = null,
     tick_count: u64 = 0,
 };
 

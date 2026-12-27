@@ -15,12 +15,11 @@ pub fn register() void {
 fn hgMemcpy(noalias dst: [*]u8, noalias src: [*]const u8, len: usize) callconv(.c) [*]u8 {
     var i: usize = 0;
     while (i + 8 <= len) : (i += 8) {
-        const d: *align(1) u64 = @ptrCast(dst + i);
-        const s: *align(1) const u64 = @ptrCast(src + i);
-        d.* = s.*;
+        const v = @as(*align(1) const volatile u64, @ptrCast(src + i)).*;
+        @as(*align(1) volatile u64, @ptrCast(dst + i)).* = v;
     }
     while (i < len) : (i += 1) {
-        dst[i] = src[i];
+        @as(*volatile u8, @ptrCast(dst + i)).* = @as(*const volatile u8, @ptrCast(src + i)).*;
     }
     return dst;
 }
@@ -30,11 +29,10 @@ fn hgMemset(dst: [*]u8, val: c_int, len: usize) callconv(.c) [*]u8 {
     const word: u64 = @as(u64, b) * 0x0101_0101_0101_0101;
     var i: usize = 0;
     while (i + 8 <= len) : (i += 8) {
-        const d: *align(1) u64 = @ptrCast(dst + i);
-        d.* = word;
+        @as(*align(1) volatile u64, @ptrCast(dst + i)).* = word;
     }
     while (i < len) : (i += 1) {
-        dst[i] = b;
+        @as(*volatile u8, @ptrCast(dst + i)).* = b;
     }
     return dst;
 }
@@ -44,13 +42,17 @@ fn hgMemmove(dst: [*]u8, src: [*]const u8, len: usize) callconv(.c) [*]u8 {
     const s_addr = @intFromPtr(src);
     if (d_addr == s_addr or len == 0) return dst;
     if (d_addr < s_addr) {
-        var i: usize = 0;
-        while (i < len) : (i += 1) dst[i] = src[i];
+        return hgMemcpy(dst, src, len);
     } else {
         var i: usize = len;
+        while (i >= 8) {
+            i -= 8;
+            const v = @as(*align(1) const volatile u64, @ptrCast(src + i)).*;
+            @as(*align(1) volatile u64, @ptrCast(dst + i)).* = v;
+        }
         while (i > 0) {
             i -= 1;
-            dst[i] = src[i];
+            @as(*volatile u8, @ptrCast(dst + i)).* = @as(*const volatile u8, @ptrCast(src + i)).*;
         }
     }
     return dst;
@@ -59,8 +61,10 @@ fn hgMemmove(dst: [*]u8, src: [*]const u8, len: usize) callconv(.c) [*]u8 {
 fn hgMemcmp(a: [*]const u8, b: [*]const u8, len: usize) callconv(.c) c_int {
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        if (a[i] != b[i]) {
-            return @as(c_int, a[i]) - @as(c_int, b[i]);
+        const av = @as(*const volatile u8, @ptrCast(a + i)).*;
+        const bv = @as(*const volatile u8, @ptrCast(b + i)).*;
+        if (av != bv) {
+            return @as(c_int, av) - @as(c_int, bv);
         }
     }
     return 0;

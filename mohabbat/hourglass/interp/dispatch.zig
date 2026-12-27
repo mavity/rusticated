@@ -4,6 +4,8 @@
 //! suspension.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
 const errors = @import("../core/errors.zig");
 const value_mod = @import("../core/value.zig");
@@ -11,6 +13,9 @@ const func_mod = @import("../ir/func.zig");
 const op_mod = @import("../ir/opcode.zig");
 const frame_mod = @import("frame.zig");
 const linear_slab = @import("../mem/linear_slab.zig");
+const jit_compile = @import("../jit/compile.zig");
+const jit_regalloc = @import("../jit/regalloc.zig");
+const jit_code_cache = @import("../jit/code_cache.zig");
 
 pub const HostCallOutcome = enum(u8) {
     completed = 0,
@@ -23,12 +28,76 @@ pub const HostBridge = struct {
     call_fn: ?*const fn (?*anyopaque, u16, []const u64, *u64) HostCallOutcome = null,
 };
 
+pub const LazyResolveFn = *const fn (?*anyopaque, u32) ?*const func_mod.IrFunc;
+
 pub const InterpEnv = struct {
     arena: *arena_mod.PalArena,
     funcs: []const *const func_mod.IrFunc = &.{},
+    lazy_ctx: ?*anyopaque = null,
+    lazy_resolve_fn: ?LazyResolveFn = null,
+    globals: []u64 = &.{},
+    func_table: []const u32 = &.{},
     linear_mem: ?*linear_slab.LinearSlab = null,
     host: HostBridge = .{},
+    jit_cache: ?*jit_code_cache.JitCodeCache = null,
+    jit_threshold: u32 = 32,
+
+    pub inline fn resolveFunc(self: *const InterpEnv, idx: u32) ?*const func_mod.IrFunc {
+        if (self.lazy_resolve_fn) |rf| {
+            return rf(self.lazy_ctx, idx);
+        }
+        if (idx >= self.funcs.len) return null;
+        return self.funcs[idx];
+    }
 };
+
+fn tryCallJit(
+    env: *InterpEnv,
+    callee_const: *const func_mod.IrFunc,
+    args: []const u64,
+    out_val: *u64,
+) bool {
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return false;
+    const cache = env.jit_cache orelse return false;
+    const callee: *func_mod.IrFunc = @constCast(callee_const);
+
+    if (callee.jit_state == .rejected) return false;
+
+    if (callee.jit_state == .cold) {
+        callee.jit_hits +|= 1;
+        if (callee.jit_hits < env.jit_threshold) return false;
+        const arch: jit_regalloc.TargetArch = if (builtin.cpu.arch == .aarch64) .aarch64 else .x86_64;
+        if (!jit_compile.canJitCompileLeaf(callee, arch)) {
+            callee.jit_state = .rejected;
+            return false;
+        }
+        const cres = jit_compile.compileFunc(env.arena, callee, arch);
+        if (cres.isErr()) {
+            callee.jit_state = .rejected;
+            return false;
+        }
+        var compiled = cres.ok;
+        defer compiled.deinit(env.arena);
+        const entry_addr = cache.install(compiled.code.bytes.items) orelse {
+            callee.jit_state = .rejected;
+            return false;
+        };
+        callee.jit_entry = entry_addr;
+        callee.jit_state = .compiled;
+    }
+
+    const entry = callee.jit_entry;
+    const raw: u64 = switch (args.len) {
+        0 => @as(*const fn () callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(),
+        1 => @as(*const fn (u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0]),
+        2 => @as(*const fn (u64, u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0], args[1]),
+        3 => @as(*const fn (u64, u64, u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0], args[1], args[2]),
+        4 => @as(*const fn (u64, u64, u64, u64) callconv(pal_abi.pal_cc) u64, @ptrFromInt(entry))(args[0], args[1], args[2], args[3]),
+        else => return false,
+    };
+    out_val.* = if (callee.result_type == .i32) @as(u64, @as(u32, @truncate(raw))) else raw;
+    return true;
+}
 
 inline fn asI32(v: u64) i32 {
     return @bitCast(@as(u32, @truncate(v)));
@@ -56,6 +125,46 @@ inline fn asF64(v: u64) f64 {
 
 inline fn fromF64(v: f64) u64 {
     return @bitCast(v);
+}
+
+fn softTrunc(comptime T: type, x: T) T {
+    if (std.math.isNan(x) or std.math.isInf(x)) return x;
+    const limit: T = if (T == f32) 8388608.0 else 4503599627370496.0; // 2^23 / 2^52
+    if (@abs(x) >= limit) return x;
+    const iv: i64 = @intFromFloat(x);
+    const res: T = @floatFromInt(iv);
+    if (res == 0.0 and std.math.signbit(x)) return -0.0;
+    return res;
+}
+
+fn softFloor(comptime T: type, x: T) T {
+    const t = softTrunc(T, x);
+    if (t > x) return t - 1.0;
+    return t;
+}
+
+fn softCeil(comptime T: type, x: T) T {
+    const t = softTrunc(T, x);
+    if (t < x) return t + 1.0;
+    return t;
+}
+
+fn softNearest(comptime T: type, x: T) T {
+    if (std.math.isNan(x) or std.math.isInf(x)) return x;
+    const limit: T = if (T == f32) 8388608.0 else 4503599627370496.0;
+    if (@abs(x) >= limit) return x;
+    const t = softTrunc(T, x);
+    const diff = x - t;
+    if (diff > 0.5) return t + 1.0;
+    if (diff < -0.5) return t - 1.0;
+    if (diff == 0.5 or diff == -0.5) {
+        // IEEE-754 round-to-nearest-even
+        const iv: i64 = @intFromFloat(t);
+        if ((iv & 1) != 0) {
+            return if (diff > 0) t + 1.0 else t - 1.0;
+        }
+    }
+    return t;
 }
 
 fn trapFiber(fiber: *frame_mod.Fiber, err: errors.VmError) frame_mod.FiberState {
@@ -98,6 +207,22 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
             },
             .const_gc_null => {
                 frame.slots[idx] = 0;
+            },
+            .local_get => {
+                if (inst.aux >= frame.locals.len) return trapFiber(fiber, .invalid_ir);
+                frame.slots[idx] = frame.locals[inst.aux];
+            },
+            .local_set => {
+                if (inst.aux >= frame.locals.len) return trapFiber(fiber, .invalid_ir);
+                frame.locals[inst.aux] = a0;
+            },
+            .global_get => {
+                if (inst.aux >= env.globals.len) return trapFiber(fiber, .invalid_ir);
+                frame.slots[idx] = env.globals[inst.aux];
+            },
+            .global_set => {
+                if (inst.aux >= env.globals.len) return trapFiber(fiber, .invalid_ir);
+                env.globals[inst.aux] = a0;
             },
 
             // Integer arithmetic
@@ -241,6 +366,35 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
             .fabs => {
                 frame.slots[idx] = if (inst.ty == .f32) fromF32(@abs(asF32(a0))) else fromF64(@abs(asF64(a0)));
             },
+            .fmin => {
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(@min(asF32(a0), asF32(a1))) else fromF64(@min(asF64(a0), asF64(a1)));
+            },
+            .fmax => {
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(@max(asF32(a0), asF32(a1))) else fromF64(@max(asF64(a0), asF64(a1)));
+            },
+            .fceil => {
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(softCeil(f32, asF32(a0))) else fromF64(softCeil(f64, asF64(a0)));
+            },
+            .ffloor => {
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(softFloor(f32, asF32(a0))) else fromF64(softFloor(f64, asF64(a0)));
+            },
+            .ftrunc => {
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(softTrunc(f32, asF32(a0))) else fromF64(softTrunc(f64, asF64(a0)));
+            },
+            .fnearest => {
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(softNearest(f32, asF32(a0))) else fromF64(softNearest(f64, asF64(a0)));
+            },
+            .fcopysign => {
+                if (inst.ty == .f32) {
+                    const mag = asU32(a0) & 0x7FFF_FFFF;
+                    const sgn = asU32(a1) & 0x8000_0000;
+                    frame.slots[idx] = @as(u64, mag | sgn);
+                } else {
+                    const mag = a0 & 0x7FFF_FFFF_FFFF_FFFF;
+                    const sgn = a1 & 0x8000_0000_0000_0000;
+                    frame.slots[idx] = mag | sgn;
+                }
+            },
 
             // Comparisons & conversions
             .icmp_eq => {
@@ -293,6 +447,42 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                 const res = if (ty0 == .i32) asU32(a0) >= asU32(a1) else a0 >= a1;
                 frame.slots[idx] = @intFromBool(res);
             },
+            .fcmp_eq => {
+                const ty0 = func.getInst(inst.arg0).ty;
+                const res = if (ty0 == .f32) asF32(a0) == asF32(a1) else asF64(a0) == asF64(a1);
+                frame.slots[idx] = @intFromBool(res);
+            },
+            .fcmp_ne => {
+                const ty0 = func.getInst(inst.arg0).ty;
+                const res = if (ty0 == .f32) asF32(a0) != asF32(a1) else asF64(a0) != asF64(a1);
+                frame.slots[idx] = @intFromBool(res);
+            },
+            .fcmp_lt => {
+                const ty0 = func.getInst(inst.arg0).ty;
+                const res = if (ty0 == .f32) asF32(a0) < asF32(a1) else asF64(a0) < asF64(a1);
+                frame.slots[idx] = @intFromBool(res);
+            },
+            .fcmp_le => {
+                const ty0 = func.getInst(inst.arg0).ty;
+                const res = if (ty0 == .f32) asF32(a0) <= asF32(a1) else asF64(a0) <= asF64(a1);
+                frame.slots[idx] = @intFromBool(res);
+            },
+            .fcmp_gt => {
+                const ty0 = func.getInst(inst.arg0).ty;
+                const res = if (ty0 == .f32) asF32(a0) > asF32(a1) else asF64(a0) > asF64(a1);
+                frame.slots[idx] = @intFromBool(res);
+            },
+            .fcmp_ge => {
+                const ty0 = func.getInst(inst.arg0).ty;
+                const res = if (ty0 == .f32) asF32(a0) >= asF32(a1) else asF64(a0) >= asF64(a1);
+                frame.slots[idx] = @intFromBool(res);
+            },
+            .select => {
+                // `aux` holds the 1-based `ValueId` of the condition!
+                const cond_id: op_mod.ValueId = @enumFromInt(inst.aux);
+                const cond = if (cond_id.isNone()) 0 else asU32(frame.slots[cond_id.index()]);
+                frame.slots[idx] = if (cond != 0) a0 else a1;
+            },
             .sext => {
                 const s: i64 = @as(i64, asI32(a0));
                 frame.slots[idx] = @bitCast(s);
@@ -305,6 +495,99 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
             },
             .bitcast => {
                 frame.slots[idx] = a0;
+            },
+            .fpromote => {
+                frame.slots[idx] = fromF64(@as(f64, asF32(a0)));
+            },
+            .fdemote => {
+                frame.slots[idx] = fromF32(@as(f32, @floatCast(asF64(a0))));
+            },
+            .fcvt_from_sint => {
+                const src_ty = func.getInst(inst.arg0).ty;
+                const iv: i64 = if (src_ty == .i32) @as(i64, asI32(a0)) else @bitCast(a0);
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(@floatFromInt(iv)) else fromF64(@floatFromInt(iv));
+            },
+            .fcvt_from_uint => {
+                const src_ty = func.getInst(inst.arg0).ty;
+                const uv: u64 = if (src_ty == .i32) @as(u64, asU32(a0)) else a0;
+                frame.slots[idx] = if (inst.ty == .f32) fromF32(@floatFromInt(uv)) else fromF64(@floatFromInt(uv));
+            },
+            .fcvt_to_sint => {
+                const src_ty = func.getInst(inst.arg0).ty;
+                const fv: f64 = if (src_ty == .f32) @as(f64, asF32(a0)) else asF64(a0);
+                if (std.math.isNan(fv)) return trapFiber(fiber, .integer_overflow);
+                if (inst.ty == .i32) {
+                    if (fv < -2147483648.0 or fv >= 2147483648.0) return trapFiber(fiber, .integer_overflow);
+                    frame.slots[idx] = fromI32(@intFromFloat(fv));
+                } else {
+                    if (fv < -9223372036854775808.0 or fv >= 9223372036854775808.0) return trapFiber(fiber, .integer_overflow);
+                    frame.slots[idx] = @bitCast(@as(i64, @intFromFloat(fv)));
+                }
+            },
+            .fcvt_to_uint => {
+                const src_ty = func.getInst(inst.arg0).ty;
+                const fv: f64 = if (src_ty == .f32) @as(f64, asF32(a0)) else asF64(a0);
+                if (std.math.isNan(fv) or fv < 0.0) return trapFiber(fiber, .integer_overflow);
+                if (inst.ty == .i32) {
+                    if (fv >= 4294967296.0) return trapFiber(fiber, .integer_overflow);
+                    frame.slots[idx] = @as(u64, @as(u32, @intFromFloat(fv)));
+                } else {
+                    if (fv >= 18446744073709551616.0) return trapFiber(fiber, .integer_overflow);
+                    frame.slots[idx] = @intFromFloat(fv);
+                }
+            },
+            .fcvt_to_sint_sat => {
+                const src_ty = func.getInst(inst.arg0).ty;
+                const fv: f64 = if (src_ty == .f32) @as(f64, asF32(a0)) else asF64(a0);
+                if (std.math.isNan(fv)) {
+                    frame.slots[idx] = 0;
+                } else if (inst.ty == .i32) {
+                    if (fv <= -2147483648.0) {
+                        frame.slots[idx] = fromI32(std.math.minInt(i32));
+                    } else if (fv >= 2147483647.0) {
+                        frame.slots[idx] = fromI32(std.math.maxInt(i32));
+                    } else {
+                        frame.slots[idx] = fromI32(@intFromFloat(fv));
+                    }
+                } else {
+                    if (fv <= -9223372036854775808.0) {
+                        frame.slots[idx] = @bitCast(@as(i64, std.math.minInt(i64)));
+                    } else if (fv >= 9223372036854775808.0) {
+                        frame.slots[idx] = @bitCast(@as(i64, std.math.maxInt(i64)));
+                    } else {
+                        frame.slots[idx] = @bitCast(@as(i64, @intFromFloat(fv)));
+                    }
+                }
+            },
+            .fcvt_to_uint_sat => {
+                const src_ty = func.getInst(inst.arg0).ty;
+                const fv: f64 = if (src_ty == .f32) @as(f64, asF32(a0)) else asF64(a0);
+                if (std.math.isNan(fv) or fv <= 0.0) {
+                    frame.slots[idx] = 0;
+                } else if (inst.ty == .i32) {
+                    if (fv >= 4294967295.0) {
+                        frame.slots[idx] = @as(u64, std.math.maxInt(u32));
+                    } else {
+                        frame.slots[idx] = @as(u64, @as(u32, @intFromFloat(fv)));
+                    }
+                } else {
+                    if (fv >= 18446744073709551616.0) {
+                        frame.slots[idx] = std.math.maxInt(u64);
+                    } else {
+                        frame.slots[idx] = @intFromFloat(fv);
+                    }
+                }
+            },
+            .extend8_s => {
+                const b: i8 = @bitCast(@as(u8, @truncate(a0)));
+                frame.slots[idx] = if (inst.ty == .i32) fromI32(@as(i32, b)) else @bitCast(@as(i64, b));
+            },
+            .extend16_s => {
+                const h: i16 = @bitCast(@as(u16, @truncate(a0)));
+                frame.slots[idx] = if (inst.ty == .i32) fromI32(@as(i32, h)) else @bitCast(@as(i64, h));
+            },
+            .extend32_s => {
+                frame.slots[idx] = @bitCast(@as(i64, asI32(a0)));
             },
 
             // Boxing & guards
@@ -381,6 +664,71 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                 const prev = slab.grow(asU32(a0));
                 frame.slots[idx] = if (prev) |p| @as(u64, p) else fromI32(-1);
             },
+            .lin_load8_s => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const r = slab.loadInt(i8, a0 +% @as(u64, inst.aux));
+                if (r == .err) return trapFiber(fiber, r.err);
+                frame.slots[idx] = if (inst.ty == .i32) fromI32(@as(i32, r.ok)) else @bitCast(@as(i64, r.ok));
+            },
+            .lin_load8_u => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const r = slab.loadInt(u8, a0 +% @as(u64, inst.aux));
+                if (r == .err) return trapFiber(fiber, r.err);
+                frame.slots[idx] = @as(u64, r.ok);
+            },
+            .lin_load16_s => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const r = slab.loadInt(i16, a0 +% @as(u64, inst.aux));
+                if (r == .err) return trapFiber(fiber, r.err);
+                frame.slots[idx] = if (inst.ty == .i32) fromI32(@as(i32, r.ok)) else @bitCast(@as(i64, r.ok));
+            },
+            .lin_load16_u => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const r = slab.loadInt(u16, a0 +% @as(u64, inst.aux));
+                if (r == .err) return trapFiber(fiber, r.err);
+                frame.slots[idx] = @as(u64, r.ok);
+            },
+            .lin_load32_s => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const r = slab.loadInt(i32, a0 +% @as(u64, inst.aux));
+                if (r == .err) return trapFiber(fiber, r.err);
+                frame.slots[idx] = @bitCast(@as(i64, r.ok));
+            },
+            .lin_load32_u => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const r = slab.loadInt(u32, a0 +% @as(u64, inst.aux));
+                if (r == .err) return trapFiber(fiber, r.err);
+                frame.slots[idx] = @as(u64, r.ok);
+            },
+            .lin_store8 => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const err = slab.storeInt(u8, a0 +% @as(u64, inst.aux), @truncate(a1));
+                if (err != .none) return trapFiber(fiber, err);
+            },
+            .lin_store16 => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const err = slab.storeInt(u16, a0 +% @as(u64, inst.aux), @truncate(a1));
+                if (err != .none) return trapFiber(fiber, err);
+            },
+            .lin_store32 => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const err = slab.storeInt(u32, a0 +% @as(u64, inst.aux), asU32(a1));
+                if (err != .none) return trapFiber(fiber, err);
+            },
+            .lin_memory_copy => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const len_id: op_mod.ValueId = @enumFromInt(inst.aux);
+                const len_v = if (len_id.isNone()) 0 else asU32(frame.slots[len_id.index()]);
+                const err = slab.copyWithin(asU32(a0), asU32(a1), len_v);
+                if (err != .none) return trapFiber(fiber, err);
+            },
+            .lin_memory_fill => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const len_id: op_mod.ValueId = @enumFromInt(inst.aux);
+                const len_v = if (len_id.isNone()) 0 else asU32(frame.slots[len_id.index()]);
+                const err = slab.fill(asU32(a0), @truncate(a1), len_v);
+                if (err != .none) return trapFiber(fiber, err);
+            },
 
             // Control flow & safepoints
             .br => {
@@ -398,22 +746,63 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
                 frame.block_idx = target.index();
                 frame.pc = func.blocks.items[target.index()].first_inst;
             },
-            .call => {
+            .br_table => {
+                const tbl = func.br_tables.items[inst.aux];
+                const sel = asU32(a0);
+                const target_idx = if (sel < tbl.count)
+                    func.br_targets.items[tbl.start + sel]
+                else
+                    tbl.default_target;
+                if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
+                frame.block_idx = target_idx;
+                frame.pc = func.blocks.items[target_idx].first_inst;
+            },
+            .call_indirect => {
                 const span = func.call_spans.items[inst.aux];
-                if (span.target_id >= env.funcs.len) return trapFiber(fiber, .invalid_function_id);
+                const tbl_idx = asU32(a0);
+                if (tbl_idx >= env.func_table.len) return trapFiber(fiber, .invalid_function_id);
+                const target_fn = env.func_table[tbl_idx];
+                const callee = env.resolveFunc(target_fn) orelse return trapFiber(fiber, .invalid_function_id);
                 if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_ir);
                 for (0..span.count) |i| {
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
                 }
-                const err = fiber.pushFrame(
-                    env.arena,
-                    env.funcs[span.target_id],
-                    arg_scratch[0..span.count],
-                    idx,
-                    !inst.ty.isVoid(),
-                );
-                if (err != .none) return trapFiber(fiber, err);
+                var jit_out: u64 = 0;
+                if (tryCallJit(env, callee, arg_scratch[0..span.count], &jit_out)) {
+                    if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
+                } else {
+                    const err = fiber.pushFrame(
+                        env.arena,
+                        callee,
+                        arg_scratch[0..span.count],
+                        idx,
+                        !inst.ty.isVoid(),
+                    );
+                    if (err != .none) return trapFiber(fiber, err);
+                }
+            },
+            .call => {
+                const span = func.call_spans.items[inst.aux];
+                const callee = env.resolveFunc(span.target_id) orelse return trapFiber(fiber, .invalid_function_id);
+                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_ir);
+                for (0..span.count) |i| {
+                    const arg_v = func.arg_pool.items[span.start + i];
+                    arg_scratch[i] = frame.slots[arg_v.index()];
+                }
+                var jit_out: u64 = 0;
+                if (tryCallJit(env, callee, arg_scratch[0..span.count], &jit_out)) {
+                    if (!inst.ty.isVoid()) frame.slots[idx] = jit_out;
+                } else {
+                    const err = fiber.pushFrame(
+                        env.arena,
+                        callee,
+                        arg_scratch[0..span.count],
+                        idx,
+                        !inst.ty.isVoid(),
+                    );
+                    if (err != .none) return trapFiber(fiber, err);
+                }
             },
             .call_host => {
                 const span = func.call_spans.items[inst.aux];
@@ -449,12 +838,9 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
             },
             .ret => {
                 const ret_val: u64 = if (inst.arg0.isNone()) 0 else a0;
-                const prev = frame.prev;
                 const ret_slot = frame.return_slot;
                 const has_ret = frame.has_return_slot;
-                frame.destroy(env.arena);
-                fiber.top_frame = prev;
-                fiber.call_depth -= 1;
+                const prev = fiber.popFrame(env.arena);
                 if (prev) |caller| {
                     if (has_ret) caller.slots[ret_slot] = ret_val;
                 } else {

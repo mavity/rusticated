@@ -45,8 +45,7 @@ fn addFlatComponent(
     b: *std.Build,
     spec: FlatSpec,
     pal_abi_mod: *std.Build.Module,
-    zwasm_mod_x86: *std.Build.Module,
-    zwasm_mod_a64: *std.Build.Module,
+    hg_mod: *std.Build.Module,
 ) FlatOutputs {
     const target = freestandingTarget(b, spec.arch);
     const mod = b.createModule(.{
@@ -60,7 +59,7 @@ fn addFlatComponent(
     });
     mod.addImport("pal_abi", pal_abi_mod);
     if (spec.is_runtime) {
-        mod.addImport("zwasm", if (spec.arch == .x86_64) zwasm_mod_x86 else zwasm_mod_a64);
+        mod.addImport("hourglass", hg_mod);
     }
 
     const obj = b.addObject(.{
@@ -110,18 +109,18 @@ pub fn build(b: *std.Build) void {
     const flat_specs = [_]FlatSpec{
         .{
             .name = "runtime-x86_64",
-            .root_file = "runtime/src/main.zig",
+            .root_file = "hourglass/host/pal_entry.zig",
             .arch = .x86_64,
             .optimize = .ReleaseFast,
-            .linker_script = "runtime/runtime.ld",
+            .linker_script = "hourglass/hourglass.ld",
             .is_runtime = true,
         },
         .{
             .name = "runtime-aarch64",
-            .root_file = "runtime/src/main.zig",
+            .root_file = "hourglass/host/pal_entry.zig",
             .arch = .aarch64,
             .optimize = .ReleaseFast,
-            .linker_script = "runtime/runtime.ld",
+            .linker_script = "hourglass/hourglass.ld",
             .is_runtime = true,
         },
         .{
@@ -171,20 +170,14 @@ pub fn build(b: *std.Build) void {
     const pal_abi_x86 = b.createModule(.{
         .root_source_file = b.path("pal/abi/guest.zig"),
     });
-    const build_opts_mod = b.createModule(.{
-        .root_source_file = b.path("runtime/src/build_options.zig"),
+    const hg_core_mod = b.createModule(.{
+        .root_source_file = b.path("hourglass/hourglass.zig"),
     });
-    const zwasm_mod_x86 = b.createModule(.{
-        .root_source_file = zwasm_root_path,
-    });
-    zwasm_mod_x86.addImport("build_options", build_opts_mod);
-    const zwasm_mod_a64 = b.createModule(.{
-        .root_source_file = zwasm_root_path,
-    });
-    zwasm_mod_a64.addImport("build_options", build_opts_mod);
+    hg_core_mod.addImport("pal_abi", pal_abi_x86);
+    _ = zwasm_root_path;
 
     for (flat_specs) |spec| {
-        const out = addFlatComponent(b, spec, pal_abi_x86, zwasm_mod_x86, zwasm_mod_a64);
+        const out = addFlatComponent(b, spec, pal_abi_x86, hg_core_mod);
         if (spec.is_runtime or std.mem.startsWith(u8, spec.name, "platform-windows-")) {
             const install_runner = b.addInstallFile(out.elf, b.fmt("components/{s}.elf", .{spec.name}));
             runner_step.dependOn(&install_runner.step);
