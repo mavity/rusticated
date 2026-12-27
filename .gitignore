@@ -12,3 +12,5 @@ eadme
 /*.exe
 /mohabbat/rusticated-jit/
 /dist/
+/external/
+/external/**/*
