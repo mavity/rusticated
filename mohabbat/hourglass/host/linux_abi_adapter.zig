@@ -30,16 +30,32 @@ pub const SYS_read: u64 = 63;
 pub const SYS_write: u64 = 64;
 pub const SYS_readv: u64 = 65;
 pub const SYS_writev: u64 = 66;
+pub const SYS_lseek: u64 = 62;
+pub const SYS_readlinkat: u64 = 78;
+pub const SYS_newfstatat: u64 = 79;
+pub const SYS_fstat: u64 = 80;
+pub const SYS_faccessat: u64 = 48;
+pub const SYS_faccessat2: u64 = 439;
+pub const SYS_personality: u64 = 92;
 pub const SYS_exit: u64 = 93;
 pub const SYS_exit_group: u64 = 94;
 pub const SYS_set_tid_address: u64 = 96;
 pub const SYS_set_robust_list: u64 = 99;
 pub const SYS_clock_gettime: u64 = 113;
+pub const SYS_clock_getres: u64 = 114;
 pub const SYS_sched_yield: u64 = 124;
+pub const SYS_sigaltstack: u64 = 132;
 pub const SYS_rt_sigaction: u64 = 134;
 pub const SYS_rt_sigprocmask: u64 = 135;
+pub const SYS_setpgid: u64 = 154;
+pub const SYS_getpgid: u64 = 155;
+pub const SYS_getsid: u64 = 156;
+pub const SYS_setsid: u64 = 157;
 pub const SYS_uname: u64 = 160;
 pub const SYS_getrlimit: u64 = 163;
+pub const SYS_umask: u64 = 166;
+pub const SYS_prctl: u64 = 167;
+pub const SYS_gettimeofday: u64 = 169;
 pub const SYS_getpid: u64 = 172;
 pub const SYS_getppid: u64 = 173;
 pub const SYS_getuid: u64 = 174;
@@ -52,6 +68,7 @@ pub const SYS_brk: u64 = 214;
 pub const SYS_munmap: u64 = 215;
 pub const SYS_mmap: u64 = 222;
 pub const SYS_mprotect: u64 = 226;
+pub const SYS_madvise: u64 = 233;
 pub const SYS_prlimit64: u64 = 261;
 pub const SYS_getrandom: u64 = 278;
 
@@ -61,6 +78,7 @@ const EFAULT: u64 = @bitCast(@as(i64, -14));
 const EINVAL: u64 = @bitCast(@as(i64, -22));
 const EMFILE: u64 = @bitCast(@as(i64, -24));
 const ENOTTY: u64 = @bitCast(@as(i64, -25));
+const ESPIPE: u64 = @bitCast(@as(i64, -29));
 const ENOMEM: u64 = @bitCast(@as(i64, -12));
 const EBADF: u64 = @bitCast(@as(i64, -9));
 
@@ -321,6 +339,76 @@ pub const LinuxGuest = struct {
                 }
                 self.cpu[0] = n;
             },
+            SYS_readv => {
+                const iov_cnt: usize = @intCast(@min(a2, 16));
+                var total: usize = 0;
+                var tmp: [1024]u8 = undefined;
+                for (0..iov_cnt) |vi| {
+                    var iov: [16]u8 = undefined;
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a1 + vi * 16, &iov) != .none) {
+                        self.cpu[0] = EFAULT;
+                        return;
+                    }
+                    const base = std.mem.readInt(u64, iov[0..8], .little);
+                    const vlen: usize = @intCast(@min(std.mem.readInt(u64, iov[8..16], .little), 65536));
+                    var off: usize = 0;
+                    while (off < vlen) {
+                        const chunk = @min(vlen - off, tmp.len);
+                        const r = self.readFromFd(a0, tmp[0..chunk]);
+                        if (r < 0) {
+                            self.cpu[0] = if (total > 0) total else @bitCast(@as(i64, r));
+                            return;
+                        }
+                        const n: usize = @intCast(r);
+                        if (n > 0 and self.mmu.copyIn(&self.phys, &self.tlb, base + off, tmp[0..n]) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        off += n;
+                        total += n;
+                        if (n < chunk) {
+                            self.cpu[0] = total;
+                            return;
+                        }
+                    }
+                }
+                self.cpu[0] = total;
+            },
+            SYS_lseek => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind == .closed) {
+                    self.cpu[0] = EBADF;
+                    return;
+                }
+                const kind = self.fds[@intCast(a0)].kind;
+                if (kind == .dev_null or kind == .dev_zero) {
+                    self.cpu[0] = 0;
+                } else {
+                    self.cpu[0] = ESPIPE;
+                }
+            },
+            SYS_fstat => {
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind == .closed) {
+                    self.cpu[0] = EBADF;
+                    return;
+                }
+                var st: [128]u8 = @splat(0);
+                const mode: u32 = switch (self.fds[@intCast(a0)].kind) {
+                    .pipe_read, .pipe_write => 0o010666, // S_IFIFO
+                    else => 0o020666, // S_IFCHR
+                };
+                std.mem.writeInt(u32, st[16..20], mode, .little); // st_mode (arm64 asm-generic)
+                std.mem.writeInt(u32, st[20..24], 1, .little); // st_nlink
+                std.mem.writeInt(u32, st[24..28], 1000, .little); // st_uid
+                std.mem.writeInt(u32, st[28..32], 1000, .little); // st_gid
+                std.mem.writeInt(i64, st[56..64], 4096, .little); // st_blksize
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &st) == .none) 0 else EFAULT;
+            },
+            SYS_newfstatat => {
+                self.cpu[0] = ENOENT;
+            },
+            SYS_faccessat, SYS_faccessat2, SYS_readlinkat => {
+                self.cpu[0] = ENOENT;
+            },
             SYS_openat => {
                 var pbuf: [256]u8 = @splat(0);
                 var plen: usize = 0;
@@ -394,15 +482,23 @@ pub const LinuxGuest = struct {
                 self.fds[@intCast(a1)] = self.fds[@intCast(a0)];
                 self.cpu[0] = a1;
             },
-            SYS_fcntl, SYS_sched_yield, SYS_set_robust_list => {
+            SYS_fcntl, SYS_sched_yield, SYS_set_robust_list, SYS_madvise, SYS_sigaltstack, SYS_prctl, SYS_setpgid, SYS_setsid => {
                 self.cpu[0] = 0;
             },
+            SYS_getpgid, SYS_getsid => self.cpu[0] = 1,
+            SYS_umask => self.cpu[0] = 0o022,
+            SYS_personality => self.cpu[0] = 0,
             SYS_ioctl => {
                 self.cpu[0] = ENOTTY;
             },
-            SYS_clock_gettime => {
+            SYS_clock_gettime, SYS_gettimeofday => {
                 const ts: [16]u8 = @splat(0);
                 self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &ts) == .none) 0 else EFAULT;
+            },
+            SYS_clock_getres => {
+                var ts: [16]u8 = @splat(0);
+                std.mem.writeInt(i64, ts[8..16], 1, .little); // 1 ns resolution
+                self.cpu[0] = if (a1 == 0 or self.mmu.copyIn(&self.phys, &self.tlb, a1, &ts) == .none) 0 else EFAULT;
             },
             SYS_prlimit64 => {
                 if (a3 != 0) {
@@ -653,4 +749,83 @@ test "LinuxGuest loads ELF64 AArch64 binary, executes SYS_write and SYS_exit cle
     try std.testing.expect(guest.exited);
     try std.testing.expectEqual(@as(i32, 42), guest.exit_code);
     try std.testing.expectEqualStrings("HI\n", cap.buf[0..cap.len]);
+}
+
+test "LinuxGuest supports pipe2, writev, readv, fstat, and mprotect/munmap" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var guest = LinuxGuest.init(&arena, arena_mod.TestBacking.vtable(), 2 * 1024 * 1024).?;
+    defer guest.deinit();
+
+    const buf_va: u64 = 0x0040_0000;
+    try std.testing.expect(guest.mmu.mapAnonRange(&guest.phys, &guest.tlb, buf_va, sv48.PAGE, sv48.PTE_R | sv48.PTE_W));
+
+    // SYS_pipe2(fds_ptr, 0)
+    guest.cpu[8] = SYS_pipe2;
+    guest.cpu[0] = buf_va;
+    guest.cpu[1] = 0;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+
+    var fds_raw: [8]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, buf_va, &fds_raw));
+    const rfd = std.mem.readInt(u32, fds_raw[0..4], .little);
+    const wfd = std.mem.readInt(u32, fds_raw[4..8], .little);
+
+    // Write "PING" via writev to wfd
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, buf_va + 64, "PING"));
+    var iov: [16]u8 = undefined;
+    std.mem.writeInt(u64, iov[0..8], buf_va + 64, .little);
+    std.mem.writeInt(u64, iov[8..16], 4, .little);
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, buf_va + 16, &iov));
+
+    guest.cpu[8] = SYS_writev;
+    guest.cpu[0] = wfd;
+    guest.cpu[1] = buf_va + 16;
+    guest.cpu[2] = 1;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 4), guest.cpu[0]);
+
+    // Read "PING" back via readv from rfd
+    std.mem.writeInt(u64, iov[0..8], buf_va + 128, .little);
+    std.mem.writeInt(u64, iov[8..16], 4, .little);
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, buf_va + 16, &iov));
+
+    guest.cpu[8] = SYS_readv;
+    guest.cpu[0] = rfd;
+    guest.cpu[1] = buf_va + 16;
+    guest.cpu[2] = 1;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 4), guest.cpu[0]);
+
+    var got: [4]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, buf_va + 128, &got));
+    try std.testing.expectEqualStrings("PING", &got);
+
+    // fstat(rfd) reports S_IFIFO (0o010666)
+    guest.cpu[8] = SYS_fstat;
+    guest.cpu[0] = rfd;
+    guest.cpu[1] = buf_va + 256;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    var st_mode: [4]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, buf_va + 256 + 16, &st_mode));
+    try std.testing.expectEqual(@as(u32, 0o010666), std.mem.readInt(u32, &st_mode, .little));
+
+    // mprotect read-only blocks subsequent write fault; munmap unmaps cleanly.
+    guest.cpu[8] = SYS_mprotect;
+    guest.cpu[0] = buf_va;
+    guest.cpu[1] = sv48.PAGE;
+    guest.cpu[2] = 1; // PROT_READ
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    try std.testing.expect(guest.mmu.resolveFault(&guest.phys, &guest.tlb, buf_va, .write) == null);
+
+    guest.cpu[8] = SYS_munmap;
+    guest.cpu[0] = buf_va;
+    guest.cpu[1] = sv48.PAGE;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    try std.testing.expect(guest.mmu.resolveFault(&guest.phys, &guest.tlb, buf_va, .read) == null);
 }
