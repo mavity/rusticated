@@ -11,6 +11,8 @@ const linear_slab = @import("../mem/linear_slab.zig");
 const dispatch = @import("../interp/dispatch.zig");
 const wasm_decoder = @import("../frontend/wasm/decoder.zig");
 const mount_user = @import("mount_user.zig");
+const virtual_io = @import("virtual_io.zig");
+const spawn_dispatch = @import("spawn_dispatch.zig");
 
 pub const EnvImportId = enum(u8) {
     host_panic = 0,
@@ -127,6 +129,7 @@ pub const WasmEnvAdapter = struct {
     abi: ?*const pal_abi.PalAbiTable = null,
     linear_mem: ?*linear_slab.LinearSlab = null,
     user_mounts: mount_user.UserMountTable = .{},
+    child_mgr: spawn_dispatch.ChildProcManager = .{},
     /// Maps WASM imported func index -> `EnvImportId`.
     import_map: []EnvImportId = &.{},
     exited: bool = false,
@@ -170,6 +173,7 @@ pub const WasmEnvAdapter = struct {
     }
 
     pub fn deinit(self: *WasmEnvAdapter, arena: *arena_mod.PalArena) void {
+        self.child_mgr.deinit(arena);
         self.user_mounts.deinit(arena);
         arena.freeSlice(self.import_map);
         self.import_map = &.{};
@@ -292,6 +296,11 @@ pub const WasmEnvAdapter = struct {
                     _ = self.guestSlice(args[0], @sizeOf(pal_abi.Overlapped) + 8) orelse return .trap;
                 }
                 const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (virtual_io.isVirtualHandle(args[1])) {
+                    if (self.arena) |ar| {
+                        if (self.child_mgr.vio.read(ar, ov, args[1], buf)) return .completed;
+                    }
+                }
                 if (self.arena) |ar| {
                     if (self.linear_mem) |slab| {
                         if (self.user_mounts.findOpenHandle(args[1])) |oh| {
@@ -317,6 +326,11 @@ pub const WasmEnvAdapter = struct {
                     _ = self.guestSlice(args[0], @sizeOf(pal_abi.Overlapped) + 8) orelse return .trap;
                 }
                 const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (virtual_io.isVirtualHandle(args[1])) {
+                    if (self.arena) |ar| {
+                        if (self.child_mgr.vio.write(ar, ov, args[1], buf)) return .completed;
+                    }
+                }
                 if (self.abi) |a| a.write(ov, args[1], buf.ptr, buf.len);
                 return .completed;
             },
@@ -334,6 +348,11 @@ pub const WasmEnvAdapter = struct {
             },
             .handle_close => {
                 if (args.len < 1) return .trap;
+                if (virtual_io.isVirtualHandle(args[0])) {
+                    if (self.arena) |ar| {
+                        if (self.child_mgr.closeHandle(ar, args[0])) return .completed;
+                    }
+                }
                 if (self.arena) |ar| {
                     if (self.linear_mem) |slab| {
                         if (self.user_mounts.closeHandle(ar, slab, args[0])) return .completed;
@@ -483,9 +502,15 @@ pub const WasmEnvAdapter = struct {
                 if (args.len < 3) return .trap;
                 const ov_bytes = self.guestSlice(args[0], @sizeOf(pal_abi.ProcessSpawnOverlapped)) orelse return .trap;
                 if ((@intFromPtr(ov_bytes.ptr) & (@alignOf(pal_abi.Overlapped) - 1)) != 0) return .trap;
-                const ov: *pal_abi.Overlapped = @ptrCast(@alignCast(ov_bytes.ptr));
+                const spawn_ov: *pal_abi.ProcessSpawnOverlapped = @ptrCast(@alignCast(ov_bytes.ptr));
                 const cfg = self.guestSlice(args[1], args[2]) orelse return .trap;
-                if (self.abi) |a| a.process_spawn(ov, cfg.ptr, cfg.len);
+                if (self.abi) |a| {
+                    if (self.arena) |ar| {
+                        self.child_mgr.submitSpawn(ar, a, spawn_ov, cfg);
+                    } else {
+                        a.process_spawn(&spawn_ov.header, cfg.ptr, cfg.len);
+                    }
+                }
                 return .completed;
             },
             .process_pipe => {
@@ -497,6 +522,9 @@ pub const WasmEnvAdapter = struct {
             .process_wait => {
                 if (args.len < 2) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (virtual_io.isVirtualHandle(args[1])) {
+                    if (self.child_mgr.submitWait(ov, args[1])) return .completed;
+                }
                 if (self.abi) |a| a.process_wait(ov, args[1]);
                 return .completed;
             },

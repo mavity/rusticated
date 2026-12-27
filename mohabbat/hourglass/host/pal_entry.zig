@@ -197,6 +197,8 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
     var iter: u32 = 0;
     while (iter < 1024) : (iter += 1) {
         guest.env_adapter.user_mounts.did_complete = false;
+        guest.env_adapter.child_mgr.did_progress = false;
+        guest.env_adapter.child_mgr.poll(&g.arena, hg.context.abi());
         guest.fiber.budget_remaining = std.math.maxInt(i64);
         guest.fiber.top_frame = null;
         guest.fiber.call_depth = 0;
@@ -211,6 +213,8 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
             panicMsg(guest.fiber.last_error.message());
         }
 
+        guest.env_adapter.child_mgr.poll(&g.arena, hg.context.abi());
+
         if (entry_fn.result_type == .i32) {
             const ret_i32: i32 = @bitCast(@as(u32, @truncate(guest.fiber.return_value)));
             if (ret_i32 >= 0) {
@@ -219,7 +223,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
                 while (true) {}
             }
         }
-        if (guest.exited or guest.env_adapter.exited or guest.entry_kind != .run or !guest.env_adapter.user_mounts.did_complete) {
+        if (guest.exited or guest.env_adapter.exited or guest.entry_kind != .run or (!guest.env_adapter.user_mounts.did_complete and !guest.env_adapter.child_mgr.did_progress)) {
             break;
         }
     }
