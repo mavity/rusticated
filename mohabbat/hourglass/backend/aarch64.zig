@@ -244,6 +244,53 @@ pub inline fn encodeStrhUoff(rt: Reg, rn: Reg, scaled_imm12: u12) u32 {
     return 0x7900_0000 | (@as(u32, scaled_imm12) << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
 }
 
+// Register-offset indexed loads/stores: `ldr/str rt, [rn, rm]` (LSL #0)
+pub inline fn encodeLdrbReg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x3860_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeLdrsbReg(sf: u1, rt: Reg, rn: Reg, rm: Reg) u32 {
+    const base: u32 = if (sf == 1) 0x38A0_6800 else 0x38E0_6800;
+    return base | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeLdrhReg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x7860_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeLdrshReg(sf: u1, rt: Reg, rn: Reg, rm: Reg) u32 {
+    const base: u32 = if (sf == 1) 0x78A0_6800 else 0x78E0_6800;
+    return base | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeLdr32Reg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0xB860_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeLdrswReg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0xB8A0_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeLdr64Reg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0xF860_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeStrbReg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x3820_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeStrhReg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0x7820_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeStr32Reg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0xB820_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+pub inline fn encodeStr64Reg(rt: Reg, rn: Reg, rm: Reg) u32 {
+    return 0xF820_6800 | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
 pub inline fn encodeCsel(sf: u1, rd: Reg, rn: Reg, rm: Reg, cond: Cond) u32 {
     return (@as(u32, sf) << 31) | (0b0011010100 << 21) | (@as(u32, @intFromEnum(rm)) << 16) | (@as(u32, @intFromEnum(cond)) << 12) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
 }

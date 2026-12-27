@@ -50,10 +50,10 @@ pub fn allocateRegisters(
     const locs = arena.allocSlice(ValueLoc, n) orelse return null;
     @memset(locs, .{});
 
-    // AArch64: 7 caller-saved (`x9..x15`) + 9 callee-saved (`x20..x28`) = 16 GPRs
-    // (excluding scratch `x16`/`x17`, reserved `x18`, pinned `x19`, fp/lr/sp).
+    // AArch64: 7 caller-saved (`x9..x15`) + 7 callee-saved (`x20..x26`) = 14 GPRs
+    // (excluding scratch `x16`/`x17`, reserved `x18`, pinned `x19`, linear-mem `x27`/`x28`, fp/lr/sp).
     // AMD64: 5 caller-saved (`rcx, rdx, r8, r9, r11`) + 6 callee-saved (`rbx, rsi, rdi, r12, r13, r14`) = 11 GPRs.
-    const a64_regs = [_]u8{ 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
+    const a64_regs = [_]u8{ 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26 };
     const x64_regs = [_]u8{ 1, 2, 8, 9, 11, 3, 6, 7, 12, 13, 14 };
     const pool: []const u8 = switch (arch) {
         .aarch64 => &a64_regs,
