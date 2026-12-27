@@ -197,10 +197,42 @@ fn emitAArch64(
     if (!use_vmctx_abi and frame_bytes > 4080) return .jit_compile_failed;
     frame_bytes_out.* = frame_bytes;
 
+    // Select up to 4 hottest remaining cross-block WASM locals (access count >= 2)
+    // to pin permanently in callee-saved registers `x23..x26` across loops & calls!
+    const pin_regs = [_]a64.Reg{ .x23, .x24, .x25, .x26 };
+    var pinned_local_id = [_]u32{ std.math.maxInt(u32), std.math.maxInt(u32), std.math.maxInt(u32), std.math.maxInt(u32) };
+    var pinned_count: usize = 0;
+    if (use_vmctx_abi and n_locals > 0 and n_locals <= 512) {
+        var lcounts: [512]u32 = @splat(0);
+        for (f.insts.items) |inst| {
+            if ((inst.op == .local_get or inst.op == .local_set) and inst.aux < n_locals) {
+                lcounts[inst.aux] +|= 1;
+            }
+        }
+        while (pinned_count < pin_regs.len) {
+            var best_k: u32 = std.math.maxInt(u32);
+            var best_c: u32 = 1; // require >= 2 accesses to pay for save/restore
+            for (0..n_locals) |k| {
+                if (lcounts[k] > best_c) {
+                    best_c = lcounts[k];
+                    best_k = @intCast(k);
+                }
+            }
+            if (best_k == std.math.maxInt(u32)) break;
+            pinned_local_id[pinned_count] = best_k;
+            lcounts[best_k] = 0;
+            pinned_count += 1;
+        }
+    }
+    var pin_local_mask: u32 = 0;
+    for (0..pinned_count) |pi| {
+        pin_local_mask |= @as(u32, 1) << @as(u5, @intFromEnum(pin_regs[pi]));
+    }
+
     // Prologue: optionally save x19 + x30 (LR), pin `*VmCtx` from x0, and
     // pin `x27 = linear_mem_base`, `x28 = linear_mem_len` when linear memory is used.
     const pin_lin_mem = use_vmctx_abi and has_lin_mem;
-    const callee_mask = ra.used_callee_saved_mask | (if (pin_lin_mem) (@as(u32, 1 << 27) | @as(u32, 1 << 28)) else 0);
+    const callee_mask = ra.used_callee_saved_mask | pin_local_mask | (if (pin_lin_mem) (@as(u32, 1 << 27) | @as(u32, 1 << 28)) else 0);
     if (use_vmctx_abi) {
         // `stp x19, x30, [sp, #-16]!`
         if (!out.emitU32(arena, 0xA9BF_7BF3)) return .out_of_memory;
@@ -268,6 +300,16 @@ fn emitAArch64(
         if (!out.emitU32(arena, a64.encodeMovz(1, .x16, 0, 0))) return .out_of_memory;
         for (zero_start..n_locals) |loc| {
             if (!a64EmitStoreStackSlot(out, arena, .x16, @intCast(loc))) return .out_of_memory;
+        }
+    }
+    // Initialize pinned hot-local registers `x23..x26` from incoming params or zero.
+    for (0..pinned_count) |pi| {
+        const lk = pinned_local_id[pi];
+        const pr = pin_regs[pi];
+        if (lk < f.param_count) {
+            if (!out.emitU32(arena, a64.encodeLdrUoff64(pr, .x1, @intCast(lk)))) return .out_of_memory;
+        } else {
+            if (!out.emitU32(arena, a64.encodeMovz(1, pr, 0, 0))) return .out_of_memory;
         }
     }
 
@@ -355,15 +397,42 @@ fn emitAArch64(
                 },
                 .local_get => {
                     if (inst.aux >= n_locals) return .invalid_ir;
-                    if (!a64EmitLoadStackSlot(out, arena, rd, inst.aux)) return .out_of_memory;
-                    const err = a64StoreLoc(out, arena, dloc, n_locals, rd);
-                    if (err != .none) return err;
+                    var hit_pin: ?a64.Reg = null;
+                    for (0..pinned_count) |pi| {
+                        if (pinned_local_id[pi] == inst.aux) {
+                            hit_pin = pin_regs[pi];
+                            break;
+                        }
+                    }
+                    if (hit_pin) |pr| {
+                        const err = a64StoreLoc(out, arena, dloc, n_locals, pr);
+                        if (err != .none) return err;
+                    } else {
+                        if (!a64EmitLoadStackSlot(out, arena, rd, inst.aux)) return .out_of_memory;
+                        const err = a64StoreLoc(out, arena, dloc, n_locals, rd);
+                        if (err != .none) return err;
+                    }
                 },
                 .local_set => {
                     if (inst.aux >= n_locals) return .invalid_ir;
-                    const r0_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
-                    if (r0_res.isErr()) return r0_res.err;
-                    if (!a64EmitStoreStackSlot(out, arena, r0_res.ok, inst.aux)) return .out_of_memory;
+                    var hit_pin: ?a64.Reg = null;
+                    for (0..pinned_count) |pi| {
+                        if (pinned_local_id[pi] == inst.aux) {
+                            hit_pin = pin_regs[pi];
+                            break;
+                        }
+                    }
+                    if (hit_pin) |pr| {
+                        const r0_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, pr);
+                        if (r0_res.isErr()) return r0_res.err;
+                        if (r0_res.ok != pr) {
+                            if (!out.emitU32(arena, a64.encodeMovReg(1, pr, r0_res.ok))) return .out_of_memory;
+                        }
+                    } else {
+                        const r0_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
+                        if (r0_res.isErr()) return r0_res.err;
+                        if (!a64EmitStoreStackSlot(out, arena, r0_res.ok, inst.aux)) return .out_of_memory;
+                    }
                 },
                 .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .shr_u, .shr_s, .rotr => {
                     const r0_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
@@ -435,6 +504,22 @@ fn emitAArch64(
                     if (r0_res.isErr()) return r0_res.err;
                     if (!out.emitU32(arena, a64.encodeRbit(sf, rd, r0_res.ok))) return .out_of_memory;
                     if (!out.emitU32(arena, a64.encodeClz(sf, rd, rd))) return .out_of_memory;
+                    const err = a64StoreLoc(out, arena, dloc, n_locals, rd);
+                    if (err != .none) return err;
+                },
+                .popcnt => {
+                    const r0_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
+                    if (r0_res.isErr()) return r0_res.err;
+                    var src_reg = r0_res.ok;
+                    if (sf == 0) {
+                        if (!out.emitU32(arena, a64.encodeMovReg(0, .x16, r0_res.ok))) return .out_of_memory;
+                        src_reg = .x16;
+                    }
+                    // `fmov d0, src_reg`; `cnt v0.8b, v0.8b`; `addv b0, v0.8b`; `umov wd, v0.b[0]`
+                    if (!out.emitU32(arena, 0x9E67_0000 | (@as(u32, @intFromEnum(src_reg)) << 5))) return .out_of_memory;
+                    if (!out.emitU32(arena, 0x0E20_5800)) return .out_of_memory;
+                    if (!out.emitU32(arena, 0x0E31_B800)) return .out_of_memory;
+                    if (!out.emitU32(arena, 0x0E01_3C00 | @as(u32, @intFromEnum(rd)))) return .out_of_memory;
                     const err = a64StoreLoc(out, arena, dloc, n_locals, rd);
                     if (err != .none) return err;
                 },
@@ -699,6 +784,21 @@ fn emitAArch64(
                     // lsr rd, rd, #16 (ubfm rd, rd, #16, #63) = 0xD350FC00
                     if (!out.emitU32(arena, 0xD350_FC00 | (@as(u32, @intFromEnum(rd)) << 5) | @as(u32, @intFromEnum(rd)))) return .out_of_memory;
                     const err = a64StoreLoc(out, arena, dloc, n_locals, rd);
+                    if (err != .none) return err;
+                },
+                .lin_memory_grow => {
+                    if (!use_vmctx_abi) return .jit_unsupported;
+                    const r0_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
+                    if (r0_res.isErr()) return r0_res.err;
+                    if (!out.emitU32(arena, a64.encodeMovReg(0, .x1, r0_res.ok))) return .out_of_memory;
+                    if (!out.emitU32(arena, a64.encodeMovReg(1, .x0, .x19_vmctx))) return .out_of_memory;
+                    if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 6))) return .out_of_memory;
+                    if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, 14))) return .out_of_memory; // jit_mem_grow at 112/8
+                    if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
+                    if (pin_lin_mem) {
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x28, .x19_vmctx, 2))) return .out_of_memory;
+                    }
+                    const err = a64StoreLoc(out, arena, dloc, n_locals, .x0);
                     if (err != .none) return err;
                 },
                 .global_get => {
@@ -1360,6 +1460,21 @@ fn emitX86_64(
                     const err = x64StoreLoc(out, arena, dloc, n_locals, dst);
                     if (err != .none) return err;
                 },
+                .lin_memory_grow => {
+                    if (!use_vmctx_abi) return .jit_unsupported;
+                    const r0_res = x64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .rax);
+                    if (r0_res.isErr()) return r0_res.err;
+                    if (!x64.emitMov32(out, arena, .r10, r0_res.ok)) return .out_of_memory;
+                    if (!x64.emitLoad64Disp8(out, arena, .rax, .r15_vmctx, 48)) return .out_of_memory;
+                    if (!x64.emitLoad64Disp8(out, arena, .rax, .rax, 112)) return .out_of_memory;
+                    if (!x64.emitMov64(out, arena, .rcx, .r15_vmctx)) return .out_of_memory;
+                    if (!x64.emitMov64(out, arena, .rdx, .r10)) return .out_of_memory;
+                    if (!x64.emitSubRspImm32(out, arena, 32)) return .out_of_memory;
+                    if (!x64.emitCallReg(out, arena, .rax)) return .out_of_memory;
+                    if (!x64.emitAddRspImm32(out, arena, 32)) return .out_of_memory;
+                    const err = x64StoreLoc(out, arena, dloc, n_locals, .rax);
+                    if (err != .none) return err;
+                },
                 .global_get => {
                     if (!x64.emitLoad64Disp8(out, arena, .r10, .r15_vmctx, 72)) return .out_of_memory; // globals_ptr
                     if (inst.aux != 0) {
@@ -1580,7 +1695,7 @@ pub fn canJitCompileLeaf(f: *const func_mod.IrFunc, arch: regalloc.TargetArch) b
 pub fn canJitCompileWithCtx(f: *const func_mod.IrFunc, arch: regalloc.TargetArch) bool {
     if (f.result_type != .void and f.result_type != .i32 and f.result_type != .i64) return false;
     const n_insts: u32 = @intCast(f.insts.items.len);
-    if (n_insts == 0 or n_insts > 32768) return false;
+    if (n_insts == 0 or n_insts > 65536) return false;
 
     for (f.insts.items) |inst| {
         if (inst.flags.has_edge_args) return false; // Parallel-copy JIT lowering next
@@ -1635,6 +1750,7 @@ pub fn canJitCompileWithCtx(f: *const func_mod.IrFunc, arch: regalloc.TargetArch
             .global_get,
             .global_set,
             .lin_memory_size,
+            .lin_memory_grow,
             .lin_memory_copy,
             .lin_memory_fill,
             .br,
@@ -1643,7 +1759,7 @@ pub fn canJitCompileWithCtx(f: *const func_mod.IrFunc, arch: regalloc.TargetArch
             .trap,
             .ret,
             => true,
-            .clz, .ctz, .rotl, .rotr, .sdiv, .udiv, .srem, .urem => arch == .aarch64,
+            .clz, .ctz, .popcnt, .rotl, .rotr, .sdiv, .udiv, .srem, .urem => arch == .aarch64,
             .call, .call_indirect, .call_host => blk: {
                 if (inst.aux >= f.call_spans.items.len) break :blk false;
                 const span = f.call_spans.items[inst.aux];

@@ -24,6 +24,7 @@ pub const VmHelpers = extern struct {
     jit_call_indirect: usize = 0,
     jit_mem_copy: usize = 0,
     jit_mem_fill: usize = 0,
+    jit_mem_grow: usize = 0,
 };
 
 comptime {
@@ -32,6 +33,7 @@ comptime {
     if (@offsetOf(VmHelpers, "jit_call_indirect") != 88) @compileError("jit_call_indirect must be at offset 88");
     if (@offsetOf(VmHelpers, "jit_mem_copy") != 96) @compileError("jit_mem_copy must be at offset 96");
     if (@offsetOf(VmHelpers, "jit_mem_fill") != 104) @compileError("jit_mem_fill must be at offset 104");
+    if (@offsetOf(VmHelpers, "jit_mem_grow") != 112) @compileError("jit_mem_grow must be at offset 112");
 }
 
 /// Scratch save area populated by the shared deopt/suspend stub before

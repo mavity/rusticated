@@ -207,6 +207,18 @@ fn jitMemFillBridge(
     if (err != .none) vm_ctx.trap_code = @intFromEnum(err);
 }
 
+fn jitMemGrowBridge(
+    vm_ctx: *context_mod.VmCtx,
+    delta_pages: u32,
+) callconv(pal_abi.pal_cc) u64 {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const slab = env.linear_mem orelse return 0xFFFF_FFFF;
+    const prev = slab.grow(delta_pages) orelse return 0xFFFF_FFFF;
+    vm_ctx.linear_mem_base = if (slab.base_ptr) |p| @intFromPtr(p) else 0;
+    vm_ctx.linear_mem_len = slab.committed_bytes;
+    return @as(u64, prev);
+}
+
 fn tryCallJitWithCtx(
     env: *InterpEnv,
     func_idx: u32,
@@ -267,6 +279,7 @@ fn tryCallJitWithCtx(
             .jit_call_indirect = @intFromPtr(&jitCallIndirectBridge),
             .jit_mem_copy = @intFromPtr(&jitMemCopyBridge),
             .jit_mem_fill = @intFromPtr(&jitMemFillBridge),
+            .jit_mem_grow = @intFromPtr(&jitMemGrowBridge),
         };
         env.jit_helpers_ready = true;
     }
