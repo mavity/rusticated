@@ -79,10 +79,6 @@ const RuntimeGlobals = struct {
     kwemu_module: zwasm.Module = undefined,
     kwemu_bytes: ?[*]const u8 = null,
     kwemu_bytes_len: usize = 0,
-    has_node_module: bool = false,
-    node_module: zwasm.Module = undefined,
-    node_bytes: ?[*]const u8 = null,
-    node_bytes_len: usize = 0,
     root_ctx: ?*wasm_env.GuestContext = null,
     contexts: std.ArrayListUnmanaged(*wasm_env.GuestContext) = undefined,
     wrapped_ops: std.ArrayListUnmanaged(PendingWrapped) = undefined,
@@ -427,45 +423,6 @@ fn ensureKwemuCompiled(g: *RuntimeGlobals) bool {
     return true;
 }
 
-fn ensureNodeCompiled(g: *RuntimeGlobals) bool {
-    if (g.has_node_module) return true;
-    const node_ptr = g.node_bytes orelse return false;
-    if (g.node_bytes_len == 0) return false;
-    const bytes = node_ptr[0..g.node_bytes_len];
-    const alloc = g.alloc();
-    var mod = g.engine.compile(bytes) catch return false;
-    errdefer mod.deinit();
-    var imports = mod.imports(alloc) catch return false;
-    defer imports.deinit();
-    for (imports.items) |imp| {
-        if (!std.mem.eql(u8, imp.module, "env")) return false;
-    }
-    g.node_module = mod;
-    g.has_node_module = true;
-    return true;
-}
-
-fn mountBuiltinNode(g: *RuntimeGlobals, alloc: std.mem.Allocator) void {
-    const node_ptr = g.node_bytes orelse return;
-    if (g.node_bytes_len == 0) return;
-    const bytes = node_ptr[0..g.node_bytes_len];
-    const m = g.mounts.addMount(alloc, "/") catch return;
-    const paths = [_][]const u8{
-        ".mohabbat/bin/node",
-        "usr/bin/node",
-        "bin/node",
-        ".mohabbat/bin/npm",
-        "usr/bin/npm",
-        "bin/npm",
-        ".mohabbat/bin/npx",
-        "usr/bin/npx",
-        "bin/npx",
-    };
-    for (paths) |p| {
-        mount_fs.MountTable.insertStaticFile(alloc, m, p, bytes, 0o755, 0) catch {};
-    }
-}
-
 fn packNulList(alloc: std.mem.Allocator, items: []const []const u8) ![]u8 {
     var total: usize = 0;
     for (items) |item| total += item.len + 1;
@@ -523,25 +480,6 @@ fn spawnWasmFn(
     sysroot: []const u8,
 ) bool {
     const g: *RuntimeGlobals = @ptrCast(@alignCast(ptr));
-    if (g.node_bytes) |np| {
-        if (wasm_bytes.ptr == np and wasm_bytes.len == g.node_bytes_len) {
-            if (!ensureNodeCompiled(g)) return false;
-            return spawnChildModule(
-                g,
-                &g.node_module,
-                null,
-                parent_ctx_ptr,
-                owner,
-                guest_ov_off,
-                resolved_prog,
-                resolved_args,
-                env_vars,
-                cwd,
-                stdio_specs,
-                sysroot,
-            );
-        }
-    }
     const alloc = g.alloc();
     var mod = g.engine.compile(wasm_bytes) catch return false;
     var imports = mod.imports(alloc) catch {
@@ -983,10 +921,7 @@ fn startRootGuest(g: *RuntimeGlobals) void {
         .entry_kind = findEntryKind(&g.module, alloc),
         .path_sep = g.path_sep,
     };
-    mountBuiltinNode(g, alloc);
-
-    const has_builtin_node = g.node_bytes != null and g.node_bytes_len > 0;
-    if (g.mount_args_parsed.filtered_packed != null or g.env_specs.items.len > 0 or has_builtin_node) {
+    if (g.mount_args_parsed.filtered_packed != null or g.env_specs.items.len > 0) {
         const fp = g.mount_args_parsed.filtered_packed orelse &.{};
         if (fp.len > 0) {
             root_ctx.args_packed = alloc.dupe(u8, fp) catch panicMsg("zwasm: OOM root args");
@@ -994,7 +929,7 @@ fn startRootGuest(g: *RuntimeGlobals) void {
             root_ctx.has_args_override = true;
         }
 
-        if (g.env_specs.items.len > 0 or has_builtin_node) {
+        if (g.env_specs.items.len > 0) {
             var dummy: [1]u8 = undefined;
             const r = pal_bridge.abi().get_env(&dummy, 0);
             const needed: usize = @intCast(r & 0xffff_ffff);
@@ -1004,8 +939,7 @@ fn startRootGuest(g: *RuntimeGlobals) void {
                 base_env = alloc.alloc(u8, needed) catch panicMsg("zwasm: OOM base_env");
                 _ = pal_bridge.abi().get_env(base_env.ptr, base_env.len);
             }
-            const extra_dir: ?[]const u8 = if (has_builtin_node) "/.mohabbat/bin" else null;
-            const merged = mount_fs.buildMergedEnvWithPath(alloc, base_env, g.env_specs.items, g.path_list_sep, extra_dir) catch panicMsg("zwasm: OOM merged_env");
+            const merged = mount_fs.buildMergedEnvWithPath(alloc, base_env, g.env_specs.items, g.path_list_sep, null) catch panicMsg("zwasm: OOM merged_env");
             root_ctx.env_packed = merged.packed_buf;
             root_ctx.env_count = merged.count;
             root_ctx.has_env_override = true;
@@ -1252,8 +1186,6 @@ pub fn runtimeActivation() callconv(pal_abi.pal_cc) void {
         if (wasm_len == 0) panicMsg("zwasm: wasm_len is 0");
         g.kwemu_bytes = pal_bridge.abi().kwemu_bytes;
         g.kwemu_bytes_len = pal_bridge.abi().kwemu_len;
-        g.node_bytes = pal_bridge.abi().node_bytes;
-        g.node_bytes_len = pal_bridge.abi().node_len;
 
         const alloc = g.alloc();
         if (hdr.guard_fault_ready != 0) {

@@ -1656,7 +1656,7 @@ func (es *ExecutionSession) tryBuildDirectPTYCommand(ctx context.Context, parsed
 	}
 	switch head {
 	case "base64", "cat", "chmod", "cp", "find", "gunzip", "gzcat", "gzip",
-		"ls", "mkdir", "mktemp", "mv", "rm", "shasum", "tar", "touch", "xargs":
+		"ls", "mkdir", "mktemp", "mv", "node", "npm", "npx", "rm", "shasum", "tar", "touch", "xargs":
 		return nil, false
 	}
 	if strings.HasSuffix(strings.ToLower(head), ".sh") {

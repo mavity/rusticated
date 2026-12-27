@@ -430,7 +430,32 @@ func TestAddGoGitWasip1Compatibility(t *testing.T) {
 }
 
 func TestPatchAdrianLiechtiGoGitInMemory(t *testing.T) {
-	src := `package git
+	porcelainSrc := `package git
+
+import (
+	"strings"
+)
+
+func (r *Repository) add(idx *index, force bool) error {
+	m, err := r.ignoreMatcher()
+	if err != nil {
+		return err
+	}
+	files, err := r.walkFiles("", m, force)
+	if err != nil {
+		return err
+	}
+	tracked := r.indexSide(idx)
+	for p := range unmergedPaths(idx) {
+		tracked[p] = entry{}
+	}
+	for p := range selected {
+		if err := r.stageFile(idx, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (g *gitRun) rm(args []string) error {
 	cached, recursive, force, quiet := false, false, false, false
@@ -443,23 +468,60 @@ func (g *gitRun) rm(args []string) error {
 	if !found {
 			return fatalf("pathspec '%s' did not match any files", paths[i])
 		}
+	if !force {
+		var staged, local, both []string
+		for _, p := range targets {
+			if _, conflicted := unmerged[p]; conflicted {
+				continue // removing resolves the conflict
+			}
+			ie, _ := idx.Entry(p)
+			he, inHead := headSide[p]
+			we, inWork, err := r.worktreeEntry(p)
+		}
+	}
 	return nil
 }
 `
-	files := map[string][]byte{"porcelain.go": []byte(src)}
-	if err := patchAdrianLiechtiGoGitInMemory(files); err != nil {
-		t.Fatalf("patchAdrianLiechtiGoGitInMemory: %v", err)
+	filesSrc := `package git
+
+func (r *Repository) clean() error {
+	m, err := r.ignoreMatcher()
+	if err != nil {
+		return err
+	}
+	files, err := r.walkFiles("", m, true)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+`
+	files := map[string][]byte{
+		"porcelain.go": []byte(porcelainSrc),
+		"files.go":     []byte(filesSrc),
+	}
+	// Verify porcelain.go + files.go replacements succeed and missing/unexpected files fail.
+	err := patchAdrianLiechtiGoGitInMemory(files)
+	if err == nil || !strings.Contains(err.Error(), "stash.go is missing") {
+		t.Fatalf("expected error at missing stash.go after patching porcelain.go and files.go, got: %v", err)
 	}
 	got := string(files["porcelain.go"])
 	for _, want := range []string{
+		`"time"`,
+		"walkFilesTopDown",
+		"stageFileCached",
 		"ignoreUnmatch := false",
 		`case "--ignore-unmatch":`,
 		"ignoreUnmatch = true",
 		"if !found && !ignoreUnmatch {",
+		"worktreeEntryCached",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("patched porcelain.go missing %q:\n%s", want, got)
 		}
+	}
+	if !strings.Contains(string(files["files.go"]), "walkFilesTopDown") {
+		t.Errorf("patched files.go missing walkFilesTopDown:\n%s", string(files["files.go"]))
 	}
 	if err := patchAdrianLiechtiGoGitInMemory(map[string][]byte{"porcelain.go": []byte("unexpected")}); err == nil {
 		t.Fatal("expected error for unexpected porcelain.go")

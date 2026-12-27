@@ -80,10 +80,11 @@ func buildGoProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) erro
 	args := []string{"build", "-buildmode=c-shared",
 		"-overlay", effectiveOverlay,
 		"-trimpath", "-ldflags=" + ldflags}
+	tags := "gointl_zstd_slim"
 	if verbose {
-		args = append(args, "-tags=verbose")
+		tags = "verbose,gointl_zstd_slim"
 	}
-	args = append(args, "-o", outputWasm, ".")
+	args = append(args, "-tags="+tags, "-o", outputWasm, ".")
 	cmd := exec.Command(goBin, args...)
 	cmd.Dir = absProjectDir
 	env := os.Environ()
@@ -182,10 +183,11 @@ func buildGoTestWasm(ws, absProjectDir, outputWasm, modMode string, verbose bool
 	if modMode != "" {
 		args = append(args, "-mod="+modMode)
 	}
+	tags := "gointl_zstd_slim"
 	if verbose {
-		args = append(args, "-tags=verbose")
+		tags = "verbose,gointl_zstd_slim"
 	}
-	args = append(args, "-o", outputWasm, ".")
+	args = append(args, "-tags="+tags, "-o", outputWasm, ".")
 	cmd := exec.Command(goBin, args...)
 	cmd.Dir = absProjectDir
 	env := os.Environ()

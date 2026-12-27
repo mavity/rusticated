@@ -24,7 +24,7 @@ Repeatable read-only in-memory mounts (`--mount <spec>` on native/Node vegetable
 | `rust` | `static.rust-lang.org/dist/channel-rust-stable.toml` (`rustc`, `rust-std`, `cargo` for `aarch64-unknown-linux-musl` + `xz_hash`) + implicit `c` | `2` | `/opt/rust` (+ `/`) | `PATH+=/opt/rust/bin`, `CARGO_HOME=/home/user/.cargo`, `LD_LIBRARY_PATH=/lib:/usr/lib:/opt/rust/lib` |
 | `python` | Alpine `latest-stable` aarch64 `python3` + deps + implicit `c` | `0` | `/` | `PATH+=/usr/bin`, `PYTHONDONTWRITEBYTECODE=1`, `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, `LD_LIBRARY_PATH=/lib:/usr/lib` |
 
-> **Note:** `node` is no longer an Alpine AArch64 toolchain mount; it is provided natively as the embedded `node.wasm` runtime inside `MHBTPOOL` (exposed at `/.mohabbat/bin/node`, `/usr/bin/node`, and `/bin/node`; see [node.md](node.md)).
+> **Note:** Node.js (`node`, `npm`, `npx`) is not embedded in Mohabbat; Kabibi ships an in-process pure-Go runtime powered by `go-quickjs` (see [kabibi/docs/node.md](../../kabibi/docs/node.md)).
 
 - **Cache layout (`buildCacheBaseDir`):** `<home>/.cache/mohabbat/mounts` (fallback `<temp>/mohabbat-mounts`). Downloads stay in original compressed format, write atomically via `.tmp` rename, and verify SHA-256.
 - **Unique `(dev, ino)`:** `mount_fs.zig` assigns `dev = 0x4d484254` and per-node `ino = @intFromPtr(node)` so musl `dlopen` never deduplicates distinct `.so` files.

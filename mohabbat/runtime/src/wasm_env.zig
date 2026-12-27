@@ -481,8 +481,6 @@ fn envProcessExit(caller: *zwasm.Caller, code: i32, req_ptr: i32) !i32 {
         .wasm_len = wasm_slice.len,
         .kwemu_ptr = if (kwemu_slice) |ks| ks.ptr else null,
         .kwemu_len = if (kwemu_slice) |ks| ks.len else 0,
-        .node_ptr = pal_bridge.abi().node_bytes,
-        .node_len = pal_bridge.abi().node_len,
         .state_ptr = if (state_slice) |ss| ss.ptr else null,
         .state_len = if (state_slice) |ss| ss.len else 0,
     };

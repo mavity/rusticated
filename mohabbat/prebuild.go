@@ -31,9 +31,6 @@ func runPrebuild(ws string, verbose bool, scope PrebuildScope) error {
 	}
 
 	if scope != PrebuildScopeGoOnly {
-		if err := ApplyBoaOverlay(ws, verbose); err != nil {
-			return fmt.Errorf("boa overlay: %w", err)
-		}
 		if err := buildTargetSpecs(ws, verbose, scope); err != nil {
 			return fmt.Errorf("target spec generation: %w", err)
 		}

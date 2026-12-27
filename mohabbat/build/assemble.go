@@ -84,7 +84,6 @@ type AssemblyAssets struct {
 	RuntimeAarch64         string
 	BrainWasm              string
 	KwemuWasm              string
-	NodeWasm               string
 	NodeStarterJs          string
 	NodeZstdWasm           string
 	WashmhostNodeJs        string
@@ -228,9 +227,6 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		brainItem,
 		{name: "kwemu.wasm", path: assets.KwemuWasm},
 	}
-	if assets.NodeWasm != "" {
-		items = append(items, poolItem{name: "node.wasm", path: assets.NodeWasm})
-	}
 
 	optionalItems := []poolItem{
 		{name: "washmhost-node.js", path: assets.WashmhostNodeJs},
@@ -274,9 +270,6 @@ func buildRunnerSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
 		{name: "kwemu.wasm", path: assets.KwemuWasm},
 	}
-	if assets.NodeWasm != "" {
-		items = append(items, poolItem{name: "node.wasm", path: assets.NodeWasm})
-	}
 
 	return encodeSharedPool(items)
 }
@@ -294,12 +287,6 @@ func computeRunnerInputDigest(windowsRunnerExe string, assets AssemblyAssets) (s
 		{"runtime-x86_64", assets.RuntimeX86_64},
 		{"runtime-aarch64", assets.RuntimeAarch64},
 		{"kwemu.wasm", assets.KwemuWasm},
-	}
-	if assets.NodeWasm != "" {
-		inputs = append(inputs, struct {
-			name string
-			path string
-		}{"node.wasm", assets.NodeWasm})
 	}
 	h := sha256.New()
 	for _, in := range inputs {

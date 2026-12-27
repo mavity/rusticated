@@ -624,6 +624,17 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 			}
 
 			if info, err := os.Stat(absPath); err == nil && !info.IsDir() {
+				if isNode, extraArgs := parseNodeShebang(absPath); isNode {
+					nodeArgs := make([]string, 0, len(extraArgs)+1+len(args[1:]))
+					nodeArgs = append(nodeArgs, extraArgs...)
+					nodeArgs = append(nodeArgs, absPath)
+					nodeArgs = append(nodeArgs, args[1:]...)
+					code := runNodeToolBuiltin(withoutDirectPrompt(withoutTopLevelStart(ctx)), hc, "node", nodeArgs)
+					if code != 0 {
+						return interp.ExitStatus(uint8(code))
+					}
+					return nil
+				}
 				isScript := strings.HasSuffix(strings.ToLower(path), ".sh")
 				if !isScript {
 					f, _ := os.Open(absPath)
@@ -679,6 +690,7 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 		ejectAwareMiddleware,
 		nestedShellAndScriptMiddleware,
 		gitBuiltinMiddleware,
+		nodeBuiltinMiddleware,
 		aiBuiltinMiddleware,
 		searchBuiltinMiddleware,
 		webBuiltinMiddleware,

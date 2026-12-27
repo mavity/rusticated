@@ -52,8 +52,6 @@ internal static class Runner
         public UIntPtr WasmPayloadSize;
         public IntPtr KwemuPayload;
         public UIntPtr KwemuPayloadSize;
-        public IntPtr NodePayload;
-        public UIntPtr NodePayloadSize;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -106,7 +104,6 @@ internal static class Runner
         GCHandle runtimePin = new GCHandle();
         GCHandle wasmPin = new GCHandle();
         GCHandle kwemuPin = new GCHandle();
-        GCHandle nodePin = new GCHandle();
         LoadLibraryCallback loadLibrary = LoadLibrary;
         GetProcAddressCallback getProcAddress = GetProcAddress;
         AllocCallback alloc = Allocate;
@@ -144,16 +141,11 @@ internal static class Runner
             byte[] platform = ReadComponent("platform-windows-" + architecture);
             byte[] runtime = ReadComponent("runtime-" + architecture);
             byte[] kwemu = ReadComponent("kwemu.wasm");
-            byte[] node = TryReadComponent("node.wasm");
 
             platformPin = GCHandle.Alloc(platform, GCHandleType.Pinned);
             runtimePin = GCHandle.Alloc(runtime, GCHandleType.Pinned);
             wasmPin = GCHandle.Alloc(wasm, GCHandleType.Pinned);
             kwemuPin = GCHandle.Alloc(kwemu, GCHandleType.Pinned);
-            if (node != null && node.Length > 0)
-            {
-                nodePin = GCHandle.Alloc(node, GCHandleType.Pinned);
-            }
             int totalPlatformSize = PrefixAbiOffset + platform.Length;
             platformAlloc = VirtualAlloc(
                 IntPtr.Zero,
@@ -192,8 +184,6 @@ internal static class Runner
                 WasmPayloadSize = new UIntPtr((uint)wasm.Length),
                 KwemuPayload = kwemuPin.AddrOfPinnedObject(),
                 KwemuPayloadSize = new UIntPtr((uint)kwemu.Length),
-                NodePayload = nodePin.IsAllocated ? nodePin.AddrOfPinnedObject() : IntPtr.Zero,
-                NodePayloadSize = node != null ? new UIntPtr((uint)node.Length) : UIntPtr.Zero,
             };
             Marshal.StructureToPtr(host, platformAlloc, false);
 
@@ -281,10 +271,6 @@ internal static class Runner
             if (kwemuPin.IsAllocated)
             {
                 kwemuPin.Free();
-            }
-            if (nodePin.IsAllocated)
-            {
-                nodePin.Free();
             }
             if (previousInputCodePage != 0)
             {

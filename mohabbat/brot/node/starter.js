@@ -142,7 +142,6 @@ async function run() {
     process.exit(8);
   }
   const kwemuWasm = entries.get('kwemu.wasm') || null;
-  const nodeWasm = entries.get('node.wasm') || null;
   const ptyKey = `nodepty-${process.platform}-${process.arch}.node`;
   const ptyBytes = entries.get(ptyKey);
   let ptyAddon = null;
@@ -183,7 +182,6 @@ async function run() {
 
   const exitCode = await mod.runHost(brainWasm, [vegPath, ...defaultMountFlags, ...appArgs], ptyAddon, {
     kwemuWasm: kwemuWasm ? Buffer.from(kwemuWasm) : null,
-    nodeWasm: nodeWasm ? Buffer.from(nodeWasm) : null,
     brotWasm: zstdWasm,
     appConfig,
   });

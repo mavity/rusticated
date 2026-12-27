@@ -35,7 +35,6 @@ For standalone WASM execution (`-r` and `-t`), `go run . --runner` assembles a p
 - [Unified Test Launcher](docs/tests.md) — sparse `Runner × Target` matrix, event sink, runner adapters, and artifact gates.
 - [Mounts (`--mount` & `?mount`)](docs/mounts.md) — archives, built-in AArch64 toolchains, micro-Git shallow fetch, and overlay VFS.
 - [`kwemu` AArch64 Emulation](docs/kwemu.md) — embedded `kwemu.wasm`, async ELF dispatch, virtual I/O, and syscall translation.
-- [Embedded Node.js WASM Runtime](docs/node.md) — planned `node.wasm` (Boa on `rusticated-rust`), `\x00asm` dispatch, suspendable sync/async I/O, and Node.js stdlib.
 - [HTML Polyglot & Browser Host](docs/html.md) — PE/shell/HTML5 layout, Base122h, `zstd.wasm` takeover, loader-owned terminal, and `/dev/eval`.
 - [Browser Virtual Network](docs/browser-net.md) — cross-tab TCP over `BroadcastChannel` and `<port>.kabi.bi` HTTP exposure.
 - [Windows E2E Harness](e2e/README.md) — ConPTY typing and process-counter diagnostic runner.

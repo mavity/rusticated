@@ -1054,8 +1054,14 @@ try {
   }
   console.log('CDP_E2E_OK');
 } finally {
+  try { await cdp('Browser.close'); } catch (_) {}
   ws.close();
-  proc.kill();
+  if (proc.exitCode === null) {
+    const exited = new Promise((resolve) => proc.once('exit', resolve));
+    proc.kill();
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 500));
 }
 `
 		if err := os.WriteFile(cdpScript, []byte(cdpCode), 0o644); err != nil {

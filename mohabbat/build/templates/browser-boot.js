@@ -48,7 +48,6 @@
       throw new Error('MHBTPOOL missing brain.wasm');
     }
     const kwemuWasm = entries.get('kwemu.wasm') || null;
-    const nodeWasm = entries.get('node.wasm') || null;
     const dec = new TextDecoder();
 
     const search = global.location && typeof global.location.search === 'string'
@@ -111,15 +110,9 @@
       kwemuCopy = new Uint8Array(kwemuWasm.length);
       kwemuCopy.set(kwemuWasm);
     }
-    let nodeCopy = null;
-    if (nodeWasm) {
-      nodeCopy = new Uint8Array(nodeWasm.length);
-      nodeCopy.set(nodeWasm);
-    }
 
     const hostOptions = {
       kwemu: kwemuCopy ? kwemuCopy.buffer : undefined,
-      node: nodeCopy ? nodeCopy.buffer : undefined,
       args: parsedUrl.args,
       mounts: []
     };

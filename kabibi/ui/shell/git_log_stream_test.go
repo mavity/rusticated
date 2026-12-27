@@ -300,6 +300,7 @@ func unsetGitPagerEnvironment(t *testing.T) {
 }
 
 func TestStreamedGitLogPagesBeforeWalkingFullHistory(t *testing.T) {
+	unsetGitPagerEnvironment(t)
 	root := t.TempDir()
 	repo := initShellTestRepository(t, root)
 	var err error
@@ -547,7 +548,7 @@ func TestStreamedGitLogPagesBeforeWalkingFullHistory(t *testing.T) {
 			t.Fatalf("send git log pager quit key: %v", err)
 		}
 	default:
-		t.Fatal("interactive RunCommand git log did not display a pager prompt")
+		t.Fatalf("interactive RunCommand git log did not display a pager prompt; output=%q", commandOutput.String())
 	}
 	if !strings.Contains(commandOutput.String(), pagerPrompt) {
 		t.Fatal("interactive RunCommand git log output did not contain the pager prompt")

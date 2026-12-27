@@ -714,8 +714,6 @@ class HostState {
     this.mounts = options.mounts || null;
     this.userMounts = options.userMounts || [];
     this.kwemuWasm = options.kwemuWasm || null;
-    this.nodeWasm = options.nodeWasm || null;
-    this.cachedNodeModulePromise = options.cachedNodeModulePromise || null;
     this.brotWasm = options.brotWasm || null;
     const before = BigInt(Date.now()) * 1_000_000n;
     const monotonic = process.hrtime.bigint();
@@ -2984,8 +2982,6 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
           mounts: hs.mounts,
           userMounts: hs.userMounts,
           kwemuWasm: hs.kwemuWasm,
-          nodeWasm: hs.nodeWasm,
-          cachedNodeModulePromise: hs.cachedNodeModulePromise,
           brotWasm: hs.brotWasm,
         });
         if (ptyHandleObj) {
@@ -3016,9 +3012,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
             hs.stdin.setRawMode(inheritedStdinRawMode);
           }
         };
-        const runPromise = (hs.nodeWasm && targetWasmBytes === hs.nodeWasm)
-          ? (hs.cachedNodeModulePromise || (hs.cachedNodeModulePromise = WebAssembly.compile(hs.nodeWasm))).then((mod) => childHost.run(mod))
-          : childHost.run(targetWasmBytes);
+        const runPromise = childHost.run(targetWasmBytes);
         runPromise.then(
           (code) => {
             exited = true;
@@ -5212,35 +5206,13 @@ export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
     brotWasm: extra.brotWasm || null,
     appConfig: extra.appConfig || null,
   });
-  const nodeWasm = extra.nodeWasm && extra.nodeWasm.length > 0 ? extra.nodeWasm : null;
-  if (nodeWasm) {
-    if (!mounts) {
-      mounts = new MountTable();
-      mounts.specs = [];
-    }
-    const nodeMount = mounts.addMount('/');
-    for (const p of [
-      '.mohabbat/bin/node', 'usr/bin/node', 'bin/node',
-      '.mohabbat/bin/npm', 'usr/bin/npm', 'bin/npm',
-      '.mohabbat/bin/npx', 'usr/bin/npx', 'bin/npx',
-    ]) {
-      MountTable.insertFile(nodeMount, p, nodeWasm, 0o755, 0n);
-    }
-  }
-  let env = mounts ? mergeMountEnvObject(process.env, mounts.specs || []) : undefined;
-  if (nodeWasm) {
-    env = env ? { ...env } : { ...process.env };
-    const sep = path.delimiter;
-    const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
-    env[pathKey] = env[pathKey] ? `/.mohabbat/bin${sep}${env[pathKey]}` : '/.mohabbat/bin';
-  }
+  const env = mounts ? mergeMountEnvObject(process.env, mounts.specs || []) : undefined;
   return createNodeWashmhost({
     args: filteredArgs,
     env,
     ptyAddon,
     mounts,
     kwemuWasm: extra.kwemuWasm || null,
-    nodeWasm,
     brotWasm: extra.brotWasm || null,
     listenProcessSignals: true
   }).run(brainWasm);

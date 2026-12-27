@@ -68,25 +68,6 @@ func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
 	return outPath, nil
 }
 
-func buildNodeWasm(repoRoot, componentsDir string, verbose bool) (string, error) {
-	if err := mohabbat.ApplyBoaOverlay(repoRoot, verbose); err != nil {
-		return "", fmt.Errorf("apply boa overlay: %w", err)
-	}
-	nodeDir := filepath.Join(repoRoot, "mohabbat", "node")
-	outPath := filepath.Join(componentsDir, "builtin-node.wasm")
-	if err := mohabbat.BuildProjectToWasm(repoRoot, nodeDir, outPath, verbose); err != nil {
-		return "", fmt.Errorf("build mohabbat/node: %w", err)
-	}
-	info, err := os.Stat(outPath)
-	if err != nil {
-		return "", fmt.Errorf("locate built node.wasm (%s): %w", outPath, err)
-	}
-	if info.Size() == 0 {
-		return "", fmt.Errorf("built node.wasm is empty: %s", outPath)
-	}
-	return outPath, nil
-}
-
 func checkTools() error {
 	tools := []string{
 		"zig",
@@ -325,11 +306,9 @@ func Build(opts Options) (string, error) {
 		compileWg         sync.WaitGroup
 		zigErr            error
 		kwemuErr          error
-		nodeWasmErr       error
 		dotnetErr         error
 		dotnetX64Err      error
 		kwemuWasmPath     string
-		nodeWasmPath      string
 		windowsRunnerExe  string
 		windowsHostExe    string
 		windowsHostX64Exe string
@@ -354,12 +333,6 @@ func Build(opts Options) (string, error) {
 	go func() {
 		defer compileWg.Done()
 		kwemuWasmPath, kwemuErr = buildKwemuWasm(repoRoot, verbose)
-	}()
-
-	compileWg.Add(1)
-	go func() {
-		defer compileWg.Done()
-		nodeWasmPath, nodeWasmErr = buildNodeWasm(repoRoot, componentsDir, verbose)
 	}()
 
 	if runnerMode {
@@ -529,9 +502,6 @@ func Build(opts Options) (string, error) {
 	if kwemuErr != nil {
 		errs = append(errs, fmt.Errorf("kwemu.wasm: %w", kwemuErr))
 	}
-	if nodeWasmErr != nil {
-		errs = append(errs, fmt.Errorf("node.wasm: %w", nodeWasmErr))
-	}
 	if dotnetErr != nil {
 		if runnerMode {
 			errs = append(errs, fmt.Errorf("building Windows runner: %w", dotnetErr))
@@ -611,7 +581,6 @@ func Build(opts Options) (string, error) {
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			KwemuWasm:              kwemuWasmPath,
-			NodeWasm:               nodeWasmPath,
 		}
 		if err := assembleRunner(windowsRunnerExe, runnerAssets, outputPath); err != nil {
 			step.fail()
@@ -655,7 +624,6 @@ func Build(opts Options) (string, error) {
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			BrainWasm:              brainWasmPath,
 			KwemuWasm:              kwemuWasmPath,
-			NodeWasm:               nodeWasmPath,
 			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
 			NodeZstdWasm:           nodeZstdWasmPath,
 			WashmhostNodeJs:         filepath.Join(nextDir, "js", "node", "index.js"),

@@ -19,8 +19,6 @@ const UnixPlatformHost = extern struct {
     wasm_len: usize,
     kwemu_bytes: ?[*]const u8 = null,
     kwemu_len: usize = 0,
-    node_bytes: ?[*]const u8 = null,
-    node_len: usize = 0,
 };
 
 const MAX_HANDLES = 64;
@@ -528,7 +526,7 @@ fn stageDarwinReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
     const new_pal_base: [*]u8 = @ptrCast(pal_raw.?);
     @memcpy((new_pal_base + pal_abi.PREFIX_ABI_OFFSET)[0..req.pal_len], req.pal_ptr[0..req.pal_len]);
 
-    const payload_total = darwinPageAlign(req.runtime_len + req.wasm_len + req.kwemu_len + req.node_len + req.state_len);
+    const payload_total = darwinPageAlign(req.runtime_len + req.wasm_len + req.kwemu_len + req.state_len);
     const pay_raw = mm(null, payload_total, 3, 0x1002, -1, 0);
     if (pay_raw == null or @intFromPtr(pay_raw) == std.math.maxInt(usize)) {
         _ = mu(new_pal_base, new_pal_total);
@@ -552,13 +550,6 @@ fn stageDarwinReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
         break :blk dst;
     } else null;
 
-    const node_dst: ?[*]const u8 = if (req.node_len > 0 and req.node_ptr != null) blk: {
-        const dst = payload_base + off;
-        @memcpy(dst[0..req.node_len], req.node_ptr.?[0..req.node_len]);
-        off += req.node_len;
-        break :blk dst;
-    } else null;
-
     const state_dst: ?[*]const u8 = if (req.state_len > 0 and req.state_ptr != null) blk: {
         const dst = payload_base + off;
         @memcpy(dst[0..req.state_len], req.state_ptr.?[0..req.state_len]);
@@ -573,8 +564,6 @@ fn stageDarwinReload(s: *PalState, req: *const pal_abi.ReloadRequest) u32 {
     new_host.wasm_len = req.wasm_len;
     new_host.kwemu_bytes = kwemu_dst;
     new_host.kwemu_len = req.kwemu_len;
-    new_host.node_bytes = node_dst;
-    new_host.node_len = req.node_len;
     const dst_host: *UnixPlatformHost = @ptrCast(@alignCast(new_pal_base));
     dst_host.* = new_host;
 
@@ -2468,8 +2457,6 @@ pub fn unixPlatformMain() callconv(.c) i32 {
         .fd_isatty = abiFdIsatty,
         .system_info_wait = abiSystemInfoWait,
         .watch_read = abiWatchRead,
-        .node_bytes = s.host.node_bytes,
-        .node_len = s.host.node_len,
     };
 
     const code_ptr = mem_base + pal_abi.PREFIX_ABI_OFFSET;

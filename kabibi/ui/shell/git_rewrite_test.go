@@ -586,6 +586,10 @@ func TestGitFilterBranchEnvMsgTreeAndPruneEmpty(t *testing.T) {
 }
 
 func TestGitRebaseInteractiveUsesBuiltinEditorHook(t *testing.T) {
+	t.Setenv("GIT_SEQUENCE_EDITOR", "")
+	t.Setenv("GIT_EDITOR", "")
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
 	root, repo, wt := initRewriteTestRepo(t)
 	base := commitFile(t, root, wt, "base.txt", "base\n", "base commit")
 	commitFile(t, root, wt, "a.txt", "a\n", "original message")
