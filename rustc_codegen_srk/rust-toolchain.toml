@@ -1,0 +1,6 @@
+# Pinned to the gnullvm nightly toolchain installed locally
+# (rustc 1.98.0-nightly, commit 8954863c8, 2026-06-05).
+# Matches the repository's Windows GNU/LLVM policy (no MSVC dependency).
+[toolchain]
+channel = "nightly-aarch64-pc-windows-gnullvm"
+components = ["rustc-dev"]

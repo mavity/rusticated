@@ -96,9 +96,50 @@ fn fitsType(ty: func_mod.SrkType, lo: i128, hi: i128) bool {
 pub fn runProve(f: *func_mod.SrkFunc) u32 {
     var eliminated: u32 = 0;
 
-    for (f.blocks.items) |blk| {
+    const max_blocks: usize = 64;
+    const max_nn: usize = 16;
+    const num_blocks = f.blocks.items.len;
+
+    // Precompute single-predecessor links so `proven_nonnull` facts flow across
+    // straight-line / dominated edges (not just within one basic block).
+    var pred_count: [max_blocks]u16 = @splat(0);
+    var single_pred: [max_blocks]u32 = @splat(0);
+    var blk_nn: [max_blocks][max_nn]ValueId = @splat(@splat(.none));
+    var blk_nn_len: [max_blocks]u8 = @splat(0);
+
+    if (num_blocks <= max_blocks) {
+        for (f.blocks.items, 0..) |b, bi| {
+            if (b.succ_count >= 1 and !b.succ0.isNone()) {
+                const s = b.succ0.index();
+                if (s < num_blocks) {
+                    pred_count[s] +|= 1;
+                    single_pred[s] = @intCast(bi);
+                }
+            }
+            if (b.succ_count >= 2 and !b.succ1.isNone()) {
+                const s = b.succ1.index();
+                if (s < num_blocks) {
+                    pred_count[s] +|= 1;
+                    single_pred[s] = @intCast(bi);
+                }
+            }
+        }
+    }
+
+    for (f.blocks.items, 0..) |blk, bi| {
         var proven_nonnull: [64]ValueId = @splat(.none);
         var proven_nonnull_count: usize = 0;
+
+        if (num_blocks <= max_blocks and pred_count[bi] == 1 and single_pred[bi] < bi) {
+            const p = single_pred[bi];
+            const plen: usize = blk_nn_len[p];
+            for (0..plen) |k| {
+                if (proven_nonnull_count < proven_nonnull.len) {
+                    proven_nonnull[proven_nonnull_count] = blk_nn[p][k];
+                    proven_nonnull_count += 1;
+                }
+            }
+        }
 
         const end = blk.first_inst + blk.inst_count;
         var i: u32 = blk.first_inst;
@@ -217,6 +258,14 @@ pub fn runProve(f: *func_mod.SrkFunc) u32 {
                 },
                 else => {},
             }
+        }
+
+        if (num_blocks <= max_blocks) {
+            const copy_len = @min(proven_nonnull_count, max_nn);
+            for (0..copy_len) |k| {
+                blk_nn[bi][k] = proven_nonnull[k];
+            }
+            blk_nn_len[bi] = @intCast(copy_len);
         }
     }
     return eliminated;

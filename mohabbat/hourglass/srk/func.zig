@@ -104,20 +104,64 @@ pub const SrkFunc = struct {
         self.value_facts.deinit(arena);
     }
 
+    fn factLowerBound(self: *const SrkFunc, v: ValueId) usize {
+        const key = @intFromEnum(v);
+        var lo: usize = 0;
+        var hi: usize = self.value_facts.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (@intFromEnum(self.value_facts.items[mid].val_id) < key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
     pub fn findFact(self: *const SrkFunc, v: ValueId) ?*const ValueFact {
         if (self.value_facts.items.len == 0 or v.isNone()) return null;
-        for (self.value_facts.items) |*fact| {
-            if (fact.val_id == v) return fact;
+        const idx = self.factLowerBound(v);
+        if (idx < self.value_facts.items.len and self.value_facts.items[idx].val_id == v) {
+            return &self.value_facts.items[idx];
         }
         return null;
     }
 
     fn findFactMut(self: *SrkFunc, v: ValueId) ?*ValueFact {
         if (self.value_facts.items.len == 0 or v.isNone()) return null;
-        for (self.value_facts.items) |*fact| {
-            if (fact.val_id == v) return fact;
+        const idx = self.factLowerBound(v);
+        if (idx < self.value_facts.items.len and self.value_facts.items[idx].val_id == v) {
+            return &self.value_facts.items[idx];
         }
         return null;
+    }
+
+    fn insertFactSorted(self: *SrkFunc, arena: *arena_mod.PalArena, fact: ValueFact) bool {
+        const idx = self.factLowerBound(fact.val_id);
+        if (!self.value_facts.append(arena, fact)) return false;
+        const items = self.value_facts.items;
+        var k = items.len - 1;
+        while (k > idx) : (k -= 1) {
+            items[k] = items[k - 1];
+        }
+        items[idx] = fact;
+        return true;
+    }
+
+    pub fn sortFacts(self: *SrkFunc) void {
+        const items = self.value_facts.items;
+        if (items.len < 2) return;
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const cur = items[i];
+            const key = @intFromEnum(cur.val_id);
+            var j = i;
+            while (j > 0 and @intFromEnum(items[j - 1].val_id) > key) : (j -= 1) {
+                items[j] = items[j - 1];
+            }
+            items[j] = cur;
+        }
     }
 
     pub fn getFactFlags(self: *const SrkFunc, v: ValueId) ValueFactFlags {
@@ -138,7 +182,7 @@ pub const SrkFunc = struct {
             fact.flags = @bitCast(raw | add);
             return true;
         }
-        return self.value_facts.append(arena, .{ .val_id = v, .flags = flags });
+        return self.insertFactSorted(arena, .{ .val_id = v, .flags = flags });
     }
 
     pub fn setFactRange(self: *SrkFunc, arena: *arena_mod.PalArena, v: ValueId, min_v: i64, max_v: i64) bool {
@@ -154,7 +198,7 @@ pub const SrkFunc = struct {
             }
             return true;
         }
-        return self.value_facts.append(arena, .{
+        return self.insertFactSorted(arena, .{
             .val_id = v,
             .flags = .{ .has_range = true },
             .min_i64 = min_v,

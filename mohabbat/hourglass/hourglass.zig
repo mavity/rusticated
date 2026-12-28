@@ -13,6 +13,7 @@ pub const safepoint = @import("srk/safepoint.zig");
 pub const srk_func = @import("srk/func.zig");
 pub const srk_verify = @import("srk/verify.zig");
 pub const ssa_builder = @import("srk/ssa_builder.zig");
+pub const srk_wire = @import("srk/wire.zig");
 
 pub const linear_slab = @import("mem/linear_slab.zig");
 pub const soft_tlb = @import("mem/soft_tlb.zig");
@@ -72,6 +73,7 @@ test {
     _ = srk_func;
     _ = srk_verify;
     _ = ssa_builder;
+    _ = srk_wire;
     _ = linear_slab;
     _ = soft_tlb;
     _ = sv48_mmu;
