@@ -58,6 +58,40 @@ func (r *testRun) runKabibiVegetableSmoke() {
 	r.runKabibiLinuxPtySmoke()
 }
 
+func (r *testRun) runKabibiRustVegetableSmoke() {
+	if !r.matches("kabibi-rust") {
+		return
+	}
+
+	if len(r.testFilter) > 0 {
+		return
+	}
+	outputPath := filepath.Join(r.logDir, "kabibi-rust-smoke")
+	if runtime.GOOS == "windows" {
+		outputPath += ".exe"
+	}
+	if err := r.runCommand(commandSpec{
+		Runner: "build",
+		Target: "native-" + runtime.GOOS + "-" + runtime.GOARCH,
+		Suite:  "build kabibi-rust vegetable",
+		Dir:    r.root,
+		Args:   []string{"go", "run", ".", "kabibi-rust", "-o", outputPath},
+		Parse:  outputEvents("build", "native"),
+	}); err != nil {
+		return
+	}
+
+	for _, test := range []vegetableSmokeCase{
+		{name: "kabibi-rust --version prints version", args: []string{"--version"}, expectedStdout: "Kabibi "},
+		{name: "kabibi-rust --help prints CLI usage", args: []string{"--help"}, expectedStdout: "Usage: kabibi-rust"},
+		{name: "kabibi-rust --verbose --version writes diagnostics to stderr", args: []string{"--verbose", "--version"}, expectedStdout: "Kabibi ", expectedStderr: "[kabibi-rust] CLI parse begin:"},
+		{name: "kabibi-rust -c runs Hourglass /bin/sh echo and variables", args: []string{"--disable-ai", "-c", "X=40; echo RUSTICATED_SH_$((X+2))"}, expectedStdout: "RUSTICATED_SH_42"},
+		{name: "kabibi-rust -c propagates non-zero exit code", args: []string{"--disable-ai", "-c", "exit 7"}, expectedExitCode: 7, expectEmptyStdout: true},
+	} {
+		r.runKabibiVegetableSmokeCase(outputPath, test)
+	}
+}
+
 func (r *testRun) runKabibiVegetableSmokeCase(path string, test vegetableSmokeCase) {
 	target := "native-" + runtime.GOOS + "-" + runtime.GOARCH
 	foundStdout := test.expectedStdout == ""
@@ -74,7 +108,7 @@ func (r *testRun) runKabibiVegetableSmokeCase(path string, test vegetableSmokeCa
 		return outputEvents("kabibi", target)(stream, line)
 	}
 	args := append([]string(nil), test.args...)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(path), ".bat") {
 		args = append([]string{"cmd.exe", "/d", "/c", "call", path}, args...)
 	} else {
 		args = append([]string{path}, args...)

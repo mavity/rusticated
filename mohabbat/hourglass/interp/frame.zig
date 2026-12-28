@@ -6,7 +6,7 @@
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
 const errors = @import("../core/errors.zig");
-const func_mod = @import("../ir/func.zig");
+const func_mod = @import("../srk/func.zig");
 
 pub const FiberState = enum(u8) {
     ready = 0,
@@ -24,7 +24,7 @@ pub const FrameSlab = struct {
 
 pub const InterpFrame = struct {
     prev: ?*InterpFrame = null,
-    func: *const func_mod.IrFunc,
+    func: *const func_mod.SrkFunc,
     block_idx: u32 = 0,
     pc: u32 = 0,
     return_slot: u32 = 0,
@@ -40,7 +40,7 @@ pub const InterpFrame = struct {
 
     pub fn create(
         arena: *arena_mod.PalArena,
-        func: *const func_mod.IrFunc,
+        func: *const func_mod.SrkFunc,
         prev: ?*InterpFrame,
         return_slot: u32,
         has_return_slot: bool,
@@ -198,7 +198,7 @@ pub const Fiber = struct {
     pub fn pushFrame(
         self: *Fiber,
         arena: *arena_mod.PalArena,
-        func: *const func_mod.IrFunc,
+        func: *const func_mod.SrkFunc,
         args: []const u64,
         return_slot: u32,
         has_return_slot: bool,
@@ -322,7 +322,7 @@ test "InterpFrame tracks precise GC-root bitmaps and Fiber unwinds cleanly" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p_int = f.emitBlockParam(&arena, b0, .i32).?;

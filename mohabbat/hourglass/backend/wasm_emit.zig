@@ -17,9 +17,9 @@ const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
 const context_mod = @import("../core/context.zig");
 const errors = @import("../core/errors.zig");
-const types = @import("../ir/types.zig");
-const op_mod = @import("../ir/opcode.zig");
-const func_mod = @import("../ir/func.zig");
+const types = @import("../srk/types.zig");
+const op_mod = @import("../srk/opcode.zig");
+const func_mod = @import("../srk/func.zig");
 const codebuf = @import("codebuf.zig");
 const ssa_promote = @import("../jit/ssa_promote.zig");
 const rewrite = @import("../jit/rewrite.zig");
@@ -224,7 +224,7 @@ fn emitSection(
     return out.emitSlice(arena, payload);
 }
 
-fn irTypeToWasm(ty: types.IrType) ?ValType {
+fn srkTypeToWasm(ty: types.SrkType) ?ValType {
     return switch (ty) {
         .i32 => .i32,
         .i64, .raw_ptr, .gc_ref, .dyn_val => .i64,
@@ -233,15 +233,14 @@ fn irTypeToWasm(ty: types.IrType) ?ValType {
 }
 
 /// Returns true if `f` can be lowered by the WASM Dynamic Emitter.
-pub fn canEmitWasm(f: *const func_mod.IrFunc, mode: EmitMode) bool {
+pub fn canEmitWasm(f: *const func_mod.SrkFunc, mode: EmitMode) bool {
     if (f.insts.items.len == 0 or f.blocks.items.len == 0) return false;
-    if (f.result_type != .void and irTypeToWasm(f.result_type) == null) return false;
-
+    if (f.result_type != .void and srkTypeToWasm(f.result_type) == null) return false;
     for (f.insts.items) |inst| {
         if (inst.flags.has_edge_args) return false;
         if (inst.ty == .f32 or inst.ty == .f64 or inst.ty == .v128) return false;
-        if (!inst.arg0.isNone() and irTypeToWasm(f.getInst(inst.arg0).ty) == null) return false;
-        if (!inst.arg1.isNone() and irTypeToWasm(f.getInst(inst.arg1).ty) == null) return false;
+        if (!inst.arg0.isNone() and srkTypeToWasm(f.getInst(inst.arg0).ty) == null) return false;
+        if (!inst.arg1.isNone() and srkTypeToWasm(f.getInst(inst.arg1).ty) == null) return false;
 
         const ok = switch (inst.op) {
             .nop,
@@ -335,14 +334,14 @@ const LocalMap = struct {
 fn emitGetVal(
     code: *codebuf.CodeBuf,
     arena: *arena_mod.PalArena,
-    f: *const func_mod.IrFunc,
+    f: *const func_mod.SrkFunc,
     lmap: *const LocalMap,
     v: op_mod.ValueId,
     want_ty: ValType,
 ) bool {
     const loc = lmap.ssa_local[v.index()];
     if (!code.emitU8(arena, WasmOp.local_get) or !emitUleb32(code, arena, loc)) return false;
-    const have_ty = irTypeToWasm(f.getInst(v).ty) orelse .i32;
+    const have_ty = srkTypeToWasm(f.getInst(v).ty) orelse .i32;
     if (have_ty == .i64 and want_ty == .i32) {
         return code.emitU8(arena, WasmOp.i32_wrap_i64);
     }
@@ -361,17 +360,17 @@ fn emitJumpToBlock(
     arena: *arena_mod.PalArena,
     pc_local: u32,
     target_blk: u32,
-    dispatch_depth: u32,
+    despatch_depth: u32,
 ) bool {
     if (!code.emitU8(arena, WasmOp.i32_const) or !emitSleb32(code, arena, @intCast(target_blk))) return false;
     if (!emitSetLocal(code, arena, pc_local)) return false;
-    return code.emitU8(arena, WasmOp.br) and emitUleb32(code, arena, dispatch_depth);
+    return code.emitU8(arena, WasmOp.br) and emitUleb32(code, arena, despatch_depth);
 }
 
 /// Emits a complete, valid Core 2.0 WebAssembly binary module for `f` into `out`.
 pub fn emitWasmModule(
     arena: *arena_mod.PalArena,
-    f: *func_mod.IrFunc,
+    f: *func_mod.SrkFunc,
     opts: EmitOptions,
     out: *codebuf.CodeBuf,
 ) errors.VmError {
@@ -446,7 +445,7 @@ pub fn emitWasmModule(
         const b0 = f.blocks.items[0];
         for (0..f.param_count) |p| {
             const pty: ValType = if (p < b0.param_count)
-                (irTypeToWasm(f.insts.items[b0.param_start + p].ty) orelse .i32)
+                (srkTypeToWasm(f.insts.items[b0.param_start + p].ty) orelse .i32)
             else
                 .i32;
             if (!param_types.append(arena, pty)) return .out_of_memory;
@@ -466,11 +465,11 @@ pub fn emitWasmModule(
         } else {
             for (f.insts.items) |inst| {
                 if (inst.op == .local_get and inst.aux == k) {
-                    lty = irTypeToWasm(inst.ty) orelse lty;
+                    lty = srkTypeToWasm(inst.ty) orelse lty;
                     break;
                 }
                 if (inst.op == .local_set and inst.aux == k and !inst.arg0.isNone()) {
-                    lty = irTypeToWasm(f.getInst(inst.arg0).ty) orelse lty;
+                    lty = srkTypeToWasm(f.getInst(inst.arg0).ty) orelse lty;
                     break;
                 }
             }
@@ -484,7 +483,7 @@ pub fn emitWasmModule(
     for (f.insts.items, 0..) |inst, i| {
         if (lmap.ssa_local[i] != 0xFFFF_FFFF) continue;
         if (inst.op == .nop or inst.ty.isVoid()) continue;
-        const wty = irTypeToWasm(inst.ty) orelse return .jit_unsupported;
+        const wty = srkTypeToWasm(inst.ty) orelse return .jit_unsupported;
         lmap.ssa_local[i] = next_local;
         if (!lmap.extra_types.append(arena, wty)) return .out_of_memory;
         next_local += 1;
@@ -530,7 +529,7 @@ pub fn emitWasmModule(
     } else if (f.result_type == .void) {
         if (!emitUleb32(&sec_buf, arena, 0)) return .out_of_memory;
     } else {
-        const rty = irTypeToWasm(f.result_type) orelse return .jit_unsupported;
+        const rty = srkTypeToWasm(f.result_type) orelse return .jit_unsupported;
         if (!emitUleb32(&sec_buf, arena, 1) or !sec_buf.emitU8(arena, @intFromEnum(rty))) return .out_of_memory;
     }
     if (uses_tlb) {
@@ -612,7 +611,7 @@ pub fn emitWasmModule(
                 const bp_loc = lmap.ssa_local[bp_idx];
                 if (bp_loc != 0xFFFF_FFFF) {
                     if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, lmap.var_local[p])) return .out_of_memory;
-                    if (irTypeToWasm(f.insts.items[bp_idx].ty) == .i32) {
+                    if (srkTypeToWasm(f.insts.items[bp_idx].ty) == .i32) {
                         if (!body_buf.emitU8(arena, WasmOp.i32_wrap_i64)) return .out_of_memory;
                     }
                     if (!emitSetLocal(&body_buf, arena, bp_loc)) return .out_of_memory;
@@ -645,18 +644,46 @@ pub fn emitWasmModule(
         if (multi_block) {
             if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
         }
-        const dispatch_depth: u32 = if (multi_block) (n_blocks - 1 - @as(u32, @intCast(b_idx))) else 0;
+        const despatch_depth: u32 = if (multi_block) (n_blocks - 1 - @as(u32, @intCast(b_idx))) else 0;
 
         const end_i = blk.first_inst + blk.inst_count;
         var i: u32 = blk.first_inst;
         while (i < end_i) : (i += 1) {
             const inst = f.insts.items[i];
             const dst_loc = lmap.ssa_local[i];
-            const is_64 = (irTypeToWasm(inst.ty) orelse .i32) == .i64;
+            const is_64 = (srkTypeToWasm(inst.ty) orelse .i32) == .i64;
             const wty: ValType = if (is_64) .i64 else .i32;
 
             switch (inst.op) {
-                .nop, .block_param, .safepoint_poll => {},
+                .nop, .block_param => {},
+                .safepoint_poll => {
+                    if (opts.mode == .vmctx) {
+                        // Decrement `VmCtx.safepoint_countdown` ([vm_ctx + 40]); if <= 0,
+                        // store resume `srk_inst_idx` at `[vm_ctx + 56]`, set `trap_code = suspended` (18)
+                        // at `[vm_ctx + 104]`, and return 0 so the host/interpreter suspends cleanly.
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "safepoint_countdown"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 1)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_sub)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_store) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "safepoint_countdown"))) return .out_of_memory;
+
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "safepoint_countdown"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_le_s)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.if_op) or !body_buf.emitU8(arena, 0x40)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, @intCast(i))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_store) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "active_frame"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, @intFromEnum(errors.VmError.suspended))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i32_store) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "trap_code"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.return_op)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
+                    }
+                },
                 .const_i32 => {
                     if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, @bitCast(inst.aux))) return .out_of_memory;
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
@@ -667,7 +694,7 @@ pub fn emitWasmModule(
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
                 },
                 .local_get => {
-                    if (inst.aux >= n_locals) return .invalid_ir;
+                    if (inst.aux >= n_locals) return .invalid_srk;
                     const vloc = lmap.var_local[inst.aux];
                     if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, vloc)) return .out_of_memory;
                     const vty = lmap.extra_types.items[vloc - @as(u32, @intCast(param_types.items.len))];
@@ -679,7 +706,7 @@ pub fn emitWasmModule(
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
                 },
                 .local_set => {
-                    if (inst.aux >= n_locals) return .invalid_ir;
+                    if (inst.aux >= n_locals) return .invalid_srk;
                     const vloc = lmap.var_local[inst.aux];
                     const vty = lmap.extra_types.items[vloc - @as(u32, @intCast(param_types.items.len))];
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, vty)) return .out_of_memory;
@@ -836,7 +863,7 @@ pub fn emitWasmModule(
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
                 },
                 .icmp_eq, .icmp_ne, .icmp_slt, .icmp_sle, .icmp_sgt, .icmp_sge, .icmp_ult, .icmp_ule, .icmp_ugt, .icmp_uge => {
-                    const cmp_is_64 = (irTypeToWasm(f.getInst(inst.arg0).ty) orelse .i32) == .i64;
+                    const cmp_is_64 = (srkTypeToWasm(f.getInst(inst.arg0).ty) orelse .i32) == .i64;
                     const cty: ValType = if (cmp_is_64) .i64 else .i32;
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, cty)) return .out_of_memory;
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg1, cty)) return .out_of_memory;
@@ -922,7 +949,7 @@ pub fn emitWasmModule(
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
                 },
                 .lin_store, .lin_store8, .lin_store16, .lin_store32 => {
-                    const val_is_64 = (irTypeToWasm(f.getInst(inst.arg1).ty) orelse .i32) == .i64;
+                    const val_is_64 = (srkTypeToWasm(f.getInst(inst.arg1).ty) orelse .i32) == .i64;
                     const vty: ValType = if (val_is_64) .i64 else .i32;
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i32)) return .out_of_memory;
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg1, vty)) return .out_of_memory;
@@ -962,16 +989,16 @@ pub fn emitWasmModule(
                 },
                 .br => {
                     if (multi_block) {
-                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, inst.aux, dispatch_depth)) return .out_of_memory;
+                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, inst.aux, despatch_depth)) return .out_of_memory;
                     }
                 },
                 .br_if => {
                     if (multi_block) {
                         if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i32)) return .out_of_memory;
                         if (!body_buf.emitU8(arena, WasmOp.if_op) or !body_buf.emitU8(arena, 0x40)) return .out_of_memory;
-                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, blk.succ0.index(), dispatch_depth + 1)) return .out_of_memory;
+                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, blk.succ0.index(), despatch_depth + 1)) return .out_of_memory;
                         if (!body_buf.emitU8(arena, WasmOp.else_op)) return .out_of_memory;
-                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, blk.succ1.index(), dispatch_depth + 1)) return .out_of_memory;
+                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, blk.succ1.index(), despatch_depth + 1)) return .out_of_memory;
                         if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
                     }
                 },
@@ -983,10 +1010,10 @@ pub fn emitWasmModule(
                             if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, @intCast(ci))) return .out_of_memory;
                             if (!body_buf.emitU8(arena, WasmOp.i32_eq)) return .out_of_memory;
                             if (!body_buf.emitU8(arena, WasmOp.if_op) or !body_buf.emitU8(arena, 0x40)) return .out_of_memory;
-                            if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, f.br_targets.items[tbl.start + ci], dispatch_depth + 1)) return .out_of_memory;
+                            if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, f.br_targets.items[tbl.start + ci], despatch_depth + 1)) return .out_of_memory;
                             if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
                         }
-                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, tbl.default_target, dispatch_depth)) return .out_of_memory;
+                        if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, tbl.default_target, despatch_depth)) return .out_of_memory;
                     }
                 },
                 .trap => {
@@ -1009,7 +1036,7 @@ pub fn emitWasmModule(
                             if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 0)) return .out_of_memory;
                         }
                     } else if (f.result_type != .void) {
-                        const rty = irTypeToWasm(f.result_type) orelse return .jit_unsupported;
+                        const rty = srkTypeToWasm(f.result_type) orelse return .jit_unsupported;
                         if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, rty)) return .out_of_memory;
                     }
                     if (!body_buf.emitU8(arena, WasmOp.return_op)) return .out_of_memory;
@@ -1039,7 +1066,7 @@ test "WASM Dynamic Emitter compiles multi-block factorial loop and round-trips t
     const wasm_decoder = @import("../frontend/wasm/decoder.zig");
     const wasm_translate = @import("../frontend/wasm/translate.zig");
     const frame_mod = @import("../interp/frame.zig");
-    const dispatch = @import("../interp/dispatch.zig");
+    const despatch = @import("../interp/despatch.zig");
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
@@ -1048,7 +1075,7 @@ test "WASM Dynamic Emitter compiles multi-block factorial loop and round-trips t
     //   acc = 1; i = n;
     //   while (i > 1) { acc = acc * i; i = i - 1; }
     //   return acc;
-    var f: func_mod.IrFunc = .{ .id = 0, .param_count = 1, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 0, .param_count = 1, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
 
     const b_entry = f.createBlock(&arena).?;
@@ -1100,14 +1127,14 @@ test "WASM Dynamic Emitter compiles multi-block factorial loop and round-trips t
     defer inst.deinit(&arena);
 
     const rt_fn = inst.ensureTranslated(export_idx).?;
-    var env: dispatch.InterpEnv = .{
+    var env: despatch.InterpEnv = .{
         .arena = &arena,
         .funcs = inst.func_ptrs,
     };
     var fiber: frame_mod.Fiber = .{};
     defer fiber.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, rt_fn, &.{7}, 0, false));
-    try std.testing.expectEqual(frame_mod.FiberState.completed, dispatch.runFiber(&env, &fiber));
+    try std.testing.expectEqual(frame_mod.FiberState.completed, despatch.runFiber(&env, &fiber));
     try std.testing.expectEqual(@as(u64, 5040), fiber.return_value);
 }
 
@@ -1117,7 +1144,7 @@ test "WASM Dynamic Emitter emits valid VmCtx ABI module with globals and trap_co
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const a = f.emitBlockParam(&arena, b0, .i32).?;

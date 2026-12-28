@@ -104,6 +104,7 @@ func Run(opts Options) error {
 	}
 	if platforms.has("native") {
 		run.runKabibiVegetableSmoke()
+		run.runKabibiRustVegetableSmoke()
 	}
 	if platforms.has("rust") {
 		run.runRustWasm()

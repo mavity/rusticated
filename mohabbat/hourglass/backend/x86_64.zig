@@ -132,6 +132,17 @@ pub fn emitStore32Disp8(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, base:
     return buf.emitU8(arena, @bitCast(disp8));
 }
 
+/// `mov qword ptr [base + disp8], src` (64-bit, e.g. storing `VmCtx.safepoint_countdown` or `active_frame`)
+pub fn emitStore64Disp8(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, base: Reg, disp8: i8, src: Reg) bool {
+    if (!buf.emitU8(arena, rex(1, src, base))) return false;
+    if (!buf.emitU8(arena, 0x89)) return false;
+    if (!buf.emitU8(arena, modrm(0b01, @truncate(src.low3()), @truncate(base.low3())))) return false;
+    if (base.low3() == 4) { // rsp / r12 require SIB byte
+        if (!buf.emitU8(arena, 0x24)) return false;
+    }
+    return buf.emitU8(arena, @bitCast(disp8));
+}
+
 /// `call reg` (indirect call via `VmHelpers`)
 pub fn emitCallReg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, target: Reg) bool {
     if (target.ext() != 0) {
@@ -230,6 +241,14 @@ pub fn emitJeRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) ?u32 {
 /// `jne rel32` -> returns offset of the 4-byte displacement for later patching.
 pub fn emitJneRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) ?u32 {
     if (!buf.emitU8(arena, 0x0F) or !buf.emitU8(arena, 0x85)) return null;
+    const patch_off = buf.len();
+    if (!buf.emitU32(arena, 0)) return null;
+    return patch_off;
+}
+
+/// `jg rel32` (signed greater-than) -> returns offset of the 4-byte displacement for later patching.
+pub fn emitJgRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) ?u32 {
+    if (!buf.emitU8(arena, 0x0F) or !buf.emitU8(arena, 0x8F)) return null;
     const patch_off = buf.len();
     if (!buf.emitU32(arena, 0)) return null;
     return patch_off;

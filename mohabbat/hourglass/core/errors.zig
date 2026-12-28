@@ -7,7 +7,7 @@ const relptr = @import("relptr.zig");
 pub const VmError = enum(u16) {
     none = 0,
     out_of_memory = 1,
-    invalid_ir = 2,
+    invalid_srk = 2,
     type_mismatch = 3,
     bounds_out_of_range = 4,
     division_by_zero = 5,
@@ -30,7 +30,7 @@ pub const VmError = enum(u16) {
     const Messages = relptr.PackedStringTable(&.{
         "ok",
         "out of memory",
-        "invalid IR",
+        "invalid SRK",
         "type mismatch",
         "memory access out of bounds",
         "integer divide by zero",

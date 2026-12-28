@@ -2,12 +2,12 @@
 //! Pure switch-based algebraic rewrite + constant folding pass (zero relocations).
 
 const std = @import("std");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
 
 const ValueId = op_mod.ValueId;
 
-fn isConstI32(f: *const func_mod.IrFunc, v: ValueId, expected: i32) bool {
+fn isConstI32(f: *const func_mod.SrkFunc, v: ValueId, expected: i32) bool {
     if (v.isNone()) return false;
     const inst = f.getInst(v);
     if (inst.op != .const_i32) return false;
@@ -15,14 +15,14 @@ fn isConstI32(f: *const func_mod.IrFunc, v: ValueId, expected: i32) bool {
     return imm == expected;
 }
 
-fn getConstI32(f: *const func_mod.IrFunc, v: ValueId) ?i32 {
+fn getConstI32(f: *const func_mod.SrkFunc, v: ValueId) ?i32 {
     if (v.isNone()) return null;
     const inst = f.getInst(v);
     if (inst.op != .const_i32) return null;
     return @bitCast(inst.aux);
 }
 
-fn getConstI64(f: *const func_mod.IrFunc, v: ValueId) ?u64 {
+fn getConstI64(f: *const func_mod.SrkFunc, v: ValueId) ?u64 {
     if (v.isNone()) return null;
     const inst = f.getInst(v);
     if (inst.op != .const_i64) return null;
@@ -30,7 +30,7 @@ fn getConstI64(f: *const func_mod.IrFunc, v: ValueId) ?u64 {
     return f.const_u64.items[inst.aux];
 }
 
-fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
+fn replaceAllUses(f: *func_mod.SrkFunc, old_v: ValueId, new_v: ValueId) void {
     for (f.insts.items) |*inst| {
         if (inst.arg0 == old_v) inst.arg0 = new_v;
         if (inst.arg1 == old_v) inst.arg1 = new_v;
@@ -45,7 +45,7 @@ fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
 
 /// Applies generated algebraic rewrite rules and constant folding in place in O(N) time.
 /// Returns the number of rewrites performed.
-pub fn applyGenericRules(f: *func_mod.IrFunc) u32 {
+pub fn applyGenericRules(f: *func_mod.SrkFunc) u32 {
     const n = f.insts.items.len;
     const use_remap = n <= 4096;
     var remap_buf: [4096]ValueId = undefined;
@@ -549,7 +549,7 @@ test "applyGenericRules simplifies identities, strength-reduces mul by 2, and fo
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 1, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 1, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const x = f.emitBlockParam(&arena, b0, .i32).?;

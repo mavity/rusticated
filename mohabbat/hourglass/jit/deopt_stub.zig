@@ -7,8 +7,8 @@ const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
 const errors = @import("../core/errors.zig");
 const context = @import("../core/context.zig");
-const func_mod = @import("../ir/func.zig");
-const safepoint = @import("../ir/safepoint.zig");
+const func_mod = @import("../srk/func.zig");
+const safepoint = @import("../srk/safepoint.zig");
 const frame_mod = @import("../interp/frame.zig");
 
 pub const DeoptReason = enum(u32) {
@@ -25,7 +25,7 @@ pub const DeoptReason = enum(u32) {
 /// `Fiber` across an asynchronous PAL `Overlapped` wait.
 pub fn reconstructInterpFrame(
     arena: *arena_mod.PalArena,
-    func: *const func_mod.IrFunc,
+    func: *const func_mod.SrkFunc,
     table: *const safepoint.SafepointTable,
     entry: *const safepoint.SafepointEntry,
     scratch: *const context.ScratchRegs,
@@ -34,14 +34,14 @@ pub fn reconstructInterpFrame(
 ) ?*frame_mod.InterpFrame {
     const frame = frame_mod.InterpFrame.create(arena, func, prev_frame, 0, false) orelse return null;
 
-    // Locate the basic block containing `entry.ir_inst_idx`.
+    // Locate the basic block containing `entry.srk_inst_idx`.
     for (func.blocks.items, 0..) |blk, b_idx| {
-        if (entry.ir_inst_idx >= blk.first_inst and entry.ir_inst_idx < blk.first_inst + blk.inst_count) {
+        if (entry.srk_inst_idx >= blk.first_inst and entry.srk_inst_idx < blk.first_inst + blk.inst_count) {
             frame.block_idx = @intCast(b_idx);
             break;
         }
     }
-    frame.pc = entry.ir_inst_idx;
+    frame.pc = entry.srk_inst_idx;
 
     // Restore mutable local slots `0..n_locals` and SSA slots from the JIT stack frame.
     const n_locals: usize = @max(func.local_count, func.param_count);
@@ -86,7 +86,7 @@ pub fn reconstructInterpFrame(
 pub fn handoffToFiber(
     arena: *arena_mod.PalArena,
     fiber: *frame_mod.Fiber,
-    func: *const func_mod.IrFunc,
+    func: *const func_mod.SrkFunc,
     table: *const safepoint.SafepointTable,
     entry: *const safepoint.SafepointEntry,
     scratch: *const context.ScratchRegs,
@@ -123,13 +123,13 @@ pub fn handoffToFiber(
 }
 
 test "deopt_stub reconstructs InterpFrame mid-function and completes in Cold Interpreter" {
-    const dispatch = @import("../interp/dispatch.zig");
+    const despatch = @import("../interp/despatch.zig");
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
     // Function: (a, b) -> (a + b) * 3, with safepoint_poll right before multiply.
-    var f: func_mod.IrFunc = .{ .id = 0, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 0, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const a = f.emitBlockParam(&arena, b0, .i32).?;
@@ -140,14 +140,14 @@ test "deopt_stub reconstructs InterpFrame mid-function and completes in Cold Int
     const prod = f.emitBinary(&arena, b0, .mul, .i32, sum, three).?;
     _ = f.emitRet(&arena, b0, prod).?;
 
-    // Simulate JIT deopting right after `poll` (ir_inst_idx = poll.index() + 1) with `sum` in GPR x9 = 14!
+    // Simulate JIT deopting right after `poll` (srk_inst_idx = poll.index() + 1) with `sum` in GPR x9 = 14!
     const locs = [_]safepoint.PhysLoc{
         .{ .slot_idx = @intCast(sum.index()), .kind = .gpr, .is_gc_traced = 0, .location = 9 },
     };
     const entries = [_]safepoint.SafepointEntry{
         .{
             .native_pc_rel = 0x20,
-            .ir_inst_idx = poll.index() + 1,
+            .srk_inst_idx = poll.index() + 1,
             .deopt_map_off = 0,
             .gc_bitmap_off = 0,
             .live_slots = 1,
@@ -167,8 +167,8 @@ test "deopt_stub reconstructs InterpFrame mid-function and completes in Cold Int
         handoffToFiber(&arena, &fiber, &f, &table, &entries[0], &scratch, &jit_stack, .guard_failed),
     );
 
-    const funcs = [_]*const func_mod.IrFunc{&f};
-    var env: dispatch.InterpEnv = .{ .arena = &arena, .funcs = &funcs };
-    try std.testing.expectEqual(frame_mod.FiberState.completed, dispatch.runFiber(&env, &fiber));
+    const funcs = [_]*const func_mod.SrkFunc{&f};
+    var env: despatch.InterpEnv = .{ .arena = &arena, .funcs = &funcs };
+    try std.testing.expectEqual(frame_mod.FiberState.completed, despatch.runFiber(&env, &fiber));
     try std.testing.expectEqual(@as(u64, 42), fiber.return_value); // 14 * 3 = 42!
 }

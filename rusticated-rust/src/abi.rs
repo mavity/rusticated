@@ -458,6 +458,28 @@ pub mod imports {
             mtime_nsec: u32,
             flags: u32,
         );
+        /// Remove a file (`flags = 0`) or directory (`flags = PATH_REMOVE_FLAG_DIR`).
+        pub fn path_remove(
+            overlapped: *mut Overlapped,
+            path_ptr: *const u8,
+            path_len: u32,
+            flags: u32,
+        );
+        /// Create a directory with `mode` permissions.
+        pub fn path_mkdir(
+            overlapped: *mut Overlapped,
+            path_ptr: *const u8,
+            path_len: u32,
+            mode: u32,
+        );
+        /// Rename/move `old_path` to `new_path`.
+        pub fn path_rename(
+            overlapped: *mut Overlapped,
+            old_path_ptr: *const u8,
+            old_path_len: u32,
+            new_path_ptr: *const u8,
+            new_path_len: u32,
+        );
 
         /// Create listener or connection. Result_ext = Socket Handle.
         pub fn net_open(

@@ -3,35 +3,89 @@
 
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
-const safepoint = @import("../ir/safepoint.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
+const safepoint = @import("../srk/safepoint.zig");
 
 pub const LivenessInfo = struct {
     /// For each SSA instruction index `i`, `last_use[i]` is the highest
     /// instruction index that consumes `ValueId.fromIndex(i)`.
     last_use: []u32 = &.{},
     entries: arena_mod.PalVec(safepoint.SafepointEntry) = .{},
+    locs: arena_mod.PalVec(safepoint.PhysLoc) = .{},
     gc_bitmaps: arena_mod.PalVec(u8) = .{},
 
     pub fn deinit(self: *LivenessInfo, arena: *arena_mod.PalArena) void {
         arena.freeSlice(self.last_use);
         self.entries.deinit(arena);
+        self.locs.deinit(arena);
         self.gc_bitmaps.deinit(arena);
     }
 
     pub fn table(self: *const LivenessInfo) safepoint.SafepointTable {
         return .{
             .entries = self.entries.items,
-            .locs = &.{},
+            .locs = self.locs.items,
             .gc_bitmaps = self.gc_bitmaps.items,
         };
+    }
+
+    /// Populates `PhysLoc[]` deopt/suspend maps for every recorded safepoint
+    /// using the register allocator's physical location assignments.
+    pub fn populatePhysLocs(
+        self: *LivenessInfo,
+        arena: *arena_mod.PalArena,
+        f: *const func_mod.SrkFunc,
+        ra_locs: anytype,
+    ) bool {
+        self.locs.items.len = 0;
+        for (self.entries.items) |*entry| {
+            const sp_idx = entry.srk_inst_idx;
+            const start: u32 = @intCast(self.locs.items.len);
+            var count: u16 = 0;
+            const limit = @min(@as(usize, sp_idx), ra_locs.len);
+            for (0..limit) |v| {
+                if (self.last_use[v] <= sp_idx) continue;
+                const inst = f.insts.items[v];
+                if (inst.ty.isVoid() or inst.op == .nop) continue;
+                const rl = ra_locs[v];
+                const gc_tag: u8 = switch (inst.ty) {
+                    .gc_ref => 1,
+                    .dyn_val => 2,
+                    else => 0,
+                };
+                switch (rl.kind) {
+                    .reg => {
+                        if (!self.locs.append(arena, .{
+                            .slot_idx = @intCast(v),
+                            .kind = .gpr,
+                            .is_gc_traced = gc_tag,
+                            .location = rl.reg,
+                        })) return false;
+                        count += 1;
+                    },
+                    .spill => {
+                        if (!self.locs.append(arena, .{
+                            .slot_idx = @intCast(v),
+                            .kind = .stack_slot,
+                            .is_gc_traced = gc_tag,
+                            .location = rl.spill_slot,
+                        })) return false;
+                        count += 1;
+                    },
+                    .none => {},
+                }
+            }
+            entry.deopt_map_off = start;
+            entry.live_slots = count;
+        }
+        return true;
     }
 };
 
 /// Computes SSA live ranges (`last_use`) and builds precise GC-root bitmaps
 /// at every safepoint instruction in `f`.
-pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?LivenessInfo {
+pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.SrkFunc) ?LivenessInfo {
     const n = f.insts.items.len;
     const last_use = arena.allocSlice(u32, n) orelse return null;
     for (0..n) |i| last_use[i] = @intCast(i);
@@ -137,7 +191,7 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?L
 
         if (!info.entries.append(arena, .{
             .native_pc_rel = 0,
-            .ir_inst_idx = sp_idx,
+            .srk_inst_idx = sp_idx,
             .deopt_map_off = 0,
             .gc_bitmap_off = bm_off,
             .live_slots = live_count,
@@ -155,7 +209,7 @@ test "analyzeLiveness records precise GC-root bitmaps across safepoints" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .result_type = .gc_ref };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .result_type = .gc_ref };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p_int = f.emitBlockParam(&arena, b0, .i32).?;
@@ -177,7 +231,7 @@ test "analyzeLiveness prunes dyn_val slots marked not_gcref from GC bitmap" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 2, .param_count = 2, .result_type = .dyn_val };
+    var f: func_mod.SrkFunc = .{ .id = 2, .param_count = 2, .result_type = .dyn_val };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p_num = f.emitBlockParam(&arena, b0, .dyn_val).?;
