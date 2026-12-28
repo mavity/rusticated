@@ -26,6 +26,7 @@ func Start(mountPath string, fs FS, readonly bool) (*Mount, error) {
 	go func() {
 		defer close(done)
 		buf := make([]byte, 16*1024)
+		var replyScratch []byte
 		for {
 			n, required, err := syscall.MountRead(fd, buf)
 			if err != nil {
@@ -39,7 +40,7 @@ func Start(mountPath string, fs FS, readonly bool) (*Mount, error) {
 			if err != nil {
 				continue
 			}
-			reply := HandleRequest(fs, req, readonly)
+			reply := HandleRequestInto(fs, req, readonly, &replyScratch)
 			if reply != nil {
 				_ = syscall.MountReply(fd, reply)
 			}

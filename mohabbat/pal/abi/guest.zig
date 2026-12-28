@@ -3,7 +3,7 @@ const std = @import("std");
 
 pub const pal_cc: std.builtin.CallingConvention = switch (builtin.cpu.arch) {
     .x86_64 => .{ .x86_64_win = .{} },
-    .aarch64 => .c,
+    .aarch64, .wasm32 => .c,
     else => @compileError("Unsupported CPU architecture for Rusticated PAL ABI"),
 };
 
@@ -300,7 +300,7 @@ comptime {
     if (@sizeOf(AbiMemorySlot) != 16) @compileError("AbiMemorySlot must be 16 bytes");
     if (@sizeOf(AbiPlatformInfo) != 1328) @compileError("AbiPlatformInfo must be 1328 bytes");
     if (@sizeOf(AbiWatchEvent) != 16) @compileError("AbiWatchEvent must be 16 bytes");
-    if (@sizeOf(PalAbiTable) != 53 * 8) @compileError("PalAbiTable must be 53 slots (424 bytes)");
+    if (@sizeOf(PalAbiTable) != 53 * @sizeOf(usize)) @compileError("PalAbiTable must be 53 pointer-sized slots");
 }
 
 test "ABI struct sizes and offsets" {

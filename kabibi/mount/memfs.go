@@ -1,6 +1,8 @@
 package mount
 
 import (
+	"io"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -27,9 +29,10 @@ type MemNode struct {
 	Kind         NodeKind
 	Mode         uint32
 	MtimeNS      int64
-	SizeOverride int64 // >= 0 when shallow placeholder
+	SizeOverride int64 // >= 0 when shallow placeholder or disk-backed file
 	Ino          uint64
 	Data         []byte
+	DiskPath     string // non-empty when file contents are served on demand from host disk
 	Target       string
 	Children     map[string]*MemNode
 }
@@ -43,15 +46,17 @@ type MemFS struct {
 	nextIno atomic.Uint64
 
 	// Optional dynamic loader called with the relative path when a shallow file is opened/read.
-	LazyLoad func(relPath string) error
-	lazyMu   sync.Mutex
-	lazyDone map[string]bool
-	lazyFail map[string]error
+	LazyLoad   func(relPath string) error
+	hasShallow bool
+	lazyMu     sync.Mutex
+	lazyDone   map[string]bool
+	lazyFail   map[string]error
 
-	handleMu   sync.Mutex
-	nextFID    uint64
-	openFiles  map[uint64]*MemNode
-	openDirs   map[uint64][]usermount.DirEntry
+	handleMu      sync.Mutex
+	nextFID       uint64
+	openFiles     map[uint64]*MemNode
+	openDiskFiles map[uint64]*os.File
+	openDirs      map[uint64][]usermount.DirEntry
 }
 
 func NewMemFS() *MemFS {
@@ -63,11 +68,12 @@ func NewMemFS() *MemFS {
 			Ino:          1,
 			Children:     make(map[string]*MemNode),
 		},
-		lazyDone:  make(map[string]bool),
-		lazyFail:  make(map[string]error),
-		nextFID:   1,
-		openFiles: make(map[uint64]*MemNode),
-		openDirs:  make(map[uint64][]usermount.DirEntry),
+		lazyDone:      make(map[string]bool),
+		lazyFail:      make(map[string]error),
+		nextFID:       1,
+		openFiles:     make(map[uint64]*MemNode),
+		openDiskFiles: make(map[uint64]*os.File),
+		openDirs:      make(map[uint64][]usermount.DirEntry),
 	}
 	m.nextIno.Store(2)
 	return m
@@ -178,6 +184,32 @@ func (m *MemFS) InsertFileOwned(rel string, data []byte, mode uint32, mtimeNS in
 	}
 }
 
+// InsertDiskFile inserts a regular file whose contents are served directly from
+// diskPath on Read, keeping file bodies off the in-memory WASM heap.
+func (m *MemFS) InsertDiskFile(rel, diskPath string, size int64, mode uint32, mtimeNS int64) {
+	rel = cleanRel(rel)
+	if rel == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	parent, leaf := m.ensureParentLocked(rel, mtimeNS)
+	if parent == nil || leaf == "" || leaf == "." {
+		return
+	}
+	if mode == 0 {
+		mode = 0o644
+	}
+	parent.Children[leaf] = &MemNode{
+		Kind:         NodeFile,
+		Mode:         mode,
+		MtimeNS:      mtimeNS,
+		SizeOverride: size,
+		Ino:          m.allocIno(),
+		DiskPath:     diskPath,
+	}
+}
+
 func (m *MemFS) InsertSymlink(rel, target string, mode uint32, mtimeNS int64) {
 	rel = cleanRel(rel)
 	if rel == "" {
@@ -203,6 +235,9 @@ func (m *MemFS) InsertSymlink(rel, target string, mode uint32, mtimeNS int64) {
 }
 
 func (m *MemFS) InsertShallowNode(rel string, kind NodeKind, mode uint32, size int64, mtimeNS int64, target string) {
+	m.mu.Lock()
+	m.hasShallow = true
+	m.mu.Unlock()
 	rel = cleanRel(rel)
 	if rel == "" {
 		m.mu.Lock()
@@ -390,7 +425,16 @@ func (m *MemFS) Stat(relPath string, flags uint32) (usermount.Stat, uint32) {
 	follow := (flags & usermount.StatFlagNoFollow) == 0
 	m.mu.RLock()
 	node, _, errno := m.resolveLocked(relPath, follow)
+	hasShallow := m.hasShallow
 	m.mu.RUnlock()
+	if errno == usermount.ErrNoEnt && !hasShallow && m.LazyLoad != nil {
+		if lerr := m.maybeLazyLoad(cleanRel(relPath), nil); lerr != 0 {
+			return usermount.Stat{}, lerr
+		}
+		m.mu.RLock()
+		node, _, errno = m.resolveLocked(relPath, follow)
+		m.mu.RUnlock()
+	}
 	if errno != 0 {
 		return usermount.Stat{}, errno
 	}
@@ -403,9 +447,11 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 
 	m.mu.RLock()
 	node, resolvedRel, errno := m.resolveLocked(relPath, true)
+	hasShallow := m.hasShallow
+	emptyDir := errno == 0 && node != nil && node.Kind == NodeDir && len(node.Children) == 0
 	m.mu.RUnlock()
 
-	if errno == usermount.ErrNoEnt && !isWrite && m.LazyLoad != nil {
+	if ((errno == usermount.ErrNoEnt) || (emptyDir && !hasShallow)) && !isWrite && m.LazyLoad != nil {
 		if lerr := m.maybeLazyLoad(cleanRel(relPath), nil); lerr != 0 {
 			return 0, 0, lerr
 		}
@@ -458,7 +504,7 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 		return 0, 0, usermount.ErrNotDir
 	}
 
-	if node.SizeOverride >= 0 && m.LazyLoad != nil {
+	if node.SizeOverride >= 0 && node.DiskPath == "" && m.LazyLoad != nil {
 		if lerr := m.maybeLazyLoad(resolvedRel, node); lerr != 0 {
 			return 0, 0, lerr
 		}
@@ -470,10 +516,25 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 		}
 	}
 
+	var diskFile *os.File
+	if node.DiskPath != "" {
+		f, err := os.Open(node.DiskPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return 0, 0, usermount.ErrNoEnt
+			}
+			return 0, 0, usermount.ErrIO
+		}
+		diskFile = f
+	}
+
 	m.handleMu.Lock()
 	fid := m.nextFID
 	m.nextFID++
 	m.openFiles[fid] = node
+	if diskFile != nil {
+		m.openDiskFiles[fid] = diskFile
+	}
 	m.handleMu.Unlock()
 	return fid, usermount.StatKindFile, 0
 }
@@ -481,9 +542,30 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 func (m *MemFS) Read(fid, offset uint64, maxLen uint32) ([]byte, uint32) {
 	m.handleMu.Lock()
 	node, ok := m.openFiles[fid]
+	df := m.openDiskFiles[fid]
 	m.handleMu.Unlock()
 	if !ok {
 		return nil, usermount.ErrBadF
+	}
+	if df != nil {
+		if maxLen == 0 {
+			return nil, 0
+		}
+		if maxLen > 1<<20 {
+			maxLen = 1 << 20
+		}
+		buf := make([]byte, maxLen)
+		n, err := df.ReadAt(buf, int64(offset))
+		if n > 0 {
+			return buf[:n], 0
+		}
+		if err == io.EOF {
+			return nil, 0
+		}
+		if err != nil {
+			return nil, usermount.ErrIO
+		}
+		return nil, 0
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -528,7 +610,12 @@ func (m *MemFS) Rename(string, string) uint32                  { return usermoun
 
 func (m *MemFS) Close(fid uint64) {
 	m.handleMu.Lock()
+	df := m.openDiskFiles[fid]
+	delete(m.openDiskFiles, fid)
 	delete(m.openFiles, fid)
 	delete(m.openDirs, fid)
 	m.handleMu.Unlock()
+	if df != nil {
+		_ = df.Close()
+	}
 }

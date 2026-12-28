@@ -21,7 +21,7 @@ import (
 	"github.com/ulikunitz/xz"
 )
 
-const shallowIndexSchemaVersion = 2
+const shallowIndexSchemaVersion = 3
 
 type ShallowEntry struct {
 	Path  string `json:"p"`
@@ -73,6 +73,9 @@ func mohabbatMountsCacheDir() string {
 func shouldIncludeShallowPath(guestPath string, def shallowToolchainDef) bool {
 	parent := path.Dir(guestPath)
 	if parent == def.mountPath {
+		return true
+	}
+	if def.mountPath == "/" && (parent == "/lib" || parent == "/usr/lib") && strings.Contains(path.Base(guestPath), ".so") {
 		return true
 	}
 	for _, pd := range def.pathDirs {

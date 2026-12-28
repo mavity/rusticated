@@ -57,14 +57,21 @@ func awaitOverlapped_syscall(ctx *overlappedContext) {
 
 	ctx.gp = uintptr(unsafe.Pointer(getg()))
 
-	// Add to pending list
+	// Add to pending list (deduplicating if ctx is already registered).
 	added := false
+	freeIdx := -1
 	for i := range pendingov {
-		if pendingov[i] == nil {
-			pendingov[i] = ctx
+		if pendingov[i] == ctx {
 			added = true
 			break
 		}
+		if pendingov[i] == nil && freeIdx < 0 {
+			freeIdx = i
+		}
+	}
+	if !added && freeIdx >= 0 {
+		pendingov[freeIdx] = ctx
+		added = true
 	}
 	if !added {
 		throw("too many pending async operations")
@@ -87,17 +94,19 @@ func cancelOverlappedWithError_syscall(ctx *overlappedContext, errCode uint32) {
 	ctx.o.flags = 1
 	ctx.o.hostError = errCode
 
+	var wakeGP uintptr
 	for i := range pendingov {
 		if pendingov[i] != ctx {
 			continue
 		}
 		pendingov[i] = nil
-		gp := ctx.gp
-		ctx.gp = 0
-		if gp != 0 {
-			goready((*g)(unsafe.Pointer(gp)), 0)
+		if ctx.gp != 0 {
+			wakeGP = ctx.gp
+			ctx.gp = 0
 		}
-		return
+	}
+	if wakeGP != 0 {
+		goready((*g)(unsafe.Pointer(wakeGP)), 0)
 	}
 }
 
@@ -230,7 +239,9 @@ func handleContinuation() {
 			pendingov[i] = nil
 			gp := ctx.gp
 			ctx.gp = 0
-			goready((*g)(unsafe.Pointer(gp)), 0)
+			if gp != 0 {
+				goready((*g)(unsafe.Pointer(gp)), 0)
+			}
 		}
 	}
 

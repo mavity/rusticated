@@ -41,33 +41,6 @@ func findMohabbatDir() (string, error) {
 	return "", fmt.Errorf("could not locate mohabbat directory from %s", cwd)
 }
 
-func buildKwemuWasm(repoRoot string, verbose bool) (string, error) {
-	if err := mohabbat.ApplyKwemuOverlay(repoRoot, verbose); err != nil {
-		return "", fmt.Errorf("apply kwemu overlay: %w", err)
-	}
-	kwemuDir := filepath.Join(repoRoot, "mohabbat", "kwemu")
-	cmd := exec.Command("zig", "build")
-	cmd.Dir = kwemuDir
-	if verbose {
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("zig build in %s: %w", kwemuDir, err)
-		}
-	} else if output, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("zig build in %s: %w\n%s", kwemuDir, err, string(output))
-	}
-	outPath := filepath.Join(kwemuDir, "zig-out", "bin", "kwemu.wasm")
-	info, err := os.Stat(outPath)
-	if err != nil {
-		return "", fmt.Errorf("locate built kwemu.wasm (%s): %w", outPath, err)
-	}
-	if info.Size() == 0 {
-		return "", fmt.Errorf("built kwemu.wasm is empty: %s", outPath)
-	}
-	return outPath, nil
-}
-
 func buildNodeWasm(repoRoot, componentsDir string, verbose bool) (string, error) {
 	if err := mohabbat.ApplyBoaOverlay(repoRoot, verbose); err != nil {
 		return "", fmt.Errorf("apply boa overlay: %w", err)
@@ -318,17 +291,13 @@ func Build(opts Options) (string, error) {
 
 	darwinStubTbd := filepath.Join(nextDir, "brot", "unix", "darwin-stubs", "libSystem.tbd")
 	palAbiPath := filepath.Join(nextDir, "pal", "abi", "guest.zig")
-	zwasmOptsPath := filepath.Join(nextDir, "runtime", "src", "build_options.zig")
-	runtimeDir := filepath.Join(nextDir, "runtime")
 
 	var (
 		compileWg         sync.WaitGroup
 		zigErr            error
-		kwemuErr          error
 		nodeWasmErr       error
 		dotnetErr         error
 		dotnetX64Err      error
-		kwemuWasmPath     string
 		nodeWasmPath      string
 		windowsRunnerExe  string
 		windowsHostExe    string
@@ -348,12 +317,6 @@ func Build(opts Options) (string, error) {
 			return
 		}
 		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
-	}()
-
-	compileWg.Add(1)
-	go func() {
-		defer compileWg.Done()
-		kwemuWasmPath, kwemuErr = buildKwemuWasm(repoRoot, verbose)
 	}()
 
 	compileWg.Add(1)
@@ -384,35 +347,31 @@ func Build(opts Options) (string, error) {
 	}
 
 	palAbiDep := ZigDep{Name: "pal_abi", Path: palAbiPath}
-	zwasmDep := ZigDep{
-		Name: "zwasm",
-		Deps: []ZigDep{{Name: "build_options", Path: zwasmOptsPath}},
-	}
 
 	flatDefs := []ZigFlatConfig{
-		// Movable zwasm Runtime Slice (ISA-shared)
+		// Movable literal zero-relocation Hourglass Runtime Slice (ISA-shared)
 		{
 			Name:         "runtime-x86_64",
-			RootFile:     filepath.Join(runtimeDir, "src", "main.zig"),
-			Deps:         []ZigDep{palAbiDep, zwasmDep},
+			RootFile:     filepath.Join(nextDir, "hourglass", "host", "pal_entry.zig"),
+			Deps:         []ZigDep{palAbiDep},
 			Arch:         "x86_64",
 			Optimize:     "ReleaseFast",
-			LinkerScript: filepath.Join(runtimeDir, "runtime.ld"),
-			EntrySymbol:  "runtime_code_start",
+			LinkerScript: filepath.Join(nextDir, "hourglass", "hourglass.ld"),
+			EntrySymbol:  "hourglass_entry",
 			MaxSize:      8 * 1024 * 1024,
-			IsRuntime:    true,
+			IsRuntime:    false,
 			OutFileName:  "runtime-x86_64",
 		},
 		{
 			Name:         "runtime-aarch64",
-			RootFile:     filepath.Join(runtimeDir, "src", "main.zig"),
-			Deps:         []ZigDep{palAbiDep, zwasmDep},
+			RootFile:     filepath.Join(nextDir, "hourglass", "host", "pal_entry.zig"),
+			Deps:         []ZigDep{palAbiDep},
 			Arch:         "aarch64",
 			Optimize:     "ReleaseFast",
-			LinkerScript: filepath.Join(runtimeDir, "runtime.ld"),
-			EntrySymbol:  "runtime_code_start",
+			LinkerScript: filepath.Join(nextDir, "hourglass", "hourglass.ld"),
+			EntrySymbol:  "hourglass_entry",
 			MaxSize:      8 * 1024 * 1024,
-			IsRuntime:    true,
+			IsRuntime:    false,
 			OutFileName:  "runtime-aarch64",
 		},
 		// Windows PAL
@@ -526,9 +485,6 @@ func Build(opts Options) (string, error) {
 	if zigErr != nil {
 		errs = append(errs, zigErr)
 	}
-	if kwemuErr != nil {
-		errs = append(errs, fmt.Errorf("kwemu.wasm: %w", kwemuErr))
-	}
 	if nodeWasmErr != nil {
 		errs = append(errs, fmt.Errorf("node.wasm: %w", nodeWasmErr))
 	}
@@ -610,7 +566,6 @@ func Build(opts Options) (string, error) {
 			PlatformWindowsAarch64: builtBins["platform-windows-aarch64"],
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
-			KwemuWasm:              kwemuWasmPath,
 			NodeWasm:               nodeWasmPath,
 		}
 		if err := assembleRunner(windowsRunnerExe, runnerAssets, outputPath); err != nil {
@@ -654,7 +609,7 @@ func Build(opts Options) (string, error) {
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			BrainWasm:              brainWasmPath,
-			KwemuWasm:              kwemuWasmPath,
+			KwemuWasm:              filepath.Join(nextDir, "zig-out", "hourglass", "hourglass-wasm32.wasm"),
 			NodeWasm:               nodeWasmPath,
 			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
 			NodeZstdWasm:           nodeZstdWasmPath,

@@ -409,7 +409,7 @@ func submoduleIsDirty(ctx context.Context, subPath string, expectedCommit plumbi
 	if ctx.Err() != nil {
 		return false
 	}
-	subRepo, err := Open(subPath)
+	subRepo, err := openWithCacheSize(subPath, 0)
 	if err != nil || subRepo.IsBare() {
 		return false
 	}

@@ -1,0 +1,25 @@
+// Generic target-independent algebraic & identity rewrite rules for the SSA Runtime Kernel.
+// Compiled at build time by `mohabbat/build/rulegen` into relocation-free Zig.
+
+(add x (const_i32 [0])) => x
+(add (const_i32 [0]) x) => x
+(sub x (const_i32 [0])) => x
+(sub x x) => (const_i32 [0])
+(mul x (const_i32 [1])) => x
+(mul (const_i32 [1]) x) => x
+(mul x (const_i32 [0])) => (const_i32 [0])
+(mul (const_i32 [0]) x) => (const_i32 [0])
+(mul x (const_i32 [2])) => (add x x)
+(mul (const_i32 [2]) x) => (add x x)
+(bit_xor x x) => (const_i32 [0])
+(bit_xor x (const_i32 [0])) => x
+(bit_xor (const_i32 [0]) x) => x
+(bit_or x x) => x
+(bit_or x (const_i32 [0])) => x
+(bit_or (const_i32 [0]) x) => x
+(bit_and x x) => x
+(bit_and x (const_i32 [0])) => (const_i32 [0])
+(bit_and (const_i32 [0]) x) => (const_i32 [0])
+(shl x (const_i32 [0])) => x
+(shr_u x (const_i32 [0])) => x
+(shr_s x (const_i32 [0])) => x

@@ -179,7 +179,17 @@ func DecodeRenamePayload(payload []byte) (oldPath, newPath string, err error) {
 }
 
 func EncodeReply(reqID uint64, errno uint32, aux uint64, payload []byte) []byte {
-	out := make([]byte, ReplyHeaderSize+len(payload))
+	return EncodeReplyInto(nil, reqID, errno, aux, payload)
+}
+
+func EncodeReplyInto(dst []byte, reqID uint64, errno uint32, aux uint64, payload []byte) []byte {
+	need := ReplyHeaderSize + len(payload)
+	var out []byte
+	if cap(dst) >= need {
+		out = dst[:need]
+	} else {
+		out = make([]byte, need)
+	}
 	binary.LittleEndian.PutUint64(out[0:8], reqID)
 	binary.LittleEndian.PutUint64(out[8:16], aux)
 	binary.LittleEndian.PutUint32(out[16:20], errno)
@@ -206,82 +216,97 @@ type FS interface {
 // HandleRequest dispatches a single decoded request against fs and returns the encoded reply.
 // For OpClose (fire-and-forget), returns nil.
 func HandleRequest(fs FS, req Request, readonly bool) []byte {
+	return HandleRequestInto(fs, req, readonly, nil)
+}
+
+func HandleRequestInto(fs FS, req Request, readonly bool, scratch *[]byte) []byte {
+	var dst []byte
+	if scratch != nil {
+		dst = *scratch
+	}
+	encode := func(reqID uint64, errno uint32, aux uint64, payload []byte) []byte {
+		out := EncodeReplyInto(dst, reqID, errno, aux, payload)
+		if scratch != nil {
+			*scratch = out
+		}
+		return out
+	}
 	switch req.Op {
 	case OpStat:
 		st, errno := fs.Stat(string(req.Payload), req.Flags)
 		if errno != 0 {
-			return EncodeReply(req.ReqID, errno, 0, nil)
+			return encode(req.ReqID, errno, 0, nil)
 		}
-		return EncodeReply(req.ReqID, 0, 0, st.Encode())
+		return encode(req.ReqID, 0, 0, st.Encode())
 	case OpOpen:
 		fid, kind, errno := fs.Open(string(req.Payload), req.Flags)
 		if errno != 0 {
-			return EncodeReply(req.ReqID, errno, 0, nil)
+			return encode(req.ReqID, errno, 0, nil)
 		}
 		var kb [4]byte
 		binary.LittleEndian.PutUint32(kb[:], kind)
-		return EncodeReply(req.ReqID, 0, fid, kb[:])
+		return encode(req.ReqID, 0, fid, kb[:])
 	case OpRead:
 		data, errno := fs.Read(req.FID, req.Offset, req.MaxLen)
 		if errno != 0 {
-			return EncodeReply(req.ReqID, errno, 0, nil)
+			return encode(req.ReqID, errno, 0, nil)
 		}
 		if uint32(len(data)) > req.MaxLen {
 			data = data[:req.MaxLen]
 		}
-		return EncodeReply(req.ReqID, 0, uint64(len(data)), data)
+		return encode(req.ReqID, 0, uint64(len(data)), data)
 	case OpReaddir:
 		entries, errno := fs.ReadDir(req.FID)
 		if errno != 0 {
-			return EncodeReply(req.ReqID, errno, 0, nil)
+			return encode(req.ReqID, errno, 0, nil)
 		}
 		data, next := EncodeDirEntries(entries, req.Offset, req.MaxLen)
-		return EncodeReply(req.ReqID, 0, next, data)
+		return encode(req.ReqID, 0, next, data)
 	case OpReadlink:
 		target, errno := fs.ReadLink(string(req.Payload))
 		if errno != 0 {
-			return EncodeReply(req.ReqID, errno, 0, nil)
+			return encode(req.ReqID, errno, 0, nil)
 		}
-		return EncodeReply(req.ReqID, 0, uint64(len(target)), []byte(target))
+		return encode(req.ReqID, 0, uint64(len(target)), []byte(target))
 	case OpClose:
 		fs.Close(req.FID)
 		return nil
 	case OpWrite:
 		if readonly {
-			return EncodeReply(req.ReqID, ErrROFS, 0, nil)
+			return encode(req.ReqID, ErrROFS, 0, nil)
 		}
 		n, errno := fs.Write(req.FID, req.Offset, req.Payload)
-		return EncodeReply(req.ReqID, errno, n, nil)
+		return encode(req.ReqID, errno, n, nil)
 	case OpTruncate:
 		if readonly {
-			return EncodeReply(req.ReqID, ErrROFS, 0, nil)
+			return encode(req.ReqID, ErrROFS, 0, nil)
 		}
 		errno := fs.Truncate(req.FID, req.Offset)
-		return EncodeReply(req.ReqID, errno, 0, nil)
+		return encode(req.ReqID, errno, 0, nil)
 	case OpMkdir:
 		if readonly {
-			return EncodeReply(req.ReqID, ErrROFS, 0, nil)
+			return encode(req.ReqID, ErrROFS, 0, nil)
 		}
 		errno := fs.Mkdir(string(req.Payload), req.Flags)
-		return EncodeReply(req.ReqID, errno, 0, nil)
+		return encode(req.ReqID, errno, 0, nil)
 	case OpRemove:
 		if readonly {
-			return EncodeReply(req.ReqID, ErrROFS, 0, nil)
+			return encode(req.ReqID, ErrROFS, 0, nil)
 		}
 		errno := fs.Remove(string(req.Payload), req.Flags)
-		return EncodeReply(req.ReqID, errno, 0, nil)
+		return encode(req.ReqID, errno, 0, nil)
 	case OpRename:
 		if readonly {
-			return EncodeReply(req.ReqID, ErrROFS, 0, nil)
+			return encode(req.ReqID, ErrROFS, 0, nil)
 		}
 		oldRel, newRel, err := DecodeRenamePayload(req.Payload)
 		if err != nil {
-			return EncodeReply(req.ReqID, ErrInvalid, 0, nil)
+			return encode(req.ReqID, ErrInvalid, 0, nil)
 		}
 		errno := fs.Rename(oldRel, newRel)
-		return EncodeReply(req.ReqID, errno, 0, nil)
+		return encode(req.ReqID, errno, 0, nil)
 	default:
-		return EncodeReply(req.ReqID, ErrUnsupported, 0, nil)
+		return encode(req.ReqID, ErrUnsupported, 0, nil)
 	}
 }
 

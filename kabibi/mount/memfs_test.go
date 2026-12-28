@@ -1,6 +1,9 @@
 package mount
 
 import (
+	"archive/tar"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/mavity/rusticated/kabibi/usermount"
@@ -89,4 +92,123 @@ func TestMemFSLazyLoadSkipsSoProbesAndTriggersOnOpen(t *testing.T) {
 		t.Fatalf("Read = (%q, %d)", string(data), errno)
 	}
 	fs.Close(fid)
+}
+
+func TestMemFSStatLazyLoadsWithoutShallowAndLoadShallowManifestPopulates(t *testing.T) {
+	// Without shallow nodes, Stat triggers LazyLoad once.
+	fs := NewMemFS()
+	loads := 0
+	fs.LazyLoad = func(_ string) error {
+		loads++
+		fs.InsertFile("bin/py", []byte("PY"), 0o755, 0)
+		return nil
+	}
+	st, errno := fs.Stat("bin/py", 0)
+	if errno != 0 || st.Size != 2 || loads != 1 {
+		t.Fatalf("Stat(bin/py) = (%+v, %d, loads=%d)", st, errno, loads)
+	}
+
+	// With a cached shallow manifest, Stat resolves immediately without LazyLoad.
+	dir := t.TempDir()
+	manifest := `{"v":3,"toolchain":"rust","mountPath":"/opt/rust","entries":[{"p":"/opt/rust/bin","k":2,"m":493},{"p":"/opt/rust/bin/rustc","k":1,"m":493,"s":72280,"t":1700000000}]}`
+	if err := os.WriteFile(filepath.Join(dir, "rust.shallow.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs2 := NewMemFS()
+	if !LoadShallowManifest(dir, "rust", "/opt/rust", fs2) {
+		t.Fatal("LoadShallowManifest returned false")
+	}
+	loads2 := 0
+	fs2.LazyLoad = func(_ string) error {
+		loads2++
+		return nil
+	}
+	st2, errno2 := fs2.Stat("bin/rustc", 0)
+	if errno2 != 0 || st2.Size != 72280 || loads2 != 0 {
+		t.Fatalf("Stat(bin/rustc) = (%+v, %d, loads=%d)", st2, errno2, loads2)
+	}
+}
+
+func TestUnpackedToolchainCacheWarmLoadAndDiskRead(t *testing.T) {
+	cacheBase := t.TempDir()
+	tcDir := filepath.Join(cacheBase, "demo")
+	if err := os.MkdirAll(tcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Build a minimal tar archive with a file and a symlink.
+	tarPath := filepath.Join(tcDir, "demo.tar")
+	if err := writeTestTar(tarPath, map[string]string{"top/bin/hello": "HELLO_DISK"}, map[string]string{"top/bin/hi": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+
+	fs1 := NewMemFS()
+	n, err := LoadOrBuildUnpackedToolchainCache(cacheBase, "demo", 1, fs1)
+	if err != nil || n != 1 {
+		t.Fatalf("cold LoadOrBuildUnpackedToolchainCache = (%d, %v)", n, err)
+	}
+	fid, _, errno := fs1.Open("bin/hi", 0)
+	if errno != 0 {
+		t.Fatalf("Open(bin/hi) errno=%d", errno)
+	}
+	got, rerr := fs1.Read(fid, 0, 64)
+	fs1.Close(fid)
+	if rerr != 0 || string(got) != "HELLO_DISK" {
+		t.Fatalf("Read(bin/hi) = (%q, %d)", string(got), rerr)
+	}
+
+	// Corrupt the archive contents (same size) so warm load MUST come from .unpacked/.index.json.
+	info, err := os.Stat(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tarPath, make([]byte, info.Size()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs2 := NewMemFS()
+	n2, err := LoadOrBuildUnpackedToolchainCache(cacheBase, "demo", 1, fs2)
+	if err != nil || n2 != 1 {
+		t.Fatalf("warm LoadOrBuildUnpackedToolchainCache = (%d, %v)", n2, err)
+	}
+	fid2, _, errno2 := fs2.Open("bin/hello", 0)
+	if errno2 != 0 {
+		t.Fatalf("warm Open(bin/hello) errno=%d", errno2)
+	}
+	got2, rerr2 := fs2.Read(fid2, 6, 64)
+	fs2.Close(fid2)
+	if rerr2 != 0 || string(got2) != "DISK" {
+		t.Fatalf("warm Read(bin/hello, off=6) = (%q, %d)", string(got2), rerr2)
+	}
+}
+
+func writeTestTar(dst string, files map[string]string, symlinks map[string]string) error {
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	tw := tar.NewWriter(f)
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o755,
+			Size:     int64(len(body)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			return err
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			return err
+		}
+	}
+	for name, target := range symlinks {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o777,
+			Typeflag: tar.TypeSymlink,
+			Linkname: target,
+		}); err != nil {
+			return err
+		}
+	}
+	return tw.Close()
 }
