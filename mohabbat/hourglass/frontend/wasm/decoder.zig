@@ -5,7 +5,7 @@
 const std = @import("std");
 const arena_mod = @import("../../core/arena.zig");
 const errors = @import("../../core/errors.zig");
-const ir_types = @import("../../ir/types.zig");
+const srk_types = @import("../../srk/types.zig");
 
 pub const ValType = enum(u8) {
     i32 = 0x7F,
@@ -16,7 +16,7 @@ pub const ValType = enum(u8) {
     funcref = 0x70,
     externref = 0x6F,
 
-    pub fn toIrType(self: ValType) ir_types.IrType {
+    pub fn toSrkType(self: ValType) srk_types.SrkType {
         return switch (self) {
             .i32 => .i32,
             .i64 => .i64,

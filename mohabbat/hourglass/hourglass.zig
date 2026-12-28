@@ -7,12 +7,12 @@ pub const arena = @import("core/arena.zig");
 pub const context = @import("core/context.zig");
 pub const memops = @import("core/memops.zig");
 
-pub const ir_types = @import("ir/types.zig");
-pub const opcode = @import("ir/opcode.zig");
-pub const safepoint = @import("ir/safepoint.zig");
-pub const ir_func = @import("ir/func.zig");
-pub const ir_verify = @import("ir/verify.zig");
-pub const ssa_builder = @import("ir/ssa_builder.zig");
+pub const srk_types = @import("srk/types.zig");
+pub const opcode = @import("srk/opcode.zig");
+pub const safepoint = @import("srk/safepoint.zig");
+pub const srk_func = @import("srk/func.zig");
+pub const srk_verify = @import("srk/verify.zig");
+pub const ssa_builder = @import("srk/ssa_builder.zig");
 
 pub const linear_slab = @import("mem/linear_slab.zig");
 pub const soft_tlb = @import("mem/soft_tlb.zig");
@@ -21,7 +21,7 @@ pub const gc_heap = @import("mem/gc_heap.zig");
 pub const gc_barrier = @import("mem/gc_barrier.zig");
 pub const ic = @import("interp/ic.zig");
 pub const frame = @import("interp/frame.zig");
-pub const dispatch = @import("interp/dispatch.zig");
+pub const despatch = @import("interp/despatch.zig");
 
 pub const codebuf = @import("backend/codebuf.zig");
 pub const aarch64 = @import("backend/aarch64.zig");
@@ -50,7 +50,8 @@ pub const js_parser = @import("frontend/js/parser.zig");
 pub const js_runtime = @import("frontend/js/runtime.zig");
 pub const linux_abi = @import("host/linux_abi_adapter.zig");
 pub const virtual_io = @import("host/virtual_io.zig");
-pub const spawn_dispatch = @import("host/spawn_dispatch.zig");
+pub const scheduler = @import("host/scheduler.zig");
+pub const spawn_despatch = @import("host/spawn_despatch.zig");
 pub const mount_user = @import("host/mount_user.zig");
 pub const wasm_env_adapter = @import("host/wasm_env_adapter.zig");
 
@@ -60,11 +61,11 @@ test {
     _ = value;
     _ = arena;
     _ = context;
-    _ = ir_types;
+    _ = srk_types;
     _ = opcode;
     _ = safepoint;
-    _ = ir_func;
-    _ = ir_verify;
+    _ = srk_func;
+    _ = srk_verify;
     _ = ssa_builder;
     _ = linear_slab;
     _ = soft_tlb;
@@ -73,7 +74,7 @@ test {
     _ = gc_barrier;
     _ = ic;
     _ = frame;
-    _ = dispatch;
+    _ = despatch;
     _ = codebuf;
     _ = aarch64;
     _ = x86_64;
@@ -99,7 +100,8 @@ test {
     _ = js_runtime;
     _ = linux_abi;
     _ = virtual_io;
-    _ = spawn_dispatch;
+    _ = scheduler;
+    _ = spawn_despatch;
     _ = mount_user;
     _ = wasm_env_adapter;
 }

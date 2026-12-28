@@ -8,11 +8,11 @@ const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
 const context_mod = @import("../core/context.zig");
 const errors = @import("../core/errors.zig");
-const func_mod = @import("../ir/func.zig");
+const func_mod = @import("../srk/func.zig");
 const soft_tlb = @import("../mem/soft_tlb.zig");
 const sv48 = @import("../mem/sv48_mmu.zig");
 const frame_mod = @import("../interp/frame.zig");
-const dispatch = @import("../interp/dispatch.zig");
+const despatch = @import("../interp/despatch.zig");
 const jit_code_cache = @import("../jit/code_cache.zig");
 const arm64_tr = @import("../frontend/arm64/translate.zig");
 const elf_loader = @import("../frontend/arm64/elf_loader.zig");
@@ -487,7 +487,7 @@ pub const PipeBuf = struct {
 
 const CachedBlock = struct {
     pc: u64 = 0,
-    func: func_mod.IrFunc = .{},
+    func: func_mod.SrkFunc = .{},
 };
 
 pub const ForkedChild = struct {
@@ -902,7 +902,7 @@ pub const LinuxGuest = struct {
         return self.mmu.resolveFault(&self.phys, &self.tlb, va, access);
     }
 
-    fn svcCallback(ctx: ?*anyopaque, _: u16, _: []const u64, _: *u64) dispatch.HostCallOutcome {
+    fn svcCallback(ctx: ?*anyopaque, _: u16, _: []const u64, _: *u64) despatch.HostCallOutcome {
         const self: *LinuxGuest = @ptrCast(@alignCast(ctx.?));
         self.handleSyscall();
         if (self.thread_state == .waiting_io or self.thread_state == .waiting_child) return .suspend_fiber;
@@ -2851,7 +2851,7 @@ pub const LinuxGuest = struct {
         if (hit) @memset(&self.block_l1, 0);
     }
 
-    fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.IrFunc {
+    fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.SrkFunc {
         const mask: usize = self.block_l1.len - 1;
         const base_slot: usize = @intCast((pc >> 2) & mask);
         // 8-way linear probe in O(1) open-addressed block table.
@@ -2872,7 +2872,7 @@ pub const LinuxGuest = struct {
                 return &b.func;
             }
         }
-        var f: func_mod.IrFunc = .{};
+        var f: func_mod.SrkFunc = .{};
         const err = arm64_tr.liftBasicBlock(self.arena, &self.mmu, &self.phys, &self.tlb, pc, &f);
         if (err != .none) {
             self.last_error = err;
@@ -2954,7 +2954,7 @@ pub const LinuxGuest = struct {
             self.cwd_len = ch.cwd_len;
 
             // Invalidate parent cached blocks if child ran at different mapping; lift fresh blocks.
-            var env: dispatch.InterpEnv = .{
+            var env: despatch.InterpEnv = .{
                 .arena = self.arena,
                 .globals = &self.cpu,
                 .soft_tlb = &self.tlb,
@@ -2976,7 +2976,7 @@ pub const LinuxGuest = struct {
                 fiber.top_frame = null;
                 fiber.call_depth = 0;
                 if (fiber.pushFrame(self.arena, blk_fn, &.{}, 0, false) != .none) break;
-                const st = dispatch.runFiber(&env, &fiber);
+                const st = despatch.runFiber(&env, &fiber);
                 if (st == .trapped) {
                     self.exited = true;
                     self.exit_code = 139;
@@ -3032,7 +3032,7 @@ pub const LinuxGuest = struct {
         }
         if (!self.pollPendingIo()) return .suspended;
 
-        var env: dispatch.InterpEnv = .{
+        var env: despatch.InterpEnv = .{
             .arena = self.arena,
             .globals = &self.cpu,
             .soft_tlb = &self.tlb,
@@ -3046,7 +3046,7 @@ pub const LinuxGuest = struct {
         var vm_ctx: context_mod.VmCtx = undefined;
         var vm_ctx_ready = false;
         if (self.jit_cache != null) {
-            dispatch.buildVmCtx(&env, &vm_ctx);
+            despatch.buildVmCtx(&env, &vm_ctx);
             vm_ctx_ready = true;
         }
 
@@ -3064,7 +3064,7 @@ pub const LinuxGuest = struct {
             };
             if (vm_ctx_ready) {
                 vm_ctx.trap_code = 0;
-                switch (dispatch.tryCallJitWithCtx(&env, 0, blk_fn, &.{}, &vm_ctx)) {
+                switch (despatch.tryCallJitWithCtx(&env, 0, blk_fn, &.{}, &vm_ctx)) {
                     .ok => {
                         if (self.thread_state == .waiting_io) return .suspended;
                         if (self.thread_state == .waiting_child) return .yielded;
@@ -3091,7 +3091,7 @@ pub const LinuxGuest = struct {
                 self.last_error = perr;
                 return .trapped;
             }
-            const st = dispatch.runFiber(&env, &fiber);
+            const st = despatch.runFiber(&env, &fiber);
             if (st == .trapped) {
                 self.last_error = fiber.last_error;
                 return .trapped;

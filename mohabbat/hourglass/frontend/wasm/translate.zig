@@ -6,9 +6,9 @@
 const std = @import("std");
 const arena_mod = @import("../../core/arena.zig");
 const errors = @import("../../core/errors.zig");
-const ir_types = @import("../../ir/types.zig");
-const op_mod = @import("../../ir/opcode.zig");
-const func_mod = @import("../../ir/func.zig");
+const srk_types = @import("../../srk/types.zig");
+const op_mod = @import("../../srk/opcode.zig");
+const func_mod = @import("../../srk/func.zig");
 const linear_slab = @import("../../mem/linear_slab.zig");
 const decoder = @import("decoder.zig");
 
@@ -18,7 +18,7 @@ const Opcode = op_mod.Opcode;
 
 const StackEntry = struct {
     val: ValueId,
-    ty: ir_types.IrType,
+    ty: srk_types.SrkType,
 };
 
 const ControlKind = enum(u8) {
@@ -30,7 +30,7 @@ const ControlKind = enum(u8) {
 
 const ControlFrame = struct {
     kind: ControlKind,
-    result_ty: ir_types.IrType,
+    result_ty: srk_types.SrkType,
     result_local: ?u16 = null,
     stack_height: usize,
     br_target: BlockId,
@@ -40,12 +40,12 @@ const ControlFrame = struct {
     unreachable_code: bool = false,
 };
 
-fn readBlockType(r: *decoder.Reader) ?ir_types.IrType {
+fn readBlockType(r: *decoder.Reader) ?srk_types.SrkType {
     const b = r.readByte() orelse return null;
     if (b == 0x40) return .void;
     if ((b >= 0x7B and b <= 0x7F) or b == 0x6F or b == 0x70) {
         const vt: decoder.ValType = @enumFromInt(b);
-        return vt.toIrType();
+        return vt.toSrkType();
     }
     return null;
 }
@@ -54,7 +54,7 @@ pub fn translateFunction(
     arena: *arena_mod.PalArena,
     mod: *const decoder.WasmModule,
     local_func_idx: u32,
-    out_func: *func_mod.IrFunc,
+    out_func: *func_mod.SrkFunc,
 ) errors.VmError {
     if (local_func_idx >= mod.func_type_indices.items.len) return .invalid_function_id;
     const type_idx = mod.func_type_indices.items[local_func_idx];
@@ -64,7 +64,7 @@ pub fn translateFunction(
     const params = mod.typeParams(ft);
     const results = mod.typeResults(ft);
     if (results.len > 1) return .unimplemented;
-    const fn_ret_ty: ir_types.IrType = if (results.len == 1) results[0].toIrType() else .void;
+    const fn_ret_ty: srk_types.SrkType = if (results.len == 1) results[0].toSrkType() else .void;
 
     out_func.* = .{
         .id = mod.imported_func_count + local_func_idx,
@@ -76,14 +76,14 @@ pub fn translateFunction(
     const fn_end_blk = out_func.createBlock(arena) orelse return .out_of_memory;
     out_func.beginBlock(entry_blk);
 
-    var local_types: arena_mod.PalVec(ir_types.IrType) = .{};
+    var local_types: arena_mod.PalVec(srk_types.SrkType) = .{};
     defer local_types.deinit(arena);
     var local_count: u16 = 0;
 
     for (params) |pt| {
-        const ir_ty = pt.toIrType();
-        _ = out_func.emitBlockParam(arena, entry_blk, ir_ty) orelse return .out_of_memory;
-        if (!local_types.append(arena, ir_ty)) return .out_of_memory;
+        const srk_ty = pt.toSrkType();
+        _ = out_func.emitBlockParam(arena, entry_blk, srk_ty) orelse return .out_of_memory;
+        if (!local_types.append(arena, srk_ty)) return .out_of_memory;
         local_count += 1;
     }
 
@@ -92,9 +92,9 @@ pub fn translateFunction(
     for (0..local_decl_groups) |_| {
         const cnt = r.readU32Leb() orelse return .wasm_decode_failed;
         const vt = r.readValType() orelse return .wasm_decode_failed;
-        const ir_ty = vt.toIrType();
+        const srk_ty = vt.toSrkType();
         for (0..cnt) |_| {
-            if (!local_types.append(arena, ir_ty)) return .out_of_memory;
+            if (!local_types.append(arena, srk_ty)) return .out_of_memory;
             local_count += 1;
         }
     }
@@ -463,7 +463,7 @@ pub fn translateFunction(
                 var call_args: [32]ValueId = undefined;
                 sp -= cparams.len;
                 for (0..cparams.len) |i| call_args[i] = stack[sp + i].val;
-                const res_ty: ir_types.IrType = if (cresults.len == 1) cresults[0].toIrType() else .void;
+                const res_ty: srk_types.SrkType = if (cresults.len == 1) cresults[0].toSrkType() else .void;
 
                 const call_val: ValueId = if (func_idx < mod.imported_func_count)
                     out_func.emitCallHost(arena, cur_blk, @intCast(func_idx), res_ty, call_args[0..cparams.len]) orelse return .out_of_memory
@@ -504,7 +504,7 @@ pub fn translateFunction(
                 var call_args: [32]ValueId = undefined;
                 sp -= cparams.len;
                 for (0..cparams.len) |i| call_args[i] = stack[sp + i].val;
-                const res_ty: ir_types.IrType = if (cresults.len == 1) cresults[0].toIrType() else .void;
+                const res_ty: srk_types.SrkType = if (cresults.len == 1) cresults[0].toSrkType() else .void;
 
                 const span_idx: u32 = @intCast(out_func.call_spans.items.len);
                 const arg_start: u32 = @intCast(out_func.arg_pool.items.len);
@@ -588,7 +588,7 @@ pub fn translateFunction(
             0x23 => { // global.get
                 const idx = r.readU32Leb() orelse return .wasm_decode_failed;
                 if (idx >= mod.globals.items.len or sp >= stack.len) return .wasm_validation_failed;
-                const ty = mod.globals.items[idx].val_type.toIrType();
+                const ty = mod.globals.items[idx].val_type.toSrkType();
                 const v = out_func.appendInst(arena, cur_blk, .{
                     .op = .global_get,
                     .ty = ty,
@@ -626,7 +626,7 @@ pub fn translateFunction(
                     0x35 => .lin_load32_u,
                     else => unreachable,
                 };
-                const ty: ir_types.IrType = switch (b) {
+                const ty: srk_types.SrkType = switch (b) {
                     0x28, 0x2C, 0x2D, 0x2E, 0x2F => .i32,
                     0x29, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35 => .i64,
                     0x2A => .f32,
@@ -796,7 +796,7 @@ pub fn translateFunction(
             0x67, 0x68, 0x69, 0x79, 0x7A, 0x7B => {
                 if (sp == 0) return .wasm_validation_failed;
                 const x = stack[sp - 1].val;
-                const ty: ir_types.IrType = if (b >= 0x79) .i64 else .i32;
+                const ty: srk_types.SrkType = if (b >= 0x79) .i64 else .i32;
                 const op: Opcode = switch (b) {
                     0x67, 0x79 => .clz,
                     0x68, 0x7A => .ctz,
@@ -869,7 +869,7 @@ pub fn translateFunction(
             0x8B...0x91, 0x99...0x9F => {
                 if (sp == 0) return .wasm_validation_failed;
                 const x = stack[sp - 1].val;
-                const ty: ir_types.IrType = if (b >= 0x99) .f64 else .f32;
+                const ty: srk_types.SrkType = if (b >= 0x99) .f64 else .f32;
                 const norm: u8 = if (b >= 0x99) b - 14 else b;
                 const op: Opcode = switch (norm) {
                     0x8B => .fabs,
@@ -894,7 +894,7 @@ pub fn translateFunction(
                 if (sp < 2) return .wasm_validation_failed;
                 const rhs = stack[sp - 1].val;
                 const lhs = stack[sp - 2].val;
-                const ty: ir_types.IrType = if (b >= 0xA0) .f64 else .f32;
+                const ty: srk_types.SrkType = if (b >= 0xA0) .f64 else .f32;
                 const norm: u8 = if (b >= 0xA0) b - 14 else b;
                 const op: Opcode = switch (norm) {
                     0x92 => .fadd,
@@ -914,7 +914,7 @@ pub fn translateFunction(
             0xA7...0xC4 => {
                 if (sp == 0) return .wasm_validation_failed;
                 const x = stack[sp - 1].val;
-                const op_ty: struct { op: Opcode, ty: ir_types.IrType } = switch (b) {
+                const op_ty: struct { op: Opcode, ty: srk_types.SrkType } = switch (b) {
                     0xA7 => .{ .op = .trunc, .ty = .i32 }, // i32.wrap_i64
                     0xA8, 0xAA => .{ .op = .fcvt_to_sint, .ty = .i32 },
                     0xA9, 0xAB => .{ .op = .fcvt_to_uint, .ty = .i32 },
@@ -955,7 +955,7 @@ pub fn translateFunction(
                         if (sp == 0) return .wasm_validation_failed;
                         const x = stack[sp - 1].val;
                         const is_signed = (sub & 1) == 0;
-                        const res_ty: ir_types.IrType = if (sub >= 4) .i64 else .i32;
+                        const res_ty: srk_types.SrkType = if (sub >= 4) .i64 else .i32;
                         const op: Opcode = if (is_signed) .fcvt_to_sint_sat else .fcvt_to_uint_sat;
                         const v = out_func.appendInst(arena, cur_blk, .{
                             .op = op,
@@ -1013,9 +1013,9 @@ pub fn translateFunction(
 pub const WasmInstance = struct {
     arena: ?*arena_mod.PalArena = null,
     mod: ?*const decoder.WasmModule = null,
-    funcs: []func_mod.IrFunc = &.{},
+    funcs: []func_mod.SrkFunc = &.{},
     translated: []bool = &.{},
-    func_ptrs: []*const func_mod.IrFunc = &.{},
+    func_ptrs: []*const func_mod.SrkFunc = &.{},
     jit_entries: []usize = &.{},
     globals: []u64 = &.{},
     func_table: []u32 = &.{},
@@ -1034,12 +1034,12 @@ pub const WasmInstance = struct {
 
         const n_funcs = mod.codes.items.len;
         if (n_funcs > 0) {
-            inst.funcs = arena.allocSlice(func_mod.IrFunc, n_funcs) orelse return .{ .err = .out_of_memory };
+            inst.funcs = arena.allocSlice(func_mod.SrkFunc, n_funcs) orelse return .{ .err = .out_of_memory };
             inst.translated = arena.allocSlice(bool, n_funcs) orelse {
                 arena.freeSlice(inst.funcs);
                 return .{ .err = .out_of_memory };
             };
-            inst.func_ptrs = arena.allocSlice(*const func_mod.IrFunc, n_funcs) orelse {
+            inst.func_ptrs = arena.allocSlice(*const func_mod.SrkFunc, n_funcs) orelse {
                 arena.freeSlice(inst.translated);
                 arena.freeSlice(inst.funcs);
                 return .{ .err = .out_of_memory };
@@ -1106,7 +1106,7 @@ pub const WasmInstance = struct {
         return .{ .ok = inst };
     }
 
-    pub fn ensureTranslated(self: *WasmInstance, local_idx: u32) ?*const func_mod.IrFunc {
+    pub fn ensureTranslated(self: *WasmInstance, local_idx: u32) ?*const func_mod.SrkFunc {
         if (local_idx >= self.funcs.len) {
             self.last_translate_err = .invalid_function_id;
             return null;
@@ -1124,7 +1124,7 @@ pub const WasmInstance = struct {
         return &self.funcs[local_idx];
     }
 
-    pub fn lazyResolveCallback(ctx_ptr: ?*anyopaque, local_idx: u32) ?*const func_mod.IrFunc {
+    pub fn lazyResolveCallback(ctx_ptr: ?*anyopaque, local_idx: u32) ?*const func_mod.SrkFunc {
         const self: *WasmInstance = @ptrCast(@alignCast(ctx_ptr orelse return null));
         return self.ensureTranslated(local_idx);
     }
@@ -1144,8 +1144,8 @@ pub const WasmInstance = struct {
 
 test "WASM frontend executes loops, if/else with results, br_table, and globals end-to-end" {
     const interp_frame = @import("../../interp/frame.zig");
-    const interp_dispatch = @import("../../interp/dispatch.zig");
-    const ir_verify = @import("../../ir/verify.zig");
+    const interp_despatch = @import("../../interp/despatch.zig");
+    const srk_verify = @import("../../srk/verify.zig");
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
@@ -1192,19 +1192,19 @@ test "WASM frontend executes loops, if/else with results, br_table, and globals 
     defer inst.deinit(&arena);
 
     const entry_fn = inst.ensureTranslated(0).?;
-    try std.testing.expect(ir_verify.verifyFunc(entry_fn) == null);
+    try std.testing.expect(srk_verify.verifyFunc(entry_fn) == null);
 
     var fiber: interp_frame.Fiber = .{};
     defer fiber.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, entry_fn, &.{6}, 0, false));
 
-    var env: interp_dispatch.InterpEnv = .{
+    var env: interp_despatch.InterpEnv = .{
         .arena = &arena,
         .funcs = inst.func_ptrs,
         .lazy_ctx = &inst,
         .lazy_resolve_fn = WasmInstance.lazyResolveCallback,
     };
-    try std.testing.expectEqual(interp_frame.FiberState.completed, interp_dispatch.runFiber(&env, &fiber));
+    try std.testing.expectEqual(interp_frame.FiberState.completed, interp_despatch.runFiber(&env, &fiber));
     try std.testing.expectEqual(@as(u64, 720), fiber.return_value); // 6! = 720
 }
 

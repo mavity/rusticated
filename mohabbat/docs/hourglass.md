@@ -83,17 +83,17 @@ mohabbat/
       errors.zig            # Dense enum(u16) error codes (zero @errorName)
       value.zig             # NaN-boxed dyn_val, compressed gc_ref, scalar tags
       context.zig           # VmInstance, VmHelpers, pinned VmCtx layout
-    ir/
+    srk/
       types.zig             # Optional type lattice & narrowing predicates
-      opcode.zig            # Compact 16-byte SSA IrInst & opcode metadata
-      func.zig              # Arena-backed IrFunc, basic blocks, block params
+      opcode.zig            # Compact 16-byte SSA SrkInst & opcode metadata
+      func.zig              # Arena-backed SrkFunc, basic blocks, block params
       safepoint.zig         # SafepointTable, deopt slot maps, GC bitmaps
       verify.zig            # Dominance, SSA type, and safepoint invariants
       print.zig             # Deterministic text/HTML SSA Resume kernel dumper for tests
     interp/
       bytecode.zig          # Register-allocated linear bytecode for Cold Interpreter
       frame.zig             # Heap-allocated InterpFrame, v128 bank, root bitmap
-      dispatch.zig          # PC-relative switch loop & profiling counters
+      despatch.zig          # PC-relative switch loop & profiling counters
       ic.zig                # Monomorphic/polymorphic inline cache records
       suspend.zig           # Safepoint capture, fiber park, & resume logic
     jit/
@@ -142,9 +142,9 @@ mohabbat/
 
 ### Value Representation & Type Lattice
 
-Every SSA value carries an explicit `IrType` drawn from a small, closed lattice separating GC-traced references from raw machine values:
+Every SSA value carries an explicit `SrkType` drawn from a small, closed lattice separating GC-traced references from raw machine values:
 
-| `IrType` | Width | GC Traced | Primary Producers | Representation |
+| `SrkType` | Width | GC Traced | Primary Producers | Representation |
 | --- | ---: | :---: | --- | --- |
 | `i32`, `i64` | 32 / 64 b | No | WASM, ARM64, Go, specialized JS/Py | Unboxed two's-complement integer |
 | `f32`, `f64` | 32 / 64 b | No | WASM, ARM64, Go, specialized JS/Py | Unboxed IEEE-754 floating point |
@@ -166,25 +166,25 @@ Storing raw 48-bit host pointers inside NaN-boxed `f64` values breaks on Linux 5
 
 ### Flat SSA Instruction Format
 
-Inspired by LuaJIT's linear `IRIns` array (`external/luajit/src/lj_ir.h`) and Go SSA's compact `AuxInt` split (`external/go/src/cmd/compile/internal/ssa/value.go`), instructions avoid pointer-chasing graphs altogether. Every `IrFunc` owns a contiguous `[]IrInst` slice in a bump arena:
+Inspired by LuaJIT's linear `IRIns` array (`external/luajit/src/lj_ir.h`) and Go SSA's compact `AuxInt` split (`external/go/src/cmd/compile/internal/ssa/value.go`), instructions avoid pointer-chasing graphs altogether. Every `SrkFunc` owns a contiguous `[]SrkInst` slice in a bump arena:
 
 ```zig
 pub const ValueId = enum(u32) { none = 0, _ };
 
-pub const IrInst = extern struct {
+pub const SrkInst = extern struct {
     op: Opcode,          // u16: dense semantic opcode
-    ty: IrType,          // u8:  result type in the lattice
+    ty: SrkType,         // u8:  result type in the lattice
     flags: InstFlags,    // u8:  commutative, can_fault, is_safepoint, etc.
     arg0: ValueId,       // u32: first SSA operand (or constant/aux index)
     arg1: ValueId,       // u32: second SSA operand (or block/call arg span index)
     aux: u32,            // u32: immediate i32, IC slot ID, offset, or side-table index
 };
 comptime {
-    if (@sizeOf(IrInst) != 16) @compileError("IrInst must be 16 bytes");
+    if (@sizeOf(SrkInst) != 16) @compileError("SrkInst must be 16 bytes");
 }
 ```
 
-Basic blocks (`IrBlock`) store `(first_inst: u32, inst_count: u32, param_start: u32, param_count: u16, succ_count: u16, succ0: BlockId, succ1: BlockId)` using block parameters rather than variable-arity `phi` instruction nodes, keeping instruction width fixed at 16 bytes and simplifying critical-edge splitting prior to register allocation.
+Basic blocks (`SrkBlock`) store `(first_inst: u32, inst_count: u32, param_start: u32, param_count: u16, succ_count: u16, succ0: BlockId, succ1: BlockId)` using block parameters rather than variable-arity `phi` instruction nodes, keeping instruction width fixed at 16 bytes and simplifying critical-edge splitting prior to register allocation.
 
 ### Opcode Families
 
@@ -202,7 +202,7 @@ Suspension is never encoded as colored `async`/`await` state machines in the SSA
 ```zig
 pub const SafepointEntry = extern struct {
     native_pc_rel: u32,   // Byte offset from compiled function start
-    ir_inst_idx: u32,     // Exact IrInst / Cold Interpreter resume PC
+    srk_inst_idx: u32,    // Exact SrkInst / Cold Interpreter resume PC
     deopt_map_off: u32,   // Offset into compactPhysLoc[] reconstructing InterpFrame slots
     gc_bitmap_off: u32,   // Offset into bit-packed live gc_ref / dyn_val bitmap
     live_slots: u16,      // Number of live abstract frame slots
@@ -218,7 +218,7 @@ Because JS property getters, Node `fs.readFileSync`, Python async coroutines, Ba
 
 ### Cold Interpreter
 
-The **Cold Interpreter** executes lowered `IrFunc` register bytecode immediately with zero compilation latency:
+The **Cold Interpreter** executes lowered `SrkFunc` register bytecode immediately with zero compilation latency:
 
 - **Heap-allocated `InterpFrame` chains:** Activation records live in a bump-chunked fiber stack arena inside PAL RW memory—never on the native C/Zig call stack or WASM execution stack. Suspending a deep cross-language call chain (e.g., Bash → Python → JS → WASM `"env"` read) costs storing one pointer to the top `InterpFrame` on the `SuspendedFiber`.
 - **Frame layout:** Each frame holds a header (`prev_frame`, `func_id`, `pc`, `return_reg`, `hotness_ptr`), a contiguous `[]u64` slot file (storing scalars, compressed `gc_ref`s, and `dyn_val`s), an optional side `[]v128` vector bank for SIMD-using functions, and a compact type-tag bitvector so the GC identifies `gc_ref` and `dyn_val` slots precisely without conservative scanning.
@@ -226,7 +226,7 @@ The **Cold Interpreter** executes lowered `IrFunc` register bytecode immediately
 
 ### Dynamic Despatch Lowering JIT
 
-When a function's entry or loop back-edge hotness counter crosses threshold (and the PAL supports executable code emission or dynamic Wasm compilation), the **Dynamic Despatch Lowering JIT** compiles the `IrFunc` through a lean, compile-speed-first pipeline modeled on `external/go/src/cmd/compile/internal/ssa`:
+When a function's entry or loop back-edge hotness counter crosses threshold (and the PAL supports executable code emission or dynamic Wasm compilation), the **Dynamic Despatch Lowering JIT** compiles the `SrkFunc` through a lean, compile-speed-first pipeline modeled on `external/go/src/cmd/compile/internal/ssa`:
 
 - **Inline-Cache Speculation & Inlining:** Reads recorded `InlineCacheSlot` shapes/types from the **Cold Interpreter**, inserts `guard_tag` / `guard_shape` / `guard_itab` checks, unboxes `dyn_val` loops into typed `i32`/`f64`/`gc_ref` SSA values, and inlines tiny monomorphic callees.
 - **Generic Algebraic & Guard Rewrite (`generic.rules`):** Runs build-time-generated Zig pattern matchers folding constants, strength-reducing multiplies/divides, simplifying `box(unbox(x))` / `unbox(box(x))` pairs, and canonicalizing comparisons.
@@ -235,7 +235,7 @@ When a function's entry or loop back-edge hotness counter crosses threshold (and
 - **Target Lowering Rewrite (`aarch64.rules` / `x86_64.rules` / `wasm.rules`):** Lowers generic SSA ops into target-specific addressing modes (`base + index << scale + disp` on AMD64, shifted/extended register + scaled immediate offsets on ARM64, stackified local trees on WASM).
 - **Safepoint Liveness & Snapshot Analysis (`liveness.zig`):** Backward bitvector dataflow (`external/go/src/cmd/compile/internal/liveness/plive.go` + LuaJIT `lj_snap.c`) computing exact live `gc_ref`/`dyn_val` bitmaps at every safepoint and compact deopt value maps for every guard exit and host call.
 - **Greedy Single-Pass Register Allocation (`regalloc.zig`):** Linear-scan greedy allocator (`external/go/src/cmd/compile/internal/ssa/regalloc.go` design) over split-critical-edge blocks, spilling the value with the farthest next use and emitting edge shuffle moves without iterative graph coloring.
-- **Machine / Wasm Code Emission:** Emits directly into `CodeBuf`, appends the packed `SafepointTable` immediately after the function's constant/jump pool, flips pages RX via `PalAbiTable.protect_mem(..., MEM_CODE_EXEC_RX)`, calls `PalAbiTable.flush_icache`, and installs the entry pointer on `IrFunc`.
+- **Machine / Wasm Code Emission:** Emits directly into `CodeBuf`, appends the packed `SafepointTable` immediately after the function's constant/jump pool, flips pages RX via `PalAbiTable.protect_mem(..., MEM_CODE_EXEC_RX)`, calls `PalAbiTable.flush_icache`, and installs the entry pointer on `SrkFunc`.
 
 #### Pinned Register Convention & Shared Deopt / Suspend Stub
 

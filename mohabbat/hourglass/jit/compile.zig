@@ -8,9 +8,9 @@ const builtin = @import("builtin");
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
 const errors = @import("../core/errors.zig");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
-const safepoint = @import("../ir/safepoint.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
+const safepoint = @import("../srk/safepoint.zig");
 const codebuf = @import("../backend/codebuf.zig");
 const a64 = @import("../backend/aarch64.zig");
 const x64 = @import("../backend/x86_64.zig");
@@ -91,7 +91,7 @@ inline fn a64EmitStoreStackSlot(
     return out.emitU32(arena, a64.encodeStrUoff64(val_reg, .x0, 0));
 }
 
-inline fn constImmVal(f: *const func_mod.IrFunc, v: op_mod.ValueId) ?u64 {
+inline fn constImmVal(f: *const func_mod.SrkFunc, v: op_mod.ValueId) ?u64 {
     if (v.isNone()) return null;
     const ci = f.getInst(v);
     if (ci.op == .const_i32) return @as(u64, ci.aux);
@@ -174,7 +174,7 @@ fn emitAArch64Epilogue(
 
 fn emitAArch64(
     arena: *arena_mod.PalArena,
-    f: *const func_mod.IrFunc,
+    f: *const func_mod.SrkFunc,
     live: *liveness.LivenessInfo,
     ra: *const regalloc.RegAllocResult,
     out: *codebuf.CodeBuf,
@@ -407,7 +407,7 @@ fn emitAArch64(
         while (i < end) : (i += 1) {
             const inst = f.insts.items[i];
             if (inst.flags.is_safepoint and sp_cursor < live.entries.items.len) {
-                if (live.entries.items[sp_cursor].ir_inst_idx == i) {
+                if (live.entries.items[sp_cursor].srk_inst_idx == i) {
                     live.entries.items[sp_cursor].native_pc_rel = out.len();
                     sp_cursor += 1;
                 }
@@ -432,7 +432,7 @@ fn emitAArch64(
                     if (err != .none) return err;
                 },
                 .local_get => {
-                    if (inst.aux >= n_locals) return .invalid_ir;
+                    if (inst.aux >= n_locals) return .invalid_srk;
                     var hit_pin: ?a64.Reg = null;
                     for (0..pinned_count) |pi| {
                         if (pinned_local_id[pi] == inst.aux) {
@@ -450,7 +450,7 @@ fn emitAArch64(
                     }
                 },
                 .local_set => {
-                    if (inst.aux >= n_locals) return .invalid_ir;
+                    if (inst.aux >= n_locals) return .invalid_srk;
                     var hit_pin: ?a64.Reg = null;
                     for (0..pinned_count) |pi| {
                         if (pinned_local_id[pi] == inst.aux) {
@@ -1329,7 +1329,7 @@ fn emitX86_64Epilogue(
 
 fn emitX86_64(
     arena: *arena_mod.PalArena,
-    f: *const func_mod.IrFunc,
+    f: *const func_mod.SrkFunc,
     live: *liveness.LivenessInfo,
     ra: *const regalloc.RegAllocResult,
     out: *codebuf.CodeBuf,
@@ -1446,7 +1446,7 @@ fn emitX86_64(
         while (i < end) : (i += 1) {
             const inst = f.insts.items[i];
             if (inst.flags.is_safepoint and sp_cursor < live.entries.items.len) {
-                if (live.entries.items[sp_cursor].ir_inst_idx == i) {
+                if (live.entries.items[sp_cursor].srk_inst_idx == i) {
                     live.entries.items[sp_cursor].native_pc_rel = out.len();
                     sp_cursor += 1;
                 }
@@ -1983,7 +1983,7 @@ fn emitX86_64(
 
 /// Fast non-mutating eligibility check for direct C-ABI native leaf JIT calls.
 /// Excludes ops that require pinned `VmCtx`, trap guards, or host callbacks.
-pub fn canJitCompileLeaf(f: *const func_mod.IrFunc, arch: regalloc.TargetArch) bool {
+pub fn canJitCompileLeaf(f: *const func_mod.SrkFunc, arch: regalloc.TargetArch) bool {
     if (f.param_count > 4) return false;
     if (f.result_type != .void and f.result_type != .i32 and f.result_type != .i64) return false;
     const n_locals: u32 = @max(f.local_count, f.param_count);
@@ -2044,7 +2044,7 @@ pub fn canJitCompileLeaf(f: *const func_mod.IrFunc, arch: regalloc.TargetArch) b
 /// (`fn(*VmCtx, [*]const u64) callconv(pal_cc) u64`).
 /// Lifts `param_count <= 4`, `frame_bytes <= 4080`, and `inst_count <= 512` caps,
 /// and enables linear memory & globals directly inside compiled native code.
-pub fn canJitCompileWithCtx(f: *const func_mod.IrFunc, arch: regalloc.TargetArch) bool {
+pub fn canJitCompileWithCtx(f: *const func_mod.SrkFunc, arch: regalloc.TargetArch) bool {
     if (f.result_type != .void and f.result_type != .i32 and f.result_type != .i64) return false;
     const n_insts: u32 = @intCast(f.insts.items.len);
     if (n_insts == 0 or n_insts > 65536) return false;
@@ -2136,7 +2136,7 @@ pub fn canJitCompileWithCtx(f: *const func_mod.IrFunc, arch: regalloc.TargetArch
 /// Runs the full Dynamic Despatch Lowering JIT pipeline using the pinned `VmCtx` uniform ABI.
 pub fn compileFuncWithCtx(
     arena: *arena_mod.PalArena,
-    f: *func_mod.IrFunc,
+    f: *func_mod.SrkFunc,
     arch: regalloc.TargetArch,
 ) errors.Result(CompiledFunc) {
     return compileFuncInner(arena, f, arch, true);
@@ -2145,7 +2145,7 @@ pub fn compileFuncWithCtx(
 /// Runs the full Dynamic Despatch Lowering JIT pipeline on `f` and emits native code for `arch`.
 pub fn compileFunc(
     arena: *arena_mod.PalArena,
-    f: *func_mod.IrFunc,
+    f: *func_mod.SrkFunc,
     arch: regalloc.TargetArch,
 ) errors.Result(CompiledFunc) {
     return compileFuncInner(arena, f, arch, false);
@@ -2153,7 +2153,7 @@ pub fn compileFunc(
 
 fn compileFuncInner(
     arena: *arena_mod.PalArena,
-    f: *func_mod.IrFunc,
+    f: *func_mod.SrkFunc,
     arch: regalloc.TargetArch,
     use_vmctx_abi: bool,
 ) errors.Result(CompiledFunc) {
@@ -2204,7 +2204,7 @@ test "Dynamic Despatch Lowering JIT compiles WASM factorial loop for aarch64 and
     const wasm_dec = @import("../frontend/wasm/decoder.zig");
     const wasm_tr = @import("../frontend/wasm/translate.zig");
     const interp_frame = @import("../interp/frame.zig");
-    const interp_dispatch = @import("../interp/dispatch.zig");
+    const interp_despatch = @import("../interp/despatch.zig");
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
@@ -2235,7 +2235,7 @@ test "Dynamic Despatch Lowering JIT compiles WASM factorial loop for aarch64 and
     defer mod.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, wasm_dec.decodeModule(&arena, &fact_wasm, &mod));
 
-    var ir_fn: func_mod.IrFunc = .{};
+    var ir_fn: func_mod.SrkFunc = .{};
     defer ir_fn.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, wasm_tr.translateFunction(&arena, &mod, 0, &ir_fn));
 
@@ -2263,14 +2263,14 @@ test "Dynamic Despatch Lowering JIT compiles WASM factorial loop for aarch64 and
         const jit_entry: JitFn = @ptrCast(@alignCast(page));
 
         const cases = [_]i32{ 0, 1, 5, 6, 10 };
-        const funcs = [_]*const func_mod.IrFunc{&ir_fn};
-        var env: interp_dispatch.InterpEnv = .{ .arena = &arena, .funcs = &funcs };
+        const funcs = [_]*const func_mod.SrkFunc{&ir_fn};
+        var env: interp_despatch.InterpEnv = .{ .arena = &arena, .funcs = &funcs };
 
         for (cases) |n| {
             var fiber: interp_frame.Fiber = .{};
             defer fiber.deinit(&arena);
             try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, &ir_fn, &.{@as(u64, @as(u32, @bitCast(n)))}, 0, false));
-            try std.testing.expectEqual(interp_frame.FiberState.completed, interp_dispatch.runFiber(&env, &fiber));
+            try std.testing.expectEqual(interp_frame.FiberState.completed, interp_despatch.runFiber(&env, &fiber));
 
             const interp_ans: i32 = @bitCast(@as(u32, @truncate(fiber.return_value)));
             const jit_ans = jit_entry(n);
@@ -2284,7 +2284,7 @@ test "Dynamic Despatch Lowering JIT compiles bounds-checked lin_load, lin_store,
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 2, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 2, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const addr = f.emitBlockParam(&arena, b0, .i32).?;
@@ -2327,7 +2327,7 @@ test "canJitCompileLeaf accepts select and shifts on both aarch64 and x86_64" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 3, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 3, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const x = f.emitBlockParam(&arena, b0, .i32).?;
@@ -2363,7 +2363,7 @@ test "Pinned VmCtx uniform JIT ABI runs 6-param linear-memory & global function 
     defer arena.deinit();
 
     // (a, b, c, d, e, addr) -> linear[addr+8] = a+b+c+d+e; global[0] = linear[addr+8]; return global[0];
-    var f: func_mod.IrFunc = .{ .id = 4, .param_count = 6, .local_count = 6, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 4, .param_count = 6, .local_count = 6, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const a = f.emitBlockParam(&arena, b0, .i32).?;
@@ -2426,7 +2426,7 @@ test "x86_64 VmCtx lin_load/lin_store OOB traps store trap_code and pop r15 befo
     defer arena.deinit();
 
     // (addr, val) -> linear[addr] = val; return linear[addr];
-    var f: func_mod.IrFunc = .{ .id = 5, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 5, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const addr = f.emitBlockParam(&arena, b0, .i32).?;
@@ -2467,7 +2467,7 @@ test "Large JIT frame (>4KB) emits stack probes and runs cleanly on aarch64" {
     defer arena.deinit();
 
     // 700 locals = 5600 bytes (> 4096) -> must probe guard pages on both arches.
-    var f: func_mod.IrFunc = .{ .id = 6, .param_count = 1, .local_count = 700, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 6, .param_count = 1, .local_count = 700, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p0 = f.emitBlockParam(&arena, b0, .i32).?;
@@ -2510,7 +2510,7 @@ test "JIT compiles br_table, sub-word linear loads/stores, and globals on both a
     defer arena.deinit();
 
     // (sel, val) -> store8(0, val), store16(4, val), switch(sel) { 0 => load8_u(0), 1 => load8_s(0), _ => load16_u(4) }
-    var f: func_mod.IrFunc = .{ .id = 7, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 7, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const b_c0 = f.createBlock(&arena).?;
@@ -2590,7 +2590,7 @@ test "Inline SoftTlb JIT compiles tlb_store/tlb_load for both aarch64 and x86_64
     defer arena.deinit();
 
     // (va, val) -> tlb_store64(va, val); return tlb_load64(va);
-    var f: func_mod.IrFunc = .{ .id = 8, .param_count = 2, .local_count = 2, .result_type = .i64 };
+    var f: func_mod.SrkFunc = .{ .id = 8, .param_count = 2, .local_count = 2, .result_type = .i64 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const va = f.emitBlockParam(&arena, b0, .i64).?;

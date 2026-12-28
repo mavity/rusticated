@@ -8,11 +8,11 @@ const arena_mod = @import("../core/arena.zig");
 const errors = @import("../core/errors.zig");
 const relptr = @import("../core/relptr.zig");
 const linear_slab = @import("../mem/linear_slab.zig");
-const dispatch = @import("../interp/dispatch.zig");
+const despatch = @import("../interp/despatch.zig");
 const wasm_decoder = @import("../frontend/wasm/decoder.zig");
 const mount_user = @import("mount_user.zig");
 const virtual_io = @import("virtual_io.zig");
-const spawn_dispatch = @import("spawn_dispatch.zig");
+const spawn_despatch = @import("spawn_despatch.zig");
 
 pub const EnvImportId = enum(u8) {
     host_panic = 0,
@@ -130,7 +130,7 @@ pub const WasmEnvAdapter = struct {
     child_abi: ?*const pal_abi.PalAbiTable = null,
     linear_mem: ?*linear_slab.LinearSlab = null,
     user_mounts: mount_user.UserMountTable = .{},
-    child_mgr: spawn_dispatch.ChildProcManager = .{},
+    child_mgr: spawn_despatch.ChildProcManager = .{},
     /// Maps WASM imported func index -> `EnvImportId`.
     import_map: []EnvImportId = &.{},
     exited: bool = false,
@@ -180,10 +180,10 @@ pub const WasmEnvAdapter = struct {
         self.import_map = &.{};
     }
 
-    pub fn hostBridge(self: *WasmEnvAdapter) dispatch.HostBridge {
+    pub fn hostBridge(self: *WasmEnvAdapter) despatch.HostBridge {
         return .{
             .ctx = self,
-            .call_fn = dispatchCallback,
+            .call_fn = despatchCallback,
         };
     }
 
@@ -201,12 +201,12 @@ pub const WasmEnvAdapter = struct {
         return @ptrCast(@alignCast(bytes.ptr));
     }
 
-    fn dispatchCallback(
+    fn despatchCallback(
         ctx_ptr: ?*anyopaque,
         host_id: u16,
         args: []const u64,
         out_val: *u64,
-    ) dispatch.HostCallOutcome {
+    ) despatch.HostCallOutcome {
         const self: *WasmEnvAdapter = @ptrCast(@alignCast(ctx_ptr orelse return .trap));
         if (host_id >= self.import_map.len) return .trap;
         const imp = self.import_map[host_id];

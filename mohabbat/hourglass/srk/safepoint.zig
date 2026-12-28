@@ -31,7 +31,7 @@ pub const PhysLoc = extern struct {
 
 pub const SafepointEntry = extern struct {
     native_pc_rel: u32, // Byte offset from compiled function start
-    ir_inst_idx: u32, // Exact IrInst / Cold Interpreter resume PC
+    srk_inst_idx: u32, // Exact SrkInst / Cold Interpreter resume PC
     deopt_map_off: u32, // Start index into `PhysLoc[]`
     gc_bitmap_off: u32, // Start byte offset into bit-packed GC root bitmap
     live_slots: u16, // Number of `PhysLoc` entries for this safepoint
@@ -82,9 +82,9 @@ pub const SafepointTable = struct {
 
 test "SafepointTable finds entries by PC offset and decodes GC root bitmaps" {
     const entries = [_]SafepointEntry{
-        .{ .native_pc_rel = 0x10, .ir_inst_idx = 3, .deopt_map_off = 0, .gc_bitmap_off = 0, .live_slots = 2, .flags = @intFromEnum(SafepointKind.poll) },
-        .{ .native_pc_rel = 0x28, .ir_inst_idx = 9, .deopt_map_off = 2, .gc_bitmap_off = 1, .live_slots = 1, .flags = @intFromEnum(SafepointKind.host_call) },
-        .{ .native_pc_rel = 0x44, .ir_inst_idx = 15, .deopt_map_off = 3, .gc_bitmap_off = 2, .live_slots = 1, .flags = @intFromEnum(SafepointKind.guard_exit) },
+        .{ .native_pc_rel = 0x10, .srk_inst_idx = 3, .deopt_map_off = 0, .gc_bitmap_off = 0, .live_slots = 2, .flags = @intFromEnum(SafepointKind.poll) },
+        .{ .native_pc_rel = 0x28, .srk_inst_idx = 9, .deopt_map_off = 2, .gc_bitmap_off = 1, .live_slots = 1, .flags = @intFromEnum(SafepointKind.host_call) },
+        .{ .native_pc_rel = 0x44, .srk_inst_idx = 15, .deopt_map_off = 3, .gc_bitmap_off = 2, .live_slots = 1, .flags = @intFromEnum(SafepointKind.guard_exit) },
     };
     const locs = [_]PhysLoc{
         .{ .slot_idx = 0, .kind = .gpr, .is_gc_traced = 0, .location = 0 },
@@ -101,7 +101,7 @@ test "SafepointTable finds entries by PC offset and decodes GC root bitmaps" {
     };
 
     const hit = table.findByPcRel(0x28).?;
-    try std.testing.expectEqual(@as(u32, 9), hit.ir_inst_idx);
+    try std.testing.expectEqual(@as(u32, 9), hit.srk_inst_idx);
     try std.testing.expectEqual(SafepointKind.host_call, hit.kind());
     try std.testing.expectEqual(@as(usize, 1), table.entryLocs(hit).len);
     try std.testing.expect(table.isSlotGcRoot(hit, 2));

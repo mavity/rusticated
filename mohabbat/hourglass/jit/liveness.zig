@@ -3,9 +3,9 @@
 
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
-const safepoint = @import("../ir/safepoint.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
+const safepoint = @import("../srk/safepoint.zig");
 
 pub const LivenessInfo = struct {
     /// For each SSA instruction index `i`, `last_use[i]` is the highest
@@ -31,7 +31,7 @@ pub const LivenessInfo = struct {
 
 /// Computes SSA live ranges (`last_use`) and builds precise GC-root bitmaps
 /// at every safepoint instruction in `f`.
-pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?LivenessInfo {
+pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.SrkFunc) ?LivenessInfo {
     const n = f.insts.items.len;
     const last_use = arena.allocSlice(u32, n) orelse return null;
     for (0..n) |i| last_use[i] = @intCast(i);
@@ -137,7 +137,7 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?L
 
         if (!info.entries.append(arena, .{
             .native_pc_rel = 0,
-            .ir_inst_idx = sp_idx,
+            .srk_inst_idx = sp_idx,
             .deopt_map_off = 0,
             .gc_bitmap_off = bm_off,
             .live_slots = live_count,
@@ -155,7 +155,7 @@ test "analyzeLiveness records precise GC-root bitmaps across safepoints" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .result_type = .gc_ref };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .result_type = .gc_ref };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p_int = f.emitBlockParam(&arena, b0, .i32).?;
@@ -177,7 +177,7 @@ test "analyzeLiveness prunes dyn_val slots marked not_gcref from GC bitmap" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 2, .param_count = 2, .result_type = .dyn_val };
+    var f: func_mod.SrkFunc = .{ .id = 2, .param_count = 2, .result_type = .dyn_val };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p_num = f.emitBlockParam(&arena, b0, .dyn_val).?;

@@ -10,8 +10,8 @@ const arena_mod = @import("../core/arena.zig");
 const context_mod = @import("../core/context.zig");
 const errors = @import("../core/errors.zig");
 const value_mod = @import("../core/value.zig");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
 const frame_mod = @import("frame.zig");
 const linear_slab = @import("../mem/linear_slab.zig");
 const soft_tlb_mod = @import("../mem/soft_tlb.zig");
@@ -32,14 +32,14 @@ pub const HostBridge = struct {
     call_fn: ?*const fn (?*anyopaque, u16, []const u64, *u64) HostCallOutcome = null,
 };
 
-pub const LazyResolveFn = *const fn (?*anyopaque, u32) ?*const func_mod.IrFunc;
+pub const LazyResolveFn = *const fn (?*anyopaque, u32) ?*const func_mod.SrkFunc;
 pub const TlbFillFn = *const fn (?*anyopaque, u64, soft_tlb_mod.AccessKind) ?u64;
 pub const IcGetPropFn = *const fn (?*anyopaque, u64, u32) u64;
 pub const IcSetPropFn = *const fn (?*anyopaque, u64, u32, u64) bool;
 
 pub const InterpEnv = struct {
     arena: *arena_mod.PalArena,
-    funcs: []const *const func_mod.IrFunc = &.{},
+    funcs: []const *const func_mod.SrkFunc = &.{},
     lazy_ctx: ?*anyopaque = null,
     lazy_resolve_fn: ?LazyResolveFn = null,
     globals: []u64 = &.{},
@@ -61,7 +61,7 @@ pub const InterpEnv = struct {
     jit_helpers: context_mod.VmHelpers = .{},
     jit_helpers_ready: bool = false,
 
-    pub inline fn resolveFunc(self: *const InterpEnv, idx: u32) ?*const func_mod.IrFunc {
+    pub inline fn resolveFunc(self: *const InterpEnv, idx: u32) ?*const func_mod.SrkFunc {
         if (self.lazy_resolve_fn) |rf| {
             return rf(self.lazy_ctx, idx);
         }
@@ -80,7 +80,7 @@ fn invokeCalleeFromJit(
     vm_ctx: *context_mod.VmCtx,
     env: *InterpEnv,
     func_idx: u32,
-    callee: *const func_mod.IrFunc,
+    callee: *const func_mod.SrkFunc,
     args: []const u64,
 ) u64 {
     if (vm_ctx.jit_call_depth >= 512) {
@@ -100,7 +100,7 @@ fn invokeCalleeFromJit(
     }
 
     const fiber = env.active_fiber orelse {
-        vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_ir);
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.invalid_srk);
         return 0;
     };
     const saved_depth = fiber.call_depth;
@@ -352,13 +352,13 @@ pub fn buildVmCtx(env: *InterpEnv, out: *context_mod.VmCtx) void {
 pub fn tryCallJitWithCtx(
     env: *InterpEnv,
     func_idx: u32,
-    callee_const: *const func_mod.IrFunc,
+    callee_const: *const func_mod.SrkFunc,
     args: []const u64,
     existing_ctx: ?*context_mod.VmCtx,
 ) JitCallOutcome {
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return .fallback;
     const cache = env.jit_cache orelse return .fallback;
-    const callee: *func_mod.IrFunc = @constCast(callee_const);
+    const callee: *func_mod.SrkFunc = @constCast(callee_const);
 
     if (callee.jit_state == .rejected) return .fallback;
 
@@ -451,7 +451,7 @@ pub fn tryCallJitWithCtx(
 fn tryCallJit(
     env: *InterpEnv,
     func_idx: u32,
-    callee_const: *const func_mod.IrFunc,
+    callee_const: *const func_mod.SrkFunc,
     args: []const u64,
 ) JitCallOutcome {
     return tryCallJitWithCtx(env, func_idx, callee_const, args, null);
@@ -555,7 +555,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
 
     while (true) {
         if (frame.pc >= insts.len) {
-            return trapFiber(fiber, .invalid_ir);
+            return trapFiber(fiber, .invalid_srk);
         }
 
         const idx = frame.pc;
@@ -581,19 +581,19 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 frame.slots[idx] = 0;
             },
             .local_get => {
-                if (inst.aux >= frame.locals.len) return trapFiber(fiber, .invalid_ir);
+                if (inst.aux >= frame.locals.len) return trapFiber(fiber, .invalid_srk);
                 frame.slots[idx] = frame.locals[inst.aux];
             },
             .local_set => {
-                if (inst.aux >= frame.locals.len) return trapFiber(fiber, .invalid_ir);
+                if (inst.aux >= frame.locals.len) return trapFiber(fiber, .invalid_srk);
                 frame.locals[inst.aux] = a0;
             },
             .global_get => {
-                if (inst.aux >= env.globals.len) return trapFiber(fiber, .invalid_ir);
+                if (inst.aux >= env.globals.len) return trapFiber(fiber, .invalid_srk);
                 frame.slots[idx] = env.globals[inst.aux];
             },
             .global_set => {
-                if (inst.aux >= env.globals.len) return trapFiber(fiber, .invalid_ir);
+                if (inst.aux >= env.globals.len) return trapFiber(fiber, .invalid_srk);
                 env.globals[inst.aux] = a0;
             },
 
@@ -1234,9 +1234,9 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 if (inst.flags.has_edge_args) {
                     const es = func.edge_spans.items[inst.aux];
                     const target_idx = es.target_block;
-                    if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
+                    if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_srk);
                     const tgt_blk = func.blocks.items[target_idx];
-                    if (es.count > arg_scratch.len or es.count > tgt_blk.param_count) return trapFiber(fiber, .invalid_ir);
+                    if (es.count > arg_scratch.len or es.count > tgt_blk.param_count) return trapFiber(fiber, .invalid_srk);
                     for (0..es.count) |i| {
                         arg_scratch[i] = frame.slots[func.arg_pool.items[es.start + i].index()];
                     }
@@ -1250,7 +1250,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                     frame.pc = tgt_blk.first_inst;
                 } else {
                     const target_idx = inst.aux;
-                    if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
+                    if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_srk);
                     if (target_idx <= frame.block_idx and func.jit_state == .cold) {
                         @constCast(func).jit_hits +|= 1;
                     }
@@ -1263,12 +1263,12 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 const take_true = asU32(a0) != 0;
                 const target = if (take_true) blk.succ0 else blk.succ1;
                 if (target.isNone() or target.index() >= func.blocks.items.len) {
-                    return trapFiber(fiber, .invalid_ir);
+                    return trapFiber(fiber, .invalid_srk);
                 }
                 const tgt_blk = func.blocks.items[target.index()];
                 if (take_true and inst.flags.has_edge_args) {
                     const es = func.edge_spans.items[inst.aux];
-                    if (es.count > arg_scratch.len or es.count > tgt_blk.param_count) return trapFiber(fiber, .invalid_ir);
+                    if (es.count > arg_scratch.len or es.count > tgt_blk.param_count) return trapFiber(fiber, .invalid_srk);
                     for (0..es.count) |i| {
                         arg_scratch[i] = frame.slots[func.arg_pool.items[es.start + i].index()];
                     }
@@ -1289,7 +1289,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                     func.br_targets.items[tbl.start + sel]
                 else
                     tbl.default_target;
-                if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_ir);
+                if (target_idx >= func.blocks.items.len) return trapFiber(fiber, .invalid_srk);
                 frame.block_idx = target_idx;
                 frame.pc = func.blocks.items[target_idx].first_inst;
             },
@@ -1299,7 +1299,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 if (tbl_idx >= env.func_table.len) return trapFiber(fiber, .invalid_function_id);
                 const target_fn = env.func_table[tbl_idx];
                 const callee = env.resolveFunc(target_fn) orelse return trapFiber(fiber, .invalid_function_id);
-                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_ir);
+                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_srk);
                 for (0..span.count) |i| {
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
@@ -1327,7 +1327,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
             .call => {
                 const span = func.call_spans.items[inst.aux];
                 const callee = env.resolveFunc(span.target_id) orelse return trapFiber(fiber, .invalid_function_id);
-                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_ir);
+                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_srk);
                 for (0..span.count) |i| {
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
@@ -1354,7 +1354,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
             },
             .call_host => {
                 const span = func.call_spans.items[inst.aux];
-                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_ir);
+                if (span.count > arg_scratch.len) return trapFiber(fiber, .invalid_srk);
                 for (0..span.count) |i| {
                     const arg_v = func.arg_pool.items[span.start + i];
                     arg_scratch[i] = frame.slots[arg_v.index()];
@@ -1422,7 +1422,7 @@ test "Cold Interpreter executes linear memory ops, nested calls, and async host 
     defer slab.deinit();
 
     // Callee (id 0): stores arg0 at linear[0], calls async host(7, arg0), adds linear[0] + host_result.
-    var callee: func_mod.IrFunc = .{ .id = 0, .param_count = 1, .result_type = .i32 };
+    var callee: func_mod.SrkFunc = .{ .id = 0, .param_count = 1, .result_type = .i32 };
     defer callee.deinit(&arena);
     const cb0 = callee.createBlock(&arena).?;
     const cp0 = callee.emitBlockParam(&arena, cb0, .i32).?;
@@ -1447,7 +1447,7 @@ test "Cold Interpreter executes linear memory ops, nested calls, and async host 
     _ = callee.emitRet(&arena, cb0, sum).?;
 
     // Caller (id 1): calls callee(30) and adds 12.
-    var caller: func_mod.IrFunc = .{ .id = 1, .param_count = 0, .result_type = .i32 };
+    var caller: func_mod.SrkFunc = .{ .id = 1, .param_count = 0, .result_type = .i32 };
     defer caller.deinit(&arena);
     const mb0 = caller.createBlock(&arena).?;
     const c30 = caller.emitConstI32(&arena, mb0, 30).?;
@@ -1478,7 +1478,7 @@ test "Cold Interpreter executes linear memory ops, nested calls, and async host 
     };
     var host_state: HostState = .{};
 
-    const funcs = [_]*const func_mod.IrFunc{ &callee, &caller };
+    const funcs = [_]*const func_mod.SrkFunc{ &callee, &caller };
     var env: InterpEnv = .{
         .arena = &arena,
         .funcs = &funcs,
@@ -1548,7 +1548,7 @@ test "JIT trap propagates directly without duplicating side effects in Cold Inte
     defer jit_cache.deinit();
 
     // Callee: increments linear[0] by 1, then writes out of bounds at 0x20000 (128KB > 64KB).
-    var callee: func_mod.IrFunc = .{ .id = 0, .param_count = 0, .local_count = 0, .result_type = .void };
+    var callee: func_mod.SrkFunc = .{ .id = 0, .param_count = 0, .local_count = 0, .result_type = .void };
     defer callee.deinit(&arena);
     const cb0 = callee.createBlock(&arena).?;
     const addr0 = callee.emitConstI32(&arena, cb0, 0).?;
@@ -1561,7 +1561,7 @@ test "JIT trap propagates directly without duplicating side effects in Cold Inte
     _ = callee.emitRet(&arena, cb0, .none).?;
 
     // Caller: calls callee once.
-    var caller: func_mod.IrFunc = .{ .id = 1, .param_count = 0, .local_count = 0, .result_type = .void };
+    var caller: func_mod.SrkFunc = .{ .id = 1, .param_count = 0, .local_count = 0, .result_type = .void };
     defer caller.deinit(&arena);
     const mb0 = caller.createBlock(&arena).?;
     const span_idx: u32 = @intCast(caller.call_spans.items.len);
@@ -1569,7 +1569,7 @@ test "JIT trap propagates directly without duplicating side effects in Cold Inte
     _ = caller.appendInst(&arena, mb0, .{ .op = .call, .ty = .void, .flags = op_mod.Opcode.call.defaultFlags(), .aux = span_idx }).?;
     _ = caller.emitRet(&arena, mb0, .none).?;
 
-    const funcs = [_]*const func_mod.IrFunc{ &callee, &caller };
+    const funcs = [_]*const func_mod.SrkFunc{ &callee, &caller };
     var env: InterpEnv = .{
         .arena = &arena,
         .funcs = &funcs,
@@ -1632,7 +1632,7 @@ test "JIT caller invokes .call and .call_indirect preserving live values across 
     defer jit_cache.deinit();
 
     // func 0: double(x) = x + x
-    var f_dbl: func_mod.IrFunc = .{ .id = 0, .param_count = 1, .local_count = 1, .result_type = .i32 };
+    var f_dbl: func_mod.SrkFunc = .{ .id = 0, .param_count = 1, .local_count = 1, .result_type = .i32 };
     defer f_dbl.deinit(&arena);
     const db0 = f_dbl.createBlock(&arena).?;
     const dx = f_dbl.emitBlockParam(&arena, db0, .i32).?;
@@ -1640,7 +1640,7 @@ test "JIT caller invokes .call and .call_indirect preserving live values across 
     _ = f_dbl.emitRet(&arena, db0, d2).?;
 
     // func 1 (JIT'd!): compute(a, b) = (a + 10) + double(b) + call_indirect(0, a)
-    var f_comp: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .local_count = 2, .result_type = .i32 };
+    var f_comp: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .local_count = 2, .result_type = .i32 };
     defer f_comp.deinit(&arena);
     const cb0 = f_comp.createBlock(&arena).?;
     const ca = f_comp.emitBlockParam(&arena, cb0, .i32).?;
@@ -1663,7 +1663,7 @@ test "JIT caller invokes .call and .call_indirect preserving live values across 
     _ = f_comp.emitRet(&arena, cb0, sum2).?;
 
     // func 2 (wrapper): calls func 1(7, 5) -> (7+10) + 10 + 14 = 41
-    var f_main: func_mod.IrFunc = .{ .id = 2, .param_count = 0, .local_count = 0, .result_type = .i32 };
+    var f_main: func_mod.SrkFunc = .{ .id = 2, .param_count = 0, .local_count = 0, .result_type = .i32 };
     defer f_main.deinit(&arena);
     const mb0 = f_main.createBlock(&arena).?;
     const c7 = f_main.emitConstI32(&arena, mb0, 7).?;
@@ -1676,7 +1676,7 @@ test "JIT caller invokes .call and .call_indirect preserving live values across 
     const mr = f_main.appendInst(&arena, mb0, .{ .op = .call, .ty = .i32, .flags = op_mod.Opcode.call.defaultFlags(), .aux = m_idx }).?;
     _ = f_main.emitRet(&arena, mb0, mr).?;
 
-    const funcs = [_]*const func_mod.IrFunc{ &f_dbl, &f_comp, &f_main };
+    const funcs = [_]*const func_mod.SrkFunc{ &f_dbl, &f_comp, &f_main };
     const tbl = [_]u32{0};
     var env: InterpEnv = .{
         .arena = &arena,

@@ -33,7 +33,7 @@ export fn hourglass_wasm_selfcheck() i32 {
     });
     defer arena.deinit();
 
-    var f: hg.ir_func.IrFunc = .{ .id = 0, .param_count = 2, .result_type = .i32 };
+    var f: hg.srk_func.SrkFunc = .{ .id = 0, .param_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
 
     const b0 = f.createBlock(&arena) orelse return -1;
@@ -42,7 +42,7 @@ export fn hourglass_wasm_selfcheck() i32 {
     const sum = f.emitBinary(&arena, b0, .add, .i32, p0, p1) orelse return -4;
     _ = f.emitRet(&arena, b0, sum) orelse return -5;
 
-    if (hg.ir_verify.verifyFunc(&f) != null) return -6;
+    if (hg.srk_verify.verifyFunc(&f) != null) return -6;
     const v = hg.value.DynVal.fromInt32(1234);
     return v.asInt32() orelse -7;
 }
@@ -65,7 +65,7 @@ export fn hourglass_wasm_emit_factorial() i32 {
     });
     defer arena.deinit();
 
-    var f: hg.ir_func.IrFunc = .{ .id = 0, .param_count = 1, .local_count = 2, .result_type = .i32 };
+    var f: hg.srk_func.SrkFunc = .{ .id = 0, .param_count = 1, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
 
     const b_entry = f.createBlock(&arena) orelse return -1;
@@ -151,7 +151,7 @@ export fn hourglass_wasm_emit_arm64_loop() i32 {
     for (insns, 0..) |w, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], w, .little);
     if (mmu.copyIn(&phys, &tlb, code_va, &raw) != .none) return -14;
 
-    var f: hg.ir_func.IrFunc = .{};
+    var f: hg.srk_func.SrkFunc = .{};
     defer f.deinit(&arena);
     const lerr = hg.arm64_translate.liftBasicBlock(&arena, &mmu, &phys, &tlb, code_va, &f);
     if (lerr != .none) return -20 - @as(i32, @intFromEnum(lerr));

@@ -3,12 +3,12 @@
 //! compact arena-free open-addressed hash table.
 
 const std = @import("std");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
 
 const ValueId = op_mod.ValueId;
 
-fn isPureForCse(inst: op_mod.IrInst) bool {
+fn isPureForCse(inst: op_mod.SrkInst) bool {
     if (inst.flags.has_side_effect or inst.flags.is_safepoint or inst.flags.can_fault) return false;
     return switch (inst.op) {
         .nop, .block_param, .local_get, .global_get, .lin_memory_size => false,
@@ -16,7 +16,7 @@ fn isPureForCse(inst: op_mod.IrInst) bool {
     };
 }
 
-fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
+fn replaceAllUses(f: *func_mod.SrkFunc, old_v: ValueId, new_v: ValueId) void {
     for (f.insts.items) |*inst| {
         if (inst.arg0 == old_v) inst.arg0 = new_v;
         if (inst.arg1 == old_v) inst.arg1 = new_v;
@@ -29,7 +29,7 @@ fn replaceAllUses(f: *func_mod.IrFunc, old_v: ValueId, new_v: ValueId) void {
     }
 }
 
-fn hashInst(inst: op_mod.IrInst) usize {
+fn hashInst(inst: op_mod.SrkInst) usize {
     var a0: u32 = @intFromEnum(inst.arg0);
     var a1: u32 = @intFromEnum(inst.arg1);
     if (inst.flags.commutative and a0 > a1) {
@@ -45,7 +45,7 @@ fn hashInst(inst: op_mod.IrInst) usize {
     return @truncate(h ^ (h >> 32));
 }
 
-fn sameExpr(a: op_mod.IrInst, b: op_mod.IrInst) bool {
+fn sameExpr(a: op_mod.SrkInst, b: op_mod.SrkInst) bool {
     if (a.op != b.op or a.ty != b.ty or a.aux != b.aux) return false;
     if (a.arg0 == b.arg0 and a.arg1 == b.arg1) return true;
     if (a.flags.commutative and a.arg0 == b.arg1 and a.arg1 == b.arg0) return true;
@@ -53,7 +53,7 @@ fn sameExpr(a: op_mod.IrInst, b: op_mod.IrInst) bool {
 }
 
 /// Runs block-local value-numbering CSE in O(N) time. Returns the count of eliminated ops.
-pub fn runCse(f: *func_mod.IrFunc) u32 {
+pub fn runCse(f: *func_mod.SrkFunc) u32 {
     const TABLE_SIZE: usize = 256;
     const TABLE_MASK: usize = TABLE_SIZE - 1;
     var table: [TABLE_SIZE]ValueId = undefined;
@@ -133,7 +133,7 @@ test "runCse eliminates duplicate pure and commutative expressions" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const x = f.emitBlockParam(&arena, b0, .i32).?;

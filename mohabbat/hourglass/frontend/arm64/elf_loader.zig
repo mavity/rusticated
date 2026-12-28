@@ -101,7 +101,7 @@ pub fn loadElf64(
     bytes: []const u8,
     base_override: u64,
 ) errors.Result(LoadedElf) {
-    if (!isElf64AArch64(bytes)) return .{ .err = .invalid_ir };
+    if (!isElf64AArch64(bytes)) return .{ .err = .invalid_srk };
 
     const e_type = std.mem.readInt(u16, bytes[16..18], .little);
     const e_entry = std.mem.readInt(u64, bytes[24..32], .little);
@@ -109,9 +109,9 @@ pub fn loadElf64(
     const e_phentsize = std.mem.readInt(u16, bytes[54..56], .little);
     const e_phnum = std.mem.readInt(u16, bytes[56..58], .little);
 
-    if (e_phentsize < 56) return .{ .err = .invalid_ir };
-    const ph_end = std.math.add(u64, e_phoff, @as(u64, e_phentsize) * @as(u64, e_phnum)) catch return .{ .err = .invalid_ir };
-    if (ph_end > bytes.len) return .{ .err = .invalid_ir };
+    if (e_phentsize < 56) return .{ .err = .invalid_srk };
+    const ph_end = std.math.add(u64, e_phoff, @as(u64, e_phentsize) * @as(u64, e_phnum)) catch return .{ .err = .invalid_srk };
+    if (ph_end > bytes.len) return .{ .err = .invalid_srk };
 
     const load_bias: u64 = if (e_type == ET_DYN) (if (base_override != 0) base_override else PIE_BASE) else 0;
 
@@ -139,14 +139,14 @@ pub fn loadElf64(
         if (p_type == PT_PHDR) {
             res.phdr_va = load_bias +% p_vaddr;
         } else if (p_type == PT_INTERP and p_filesz > 0) {
-            if (p_offset + p_filesz > bytes.len) return .{ .err = .invalid_ir };
+            if (p_offset + p_filesz > bytes.len) return .{ .err = .invalid_srk };
             var sl = bytes[@intCast(p_offset)..@intCast(p_offset + p_filesz)];
             while (sl.len > 0 and sl[sl.len - 1] == 0) sl = sl[0 .. sl.len - 1];
             const cp = @min(sl.len, res.interp_buf.len);
             @memcpy(res.interp_buf[0..cp], sl[0..cp]);
             res.interp_len = cp;
         } else if (p_type == PT_LOAD and p_memsz > 0) {
-            if (p_offset + p_filesz > bytes.len) return .{ .err = .invalid_ir };
+            if (p_offset + p_filesz > bytes.len) return .{ .err = .invalid_srk };
             const seg_va = load_bias +% p_vaddr;
             if (!saw_load) {
                 first_load_va = seg_va;
