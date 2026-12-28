@@ -314,7 +314,7 @@ pub const LinuxGuest = struct {
     tlb: soft_tlb.SoftTlb,
     cpu: [CpuSlots.TOTAL_SLOTS]u64 = @splat(0),
     blocks: arena_mod.PalVec(CachedBlock) = .{},
-    block_l1: [4096]u32 = @splat(0), // O(1) direct-mapped cache: (pc >> 2) & 4095 -> index + 1
+    block_l1: [65536]u32 = @splat(0), // O(1) direct-mapped cache: (pc >> 2) & 65535 -> index + 1
     pid: u32 = 1,
     ppid: u32 = 0,
     exited: bool = false,
@@ -2296,18 +2296,23 @@ pub const LinuxGuest = struct {
     }
 
     fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.IrFunc {
-        const slot: usize = @intCast((pc >> 2) & 0xFFF);
-        const cached = self.block_l1[slot];
-        if (cached != 0) {
+        const mask: usize = self.block_l1.len - 1;
+        const base_slot: usize = @intCast((pc >> 2) & mask);
+        // 8-way linear probe in O(1) open-addressed block table.
+        var p: usize = 0;
+        while (p < 8) : (p += 1) {
+            const slot = (base_slot + p) & mask;
+            const cached = self.block_l1[slot];
+            if (cached == 0) break;
             const idx: usize = cached - 1;
             if (idx < self.blocks.items.len and self.blocks.items[idx].pc == pc) {
                 return &self.blocks.items[idx].func;
             }
         }
-        // Fallback scan in case of L1 collision.
+        // Fallback scan in case all 8 probe slots are occupied.
         for (self.blocks.items, 0..) |*b, idx| {
             if (b.pc == pc) {
-                self.block_l1[slot] = @intCast(idx + 1);
+                self.block_l1[base_slot] = @intCast(idx + 1);
                 return &b.func;
             }
         }
@@ -2322,7 +2327,17 @@ pub const LinuxGuest = struct {
             f.deinit(self.arena);
             return null;
         }
-        self.block_l1[slot] = @intCast(new_idx + 1);
+        var stored = false;
+        p = 0;
+        while (p < 8) : (p += 1) {
+            const slot = (base_slot + p) & mask;
+            if (self.block_l1[slot] == 0) {
+                self.block_l1[slot] = @intCast(new_idx + 1);
+                stored = true;
+                break;
+            }
+        }
+        if (!stored) self.block_l1[base_slot] = @intCast(new_idx + 1);
         return &self.blocks.items[new_idx].func;
     }
 
@@ -2468,7 +2483,7 @@ pub const LinuxGuest = struct {
             .tlb_fill_fn = tlbFillCallback,
             .host = .{ .ctx = self, .call_fn = svcCallback },
             .jit_cache = self.jit_cache,
-            .jit_threshold = 4,
+            .jit_threshold = 32,
         };
 
         var vm_ctx: context_mod.VmCtx = undefined;

@@ -123,6 +123,76 @@ fn mountAwareSeek(ov: *pal_abi.Overlapped, h: u64, off: i64, whence: u32) callco
     hg.context.abi().seek(ov, h, off, whence);
 }
 
+fn mountAwareWrite(ov: *pal_abi.Overlapped, h: u64, buf: [*]const u8, len: usize) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
+                if (rg.env_adapter.user_mounts.findByHandle(oh.mount_handle)) |m| {
+                    rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, m, pal_abi.MOUNT_OP_WRITE, oh.fid, oh.handle, oh.offset, 0, @truncate(len), buf[0..len], ov, null, 0);
+                    return;
+                }
+            }
+        }
+    }
+    hg.context.abi().write(ov, h, buf, len);
+}
+
+fn mountAwareHandleTruncate(ov: *pal_abi.Overlapped, h: u64, size: i64) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
+                if (rg.env_adapter.user_mounts.findByHandle(oh.mount_handle)) |m| {
+                    rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, m, pal_abi.MOUNT_OP_TRUNCATE, oh.fid, oh.handle, if (size < 0) 0 else @intCast(size), 0, 0, &.{}, ov, null, 0);
+                    return;
+                }
+            }
+        }
+    }
+    hg.context.abi().handle_truncate(ov, h, size);
+}
+
+fn mountAwarePathMkdir(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, mode: u32) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            const path = path_ptr[0..len];
+            if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
+                rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_MKDIR, 0, 0, 0, mode, 0, hit.rel, ov, null, 0);
+                return;
+            }
+        }
+    }
+    hg.context.abi().path_mkdir(ov, path_ptr, len, mode);
+}
+
+fn mountAwarePathRemove(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, flags: u32) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            const path = path_ptr[0..len];
+            if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
+                rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_REMOVE, 0, 0, 0, flags, 0, hit.rel, ov, null, 0);
+                return;
+            }
+        }
+    }
+    hg.context.abi().path_remove(ov, path_ptr, len, flags);
+}
+
+fn mountAwarePathRename(ov: *pal_abi.Overlapped, old_ptr: [*]const u8, old_len: usize, new_ptr: [*]const u8, new_len: usize) callconv(pal_abi.pal_cc) void {
+    if (rootGuestPtr()) |rg| {
+        if (rg.env_adapter.user_mounts.findForPath(old_ptr[0..old_len]) != null or
+            rg.env_adapter.user_mounts.findForPath(new_ptr[0..new_len]) != null)
+        {
+            hg.virtual_io.completeOverlapped(ov, pal_abi.ERROR_ROFS, 0, 0);
+            return;
+        }
+    }
+    hg.context.abi().path_rename(ov, old_ptr, old_len, new_ptr, new_len);
+}
+
 fn mountAwareHandleClose(h: u64) callconv(pal_abi.pal_cc) void {
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
@@ -264,6 +334,11 @@ fn bootRootGuest(g: *hg.context.RuntimeGlobals) void {
     guest.child_abi.path_stat = &mountAwarePathStat;
     guest.child_abi.path_readlink = &mountAwarePathReadlink;
     guest.child_abi.seek = &mountAwareSeek;
+    guest.child_abi.write = &mountAwareWrite;
+    guest.child_abi.handle_truncate = &mountAwareHandleTruncate;
+    guest.child_abi.path_mkdir = &mountAwarePathMkdir;
+    guest.child_abi.path_remove = &mountAwarePathRemove;
+    guest.child_abi.path_rename = &mountAwarePathRename;
     guest.child_abi.handle_close = &mountAwareHandleClose;
     guest.env_adapter.child_abi = &guest.child_abi;
     guest.jit_cache = hg.jit_code_cache.JitCodeCache.init(makePalJitBacking());
