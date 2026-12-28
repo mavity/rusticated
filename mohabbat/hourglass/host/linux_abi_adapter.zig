@@ -6,6 +6,7 @@
 const std = @import("std");
 const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
+const context_mod = @import("../core/context.zig");
 const errors = @import("../core/errors.zig");
 const func_mod = @import("../ir/func.zig");
 const soft_tlb = @import("../mem/soft_tlb.zig");
@@ -2378,7 +2379,15 @@ pub const LinuxGuest = struct {
             .tlb_fill_fn = tlbFillCallback,
             .host = .{ .ctx = self, .call_fn = svcCallback },
             .jit_cache = self.jit_cache,
+            .jit_threshold = 4,
         };
+
+        var vm_ctx: context_mod.VmCtx = undefined;
+        var vm_ctx_ready = false;
+        if (self.jit_cache != null) {
+            dispatch.buildVmCtx(&env, &vm_ctx);
+            vm_ctx_ready = true;
+        }
 
         var fiber: frame_mod.Fiber = .{};
         defer fiber.deinit(self.arena);
@@ -2390,6 +2399,24 @@ pub const LinuxGuest = struct {
                 self.last_error = .tlb_fault;
                 return .trapped;
             };
+            if (vm_ctx_ready) {
+                vm_ctx.trap_code = 0;
+                switch (dispatch.tryCallJitWithCtx(&env, 0, blk_fn, &.{}, &vm_ctx)) {
+                    .ok => {
+                        if (self.thread_state == .waiting_io) return .suspended;
+                        if (self.thread_state == .waiting_child) return .yielded;
+                        if ((count & 255) == 255) {
+                            _ = self.switchToNextRunnableThread();
+                        }
+                        continue;
+                    },
+                    .trap => |err| {
+                        self.last_error = err;
+                        return .trapped;
+                    },
+                    .fallback => {},
+                }
+            }
             fiber.top_frame = null;
             fiber.call_depth = 0;
             const perr = fiber.pushFrame(self.arena, blk_fn, &.{}, 0, false);
@@ -2406,8 +2433,8 @@ pub const LinuxGuest = struct {
                 if (self.thread_state == .waiting_child) return .yielded;
                 return .suspended;
             }
-            // Cooperative time-slice rotation across CLONE_VM threads every 8 blocks.
-            if ((count & 7) == 7) {
+            // Cooperative time-slice rotation across CLONE_VM threads every 256 blocks.
+            if ((count & 255) == 255) {
                 _ = self.switchToNextRunnableThread();
             }
         }

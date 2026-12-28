@@ -157,6 +157,7 @@ fn bootRootGuest(g: *hg.context.RuntimeGlobals) void {
     if (env_res.isErr()) panicMsg(env_res.err.message());
     guest.env_adapter = env_res.ok;
     guest.jit_cache = hg.jit_code_cache.JitCodeCache.init(makePalJitBacking());
+    guest.env_adapter.child_mgr.jit_cache = &guest.jit_cache;
 
     const sel = selectEntry(&guest.mod);
     guest.entry_kind = sel.kind;

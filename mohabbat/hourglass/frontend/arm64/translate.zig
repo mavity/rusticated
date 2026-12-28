@@ -822,7 +822,17 @@ pub fn liftBasicBlock(
             },
             .b_cond => |d| {
                 const c = emitEvalCond(arena, out_func, b0, d.cond) orelse return .out_of_memory;
-                const t_pc = out_func.emitConstI64(arena, b0, @bitCast(cur_pc +% @as(u64, @bitCast(d.offset)))) orelse return .out_of_memory;
+                const target = cur_pc +% @as(u64, @bitCast(d.offset));
+                if (target == start_pc and count > 0) {
+                    const b_exit = out_func.createBlock(arena) orelse return .out_of_memory;
+                    _ = out_func.emitBrIf(arena, b0, c, b0, b_exit) orelse return .out_of_memory;
+                    out_func.beginBlock(b_exit);
+                    const f_pc = out_func.emitConstI64(arena, b_exit, @bitCast(next_pc)) orelse return .out_of_memory;
+                    if (!emitSetSlot(arena, out_func, b_exit, CpuSlots.PC, f_pc)) return .out_of_memory;
+                    _ = out_func.emitRet(arena, b_exit, f_pc) orelse return .out_of_memory;
+                    return .none;
+                }
+                const t_pc = out_func.emitConstI64(arena, b0, @bitCast(target)) orelse return .out_of_memory;
                 const f_pc = out_func.emitConstI64(arena, b0, @bitCast(next_pc)) orelse return .out_of_memory;
                 const sel = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = t_pc, .arg1 = f_pc, .aux = @intFromEnum(c) }) orelse return .out_of_memory;
                 if (!emitSetSlot(arena, out_func, b0, CpuSlots.PC, sel)) return .out_of_memory;
@@ -837,7 +847,17 @@ pub fn liftBasicBlock(
                 }
                 const zero = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
                 const c = out_func.emitBinary(arena, b0, if (d.is_nz) .icmp_ne else .icmp_eq, .i32, rt, zero) orelse return .out_of_memory;
-                const t_pc = out_func.emitConstI64(arena, b0, @bitCast(cur_pc +% @as(u64, @bitCast(d.offset)))) orelse return .out_of_memory;
+                const target = cur_pc +% @as(u64, @bitCast(d.offset));
+                if (target == start_pc and count > 0) {
+                    const b_exit = out_func.createBlock(arena) orelse return .out_of_memory;
+                    _ = out_func.emitBrIf(arena, b0, c, b0, b_exit) orelse return .out_of_memory;
+                    out_func.beginBlock(b_exit);
+                    const f_pc = out_func.emitConstI64(arena, b_exit, @bitCast(next_pc)) orelse return .out_of_memory;
+                    if (!emitSetSlot(arena, out_func, b_exit, CpuSlots.PC, f_pc)) return .out_of_memory;
+                    _ = out_func.emitRet(arena, b_exit, f_pc) orelse return .out_of_memory;
+                    return .none;
+                }
+                const t_pc = out_func.emitConstI64(arena, b0, @bitCast(target)) orelse return .out_of_memory;
                 const f_pc = out_func.emitConstI64(arena, b0, @bitCast(next_pc)) orelse return .out_of_memory;
                 const sel = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = t_pc, .arg1 = f_pc, .aux = @intFromEnum(c) }) orelse return .out_of_memory;
                 if (!emitSetSlot(arena, out_func, b0, CpuSlots.PC, sel)) return .out_of_memory;
@@ -850,7 +870,17 @@ pub fn liftBasicBlock(
                 const masked = out_func.emitBinary(arena, b0, .bit_and, .i64, rt, mask) orelse return .out_of_memory;
                 const zero = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
                 const c = out_func.emitBinary(arena, b0, if (d.is_nz) .icmp_ne else .icmp_eq, .i32, masked, zero) orelse return .out_of_memory;
-                const t_pc = out_func.emitConstI64(arena, b0, @bitCast(cur_pc +% @as(u64, @bitCast(d.offset)))) orelse return .out_of_memory;
+                const target = cur_pc +% @as(u64, @bitCast(d.offset));
+                if (target == start_pc and count > 0) {
+                    const b_exit = out_func.createBlock(arena) orelse return .out_of_memory;
+                    _ = out_func.emitBrIf(arena, b0, c, b0, b_exit) orelse return .out_of_memory;
+                    out_func.beginBlock(b_exit);
+                    const f_pc = out_func.emitConstI64(arena, b_exit, @bitCast(next_pc)) orelse return .out_of_memory;
+                    if (!emitSetSlot(arena, out_func, b_exit, CpuSlots.PC, f_pc)) return .out_of_memory;
+                    _ = out_func.emitRet(arena, b_exit, f_pc) orelse return .out_of_memory;
+                    return .none;
+                }
+                const t_pc = out_func.emitConstI64(arena, b0, @bitCast(target)) orelse return .out_of_memory;
                 const f_pc = out_func.emitConstI64(arena, b0, @bitCast(next_pc)) orelse return .out_of_memory;
                 const sel = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = t_pc, .arg1 = f_pc, .aux = @intFromEnum(c) }) orelse return .out_of_memory;
                 if (!emitSetSlot(arena, out_func, b0, CpuSlots.PC, sel)) return .out_of_memory;

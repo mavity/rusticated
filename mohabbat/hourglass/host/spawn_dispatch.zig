@@ -8,6 +8,7 @@ const arena_mod = @import("../core/arena.zig");
 const virtual_io = @import("virtual_io.zig");
 const linux_abi = @import("linux_abi_adapter.zig");
 const elf_loader = @import("../frontend/arm64/elf_loader.zig");
+const jit_code_cache = @import("../jit/code_cache.zig");
 
 pub const StdioKind = enum(u8) {
     inherit = 0,
@@ -183,6 +184,7 @@ pub const ChildProcManager = struct {
     vio: virtual_io.VirtualIoTable = .{},
     probes: arena_mod.PalVec(*AsyncSpawnProbe) = .{},
     children: arena_mod.PalVec(?*ChildLinuxProc) = .{},
+    jit_cache: ?*jit_code_cache.JitCodeCache = null,
     did_progress: bool = false,
 
     pub fn deinit(self: *ChildProcManager, arena: *arena_mod.PalArena) void {
@@ -320,6 +322,7 @@ pub const ChildProcManager = struct {
             .arena = arena,
         };
         child.guest.abi = abi;
+        child.guest.jit_cache = self.jit_cache;
         child.guest.write_ctx = child;
         child.guest.write_fn = ChildLinuxProc.onGuestWrite;
         child.guest.read_ctx = child;
@@ -517,7 +520,7 @@ pub const ChildProcManager = struct {
         for (self.children.items) |slot| {
             const c = slot orelse continue;
             if (!c.guest.exited) {
-                const st = c.guest.step(64);
+                const st = c.guest.step(4096);
                 if (st == .exited or st == .yielded or st == .trapped) {
                     self.did_progress = true;
                 }

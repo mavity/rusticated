@@ -253,7 +253,42 @@ fn jitTlbFillSlowBridge(
     };
 }
 
-fn tryCallJitWithCtx(
+pub fn buildVmCtx(env: *InterpEnv, out: *context_mod.VmCtx) void {
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) {
+        out.* = .{ .scratch = &env.jit_scratch };
+        return;
+    }
+    if (!env.jit_helpers_ready) {
+        env.jit_helpers = .{
+            .tlb_fill_slow = @intFromPtr(&jitTlbFillSlowBridge),
+            .host_call_bridge = @intFromPtr(&jitCallHostBridge),
+            .jit_call_direct = @intFromPtr(&jitCallDirectBridge),
+            .jit_call_indirect = @intFromPtr(&jitCallIndirectBridge),
+            .jit_mem_copy = @intFromPtr(&jitMemCopyBridge),
+            .jit_mem_fill = @intFromPtr(&jitMemFillBridge),
+            .jit_mem_grow = @intFromPtr(&jitMemGrowBridge),
+        };
+        env.jit_helpers_ready = true;
+    }
+    out.* = .{
+        .linear_mem_base = if (env.linear_mem) |m| (if (m.base_ptr) |p| @intFromPtr(p) else 0) else 0,
+        .linear_mem_len = if (env.linear_mem) |m| m.committed_bytes else 0,
+        .soft_tlb_table = if (env.soft_tlb) |t| @intFromPtr(t.entries.ptr) else 0,
+        .soft_tlb_mask = if (env.soft_tlb) |t| t.index_mask else 0,
+        .helpers = &env.jit_helpers,
+        .globals_ptr = if (env.globals.len > 0) @intFromPtr(env.globals.ptr) else 0,
+        .globals_len = env.globals.len,
+        .func_table_ptr = if (env.func_table.len > 0) @intFromPtr(env.func_table.ptr) else 0,
+        .func_table_len = env.func_table.len,
+        .scratch = &env.jit_scratch,
+        .trap_code = 0,
+        .env_ptr = @intFromPtr(env),
+        .jit_entries_ptr = if (env.jit_entries.len > 0) @intFromPtr(env.jit_entries.ptr) else 0,
+        .jit_entries_len = env.jit_entries.len,
+    };
+}
+
+pub fn tryCallJitWithCtx(
     env: *InterpEnv,
     func_idx: u32,
     callee_const: *const func_mod.IrFunc,
