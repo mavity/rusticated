@@ -30,6 +30,8 @@ pub const SYS_ioctl: u64 = 29;
 pub const SYS_mkdirat: u64 = 34;
 pub const SYS_unlinkat: u64 = 35;
 pub const SYS_renameat: u64 = 38;
+pub const SYS_statfs: u64 = 43;
+pub const SYS_fstatfs: u64 = 44;
 pub const SYS_ftruncate: u64 = 46;
 pub const SYS_chdir: u64 = 49;
 pub const SYS_openat: u64 = 56;
@@ -56,6 +58,7 @@ pub const SYS_set_robust_list: u64 = 99;
 pub const SYS_nanosleep: u64 = 101;
 pub const SYS_clock_gettime: u64 = 113;
 pub const SYS_clock_getres: u64 = 114;
+pub const SYS_sched_getaffinity: u64 = 123;
 pub const SYS_sched_yield: u64 = 124;
 pub const SYS_kill: u64 = 129;
 pub const SYS_tgkill: u64 = 131;
@@ -63,12 +66,14 @@ pub const SYS_sigaltstack: u64 = 132;
 pub const SYS_rt_sigaction: u64 = 134;
 pub const SYS_rt_sigprocmask: u64 = 135;
 pub const SYS_rt_sigreturn: u64 = 139;
+pub const SYS_times: u64 = 153;
 pub const SYS_setpgid: u64 = 154;
 pub const SYS_getpgid: u64 = 155;
 pub const SYS_getsid: u64 = 156;
 pub const SYS_setsid: u64 = 157;
 pub const SYS_uname: u64 = 160;
 pub const SYS_getrlimit: u64 = 163;
+pub const SYS_getrusage: u64 = 165;
 pub const SYS_umask: u64 = 166;
 pub const SYS_prctl: u64 = 167;
 pub const SYS_gettimeofday: u64 = 169;
@@ -94,6 +99,7 @@ pub const SYS_getsockopt: u64 = 209;
 pub const SYS_shutdown: u64 = 210;
 pub const SYS_brk: u64 = 214;
 pub const SYS_munmap: u64 = 215;
+pub const SYS_mremap: u64 = 216;
 pub const SYS_clone: u64 = 220;
 pub const SYS_execve: u64 = 221;
 pub const SYS_mmap: u64 = 222;
@@ -104,6 +110,7 @@ pub const SYS_wait4: u64 = 260;
 pub const SYS_prlimit64: u64 = 261;
 pub const SYS_renameat2: u64 = 276;
 pub const SYS_getrandom: u64 = 278;
+pub const SYS_statx: u64 = 291;
 pub const SYS_clone3: u64 = 435;
 
 pub const SIGPAGE_VA: u64 = 0x0000_7FFF_F000_0000;
@@ -297,6 +304,7 @@ pub const LinuxGuest = struct {
     tlb: soft_tlb.SoftTlb,
     cpu: [CpuSlots.TOTAL_SLOTS]u64 = @splat(0),
     blocks: arena_mod.PalVec(CachedBlock) = .{},
+    block_l1: [4096]u32 = @splat(0), // O(1) direct-mapped cache: (pc >> 2) & 4095 -> index + 1
     pid: u32 = 1,
     ppid: u32 = 0,
     exited: bool = false,
@@ -443,7 +451,7 @@ pub const LinuxGuest = struct {
             phys.deinit();
             return null;
         };
-        const tlb_storage = arena.allocSlice(soft_tlb.SoftTlbEntry, 256) orelse {
+        const tlb_storage = arena.allocSlice(soft_tlb.SoftTlbEntry, 1024) orelse {
             var m = mmu;
             m.deinit(arena, &phys, null);
             phys.deinit();
@@ -859,6 +867,7 @@ pub const LinuxGuest = struct {
         };
         for (self.blocks.items) |*b| b.func.deinit(self.arena);
         self.blocks.items.len = 0;
+        @memset(&self.block_l1, 0);
         self.mmu.deinit(self.arena, &self.phys, &self.tlb);
         self.mmu = new_mmu;
         const prog = self.pending_io.exec_prog[0..self.pending_io.exec_prog_len];
@@ -1245,14 +1254,102 @@ pub const LinuxGuest = struct {
                 self.fds[@intCast(a1)] = self.fds[@intCast(a0)];
                 self.cpu[0] = a1;
             },
-            SYS_fcntl, SYS_sched_yield, SYS_set_robust_list, SYS_madvise, SYS_sigaltstack, SYS_prctl, SYS_setpgid, SYS_setsid => {
+            SYS_fcntl => {
+                // a0=fd, a1=cmd, a2=arg
+                if (a0 >= self.fds.len or self.fds[@intCast(a0)].kind == .closed) {
+                    self.cpu[0] = EBADF;
+                    return;
+                }
+                const cmd: u32 = @truncate(a1);
+                switch (cmd) {
+                    0, 1030 => { // F_DUPFD, F_DUPFD_CLOEXEC
+                        const min_fd: usize = @intCast(@min(a2, self.fds.len - 1));
+                        const nfd = self.allocFd(min_fd) orelse {
+                            self.cpu[0] = EMFILE;
+                            return;
+                        };
+                        self.fds[nfd] = self.fds[@intCast(a0)];
+                        self.cpu[0] = nfd;
+                    },
+                    1, 2 => self.cpu[0] = 0, // F_GETFD, F_SETFD
+                    3 => self.cpu[0] = self.fds[@intCast(a0)].flags, // F_GETFL
+                    4 => { // F_SETFL
+                        self.fds[@intCast(a0)].flags = @truncate(a2);
+                        self.cpu[0] = 0;
+                    },
+                    else => self.cpu[0] = 0,
+                }
+            },
+            SYS_sched_yield, SYS_set_robust_list, SYS_madvise, SYS_sigaltstack, SYS_prctl, SYS_setpgid, SYS_setsid => {
                 self.cpu[0] = 0;
+            },
+            SYS_sched_getaffinity => {
+                // Report 1 online CPU (bit 0 set).
+                if (a1 < 8 or a2 == 0) {
+                    self.cpu[0] = EINVAL;
+                    return;
+                }
+                var mask: [8]u8 = @splat(0);
+                mask[0] = 1;
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &mask) == .none) 8 else EFAULT;
+            },
+            SYS_getrusage => {
+                var ru: [144]u8 = @splat(0);
+                self.cpu[0] = if (a1 == 0 or self.mmu.copyIn(&self.phys, &self.tlb, a1, &ru) == .none) 0 else EFAULT;
+            },
+            SYS_times => {
+                var tm: [32]u8 = @splat(0);
+                if (a0 != 0 and self.mmu.copyIn(&self.phys, &self.tlb, a0, &tm) != .none) {
+                    self.cpu[0] = EFAULT;
+                    return;
+                }
+                self.cpu[0] = 0;
+            },
+            SYS_statfs, SYS_fstatfs => {
+                var sf: [120]u8 = @splat(0);
+                std.mem.writeInt(i64, sf[0..8], 0x01021994, .little); // TMPFS_MAGIC
+                std.mem.writeInt(i64, sf[8..16], 4096, .little); // f_bsize
+                std.mem.writeInt(u64, sf[16..24], self.phys.totalBytes() / 4096, .little); // f_blocks
+                std.mem.writeInt(u64, sf[24..32], self.phys.freeBytes() / 4096, .little); // f_bfree
+                std.mem.writeInt(u64, sf[32..40], self.phys.freeBytes() / 4096, .little); // f_bavail
+                std.mem.writeInt(i64, sf[64..72], 255, .little); // f_namelen
+                std.mem.writeInt(i64, sf[72..80], 4096, .little); // f_frsize
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &sf) == .none) 0 else EFAULT;
+            },
+            SYS_statx => {
+                // a0=dirfd, a1=pathname, a2=flags, a3=mask, a4=statxbuf
+                var sx: [256]u8 = @splat(0);
+                std.mem.writeInt(u32, sx[0..4], 0x7FF, .little); // STATX_BASIC_STATS
+                std.mem.writeInt(u32, sx[4..8], 4096, .little); // stx_blksize
+                std.mem.writeInt(u32, sx[16..20], 1, .little); // stx_nlink
+                std.mem.writeInt(u16, sx[28..30], 0o100644, .little); // stx_mode
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a4, &sx) == .none) 0 else EFAULT;
             },
             SYS_getpgid, SYS_getsid => self.cpu[0] = 1,
             SYS_umask => self.cpu[0] = 0o022,
             SYS_personality => self.cpu[0] = 0,
             SYS_ioctl => {
-                self.cpu[0] = ENOTTY;
+                // a0=fd, a1=req, a2=arg
+                const req: u32 = @truncate(a1);
+                switch (req) {
+                    0x5413 => { // TIOCGWINSZ
+                        var ws: [8]u8 = @splat(0);
+                        std.mem.writeInt(u16, ws[0..2], 24, .little);
+                        std.mem.writeInt(u16, ws[2..4], 80, .little);
+                        self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &ws) == .none) 0 else EFAULT;
+                    },
+                    0x5451, 0x5421 => self.cpu[0] = 0, // FIOCLEX, FIONBIO
+                    0x541B => { // FIONREAD
+                        var n_avail: u32 = 0;
+                        if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .pipe_read) {
+                            n_avail = @intCast(self.pipes[self.fds[@intCast(a0)].pipe_idx].len);
+                        }
+                        var nb: [4]u8 = undefined;
+                        std.mem.writeInt(u32, &nb, n_avail, .little);
+                        self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &nb) == .none) 0 else EFAULT;
+                    },
+                    else => self.cpu[0] = ENOTTY,
+                }
             },
             SYS_clock_gettime, SYS_gettimeofday => {
                 var ts: [16]u8 = @splat(0);
@@ -1862,8 +1959,8 @@ pub const LinuxGuest = struct {
             },
             SYS_sysinfo => {
                 var si: [112]u8 = @splat(0);
-                std.mem.writeInt(u64, si[32..40], self.phys.mem.len, .little); // totalram
-                std.mem.writeInt(u64, si[40..48], self.phys.mem.len - self.phys.next_frame, .little); // freeram
+                std.mem.writeInt(u64, si[32..40], self.phys.totalBytes(), .little); // totalram
+                std.mem.writeInt(u64, si[40..48], self.phys.freeBytes(), .little); // freeram
                 std.mem.writeInt(u32, si[104..108], 1, .little); // mem_unit
                 self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a0, &si) == .none) 0 else EFAULT;
             },
@@ -1904,7 +2001,38 @@ pub const LinuxGuest = struct {
             },
             SYS_munmap => {
                 self.mmu.unmapRange(&self.phys, &self.tlb, a0, a1);
+                @memset(&self.block_l1, 0);
                 self.cpu[0] = 0;
+            },
+            SYS_mremap => {
+                // a0=old_addr, a1=old_size, a2=new_size, a3=flags
+                const old_sz = std.mem.alignForward(u64, @max(a1, 1), sv48.PAGE);
+                const new_sz = std.mem.alignForward(u64, @max(a2, 1), sv48.PAGE);
+                if (new_sz <= old_sz) {
+                    if (new_sz < old_sz) {
+                        self.mmu.unmapRange(&self.phys, &self.tlb, a0 + new_sz, old_sz - new_sz);
+                        @memset(&self.block_l1, 0);
+                    }
+                    self.cpu[0] = a0;
+                    return;
+                }
+                // Allocate new region, copy existing pages, unmap old.
+                self.mmu.mmap_top -= new_sz;
+                const new_va = self.mmu.mmap_top;
+                if (!self.mmu.mapAnonRange(&self.phys, &self.tlb, new_va, new_sz, sv48.PTE_R | sv48.PTE_W)) {
+                    self.cpu[0] = ENOMEM;
+                    return;
+                }
+                var page_buf: [4096]u8 = undefined;
+                var off: u64 = 0;
+                while (off < old_sz) : (off += 4096) {
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a0 + off, &page_buf) == .none) {
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, new_va + off, &page_buf);
+                    }
+                }
+                self.mmu.unmapRange(&self.phys, &self.tlb, a0, old_sz);
+                @memset(&self.block_l1, 0);
+                self.cpu[0] = new_va;
             },
             SYS_mprotect => {
                 var prot: u64 = 0;
@@ -1912,6 +2040,7 @@ pub const LinuxGuest = struct {
                 if ((a2 & 2) != 0) prot |= sv48.PTE_W;
                 if ((a2 & 4) != 0) prot |= sv48.PTE_X;
                 self.mmu.protectRange(&self.phys, &self.tlb, a0, a1, prot);
+                @memset(&self.block_l1, 0);
                 self.cpu[0] = 0;
             },
             SYS_rt_sigaction => {
@@ -2034,8 +2163,20 @@ pub const LinuxGuest = struct {
     }
 
     fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.IrFunc {
-        for (self.blocks.items) |*b| {
-            if (b.pc == pc) return &b.func;
+        const slot: usize = @intCast((pc >> 2) & 0xFFF);
+        const cached = self.block_l1[slot];
+        if (cached != 0) {
+            const idx: usize = cached - 1;
+            if (idx < self.blocks.items.len and self.blocks.items[idx].pc == pc) {
+                return &self.blocks.items[idx].func;
+            }
+        }
+        // Fallback scan in case of L1 collision.
+        for (self.blocks.items, 0..) |*b, idx| {
+            if (b.pc == pc) {
+                self.block_l1[slot] = @intCast(idx + 1);
+                return &b.func;
+            }
         }
         var f: func_mod.IrFunc = .{};
         const err = arm64_tr.liftBasicBlock(self.arena, &self.mmu, &self.phys, &self.tlb, pc, &f);
@@ -2043,11 +2184,13 @@ pub const LinuxGuest = struct {
             f.deinit(self.arena);
             return null;
         }
+        const new_idx = self.blocks.items.len;
         if (!self.blocks.append(self.arena, .{ .pc = pc, .func = f })) {
             f.deinit(self.arena);
             return null;
         }
-        return &self.blocks.items[self.blocks.items.len - 1].func;
+        self.block_l1[slot] = @intCast(new_idx + 1);
+        return &self.blocks.items[new_idx].func;
     }
 
     fn tryReapChild(self: *LinuxGuest, target_pid: i32, wstatus_va: u64) bool {

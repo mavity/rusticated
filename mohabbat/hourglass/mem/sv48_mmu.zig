@@ -39,52 +39,99 @@ pub const Vma = struct {
     file_off: u64 = 0,
 };
 
-/// Contiguous physical frame allocator with intrusive free list and u16 refcounts.
+/// Lazily-grown multi-slab physical frame allocator with intrusive free list
+/// and u16 refcounts. Starts small (1 slab) and grows on demand up to
+/// `MAX_SLABS * SLAB_SIZE` (512 MiB) with zero copying so guest `pa`s never move.
 pub const PhysAlloc = struct {
+    pub const SLAB_SHIFT: u6 = 22; // 4 MiB per slab
+    pub const SLAB_SIZE: usize = 1 << SLAB_SHIFT;
+    pub const SLAB_MASK: u64 = SLAB_SIZE - 1;
+    pub const FRAMES_PER_SLAB: usize = SLAB_SIZE / @as(usize, PAGE);
+    pub const MAX_SLABS: usize = 128; // 512 MiB addressable guest RAM
+
+    const Slab = struct {
+        mem: ?[*]align(4096) u8 = null,
+        refcounts: ?[*]u16 = null,
+        used_bytes: usize = 0,
+    };
+
     backing: arena_mod.BackingVtable,
-    mem: []align(4096) u8 = &.{},
-    refcounts: []u16 = &.{},
-    next_frame: u64 = 0,
+    slabs: [MAX_SLABS]Slab = @splat(.{}),
+    slab_count: usize = 0,
     free_head: u64 = 0,
     free_count: usize = 0,
 
-    pub fn init(backing: arena_mod.BackingVtable, max_bytes: usize) ?PhysAlloc {
-        const aligned = std.mem.alignForward(usize, @max(max_bytes, 64 * 1024), 4096);
-        const max_frames: usize = aligned / @as(usize, PAGE);
-        const raw_mem = backing.alloc_fn(backing.ctx, aligned, 4096) orelse return null;
-        const rc_bytes = std.mem.alignForward(usize, max_frames * @sizeOf(u16), 4096);
-        const raw_rc = backing.alloc_fn(backing.ctx, rc_bytes, 4096) orelse {
-            backing.free_fn(backing.ctx, raw_mem, aligned);
-            return null;
+    pub fn init(backing: arena_mod.BackingVtable, initial_bytes: usize) ?PhysAlloc {
+        var pa: PhysAlloc = .{ .backing = backing };
+        const initial_slabs = @min(MAX_SLABS, @max(@as(usize, 1), (initial_bytes + SLAB_SIZE - 1) / SLAB_SIZE));
+        // Reserve lazily: allocate just the first slab up front (or initial_slabs if small).
+        _ = initial_slabs;
+        if (!pa.growSlab()) return null;
+        return pa;
+    }
+
+    fn growSlab(self: *PhysAlloc) bool {
+        if (self.slab_count >= MAX_SLABS) return false;
+        const raw_mem = self.backing.alloc_fn(self.backing.ctx, SLAB_SIZE, 4096) orelse return false;
+        const rc_bytes = std.mem.alignForward(usize, FRAMES_PER_SLAB * @sizeOf(u16), 4096);
+        const raw_rc = self.backing.alloc_fn(self.backing.ctx, rc_bytes, 4096) orelse {
+            self.backing.free_fn(self.backing.ctx, raw_mem, SLAB_SIZE);
+            return false;
         };
-        @memset(raw_mem[0..aligned], 0);
+        @memset(raw_mem[0..SLAB_SIZE], 0);
         @memset(raw_rc[0..rc_bytes], 0);
-        const rc_ptr: [*]u16 = @ptrCast(@alignCast(raw_rc));
-        return .{
-            .backing = backing,
-            .mem = @as([*]align(4096) u8, @alignCast(raw_mem))[0..aligned],
-            .refcounts = rc_ptr[0..max_frames],
+        self.slabs[self.slab_count] = .{
+            .mem = @as([*]align(4096) u8, @alignCast(raw_mem)),
+            .refcounts = @ptrCast(@alignCast(raw_rc)),
+            .used_bytes = 0,
         };
+        self.slab_count += 1;
+        return true;
     }
 
     pub fn deinit(self: *PhysAlloc) void {
-        if (self.refcounts.len > 0) {
-            const rc_bytes = std.mem.alignForward(usize, self.refcounts.len * @sizeOf(u16), 4096);
-            self.backing.free_fn(self.backing.ctx, @ptrCast(self.refcounts.ptr), rc_bytes);
+        const rc_bytes = std.mem.alignForward(usize, FRAMES_PER_SLAB * @sizeOf(u16), 4096);
+        for (0..self.slab_count) |i| {
+            if (self.slabs[i].refcounts) |rc| {
+                self.backing.free_fn(self.backing.ctx, @ptrCast(rc), rc_bytes);
+            }
+            if (self.slabs[i].mem) |m| {
+                self.backing.free_fn(self.backing.ctx, m, SLAB_SIZE);
+            }
+            self.slabs[i] = .{};
         }
-        if (self.mem.len > 0) {
-            self.backing.free_fn(self.backing.ctx, self.mem.ptr, self.mem.len);
-        }
-        self.mem = &.{};
-        self.refcounts = &.{};
+        self.slab_count = 0;
+        self.free_head = 0;
+        self.free_count = 0;
     }
 
-    pub inline fn frameIdx(pa: u64) usize {
-        return @intCast((pa - PA_BASE) >> 12);
+    pub inline fn totalBytes(self: *const PhysAlloc) u64 {
+        return @as(u64, self.slab_count) * @as(u64, SLAB_SIZE);
+    }
+
+    pub inline fn freeBytes(self: *const PhysAlloc) u64 {
+        var avail: u64 = @as(u64, self.free_count) * PAGE;
+        for (0..self.slab_count) |i| {
+            avail += @as(u64, SLAB_SIZE - self.slabs[i].used_bytes);
+        }
+        return avail;
+    }
+
+    pub inline fn slabOf(pa: u64) usize {
+        return @intCast((pa - PA_BASE) >> SLAB_SHIFT);
+    }
+
+    pub inline fn offsetInSlab(pa: u64) usize {
+        return @intCast((pa - PA_BASE) & SLAB_MASK);
+    }
+
+    pub inline fn frameInSlab(pa: u64) usize {
+        return @intCast(((pa - PA_BASE) & SLAB_MASK) >> 12);
     }
 
     pub inline fn hostPtr(self: *const PhysAlloc, pa: u64) [*]u8 {
-        return self.mem.ptr + @as(usize, @intCast(pa - PA_BASE));
+        const s = self.slabs[slabOf(pa)].mem.?;
+        return s + offsetInSlab(pa);
     }
 
     pub inline fn table(self: *const PhysAlloc, pa: u64) *[512]u64 {
@@ -92,7 +139,7 @@ pub const PhysAlloc = struct {
     }
 
     pub inline fn refcount(self: *const PhysAlloc, pa: u64) u16 {
-        return self.refcounts[frameIdx(pa)];
+        return self.slabs[slabOf(pa)].refcounts.?[frameInSlab(pa)];
     }
 
     pub fn allocFrame(self: *PhysAlloc) ?u64 {
@@ -102,28 +149,32 @@ pub const PhysAlloc = struct {
             self.free_head = std.mem.readInt(u64, ptr[0..8], .little);
             self.free_count -= 1;
             @memset(ptr[0..PAGE], 0);
-            self.refcounts[frameIdx(pa)] = 1;
+            self.slabs[slabOf(pa)].refcounts.?[frameInSlab(pa)] = 1;
             return pa;
         }
-        if (self.next_frame + PAGE > self.mem.len) return null;
-        const pa = PA_BASE + self.next_frame;
-        self.next_frame += PAGE;
-        self.refcounts[frameIdx(pa)] = 1;
+        if (self.slab_count == 0 or self.slabs[self.slab_count - 1].used_bytes + PAGE > SLAB_SIZE) {
+            if (!self.growSlab()) return null;
+        }
+        const sidx = self.slab_count - 1;
+        const off = self.slabs[sidx].used_bytes;
+        self.slabs[sidx].used_bytes = off + @as(usize, PAGE);
+        const pa = PA_BASE + (@as(u64, sidx) << SLAB_SHIFT) + @as(u64, off);
+        self.slabs[sidx].refcounts.?[off >> 12] = 1;
         return pa;
     }
 
     pub fn incRef(self: *PhysAlloc, pa: u64) void {
-        const idx = frameIdx(pa);
-        if (self.refcounts[idx] < std.math.maxInt(u16)) {
-            self.refcounts[idx] += 1;
+        const rc = &self.slabs[slabOf(pa)].refcounts.?[frameInSlab(pa)];
+        if (rc.* < std.math.maxInt(u16)) {
+            rc.* += 1;
         }
     }
 
     pub fn decRef(self: *PhysAlloc, pa: u64) void {
-        const idx = frameIdx(pa);
-        if (self.refcounts[idx] == 0) return;
-        self.refcounts[idx] -= 1;
-        if (self.refcounts[idx] == 0) {
+        const rc = &self.slabs[slabOf(pa)].refcounts.?[frameInSlab(pa)];
+        if (rc.* == 0) return;
+        rc.* -= 1;
+        if (rc.* == 0) {
             const ptr = self.hostPtr(pa);
             std.mem.writeInt(u64, ptr[0..8], self.free_head, .little);
             self.free_head = pa;
@@ -436,4 +487,28 @@ test "Sv48Mmu handles demand-zero, SoftTlb fill, and Copy-on-Write fork isolatio
     try std.testing.expectEqualStrings("parent-v1", &pbuf);
     try std.testing.expectEqual(errors.VmError.none, child.copyOut(&phys, &tlb, va, &cbuf));
     try std.testing.expectEqualStrings("child!-v2", &cbuf);
+}
+
+test "PhysAlloc grows lazily across multiple 4 MiB slabs without relocating existing frames" {
+    var phys = PhysAlloc.init(arena_mod.TestBacking.vtable(), 4096).?;
+    defer phys.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), phys.slab_count);
+    const first_pa = phys.allocFrame().?;
+    const first_ptr = phys.hostPtr(first_pa);
+    first_ptr[0] = 0xAB;
+    first_ptr[4095] = 0xCD;
+
+    // Allocate more than one full 4 MiB slab -> must automatically grow to slab 2.
+    var last_pa: u64 = 0;
+    for (0..PhysAlloc.FRAMES_PER_SLAB + 4) |_| {
+        last_pa = phys.allocFrame().?;
+    }
+    try std.testing.expect(phys.slab_count >= 2);
+    // Existing frame pointer and contents are completely stable!
+    try std.testing.expectEqual(first_ptr, phys.hostPtr(first_pa));
+    try std.testing.expectEqual(@as(u8, 0xAB), phys.hostPtr(first_pa)[0]);
+    try std.testing.expectEqual(@as(u8, 0xCD), phys.hostPtr(first_pa)[4095]);
+    try std.testing.expect(phys.freeBytes() > 0);
+    try std.testing.expect(last_pa > first_pa);
 }

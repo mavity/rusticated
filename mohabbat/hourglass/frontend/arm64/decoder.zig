@@ -230,6 +230,13 @@ pub const A64Insn = union(enum) {
     msr_tpidr: struct {
         rt: u5,
     },
+    mrs_const: struct {
+        rt: u5,
+        val: u64,
+    },
+    dc_zva: struct {
+        rt: u5,
+    },
     // SIMD & Floating-Point Load/Store
     fp_ldr_str_uoff: struct {
         is_load: bool,
@@ -274,7 +281,7 @@ pub const A64Insn = union(enum) {
     },
     fp_unop: struct {
         is_f64: bool,
-        kind: enum(u3) { fmov = 0, fabs = 1, fneg = 2, fsqrt = 3, fcvt_to_s = 4, fcvt_to_d = 5 },
+        kind: enum(u4) { fmov = 0, fabs = 1, fneg = 2, fsqrt = 3, fcvt_to_s = 4, fcvt_to_d = 5, frintn = 8, frintp = 9, frintm = 10, frintz = 11, frinta = 12 },
         rn: u5,
         rd: u5,
     },
@@ -382,8 +389,30 @@ pub fn decodeBitmask(sf: u1, n_bit: u1, imms: u6, immr: u6) ?u64 {
 }
 
 pub fn decode(word: u32) A64Insn {
-    // NOP / HINT / DMB / DSB / ISB
-    if (word == 0xD503_201F or (word & 0xFFFF_F01F) == 0xD503_301F) return .nop;
+    // NOP / HINT / DMB / DSB / ISB / BTI / PRFM (all memory hints -> nop)
+    if (word == 0xD503_201F or (word & 0xFFFF_F01F) == 0xD503_301F or (word & 0xFFFF_F01F) == 0xD503_201F or (word & 0xFF00_0000) == 0xF980_0000) return .nop;
+
+    // DC ZVA, Xt (SYS #3, c7, c4, #1, Xt): 0xD50B7420 | rt
+    if ((word & 0xFFFF_FFE0) == 0xD50B_7420) {
+        return .{ .dc_zva = .{ .rt = @truncate(word & 0x1F) } };
+    }
+
+    // MRS Xt, DCZID_EL0: 0xD53B00E0 | rt (BS=4 => 64-byte DC ZVA block)
+    if ((word & 0xFFFF_FFE0) == 0xD53B_00E0) {
+        return .{ .mrs_const = .{ .rt = @truncate(word & 0x1F), .val = 4 } };
+    }
+    // MRS Xt, CTR_EL0: 0xD53B0020 | rt (64-byte I/D cache lines)
+    if ((word & 0xFFFF_FFE0) == 0xD53B_0020) {
+        return .{ .mrs_const = .{ .rt = @truncate(word & 0x1F), .val = 0x8444_C004 } };
+    }
+    // MRS Xt, CNTFRQ_EL0: 0xD53BE000 | rt (100 MHz nominal)
+    if ((word & 0xFFFF_FFE0) == 0xD53B_E000) {
+        return .{ .mrs_const = .{ .rt = @truncate(word & 0x1F), .val = 100_000_000 } };
+    }
+    // MRS Xt, CNTVCT_EL0: 0xD53BE040 | rt (virtual counter placeholder)
+    if ((word & 0xFFFF_FFE0) == 0xD53B_E040) {
+        return .{ .mrs_const = .{ .rt = @truncate(word & 0x1F), .val = 0 } };
+    }
 
     // SVC #imm16: 11010100 000 imm16 00001
     if ((word & 0xFFE0_001F) == 0xD400_0001) {
@@ -899,14 +928,14 @@ pub fn decode(word: u32) A64Insn {
         }
     }
 
-    // Scalar FP 1-source: FMOV / FABS / FNEG / FSQRT / FCVT
+    // Scalar FP 1-source: FMOV / FABS / FNEG / FSQRT / FCVT / FRINT{N,P,M,Z,A}
     if ((word & 0xFF20_7C00) == 0x1E20_4000) {
         const ftype: u2 = @truncate((word >> 22) & 3);
         const opcode: u6 = @truncate((word >> 15) & 0x3F);
-        if (ftype <= 1 and opcode <= 5) {
+        if (ftype <= 1 and (opcode <= 5 or (opcode >= 8 and opcode <= 12))) {
             return .{ .fp_unop = .{
                 .is_f64 = (ftype == 1),
-                .kind = @enumFromInt(@as(u3, @truncate(opcode))),
+                .kind = @enumFromInt(@as(u4, @truncate(opcode))),
                 .rn = @truncate((word >> 5) & 0x1F),
                 .rd = @truncate(word & 0x1F),
             } };

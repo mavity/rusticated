@@ -783,6 +783,21 @@ pub fn liftBasicBlock(
                 const v = emitReadReg(arena, out_func, b0, d.rt, false) orelse return .out_of_memory;
                 if (!emitSetSlot(arena, out_func, b0, CpuSlots.TPIDR_EL0, v)) return .out_of_memory;
             },
+            .mrs_const => |d| {
+                const v = out_func.emitConstI64(arena, b0, @bitCast(d.val)) orelse return .out_of_memory;
+                if (!emitWriteReg(arena, out_func, b0, d.rt, v, 1, false)) return .out_of_memory;
+            },
+            .dc_zva => |d| {
+                const base = emitReadReg(arena, out_func, b0, d.rt, false) orelse return .out_of_memory;
+                const mask64 = out_func.emitConstI64(arena, b0, @bitCast(~@as(u64, 63))) orelse return .out_of_memory;
+                const aligned = out_func.emitBinary(arena, b0, .bit_and, .i64, base, mask64) orelse return .out_of_memory;
+                const zero = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
+                for (0..8) |i| {
+                    const off = out_func.emitConstI64(arena, b0, @intCast(i * 8)) orelse return .out_of_memory;
+                    const ea = out_func.emitBinary(arena, b0, .add, .i64, aligned, off) orelse return .out_of_memory;
+                    _ = out_func.appendInst(arena, b0, .{ .op = .tlb_store, .ty = .void, .flags = Opcode.tlb_store.defaultFlags(), .arg0 = ea, .arg1 = zero, .aux = 8 }) orelse return .out_of_memory;
+                }
+            },
             // Block terminators:
             .branch_imm => |d| {
                 if (d.is_link) {
@@ -930,6 +945,22 @@ pub fn liftBasicBlock(
                         else
                             a;
                         if (!emitWriteFp(arena, out_func, b0, d.rd, res, true)) return .out_of_memory;
+                    },
+                    .frintn, .frinta => {
+                        const res = out_func.appendInst(arena, b0, .{ .op = .fnearest, .ty = if (d.is_f64) .f64 else .f32, .flags = Opcode.fnearest.defaultFlags(), .arg0 = a }) orelse return .out_of_memory;
+                        if (!emitWriteFp(arena, out_func, b0, d.rd, res, d.is_f64)) return .out_of_memory;
+                    },
+                    .frintp => {
+                        const res = out_func.appendInst(arena, b0, .{ .op = .fceil, .ty = if (d.is_f64) .f64 else .f32, .flags = Opcode.fceil.defaultFlags(), .arg0 = a }) orelse return .out_of_memory;
+                        if (!emitWriteFp(arena, out_func, b0, d.rd, res, d.is_f64)) return .out_of_memory;
+                    },
+                    .frintm => {
+                        const res = out_func.appendInst(arena, b0, .{ .op = .ffloor, .ty = if (d.is_f64) .f64 else .f32, .flags = Opcode.ffloor.defaultFlags(), .arg0 = a }) orelse return .out_of_memory;
+                        if (!emitWriteFp(arena, out_func, b0, d.rd, res, d.is_f64)) return .out_of_memory;
+                    },
+                    .frintz => {
+                        const res = out_func.appendInst(arena, b0, .{ .op = .ftrunc, .ty = if (d.is_f64) .f64 else .f32, .flags = Opcode.ftrunc.defaultFlags(), .arg0 = a }) orelse return .out_of_memory;
+                        if (!emitWriteFp(arena, out_func, b0, d.rd, res, d.is_f64)) return .out_of_memory;
                     },
                 }
             },

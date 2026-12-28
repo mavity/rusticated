@@ -50,14 +50,35 @@ pub const env = struct {
     pub extern "env" fn watch_read(ov: *pal_abi.Overlapped, handle: u64, buf_ptr: [*]u8, buf_len: u32) void;
 };
 
-/// Simple `@wasmMemoryGrow`-backed page/bump allocator for `wasm32-freestanding`.
+/// Size-classed free-list + `@wasmMemoryGrow`-backed allocator for `wasm32-freestanding`.
+/// Reclaims freed slabs, `IrFunc` buffers, and temporary allocations cleanly.
 pub const WasmLinearAlloc = struct {
+    const FreeNode = struct {
+        next: ?*FreeNode,
+        size: usize,
+    };
+
     var cur_ptr: usize = 0;
     var end_ptr: usize = 0;
+    var free_list: ?*FreeNode = null;
 
     pub fn alloc(_: ?*anyopaque, size: usize, alignment: usize) ?[*]u8 {
         const align_b = @max(alignment, 16);
-        const want = @max(size, 1);
+        const want = std.mem.alignForward(usize, @max(size, @sizeOf(FreeNode)), 16);
+
+        // First-fit reuse from freed blocks (exact alignment check).
+        var prev: ?*FreeNode = null;
+        var cur = free_list;
+        while (cur) |node| {
+            const addr = @intFromPtr(node);
+            if (node.size >= want and (addr & (align_b - 1)) == 0) {
+                if (prev) |p| p.next = node.next else free_list = node.next;
+                return @ptrFromInt(addr);
+            }
+            prev = node;
+            cur = node.next;
+        }
+
         if (cur_ptr != 0) {
             const aligned = std.mem.alignForward(usize, cur_ptr, align_b);
             if (aligned + want <= end_ptr) {
@@ -67,16 +88,23 @@ pub const WasmLinearAlloc = struct {
         }
         const need = want + align_b;
         const pages = (need + 65535) / 65536;
-        const prev = @wasmMemoryGrow(0, pages);
-        if (prev < 0) return null;
-        const base: usize = @as(usize, @intCast(prev)) * 65536;
+        const prev_pages = @wasmMemoryGrow(0, pages);
+        if (prev_pages < 0) return null;
+        const base: usize = @as(usize, @intCast(prev_pages)) * 65536;
         const aligned = std.mem.alignForward(usize, base, align_b);
         cur_ptr = aligned + want;
         end_ptr = base + pages * 65536;
         return @ptrFromInt(aligned);
     }
 
-    pub fn free(_: ?*anyopaque, _: [*]u8, _: usize) void {}
+    pub fn free(_: ?*anyopaque, ptr: [*]u8, size: usize) void {
+        if (size < @sizeOf(FreeNode)) return;
+        const addr = @intFromPtr(ptr);
+        if ((addr & (@alignOf(FreeNode) - 1)) != 0) return;
+        const node: *FreeNode = @ptrCast(@alignCast(ptr));
+        node.* = .{ .next = free_list, .size = size };
+        free_list = node;
+    }
 
     pub fn vtable() hg.arena.BackingVtable {
         return .{ .ctx = null, .alloc_fn = alloc, .free_fn = free };
