@@ -476,7 +476,7 @@ pub const UserMountTable = struct {
             if (self.findOpenHandle(pc.open_handle)) |oh| {
                 if (hdr_copy.aux > oh.offset) oh.offset = hdr_copy.aux;
             }
-            completeOv(caller_ov, 0, hdr_copy.aux, n);
+            completeOv(caller_ov, 0, 0, n);
         } else if (pc.op == pal_abi.MOUNT_OP_READ) {
             const n = @min(copy_len, pc.out_len);
             if (n > 0) {
