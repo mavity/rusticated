@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
+const context_mod = @import("../core/context.zig");
 const errors = @import("../core/errors.zig");
 const types = @import("../ir/types.zig");
 const op_mod = @import("../ir/opcode.zig");
@@ -306,7 +307,7 @@ pub fn canEmitWasm(f: *const func_mod.IrFunc, mode: EmitMode) bool {
             .trap,
             .ret,
             => true,
-            .global_get, .global_set => mode == .vmctx,
+            .global_get, .global_set, .tlb_load, .tlb_store => mode == .vmctx,
             else => false,
         };
         if (!ok) return false;
@@ -387,6 +388,7 @@ pub fn emitWasmModule(
     }
 
     var uses_mem = (opts.mode == .vmctx);
+    var uses_tlb = false;
     for (f.insts.items) |inst| {
         switch (inst.op) {
             .lin_load,
@@ -404,9 +406,10 @@ pub fn emitWasmModule(
             .lin_memory_grow,
             .lin_memory_copy,
             .lin_memory_fill,
-            => {
+            => uses_mem = true,
+            .tlb_load, .tlb_store => {
                 uses_mem = true;
-                break;
+                uses_tlb = true;
             },
             else => {},
         }
@@ -494,14 +497,29 @@ pub fn emitWasmModule(
         next_local += 1;
     }
 
+    var tlb_va_local: u32 = 0xFFFF_FFFF;
+    var tlb_ha_local: u32 = 0xFFFF_FFFF;
+    var tlb_ent_local: u32 = 0xFFFF_FFFF;
+    if (uses_tlb) {
+        tlb_va_local = next_local;
+        if (!lmap.extra_types.append(arena, .i64)) return .out_of_memory;
+        next_local += 1;
+        tlb_ha_local = next_local;
+        if (!lmap.extra_types.append(arena, .i64)) return .out_of_memory;
+        next_local += 1;
+        tlb_ent_local = next_local;
+        if (!lmap.extra_types.append(arena, .i32)) return .out_of_memory;
+        next_local += 1;
+    }
+
     // 1. Emit WASM header: `\0asm` + version 1
     if (!out.emitSlice(arena, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 })) return .out_of_memory;
 
-    // 2. Type section (1 type: signature of `"f"`)
+    // 2. Type section (type 0 = `"f"`, optional type 1 = `tlb_fill_slow(i32, i64, i32) -> i64`)
     var sec_buf: codebuf.CodeBuf = .{};
     defer sec_buf.deinit(arena);
 
-    if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // 1 type
+    if (!emitUleb32(&sec_buf, arena, if (uses_tlb) 2 else 1)) return .out_of_memory;
     if (!sec_buf.emitU8(arena, 0x60)) return .out_of_memory; // func
     if (!emitUleb32(&sec_buf, arena, @intCast(param_types.items.len))) return .out_of_memory;
     for (param_types.items) |pt| {
@@ -515,17 +533,30 @@ pub fn emitWasmModule(
         const rty = irTypeToWasm(f.result_type) orelse return .jit_unsupported;
         if (!emitUleb32(&sec_buf, arena, 1) or !sec_buf.emitU8(arena, @intFromEnum(rty))) return .out_of_memory;
     }
+    if (uses_tlb) {
+        // type 1: (vm_ctx: i32, va: i64, access: i32) -> i64
+        if (!sec_buf.emitSlice(arena, &.{ 0x60, 0x03, 0x7F, 0x7E, 0x7F, 0x01, 0x7E })) return .out_of_memory;
+    }
     if (!emitSection(out, arena, .type_sec, sec_buf.bytes.items)) return .out_of_memory;
 
-    // 3. Import section (env.memory if needed)
-    if (uses_mem) {
+    // 3. Import section (`env.memory`, plus optional `env.tlb_fill_slow`)
+    const func_idx_self: u32 = if (uses_tlb) 1 else 0;
+    if (uses_mem or uses_tlb) {
         sec_buf.bytes.clearRetainingCapacity();
-        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // 1 import
-        if (!emitName(&sec_buf, arena, "env")) return .out_of_memory;
-        if (!emitName(&sec_buf, arena, "memory")) return .out_of_memory;
-        if (!sec_buf.emitU8(arena, 0x02)) return .out_of_memory; // mem import
-        if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // limits: min only
-        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // min 1 page
+        const imp_count: u32 = (if (uses_mem) @as(u32, 1) else 0) + (if (uses_tlb) @as(u32, 1) else 0);
+        if (!emitUleb32(&sec_buf, arena, imp_count)) return .out_of_memory;
+        if (uses_mem) {
+            if (!emitName(&sec_buf, arena, "env")) return .out_of_memory;
+            if (!emitName(&sec_buf, arena, "memory")) return .out_of_memory;
+            if (!sec_buf.emitU8(arena, 0x02)) return .out_of_memory; // mem import
+            if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // limits: min only
+            if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // min 1 page
+        }
+        if (uses_tlb) {
+            if (!emitName(&sec_buf, arena, "env")) return .out_of_memory;
+            if (!emitName(&sec_buf, arena, "tlb_fill_slow")) return .out_of_memory;
+            if (!sec_buf.emitU8(arena, 0x00) or !emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // func of type 1
+        }
         if (!emitSection(out, arena, .import_sec, sec_buf.bytes.items)) return .out_of_memory;
     }
 
@@ -534,11 +565,11 @@ pub fn emitWasmModule(
     if (!emitUleb32(&sec_buf, arena, 1) or !emitUleb32(&sec_buf, arena, 0)) return .out_of_memory;
     if (!emitSection(out, arena, .func_sec, sec_buf.bytes.items)) return .out_of_memory;
 
-    // 5. Export section: export `"f"` -> func 0
+    // 5. Export section: export `"f"` -> func_idx_self
     sec_buf.bytes.clearRetainingCapacity();
     if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory;
     if (!emitName(&sec_buf, arena, "f")) return .out_of_memory;
-    if (!sec_buf.emitU8(arena, 0x00) or !emitUleb32(&sec_buf, arena, 0)) return .out_of_memory;
+    if (!sec_buf.emitU8(arena, 0x00) or !emitUleb32(&sec_buf, arena, func_idx_self)) return .out_of_memory;
     if (!emitSection(out, arena, .export_sec, sec_buf.bytes.items)) return .out_of_memory;
 
     // 6. Code section: build function body into `body_buf`.
@@ -655,9 +686,9 @@ pub fn emitWasmModule(
                     if (!emitSetLocal(&body_buf, arena, vloc)) return .out_of_memory;
                 },
                 .global_get => {
-                    // Load `globals_ptr` from `[vm_ctx + 72]`, then `i64.load [globals_ptr + aux*8]`.
+                    // Load `globals_ptr` from `[vm_ctx + offset]`, then `i64.load [globals_ptr + aux*8]`.
                     if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
-                    if (!body_buf.emitU8(arena, WasmOp.i32_load) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, 72)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_load) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "globals_ptr"))) return .out_of_memory;
                     if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, inst.aux * 8)) return .out_of_memory;
                     if (!is_64) {
                         if (!body_buf.emitU8(arena, WasmOp.i32_wrap_i64)) return .out_of_memory;
@@ -666,9 +697,86 @@ pub fn emitWasmModule(
                 },
                 .global_set => {
                     if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
-                    if (!body_buf.emitU8(arena, WasmOp.i32_load) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, 72)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_load) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "globals_ptr"))) return .out_of_memory;
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i64)) return .out_of_memory;
                     if (!body_buf.emitU8(arena, WasmOp.i64_store) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, inst.aux * 8)) return .out_of_memory;
+                },
+                .tlb_load, .tlb_store => {
+                    // Inline 32-byte SoftTlbEntry fast path + `env.tlb_fill_slow` miss fallback.
+                    const is_load = (inst.op == .tlb_load);
+                    const width: u8 = @truncate(inst.aux & 0xFF);
+                    const is_signed = (inst.aux & 0x100) != 0;
+                    const tag_off: u32 = if (is_load) 0 else 8;
+                    const access_kind: i32 = if (is_load) 0 else 1;
+
+                    // tmp_va = arg0 (i64)
+                    if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i64)) return .out_of_memory;
+                    if (!emitSetLocal(&body_buf, arena, tlb_va_local)) return .out_of_memory;
+
+                    // tmp_ent = i32(vm_ctx.soft_tlb_table) + (i32((tmp_va >> 12) & vm_ctx.soft_tlb_mask) << 5)
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_load) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "soft_tlb_table"))) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_va_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 12)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_shr_u)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "soft_tlb_mask"))) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_and)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_wrap_i64)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, 5)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_shl)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_add)) return .out_of_memory;
+                    if (!emitSetLocal(&body_buf, arena, tlb_ent_local)) return .out_of_memory;
+
+                    // if (i64.load(tmp_ent + tag_off) == (tmp_va & ~0xFFF))
+                    //   tmp_ha = tmp_va + i64.load(tmp_ent + 24)
+                    // else
+                    //   tmp_ha = call env.tlb_fill_slow(vm_ctx, tmp_va, access_kind)
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_ent_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, tag_off)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_va_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, -4096)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_and)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_eq)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.if_op) or !body_buf.emitU8(arena, 0x40)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_va_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_ent_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, 24)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_add)) return .out_of_memory;
+                    if (!emitSetLocal(&body_buf, arena, tlb_ha_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.else_op)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_va_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, access_kind)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.call) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory; // func 0 = tlb_fill_slow
+                    if (!emitSetLocal(&body_buf, arena, tlb_ha_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
+
+                    // Perform load or store at `i32.wrap_i64(tmp_ha)`.
+                    if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, tlb_ha_local)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_wrap_i64)) return .out_of_memory;
+                    if (is_load) {
+                        const lop: u8 = switch (width) {
+                            1 => if (is_signed) WasmOp.i64_load8_s else WasmOp.i64_load8_u,
+                            2 => if (is_signed) WasmOp.i64_load16_s else WasmOp.i64_load16_u,
+                            4 => if (is_signed) WasmOp.i64_load32_s else WasmOp.i64_load32_u,
+                            else => WasmOp.i64_load,
+                        };
+                        if (!body_buf.emitU8(arena, lop) or !emitUleb32(&body_buf, arena, 0) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!is_64) {
+                            if (!body_buf.emitU8(arena, WasmOp.i32_wrap_i64)) return .out_of_memory;
+                        }
+                        if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
+                    } else {
+                        if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg1, .i64)) return .out_of_memory;
+                        const sop: u8 = switch (width) {
+                            1 => WasmOp.i64_store8,
+                            2 => WasmOp.i64_store16,
+                            4 => WasmOp.i64_store32,
+                            else => WasmOp.i64_store,
+                        };
+                        if (!body_buf.emitU8(arena, sop) or !emitUleb32(&body_buf, arena, 0) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                    }
                 },
                 .add, .sub, .mul, .sdiv, .udiv, .srem, .urem, .bit_and, .bit_or, .bit_xor, .shl, .shr_s, .shr_u, .rotl, .rotr => {
                     if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, wty)) return .out_of_memory;

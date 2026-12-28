@@ -362,7 +362,15 @@ pub fn build(b: *std.Build) void {
         hg_wasm_mod.addImport("pal_abi", pal_abi_x86);
         hg_wasm_mod.addImport("hourglass", hg_mod);
         hg_wasm_mod.addOptions("build_options", hg_opts);
-        hg_wasm_mod.export_symbol_names = &.{ "run", "hourglass_wasm_selfcheck", "hourglass_wasm_emit_ptr", "hourglass_wasm_emit_factorial" };
+        hg_wasm_mod.export_symbol_names = &.{
+            "run",
+            "hourglass_wasm_selfcheck",
+            "hourglass_wasm_emit_ptr",
+            "hourglass_wasm_emit_factorial",
+            "hourglass_wasm_emit_arm64_loop",
+            "hourglass_wasm_arm64_ctx_ptr",
+            "hourglass_wasm_arm64_globals_ptr",
+        };
         const hg_wasm_exe = b.addExecutable(.{
             .name = "hourglass-wasm32",
             .root_module = hg_wasm_mod,

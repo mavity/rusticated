@@ -192,11 +192,27 @@ const {instance:d}=await WebAssembly.instantiate(b,{});
 if(d.exports.f(7)!==5040)throw new Error('f(7)');
 const rc=hg.exports.run();
 if(rc!==42||exitCode!==42||stdout!=='hi')throw new Error('arm64 wasm run failed: rc='+rc+' exit='+exitCode+' out='+JSON.stringify(stdout));
+const an=hg.exports.hourglass_wasm_emit_arm64_loop();
+if(an<=0)throw new Error('arm64 jit emit '+an);
+const ab=new Uint8Array(mem.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,an).slice();
+if(!WebAssembly.validate(ab))throw new Error('invalid arm64 jit wasm');
+const {instance:aj}=await WebAssembly.instantiate(ab,{env:{memory:mem}});
+const gp=hg.exports.hourglass_wasm_arm64_globals_ptr()>>>0;
+const cp=hg.exports.hourglass_wasm_arm64_ctx_ptr()>>>0;
+const gdv=new DataView(mem.buffer);
+gdv.setBigUint64(gp+0,0n,true);
+gdv.setBigUint64(gp+8,1000000n,true);
+const jt0=Date.now();
+aj.exports.f(cp,0);
+const jdt=Date.now()-jt0;
+const sum=gdv.getBigUint64(gp+0,true);
+if(sum!==500000500000n)throw new Error('arm64 jit sum='+sum);
+console.log('ARM64_WASM_JIT_OK 1M_iters sum='+sum+' ms='+jdt+' wasm_bytes='+an);
 })().catch(e=>{console.error(e);process.exit(1);});`
 		ncmd := exec.Command(nodePath, "-e", script, wasmPath)
 		if out, err := ncmd.CombinedOutput(); err != nil {
 			t.Fatalf("node V8 hourglass-wasm32 verification failed: %v\n%s", err, string(out))
 		}
-		t.Logf("hourglass-wasm32.wasm: V8 dynamic f(7)==5040 & AArch64 ELF64 run() stdout='hi' exit=42 verified")
+		t.Logf("hourglass-wasm32.wasm: V8 dynamic f(7)==5040, AArch64 ELF64 run() stdout='hi' exit=42, and AArch64->WASM JIT 1M loop verified")
 	}
 }

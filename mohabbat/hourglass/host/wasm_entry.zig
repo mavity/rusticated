@@ -108,6 +108,63 @@ export fn hourglass_wasm_emit_factorial() i32 {
     return @intCast(out.bytes.items.len);
 }
 
+var jit_arm64_globals: [hg.arm64_translate.CpuSlots.TOTAL_SLOTS]u64 = @splat(0);
+var jit_arm64_ctx: hg.context.VmCtx = .{ .scratch = undefined };
+
+export fn hourglass_wasm_arm64_ctx_ptr() usize {
+    jit_arm64_ctx.globals_ptr = @intFromPtr(&jit_arm64_globals);
+    jit_arm64_ctx.globals_len = jit_arm64_globals.len;
+    return @intFromPtr(&jit_arm64_ctx);
+}
+
+export fn hourglass_wasm_arm64_globals_ptr() usize {
+    return @intFromPtr(&jit_arm64_globals);
+}
+
+/// Lifts a real AArch64 tight loop (`add x0, x0, x1; sub x1, x1, #1; cbnz x1, -8`)
+/// into SRK (self-loop fused) and emits a Core 2.0 WASM `.vmctx` module into
+/// `emitted_wasm_buf`. Returns byte length (or negative on error).
+export fn hourglass_wasm_emit_arm64_loop() i32 {
+    if (!build_options.enable_wasm_jit) return 0;
+    wasm_heap_offset = 0;
+    var arena = hg.arena.PalArena.init(.{
+        .ctx = null,
+        .alloc_fn = wasmBackingAlloc,
+        .free_fn = wasmBackingFree,
+    });
+    defer arena.deinit();
+
+    // Real AArch64 loop:
+    //   0x00: add  x0, x0, x1   (0x8B010000)
+    //   0x04: sub  x1, x1, #1   (0xD1000421)
+    //   0x08: cbnz x1, -8       (0xB5FFFFC1)
+    const insns = [_]u32{ 0x8B01_0000, 0xD100_0421, 0xB5FF_FFC1 };
+    var phys = hg.sv48_mmu.PhysAlloc.init(wasm_pal.WasmLinearAlloc.vtable(), 4 * 1024 * 1024) orelse return -10;
+    defer phys.deinit();
+    var tlb_buf: [16]hg.soft_tlb.SoftTlbEntry = undefined;
+    var tlb = hg.soft_tlb.SoftTlb.init(&tlb_buf) orelse return -11;
+    var mmu = hg.sv48_mmu.AddressSpace.init(&phys) orelse return -12;
+    defer mmu.deinit(&arena, &phys, &tlb);
+    const code_va: u64 = 0x400000;
+    if (!mmu.mapAnonRange(&phys, &tlb, code_va, 4096, hg.sv48_mmu.PTE_R | hg.sv48_mmu.PTE_W | hg.sv48_mmu.PTE_X)) return -13;
+    var raw: [12]u8 = undefined;
+    for (insns, 0..) |w, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], w, .little);
+    if (mmu.copyIn(&phys, &tlb, code_va, &raw) != .none) return -14;
+
+    var f: hg.ir_func.IrFunc = .{};
+    defer f.deinit(&arena);
+    const lerr = hg.arm64_translate.liftBasicBlock(&arena, &mmu, &phys, &tlb, code_va, &f);
+    if (lerr != .none) return -20 - @as(i32, @intFromEnum(lerr));
+
+    var out: hg.codebuf.CodeBuf = .{};
+    defer out.deinit(&arena);
+    const err = hg.wasm_emit.emitWasmModule(&arena, &f, .{ .mode = .vmctx }, &out);
+    if (err != .none) return -100 - @as(i32, @intFromEnum(err));
+    if (out.bytes.items.len > emitted_wasm_buf.len) return -200;
+    @memcpy(emitted_wasm_buf[0..out.bytes.items.len], out.bytes.items);
+    return @intCast(out.bytes.items.len);
+}
+
 // ---------------------------------------------------------------------------
 // Stackless Async AArch64 ELF64 Emulator (`export fn run() i32`)
 // ---------------------------------------------------------------------------
