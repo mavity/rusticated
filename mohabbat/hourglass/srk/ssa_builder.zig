@@ -6,13 +6,13 @@
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
 const errors = @import("../core/errors.zig");
-const ir_types = @import("types.zig");
+const srk_types = @import("types.zig");
 const op_mod = @import("opcode.zig");
 const func_mod = @import("func.zig");
 
 const ValueId = op_mod.ValueId;
 const BlockId = op_mod.BlockId;
-const IrType = ir_types.IrType;
+const SrkType = srk_types.SrkType;
 
 const VarDefKey = extern struct {
     block_idx: u32,
@@ -25,7 +25,7 @@ const IncompleteParam = extern struct {
     block_idx: u32,
     var_id: u32,
     param_val: ValueId,
-    ty: IrType,
+    ty: SrkType,
     _pad: [3]u8 = @splat(0),
 };
 
@@ -36,7 +36,7 @@ const PredEdge = extern struct {
 
 pub const SsaBuilder = struct {
     arena: *arena_mod.PalArena,
-    func: *func_mod.IrFunc,
+    func: *func_mod.SrkFunc,
     defs: arena_mod.PalVec(VarDefKey) = .{},
     preds: arena_mod.PalVec(PredEdge) = .{},
     sealed: arena_mod.PalVec(bool) = .{},
@@ -51,7 +51,7 @@ pub const SsaBuilder = struct {
         arg_val: ValueId,
     };
 
-    pub fn init(arena: *arena_mod.PalArena, func: *func_mod.IrFunc) SsaBuilder {
+    pub fn init(arena: *arena_mod.PalArena, func: *func_mod.SrkFunc) SsaBuilder {
         return .{ .arena = arena, .func = func };
     }
 
@@ -108,12 +108,12 @@ pub const SsaBuilder = struct {
         return null;
     }
 
-    pub fn readVar(self: *SsaBuilder, var_id: u32, ty: IrType, blk: BlockId) errors.Result(ValueId) {
+    pub fn readVar(self: *SsaBuilder, var_id: u32, ty: SrkType, blk: BlockId) errors.Result(ValueId) {
         if (self.lookupLocalDef(var_id, blk)) |v| return .{ .ok = v };
         return self.readVarRecursive(var_id, ty, blk);
     }
 
-    fn readVarRecursive(self: *SsaBuilder, var_id: u32, ty: IrType, blk: BlockId) errors.Result(ValueId) {
+    fn readVarRecursive(self: *SsaBuilder, var_id: u32, ty: SrkType, blk: BlockId) errors.Result(ValueId) {
         if (!self.ensureBlockSlots(blk)) return .{ .err = .out_of_memory };
         const b_idx = blk.index();
 
@@ -157,7 +157,7 @@ pub const SsaBuilder = struct {
         return .{ .ok = self.tryRemoveTrivialPhi(p) };
     }
 
-    fn addPhiOperands(self: *SsaBuilder, var_id: u32, ty: IrType, to_blk: BlockId, param_val: ValueId) errors.VmError {
+    fn addPhiOperands(self: *SsaBuilder, var_id: u32, ty: SrkType, to_blk: BlockId, param_val: ValueId) errors.VmError {
         const to_idx = to_blk.index();
         // Snapshot predecessor list length because recursive `readVar` may append new edges.
         var pred_buf: [32]u32 = undefined;
@@ -238,7 +238,7 @@ test "SsaBuilder constructs pure SSA loop phis and collapses trivial phis" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 1, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 1, .result_type = .i32 };
     defer f.deinit(&arena);
 
     var ssa = SsaBuilder.init(&arena, &f);

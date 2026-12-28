@@ -6,8 +6,8 @@
 
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
 
 const ValueId = op_mod.ValueId;
 
@@ -17,7 +17,7 @@ pub const PromoteStats = struct {
     dce_eliminated: u32 = 0,
 };
 
-fn isPureForDce(inst: op_mod.IrInst) bool {
+fn isPureForDce(inst: op_mod.SrkInst) bool {
     if (inst.flags.has_side_effect or inst.flags.is_safepoint or inst.flags.can_fault) return false;
     return switch (inst.op) {
         .nop, .block_param, .br, .br_if, .br_table, .ret, .trap => false,
@@ -28,7 +28,7 @@ fn isPureForDce(inst: op_mod.IrInst) bool {
 /// Promotes `local_get`/`local_set` to pure SSA values within blocks and across
 /// dominated blocks (for unmodified params and entry-only-written locals),
 /// then eliminates dead `local_set` stores. Runs in strict O(N) time.
-pub fn promoteLocals(arena: *arena_mod.PalArena, f: *func_mod.IrFunc) PromoteStats {
+pub fn promoteLocals(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc) PromoteStats {
     var stats: PromoteStats = .{};
     const n = f.insts.items.len;
     const n_locals: usize = @max(f.local_count, f.param_count);
@@ -199,7 +199,7 @@ pub fn promoteLocals(arena: *arena_mod.PalArena, f: *func_mod.IrFunc) PromoteSta
 }
 
 /// Reverse-order O(N) Dead Code Elimination (DCE) over pure SSA instructions.
-pub fn eliminateDeadCode(arena: *arena_mod.PalArena, f: *func_mod.IrFunc) u32 {
+pub fn eliminateDeadCode(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc) u32 {
     const n = f.insts.items.len;
     if (n == 0) return 0;
 
@@ -258,7 +258,7 @@ test "promoteLocals forwards local_set -> local_get to pure SSA and eliminates d
     defer arena.deinit();
 
     // f(x) { local 1 = x + 10; local 1 = (local 1) + 5; return local 1; }
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 1, .local_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 1, .local_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const px = f.emitBlockParam(&arena, b0, .i32).?;

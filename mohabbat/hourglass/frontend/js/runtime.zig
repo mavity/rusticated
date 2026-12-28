@@ -6,10 +6,10 @@ const std = @import("std");
 const arena_mod = @import("../../core/arena.zig");
 const errors = @import("../../core/errors.zig");
 const value_mod = @import("../../core/value.zig");
-const func_mod = @import("../../ir/func.zig");
+const func_mod = @import("../../srk/func.zig");
 const gc_heap_mod = @import("../../mem/gc_heap.zig");
 const frame_mod = @import("../../interp/frame.zig");
-const dispatch = @import("../../interp/dispatch.zig");
+const despatch = @import("../../interp/despatch.zig");
 const atom_mod = @import("atom.zig");
 const shape_mod = @import("shape.zig");
 const parser_mod = @import("parser.zig");
@@ -54,10 +54,10 @@ pub const JsRuntime = struct {
         return shape_mod.JsObject.setProp(&self.heap, self.arena, &self.shapes, ref, @enumFromInt(atom_raw), .{ .bits = val_bits });
     }
 
-    /// Compiles a JS/TS function source string into an SSA Runtime Kernel `IrFunc`
+    /// Compiles a JS/TS function source string into an SSA Resume kernel `SrkFunc`
     /// and invokes it with `args` over the Managed Heap and inline caches.
     pub fn evalFunction(self: *JsRuntime, src: []const u8, args: []const u64) errors.Result(u64) {
-        var f: func_mod.IrFunc = .{};
+        var f: func_mod.SrkFunc = .{};
         defer f.deinit(self.arena);
 
         var p = parser_mod.Parser.init(self.arena, &self.atoms, src, &f);
@@ -65,7 +65,7 @@ pub const JsRuntime = struct {
         const perr = p.compileFunction();
         if (perr != .none) return .{ .err = perr };
 
-        var env: dispatch.InterpEnv = .{
+        var env: despatch.InterpEnv = .{
             .arena = self.arena,
             .gc_heap = &self.heap,
             .ic_ctx = self,
@@ -77,7 +77,7 @@ pub const JsRuntime = struct {
         const push_err = fiber.pushFrame(self.arena, &f, args, 0, false);
         if (push_err != .none) return .{ .err = push_err };
 
-        const st = dispatch.runFiber(&env, &fiber);
+        const st = despatch.runFiber(&env, &fiber);
         if (st == .trapped) return .{ .err = fiber.last_error };
         return .{ .ok = fiber.return_value };
     }

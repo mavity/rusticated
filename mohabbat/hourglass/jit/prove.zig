@@ -3,19 +3,19 @@
 //! `guard_nonnull`, and `guard_bounds` instructions.
 
 const std = @import("std");
-const func_mod = @import("../ir/func.zig");
-const op_mod = @import("../ir/opcode.zig");
+const func_mod = @import("../srk/func.zig");
+const op_mod = @import("../srk/opcode.zig");
 
 const ValueId = op_mod.ValueId;
 
-fn constU32(f: *const func_mod.IrFunc, v: ValueId) ?u32 {
+fn constU32(f: *const func_mod.SrkFunc, v: ValueId) ?u32 {
     if (v.isNone()) return null;
     const inst = f.getInst(v);
     if (inst.op != .const_i32) return null;
     return inst.aux;
 }
 
-fn constI64(f: *const func_mod.IrFunc, v: ValueId) ?i64 {
+fn constI64(f: *const func_mod.SrkFunc, v: ValueId) ?i64 {
     if (v.isNone()) return null;
     const inst = f.getInst(v);
     if (inst.op == .const_i32) return @as(i32, @bitCast(inst.aux));
@@ -25,7 +25,7 @@ fn constI64(f: *const func_mod.IrFunc, v: ValueId) ?i64 {
     return null;
 }
 
-fn effectiveRange(f: *const func_mod.IrFunc, v: ValueId) ?struct { min: i64, max: i64 } {
+fn effectiveRange(f: *const func_mod.SrkFunc, v: ValueId) ?struct { min: i64, max: i64 } {
     if (v.isNone()) return null;
     if (constI64(f, v)) |c| return .{ .min = c, .max = c };
     if (f.getFactRange(v)) |r| return .{ .min = r.min, .max = r.max };
@@ -39,7 +39,7 @@ fn effectiveRange(f: *const func_mod.IrFunc, v: ValueId) ?struct { min: i64, max
     return null;
 }
 
-fn isProvenNonZero(f: *const func_mod.IrFunc, v: ValueId) bool {
+fn isProvenNonZero(f: *const func_mod.SrkFunc, v: ValueId) bool {
     if (v.isNone()) return false;
     if (constU32(f, v)) |c| return c != 0;
     if (f.getFactFlags(v).non_null) return true;
@@ -49,7 +49,7 @@ fn isProvenNonZero(f: *const func_mod.IrFunc, v: ValueId) bool {
     return false;
 }
 
-fn isProvenNonNegative(f: *const func_mod.IrFunc, v: ValueId) bool {
+fn isProvenNonNegative(f: *const func_mod.SrkFunc, v: ValueId) bool {
     if (v.isNone()) return false;
     const ff = f.getFactFlags(v);
     if (ff.is_bool or ff.non_negative) return true;
@@ -57,7 +57,7 @@ fn isProvenNonNegative(f: *const func_mod.IrFunc, v: ValueId) bool {
     return false;
 }
 
-fn hasSingleUse(f: *const func_mod.IrFunc, target: ValueId) bool {
+fn hasSingleUse(f: *const func_mod.SrkFunc, target: ValueId) bool {
     var uses: u32 = 0;
     for (f.insts.items) |ins| {
         if (ins.arg0 == target) uses += 1;
@@ -82,7 +82,7 @@ fn hasSingleUse(f: *const func_mod.IrFunc, target: ValueId) bool {
     return uses == 1;
 }
 
-fn fitsType(ty: func_mod.IrType, lo: i128, hi: i128) bool {
+fn fitsType(ty: func_mod.SrkType, lo: i128, hi: i128) bool {
     return switch (ty) {
         .i32 => lo >= std.math.minInt(i32) and hi <= std.math.maxInt(i32),
         .i64 => lo >= std.math.minInt(i64) and hi <= std.math.maxInt(i64),
@@ -93,7 +93,7 @@ fn fitsType(ty: func_mod.IrType, lo: i128, hi: i128) bool {
 /// Eliminates provably-redundant guards, downgrades non-overflowing `*_ovf` ops,
 /// and strength-reduces `non_negative` power-of-2 `sdiv`/`srem` within each basic block.
 /// Returns the number of eliminated or simplified instructions.
-pub fn runProve(f: *func_mod.IrFunc) u32 {
+pub fn runProve(f: *func_mod.SrkFunc) u32 {
     var eliminated: u32 = 0;
 
     for (f.blocks.items) |blk| {
@@ -227,7 +227,7 @@ test "runProve eliminates constant bounds checks and redundant nonnull guards" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 1, .result_type = .void };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 1, .result_type = .void };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const p = f.emitBlockParam(&arena, b0, .gc_ref).?;
@@ -250,7 +250,7 @@ test "runProve uses sparse ValueFacts for BCE, ovf downgrade, and single-use sdi
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 2, .param_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 2, .param_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const idx = f.emitBlockParam(&arena, b0, .i32).?;

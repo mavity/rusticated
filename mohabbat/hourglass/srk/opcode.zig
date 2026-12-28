@@ -337,9 +337,9 @@ pub const Opcode = enum(u16) {
     }
 };
 
-pub const IrInst = extern struct {
+pub const SrkInst = extern struct {
     op: Opcode,
-    ty: types.IrType,
+    ty: types.SrkType,
     flags: InstFlags,
     arg0: ValueId = .none,
     arg1: ValueId = .none,
@@ -347,11 +347,11 @@ pub const IrInst = extern struct {
 };
 
 comptime {
-    if (@sizeOf(IrInst) != 16) @compileError("IrInst must be exactly 16 bytes");
+    if (@sizeOf(SrkInst) != 16) @compileError("SrkInst must be exactly 16 bytes");
 }
 
-test "IrInst layout is 16 bytes and opcode properties classify correctly" {
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(IrInst));
+test "SrkInst layout is 16 bytes and opcode properties classify correctly" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(SrkInst));
     try std.testing.expect(Opcode.add.isCommutative());
     try std.testing.expect(!Opcode.sub.isCommutative());
     try std.testing.expect(Opcode.call_host.isSafepoint());

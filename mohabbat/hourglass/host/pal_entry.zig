@@ -377,7 +377,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
     else
         null;
 
-    var env: hg.dispatch.InterpEnv = .{
+    var env: hg.despatch.InterpEnv = .{
         .arena = &g.arena,
         .funcs = guest.inst.func_ptrs,
         .lazy_ctx = &guest.inst,
@@ -406,7 +406,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         const push_err = guest.fiber.pushFrame(&g.arena, entry_fn, &.{}, 0, false);
         if (push_err != .none) panicMsg(push_err.message());
 
-        const state = hg.dispatch.runFiber(&env, &guest.fiber);
+        const state = hg.despatch.runFiber(&env, &guest.fiber);
         if (state == .trapped) {
             if (guest.inst.last_translate_err != .none) {
                 panicMsg(guest.inst.last_translate_err.message());

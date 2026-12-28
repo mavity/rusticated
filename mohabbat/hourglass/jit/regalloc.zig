@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const arena_mod = @import("../core/arena.zig");
-const func_mod = @import("../ir/func.zig");
+const func_mod = @import("../srk/func.zig");
 const liveness = @import("liveness.zig");
 
 pub const TargetArch = enum(u8) {
@@ -42,7 +42,7 @@ pub const RegAllocResult = struct {
 /// Single-pass greedy linear-scan allocator over SSA values.
 pub fn allocateRegisters(
     arena: *arena_mod.PalArena,
-    f: *const func_mod.IrFunc,
+    f: *const func_mod.SrkFunc,
     live: *const liveness.LivenessInfo,
     arch: TargetArch,
 ) ?RegAllocResult {
@@ -149,7 +149,7 @@ test "allocateRegisters never assigns x18 or x19_vmctx on aarch64 and r15_vmctx 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var f: func_mod.IrFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
+    var f: func_mod.SrkFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
     defer f.deinit(&arena);
     const b0 = f.createBlock(&arena).?;
     const a = f.emitBlockParam(&arena, b0, .i32).?;

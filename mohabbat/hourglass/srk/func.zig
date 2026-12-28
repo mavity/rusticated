@@ -11,10 +11,10 @@ const safepoint = @import("safepoint.zig");
 pub const ValueId = op_mod.ValueId;
 pub const BlockId = op_mod.BlockId;
 pub const Opcode = op_mod.Opcode;
-pub const IrInst = op_mod.IrInst;
-pub const IrType = types.IrType;
+pub const SrkInst = op_mod.SrkInst;
+pub const SrkType = types.SrkType;
 
-pub const IrBlock = extern struct {
+pub const SrkBlock = extern struct {
     first_inst: u32 = 0,
     inst_count: u32 = 0,
     param_start: u32 = 0,
@@ -65,19 +65,19 @@ pub const ValueFact = extern struct {
     max_i64: i64 = std.math.maxInt(i64),
 };
 
-pub const IrFunc = struct {
+pub const SrkFunc = struct {
     id: u32 = 0,
     param_count: u16 = 0,
     local_count: u16 = 0,
-    result_type: IrType = .void,
+    result_type: SrkType = .void,
     jit_state: JitState = .cold,
     has_v128: bool = false,
     has_gc_roots: bool = false,
     frame_meta_ready: bool = false,
     jit_hits: u32 = 0,
     jit_entry: usize = 0,
-    insts: arena_mod.PalVec(IrInst) = .{},
-    blocks: arena_mod.PalVec(IrBlock) = .{},
+    insts: arena_mod.PalVec(SrkInst) = .{},
+    blocks: arena_mod.PalVec(SrkBlock) = .{},
     const_u64: arena_mod.PalVec(u64) = .{},
     const_v128: arena_mod.PalVec([2]u64) = .{},
     arg_pool: arena_mod.PalVec(ValueId) = .{},
@@ -89,7 +89,7 @@ pub const IrFunc = struct {
     gc_root_bitmap: arena_mod.PalVec(u8) = .{},
     value_facts: arena_mod.PalVec(ValueFact) = .{},
 
-    pub fn deinit(self: *IrFunc, arena: *arena_mod.PalArena) void {
+    pub fn deinit(self: *SrkFunc, arena: *arena_mod.PalArena) void {
         self.insts.deinit(arena);
         self.blocks.deinit(arena);
         self.const_u64.deinit(arena);
@@ -104,7 +104,7 @@ pub const IrFunc = struct {
         self.value_facts.deinit(arena);
     }
 
-    pub fn findFact(self: *const IrFunc, v: ValueId) ?*const ValueFact {
+    pub fn findFact(self: *const SrkFunc, v: ValueId) ?*const ValueFact {
         if (self.value_facts.items.len == 0 or v.isNone()) return null;
         for (self.value_facts.items) |*fact| {
             if (fact.val_id == v) return fact;
@@ -112,7 +112,7 @@ pub const IrFunc = struct {
         return null;
     }
 
-    fn findFactMut(self: *IrFunc, v: ValueId) ?*ValueFact {
+    fn findFactMut(self: *SrkFunc, v: ValueId) ?*ValueFact {
         if (self.value_facts.items.len == 0 or v.isNone()) return null;
         for (self.value_facts.items) |*fact| {
             if (fact.val_id == v) return fact;
@@ -120,17 +120,17 @@ pub const IrFunc = struct {
         return null;
     }
 
-    pub fn getFactFlags(self: *const IrFunc, v: ValueId) ValueFactFlags {
+    pub fn getFactFlags(self: *const SrkFunc, v: ValueId) ValueFactFlags {
         return if (self.findFact(v)) |fact| fact.flags else .{};
     }
 
-    pub fn getFactRange(self: *const IrFunc, v: ValueId) ?struct { min: i64, max: i64 } {
+    pub fn getFactRange(self: *const SrkFunc, v: ValueId) ?struct { min: i64, max: i64 } {
         const fact = self.findFact(v) orelse return null;
         if (!fact.flags.has_range) return null;
         return .{ .min = fact.min_i64, .max = fact.max_i64 };
     }
 
-    pub fn setFactFlags(self: *IrFunc, arena: *arena_mod.PalArena, v: ValueId, flags: ValueFactFlags) bool {
+    pub fn setFactFlags(self: *SrkFunc, arena: *arena_mod.PalArena, v: ValueId, flags: ValueFactFlags) bool {
         if (v.isNone()) return false;
         if (self.findFactMut(v)) |fact| {
             const raw: u8 = @bitCast(fact.flags);
@@ -141,7 +141,7 @@ pub const IrFunc = struct {
         return self.value_facts.append(arena, .{ .val_id = v, .flags = flags });
     }
 
-    pub fn setFactRange(self: *IrFunc, arena: *arena_mod.PalArena, v: ValueId, min_v: i64, max_v: i64) bool {
+    pub fn setFactRange(self: *SrkFunc, arena: *arena_mod.PalArena, v: ValueId, min_v: i64, max_v: i64) bool {
         if (v.isNone() or min_v > max_v) return false;
         if (self.findFactMut(v)) |fact| {
             if (fact.flags.has_range) {
@@ -165,7 +165,7 @@ pub const IrFunc = struct {
     /// Computes and caches immutable frame-allocation metadata (`has_v128`,
     /// `has_gc_roots`, and `gc_root_bitmap`) once per function so `pushFrame`
     /// never scans `insts` on every call.
-    pub fn ensureFrameMeta(self: *IrFunc, arena: *arena_mod.PalArena) errors.VmError {
+    pub fn ensureFrameMeta(self: *SrkFunc, arena: *arena_mod.PalArena) errors.VmError {
         if (self.frame_meta_ready) return .none;
         var has_v128 = false;
         var has_gc = false;
@@ -191,19 +191,19 @@ pub const IrFunc = struct {
         return .none;
     }
 
-    pub inline fn getInst(self: *const IrFunc, val: ValueId) *const IrInst {
+    pub inline fn getInst(self: *const SrkFunc, val: ValueId) *const SrkInst {
         return &self.insts.items[val.index()];
     }
 
-    pub inline fn getBlock(self: *const IrFunc, blk: BlockId) *const IrBlock {
+    pub inline fn getBlock(self: *const SrkFunc, blk: BlockId) *const SrkBlock {
         return &self.blocks.items[blk.index()];
     }
 
-    pub inline fn getBlockMut(self: *IrFunc, blk: BlockId) *IrBlock {
+    pub inline fn getBlockMut(self: *SrkFunc, blk: BlockId) *SrkBlock {
         return &self.blocks.items[blk.index()];
     }
 
-    pub fn createBlock(self: *IrFunc, arena: *arena_mod.PalArena) ?BlockId {
+    pub fn createBlock(self: *SrkFunc, arena: *arena_mod.PalArena) ?BlockId {
         const idx: u32 = @intCast(self.blocks.items.len);
         if (!self.blocks.append(arena, .{
             .first_inst = @intCast(self.insts.items.len),
@@ -211,17 +211,17 @@ pub const IrFunc = struct {
         return BlockId.fromIndex(idx);
     }
 
-    pub fn beginBlock(self: *IrFunc, blk: BlockId) void {
+    pub fn beginBlock(self: *SrkFunc, blk: BlockId) void {
         const b = self.getBlockMut(blk);
         b.first_inst = @intCast(self.insts.items.len);
         b.inst_count = 0;
     }
 
     pub fn appendInst(
-        self: *IrFunc,
+        self: *SrkFunc,
         arena: *arena_mod.PalArena,
         blk: BlockId,
-        inst: IrInst,
+        inst: SrkInst,
     ) ?ValueId {
         const idx: u32 = @intCast(self.insts.items.len);
         if (!self.insts.append(arena, inst)) return null;
@@ -233,7 +233,7 @@ pub const IrFunc = struct {
         return ValueId.fromIndex(idx);
     }
 
-    pub fn emitConstI32(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, val: i32) ?ValueId {
+    pub fn emitConstI32(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, val: i32) ?ValueId {
         return self.appendInst(arena, blk, .{
             .op = .const_i32,
             .ty = .i32,
@@ -242,7 +242,7 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitConstI64(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, val: i64) ?ValueId {
+    pub fn emitConstI64(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, val: i64) ?ValueId {
         const cidx: u32 = @intCast(self.const_u64.items.len);
         if (!self.const_u64.append(arena, @bitCast(val))) return null;
         return self.appendInst(arena, blk, .{
@@ -253,7 +253,7 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitConstF64(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, val: f64) ?ValueId {
+    pub fn emitConstF64(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, val: f64) ?ValueId {
         const cidx: u32 = @intCast(self.const_u64.items.len);
         if (!self.const_u64.append(arena, @bitCast(val))) return null;
         return self.appendInst(arena, blk, .{
@@ -264,7 +264,7 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitConstV128(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, lo: u64, hi: u64) ?ValueId {
+    pub fn emitConstV128(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, lo: u64, hi: u64) ?ValueId {
         const cidx: u32 = @intCast(self.const_v128.items.len);
         if (!self.const_v128.append(arena, .{ lo, hi })) return null;
         return self.appendInst(arena, blk, .{
@@ -275,7 +275,7 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitBlockParam(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, ty: IrType) ?ValueId {
+    pub fn emitBlockParam(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, ty: SrkType) ?ValueId {
         const b = self.getBlockMut(blk);
         const param_idx = b.param_count;
         const v = self.appendInst(arena, blk, .{
@@ -290,11 +290,11 @@ pub const IrFunc = struct {
     }
 
     pub fn emitBinary(
-        self: *IrFunc,
+        self: *SrkFunc,
         arena: *arena_mod.PalArena,
         blk: BlockId,
         op: Opcode,
-        ty: IrType,
+        ty: SrkType,
         lhs: ValueId,
         rhs: ValueId,
     ) ?ValueId {
@@ -307,7 +307,7 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitRet(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, val: ValueId) ?ValueId {
+    pub fn emitRet(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, val: ValueId) ?ValueId {
         return self.appendInst(arena, blk, .{
             .op = .ret,
             .ty = .void,
@@ -316,7 +316,7 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitBr(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId, target: BlockId) ?ValueId {
+    pub fn emitBr(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId, target: BlockId) ?ValueId {
         const b = self.getBlockMut(blk);
         b.succ0 = target;
         b.succ_count = 1;
@@ -329,7 +329,7 @@ pub const IrFunc = struct {
     }
 
     pub fn emitBrWithArgs(
-        self: *IrFunc,
+        self: *SrkFunc,
         arena: *arena_mod.PalArena,
         blk: BlockId,
         target: BlockId,
@@ -357,7 +357,7 @@ pub const IrFunc = struct {
     }
 
     pub fn emitBrIfWithArgs(
-        self: *IrFunc,
+        self: *SrkFunc,
         arena: *arena_mod.PalArena,
         blk: BlockId,
         cond: ValueId,
@@ -389,7 +389,7 @@ pub const IrFunc = struct {
     }
 
     pub fn emitBrIf(
-        self: *IrFunc,
+        self: *SrkFunc,
         arena: *arena_mod.PalArena,
         blk: BlockId,
         cond: ValueId,
@@ -409,12 +409,12 @@ pub const IrFunc = struct {
         });
     }
 
-    pub fn emitSafepointPoll(self: *IrFunc, arena: *arena_mod.PalArena, blk: BlockId) ?ValueId {
+    pub fn emitSafepointPoll(self: *SrkFunc, arena: *arena_mod.PalArena, blk: BlockId) ?ValueId {
         const sp_idx: u32 = @intCast(self.safepoints.items.len);
         const inst_idx: u32 = @intCast(self.insts.items.len);
         if (!self.safepoints.append(arena, .{
             .native_pc_rel = 0,
-            .ir_inst_idx = inst_idx,
+            .srk_inst_idx = inst_idx,
             .deopt_map_off = 0,
             .gc_bitmap_off = 0,
             .live_slots = 0,
@@ -429,11 +429,11 @@ pub const IrFunc = struct {
     }
 
     pub fn emitCallHost(
-        self: *IrFunc,
+        self: *SrkFunc,
         arena: *arena_mod.PalArena,
         blk: BlockId,
         host_id: u16,
-        result_ty: IrType,
+        result_ty: SrkType,
         args: []const ValueId,
     ) ?ValueId {
         const span_idx: u32 = @intCast(self.call_spans.items.len);
@@ -448,7 +448,7 @@ pub const IrFunc = struct {
         const inst_idx: u32 = @intCast(self.insts.items.len);
         if (!self.safepoints.append(arena, .{
             .native_pc_rel = 0,
-            .ir_inst_idx = inst_idx,
+            .srk_inst_idx = inst_idx,
             .deopt_map_off = 0,
             .gc_bitmap_off = 0,
             .live_slots = 0,
@@ -464,11 +464,11 @@ pub const IrFunc = struct {
     }
 };
 
-test "IrFunc builds flat SSA blocks and instructions in PalArena" {
+test "SrkFunc builds flat SSA blocks and instructions in PalArena" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
 
-    var func: IrFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
+    var func: SrkFunc = .{ .id = 1, .param_count = 2, .result_type = .i32 };
     defer func.deinit(&arena);
 
     const entry = func.createBlock(&arena).?;

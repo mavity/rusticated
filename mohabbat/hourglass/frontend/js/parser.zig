@@ -9,8 +9,8 @@
 const std = @import("std");
 const arena_mod = @import("../../core/arena.zig");
 const errors = @import("../../core/errors.zig");
-const op_mod = @import("../../ir/opcode.zig");
-const func_mod = @import("../../ir/func.zig");
+const op_mod = @import("../../srk/opcode.zig");
+const func_mod = @import("../../srk/func.zig");
 const lex_mod = @import("lexer.zig");
 const atom_mod = @import("atom.zig");
 
@@ -30,12 +30,12 @@ pub const Parser = struct {
     atoms: *atom_mod.AtomTable,
     lex: lex_mod.Lexer,
     cur: Token,
-    func: *func_mod.IrFunc,
+    func: *func_mod.SrkFunc,
     cur_blk: BlockId = .none,
     locals: arena_mod.PalVec(LocalVar) = .{},
     had_return: bool = false,
 
-    pub fn init(arena: *arena_mod.PalArena, atoms: *atom_mod.AtomTable, src: []const u8, out_func: *func_mod.IrFunc) Parser {
+    pub fn init(arena: *arena_mod.PalArena, atoms: *atom_mod.AtomTable, src: []const u8, out_func: *func_mod.SrkFunc) Parser {
         var l = lex_mod.Lexer.init(src);
         const first = l.next();
         return .{
@@ -173,21 +173,21 @@ pub const Parser = struct {
             if (self.cur.kind == .kw_function) {
                 return self.parseFunctionDecl();
             }
-            return .invalid_ir;
+            return .invalid_srk;
         }
-        return .invalid_ir;
+        return .invalid_srk;
     }
 
     fn parseFunctionDecl(self: *Parser) errors.VmError {
-        if (!self.expect(.kw_function)) return .invalid_ir;
+        if (!self.expect(.kw_function)) return .invalid_srk;
         if (self.cur.kind == .ident) _ = self.advance(); // function name
-        if (!self.expect(.lparen)) return .invalid_ir;
+        if (!self.expect(.lparen)) return .invalid_srk;
 
         self.func.* = .{ .id = 0, .param_count = 0, .local_count = 0, .result_type = .i32 };
         self.cur_blk = self.func.createBlock(self.arena) orelse return .out_of_memory;
 
         while (self.cur.kind != .rparen and self.cur.kind != .eof) {
-            if (self.cur.kind != .ident) return .invalid_ir;
+            if (self.cur.kind != .ident) return .invalid_srk;
             const pname = self.advance().text;
             self.skipTypeAnnotation();
             _ = self.declareLocal(pname) orelse return .out_of_memory;
@@ -195,15 +195,15 @@ pub const Parser = struct {
             self.func.param_count += 1;
             if (self.cur.kind == .comma) _ = self.advance();
         }
-        if (!self.expect(.rparen)) return .invalid_ir;
+        if (!self.expect(.rparen)) return .invalid_srk;
         self.skipTypeAnnotation(); // return type annotation
 
-        if (!self.expect(.lbrace)) return .invalid_ir;
+        if (!self.expect(.lbrace)) return .invalid_srk;
         while (self.cur.kind != .rbrace and self.cur.kind != .eof) {
             const err = self.parseStmt();
             if (err != .none) return err;
         }
-        if (!self.expect(.rbrace)) return .invalid_ir;
+        if (!self.expect(.rbrace)) return .invalid_srk;
 
         if (!self.had_return) {
             const z = self.func.emitConstI32(self.arena, self.cur_blk, 0) orelse return .out_of_memory;
@@ -224,12 +224,12 @@ pub const Parser = struct {
                     const err = self.parseStmt();
                     if (err != .none) return err;
                 }
-                if (!self.expect(.rbrace)) return .invalid_ir;
+                if (!self.expect(.rbrace)) return .invalid_srk;
                 return .none;
             },
             .kw_let, .kw_const, .kw_var => {
                 _ = self.advance();
-                if (self.cur.kind != .ident) return .invalid_ir;
+                if (self.cur.kind != .ident) return .invalid_srk;
                 const vname = self.advance().text;
                 self.skipTypeAnnotation();
                 const slot = self.declareLocal(vname) orelse return .out_of_memory;
@@ -265,10 +265,10 @@ pub const Parser = struct {
             },
             .kw_if => {
                 _ = self.advance();
-                if (!self.expect(.lparen)) return .invalid_ir;
+                if (!self.expect(.lparen)) return .invalid_srk;
                 const cond_r = self.parseExpr(0);
                 if (cond_r.isErr()) return cond_r.err;
-                if (!self.expect(.rparen)) return .invalid_ir;
+                if (!self.expect(.rparen)) return .invalid_srk;
 
                 const b_then = self.func.createBlock(self.arena) orelse return .out_of_memory;
                 const b_else = self.func.createBlock(self.arena) orelse return .out_of_memory;
@@ -300,7 +300,7 @@ pub const Parser = struct {
             },
             .kw_while => {
                 _ = self.advance();
-                if (!self.expect(.lparen)) return .invalid_ir;
+                if (!self.expect(.lparen)) return .invalid_srk;
                 const b_hdr = self.func.createBlock(self.arena) orelse return .out_of_memory;
                 const b_body = self.func.createBlock(self.arena) orelse return .out_of_memory;
                 const b_exit = self.func.createBlock(self.arena) orelse return .out_of_memory;
@@ -311,7 +311,7 @@ pub const Parser = struct {
                 _ = self.func.emitSafepointPoll(self.arena, b_hdr) orelse return .out_of_memory;
                 const cond_r = self.parseExpr(0);
                 if (cond_r.isErr()) return cond_r.err;
-                if (!self.expect(.rparen)) return .invalid_ir;
+                if (!self.expect(.rparen)) return .invalid_srk;
                 _ = self.func.emitBrIf(self.arena, self.cur_blk, cond_r.ok, b_body, b_exit) orelse return .out_of_memory;
 
                 self.func.beginBlock(b_body);
@@ -329,7 +329,7 @@ pub const Parser = struct {
             },
             .kw_for => {
                 _ = self.advance();
-                if (!self.expect(.lparen)) return .invalid_ir;
+                if (!self.expect(.lparen)) return .invalid_srk;
                 if (self.cur.kind != .semi) {
                     const e_init = self.parseStmt();
                     if (e_init != .none) return e_init;
@@ -352,7 +352,7 @@ pub const Parser = struct {
                     if (cr.isErr()) return cr.err;
                     break :blk_fc cr.ok;
                 };
-                if (!self.expect(.semi)) return .invalid_ir;
+                if (!self.expect(.semi)) return .invalid_srk;
                 _ = self.func.emitBrIf(self.arena, self.cur_blk, cond_v, b_body, b_exit) orelse return .out_of_memory;
 
                 // Emit step block now, then body branches to step and step branches to hdr.
@@ -362,7 +362,7 @@ pub const Parser = struct {
                     const sr = self.parseExpr(0);
                     if (sr.isErr()) return sr.err;
                 }
-                if (!self.expect(.rparen)) return .invalid_ir;
+                if (!self.expect(.rparen)) return .invalid_srk;
                 _ = self.func.emitBr(self.arena, self.cur_blk, b_hdr) orelse return .out_of_memory;
 
                 self.func.beginBlock(b_body);
@@ -406,7 +406,7 @@ pub const Parser = struct {
         // Postfix member access `obj.prop` (and property assignment `obj.prop = rhs`)
         while (self.cur.kind == .dot) {
             _ = self.advance();
-            if (self.cur.kind != .ident) return .{ .err = .invalid_ir };
+            if (self.cur.kind != .ident) return .{ .err = .invalid_srk };
             const pname = self.advance().text;
             const atom = self.atoms.intern(pname) orelse return .{ .err = .out_of_memory };
             if (min_prec == 0 and self.cur.kind == .assign) {
@@ -446,7 +446,7 @@ pub const Parser = struct {
         // Handle assignment `ident = expr`
         if (min_prec == 0 and self.cur.kind == .assign) {
             const l_inst = self.func.getInst(lhs.ok);
-            if (l_inst.op != .local_get) return .{ .err = .invalid_ir };
+            if (l_inst.op != .local_get) return .{ .err = .invalid_srk };
             const slot = l_inst.aux;
             _ = self.advance();
             const rhs = self.parseExpr(0);
@@ -473,7 +473,7 @@ pub const Parser = struct {
                 _ = self.advance();
                 const t_val = self.parseExpr(0);
                 if (t_val.isErr()) return t_val;
-                if (!self.expect(.colon)) return .{ .err = .invalid_ir };
+                if (!self.expect(.colon)) return .{ .err = .invalid_srk };
                 const f_val = self.parseExpr(0);
                 if (f_val.isErr()) return f_val;
                 const sel = self.func.appendInst(self.arena, self.cur_blk, .{
@@ -492,7 +492,7 @@ pub const Parser = struct {
             const rhs = self.parseExpr(p + 1);
             if (rhs.isErr()) return rhs;
 
-            const ir_op: Opcode = switch (op_tok) {
+            const srk_op: Opcode = switch (op_tok) {
                 .plus => .add,
                 .minus => .sub,
                 .star => .mul,
@@ -510,9 +510,9 @@ pub const Parser = struct {
                 .le => .icmp_sle,
                 .gt => .icmp_sgt,
                 .ge => .icmp_sge,
-                else => return .{ .err = .invalid_ir },
+                else => return .{ .err = .invalid_srk },
             };
-            const v = self.func.emitBinary(self.arena, self.cur_blk, ir_op, .i32, lhs.ok, rhs.ok) orelse return .{ .err = .out_of_memory };
+            const v = self.func.emitBinary(self.arena, self.cur_blk, srk_op, .i32, lhs.ok, rhs.ok) orelse return .{ .err = .out_of_memory };
             lhs = .{ .ok = v };
         }
         return lhs;
@@ -536,7 +536,7 @@ pub const Parser = struct {
             .ident => {
                 const name = self.advance().text;
                 const a = self.atoms.intern(name) orelse return .{ .err = .out_of_memory };
-                const slot = self.lookupLocal(a) orelse return .{ .err = .invalid_ir };
+                const slot = self.lookupLocal(a) orelse return .{ .err = .invalid_srk };
                 const v = self.func.appendInst(self.arena, self.cur_blk, .{
                     .op = .local_get,
                     .ty = .i32,
@@ -563,10 +563,10 @@ pub const Parser = struct {
                     .aux = 8,
                 }) orelse return .{ .err = .out_of_memory };
                 while (self.cur.kind != .rbrace and self.cur.kind != .eof) {
-                    if (self.cur.kind != .ident) return .{ .err = .invalid_ir };
+                    if (self.cur.kind != .ident) return .{ .err = .invalid_srk };
                     const kname = self.advance().text;
                     const katom = self.atoms.intern(kname) orelse return .{ .err = .out_of_memory };
-                    if (!self.expect(.colon)) return .{ .err = .invalid_ir };
+                    if (!self.expect(.colon)) return .{ .err = .invalid_srk };
                     const vr = self.parseExpr(0);
                     if (vr.isErr()) return vr;
                     const boxed = if (self.func.getInst(vr.ok).ty == .i32)
@@ -583,24 +583,24 @@ pub const Parser = struct {
                     }) orelse return .{ .err = .out_of_memory };
                     if (self.cur.kind == .comma) _ = self.advance();
                 }
-                if (!self.expect(.rbrace)) return .{ .err = .invalid_ir };
+                if (!self.expect(.rbrace)) return .{ .err = .invalid_srk };
                 return .{ .ok = obj };
             },
             .lparen => {
                 _ = self.advance();
                 const inner = self.parseExpr(0);
                 if (inner.isErr()) return inner;
-                if (!self.expect(.rparen)) return .{ .err = .invalid_ir };
+                if (!self.expect(.rparen)) return .{ .err = .invalid_srk };
                 return inner;
             },
-            else => return .{ .err = .invalid_ir },
+            else => return .{ .err = .invalid_srk },
         }
     }
 };
 
 test "JS/TS Frontend lowers TypeScript function to SSA Runtime Kernel and executes across Interpreter, ARM64/AMD64 JIT, and WASM Emitter" {
     const frame_mod = @import("../../interp/frame.zig");
-    const dispatch = @import("../../interp/dispatch.zig");
+    const despatch = @import("../../interp/despatch.zig");
     const jit_compile = @import("../../jit/compile.zig");
     const wasm_emit = @import("../../backend/wasm_emit.zig");
     const codebuf = @import("../../backend/codebuf.zig");
@@ -625,18 +625,19 @@ test "JS/TS Frontend lowers TypeScript function to SSA Runtime Kernel and execut
         \\}
     ;
 
-    var f: func_mod.IrFunc = .{};
+    var f: func_mod.SrkFunc = .{};
     defer f.deinit(&arena);
+
     var p = Parser.init(&arena, &atoms, ts_src, &f);
     defer p.deinit();
     try std.testing.expectEqual(errors.VmError.none, p.compileFunction());
 
     // 1. Execute on Cold Interpreter: sumTo(10) == 55
-    var env: dispatch.InterpEnv = .{ .arena = &arena };
+    var env: despatch.InterpEnv = .{ .arena = &arena };
     var fiber: frame_mod.Fiber = .{};
     defer fiber.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, &f, &.{10}, 0, false));
-    try std.testing.expectEqual(frame_mod.FiberState.completed, dispatch.runFiber(&env, &fiber));
+    try std.testing.expectEqual(frame_mod.FiberState.completed, despatch.runFiber(&env, &fiber));
     try std.testing.expectEqual(@as(u64, 55), fiber.return_value);
 
     // 2. Compile through Dynamic Despatch Lowering JIT for BOTH ARM64 and AMD64!

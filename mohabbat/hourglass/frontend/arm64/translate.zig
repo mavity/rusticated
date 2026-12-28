@@ -5,9 +5,9 @@
 const std = @import("std");
 const arena_mod = @import("../../core/arena.zig");
 const errors = @import("../../core/errors.zig");
-const op_mod = @import("../../ir/opcode.zig");
-const types_mod = @import("../../ir/types.zig");
-const func_mod = @import("../../ir/func.zig");
+const op_mod = @import("../../srk/opcode.zig");
+const types_mod = @import("../../srk/types.zig");
+const func_mod = @import("../../srk/func.zig");
 const soft_tlb = @import("../../mem/soft_tlb.zig");
 const sv48 = @import("../../mem/sv48_mmu.zig");
 const decoder = @import("decoder.zig");
@@ -41,7 +41,7 @@ pub const CpuSlots = struct {
 
 pub const MAX_BLOCK_INSNS: usize = 64;
 
-fn emitReadReg(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, reg: u5, allow_sp: bool) ?ValueId {
+fn emitReadReg(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, reg: u5, allow_sp: bool) ?ValueId {
     if (reg == 31) {
         if (allow_sp) {
             return f.appendInst(arena, blk, .{ .op = .global_get, .ty = .i64, .flags = Opcode.global_get.defaultFlags(), .aux = CpuSlots.SP });
@@ -51,7 +51,7 @@ fn emitReadReg(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, re
     return f.appendInst(arena, blk, .{ .op = .global_get, .ty = .i64, .flags = Opcode.global_get.defaultFlags(), .aux = reg });
 }
 
-fn emitWriteReg(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, reg: u5, val: ValueId, sf: u1, allow_sp: bool) bool {
+fn emitWriteReg(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, reg: u5, val: ValueId, sf: u1, allow_sp: bool) bool {
     if (reg == 31 and !allow_sp) return true;
     var v = val;
     if (sf == 0) {
@@ -68,21 +68,21 @@ fn emitWriteReg(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, r
     }) != null;
 }
 
-fn emitGetSlot(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, slot: u32) ?ValueId {
+fn emitGetSlot(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, slot: u32) ?ValueId {
     return f.appendInst(arena, blk, .{ .op = .global_get, .ty = .i64, .flags = Opcode.global_get.defaultFlags(), .aux = slot });
 }
 
-fn emitSetSlot(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, slot: u32, val: ValueId) bool {
+fn emitSetSlot(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, slot: u32, val: ValueId) bool {
     return f.appendInst(arena, blk, .{ .op = .global_set, .ty = .void, .flags = Opcode.global_set.defaultFlags(), .arg0 = val, .aux = slot }) != null;
 }
 
-fn emitWriteV(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, reg: u5, lo: ValueId, hi_opt: ?ValueId) bool {
+fn emitWriteV(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, reg: u5, lo: ValueId, hi_opt: ?ValueId) bool {
     if (!emitSetSlot(arena, f, blk, CpuSlots.vLo(reg), lo)) return false;
     const hi = hi_opt orelse (f.emitConstI64(arena, blk, 0) orelse return false);
     return emitSetSlot(arena, f, blk, CpuSlots.vHi(reg), hi);
 }
 
-fn emitReadFp(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, reg: u5, is_f64: bool) ?ValueId {
+fn emitReadFp(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, reg: u5, is_f64: bool) ?ValueId {
     const raw = emitGetSlot(arena, f, blk, CpuSlots.vLo(reg)) orelse return null;
     if (is_f64) {
         return f.appendInst(arena, blk, .{ .op = .bitcast, .ty = .f64, .flags = Opcode.bitcast.defaultFlags(), .arg0 = raw });
@@ -91,7 +91,7 @@ fn emitReadFp(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, reg
     return f.appendInst(arena, blk, .{ .op = .bitcast, .ty = .f32, .flags = Opcode.bitcast.defaultFlags(), .arg0 = r32 });
 }
 
-fn emitWriteFp(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, reg: u5, val: ValueId, is_f64: bool) bool {
+fn emitWriteFp(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, reg: u5, val: ValueId, is_f64: bool) bool {
     const raw = if (is_f64)
         (f.appendInst(arena, blk, .{ .op = .bitcast, .ty = .i64, .flags = Opcode.bitcast.defaultFlags(), .arg0 = val }) orelse return false)
     else blk_s: {
@@ -101,7 +101,7 @@ fn emitWriteFp(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, re
     return emitWriteV(arena, f, blk, reg, raw, null);
 }
 
-fn emitFpMemOp(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, is_load: bool, width: u8, addr: ValueId, rt: u5) bool {
+fn emitFpMemOp(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, is_load: bool, width: u8, addr: ValueId, rt: u5) bool {
     if (width == 16) {
         const c8 = f.emitConstI64(arena, blk, 8) orelse return false;
         const addr_hi = f.emitBinary(arena, blk, .add, .i64, addr, c8) orelse return false;
@@ -129,7 +129,7 @@ fn emitFpMemOp(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, is
 
 fn emitNeonHalfOp(
     arena: *arena_mod.PalArena,
-    f: *func_mod.IrFunc,
+    f: *func_mod.SrkFunc,
     blk: BlockId,
     size: u2,
     kind: @FieldType(@FieldType(decoder.A64Insn, "neon_arith"), "kind"),
@@ -204,7 +204,7 @@ fn emitNeonHalfOp(
 
 fn emitUpdateFlagsAddSub(
     arena: *arena_mod.PalArena,
-    f: *func_mod.IrFunc,
+    f: *func_mod.SrkFunc,
     blk: BlockId,
     sf: u1,
     is_sub: bool,
@@ -256,7 +256,7 @@ fn emitUpdateFlagsAddSub(
         emitSetSlot(arena, f, blk, CpuSlots.VF, vf);
 }
 
-fn emitEvalCond(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, cond: u4) ?ValueId {
+fn emitEvalCond(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, cond: u4) ?ValueId {
     const base = cond >> 1;
     const invert = (cond & 1) != 0;
     const one = f.emitConstI64(arena, blk, 1) orelse return null;
@@ -295,7 +295,7 @@ fn emitEvalCond(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, c
     return f.appendInst(arena, blk, .{ .op = .trunc, .ty = .i32, .flags = Opcode.trunc.defaultFlags(), .arg0 = final64 });
 }
 
-fn emitApplyShift(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, val: ValueId, kind: decoder.ShiftKind, amt: u6, sf: u1) ?ValueId {
+fn emitApplyShift(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, val: ValueId, kind: decoder.ShiftKind, amt: u6, sf: u1) ?ValueId {
     if (amt == 0) return val;
     const c = f.emitConstI64(arena, blk, amt) orelse return null;
     if (sf == 0) {
@@ -319,7 +319,7 @@ fn emitApplyShift(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId,
     return f.emitBinary(arena, blk, op, .i64, val, c);
 }
 
-fn emitExtend(arena: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, val: ValueId, option: u3, shift_amt: u3) ?ValueId {
+fn emitExtend(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, val: ValueId, option: u3, shift_amt: u3) ?ValueId {
     var v: ValueId = switch (option) {
         0 => blk_0: { // UXTB
             const m = f.emitConstI64(arena, blk, 0xFF) orelse return null;
@@ -354,7 +354,7 @@ pub fn liftBasicBlock(
     phys: *sv48.PhysAlloc,
     tlb: *soft_tlb.SoftTlb,
     start_pc: u64,
-    out_func: *func_mod.IrFunc,
+    out_func: *func_mod.SrkFunc,
 ) errors.VmError {
     out_func.* = .{
         .id = @truncate(start_pc >> 2),
@@ -953,7 +953,7 @@ pub fn liftBasicBlock(
                 }
             },
             .fp_binop => |d| {
-                const ty: types_mod.IrType = if (d.is_f64) .f64 else .f32;
+                const ty: types_mod.SrkType = if (d.is_f64) .f64 else .f32;
                 const a = emitReadFp(arena, out_func, b0, d.rn, d.is_f64) orelse return .out_of_memory;
                 const b = emitReadFp(arena, out_func, b0, d.rm, d.is_f64) orelse return .out_of_memory;
                 const ir_op: Opcode = switch (d.kind) {
@@ -1062,7 +1062,7 @@ pub fn liftBasicBlock(
                 if (!emitWriteV(arena, out_func, b0, d.rd, sel, null)) return .out_of_memory;
             },
             .fp_int_cvt => |d| {
-                const fty: types_mod.IrType = if (d.is_f64) .f64 else .f32;
+                const fty: types_mod.SrkType = if (d.is_f64) .f64 else .f32;
                 switch (d.kind) {
                     .scvtf, .ucvtf => {
                         var src = emitReadReg(arena, out_func, b0, d.rn, false) orelse return .out_of_memory;
@@ -1076,7 +1076,7 @@ pub fn liftBasicBlock(
                     .fcvtzs, .fcvtzu => {
                         const fv = emitReadFp(arena, out_func, b0, d.rn, d.is_f64) orelse return .out_of_memory;
                         const cvt_op: Opcode = if (d.kind == .fcvtzs) .fcvt_to_sint_sat else .fcvt_to_uint_sat;
-                        const ity: types_mod.IrType = if (d.sf == 1) .i64 else .i32;
+                        const ity: types_mod.SrkType = if (d.sf == 1) .i64 else .i32;
                         var iv = out_func.appendInst(arena, b0, .{ .op = cvt_op, .ty = ity, .flags = cvt_op.defaultFlags(), .arg0 = fv }) orelse return .out_of_memory;
                         if (d.sf == 0) {
                             iv = out_func.appendInst(arena, b0, .{ .op = .zext, .ty = .i64, .flags = Opcode.zext.defaultFlags(), .arg0 = iv }) orelse return .out_of_memory;
@@ -1106,7 +1106,7 @@ pub fn liftBasicBlock(
                 }
             },
             .fp_madd => |d| {
-                const ty: types_mod.IrType = if (d.is_f64) .f64 else .f32;
+                const ty: types_mod.SrkType = if (d.is_f64) .f64 else .f32;
                 const rn_v = emitReadFp(arena, out_func, b0, d.rn, d.is_f64) orelse return .out_of_memory;
                 const rm_v = emitReadFp(arena, out_func, b0, d.rm, d.is_f64) orelse return .out_of_memory;
                 const ra_v = emitReadFp(arena, out_func, b0, d.ra, d.is_f64) orelse return .out_of_memory;
@@ -1310,7 +1310,7 @@ pub fn liftBasicBlock(
                 const emitHalfShift = struct {
                     fn run(
                         ar: *arena_mod.PalArena,
-                        f: *func_mod.IrFunc,
+                        f: *func_mod.SrkFunc,
                         blk: BlockId,
                         sz: u2,
                         sh: u6,
@@ -1395,7 +1395,7 @@ pub fn liftBasicBlock(
             .neon_bsl => |d| {
                 const all1 = out_func.emitConstI64(arena, b0, -1) orelse return .out_of_memory;
                 const bslHalf = struct {
-                    fn run(ar: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, kind: @FieldType(@FieldType(decoder.A64Insn, "neon_bsl"), "kind"), vd: ValueId, vn: ValueId, vm: ValueId, ones: ValueId) ?ValueId {
+                    fn run(ar: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, kind: @FieldType(@FieldType(decoder.A64Insn, "neon_bsl"), "kind"), vd: ValueId, vn: ValueId, vm: ValueId, ones: ValueId) ?ValueId {
                         const mask = switch (kind) {
                             .bsl => vd,
                             .bit => vm,
@@ -1634,7 +1634,7 @@ pub fn liftBasicBlock(
                     }
                 } else {
                     const miscHalf = struct {
-                    fn run(ar: *arena_mod.PalArena, f: *func_mod.IrFunc, blk: BlockId, sz: u2, kind: @FieldType(@FieldType(decoder.A64Insn, "neon_misc1"), "kind"), src: ValueId, ones: ValueId) ?ValueId {
+                    fn run(ar: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, sz: u2, kind: @FieldType(@FieldType(decoder.A64Insn, "neon_misc1"), "kind"), src: ValueId, ones: ValueId) ?ValueId {
                         switch (kind) {
                             .not_op => return f.emitBinary(ar, blk, .bit_xor, .i64, src, ones),
                             .rev64 => {
@@ -1793,7 +1793,7 @@ pub fn liftBasicBlock(
                 if (!emitWriteV(arena, out_func, b0, d.rd, r_lo, if (d.is_128) r_hi else null)) return .out_of_memory;
             },
             .neon_scalar_fcvt => |d| {
-                const fty: types_mod.IrType = if (d.is_f64) .f64 else .f32;
+                const fty: types_mod.SrkType = if (d.is_f64) .f64 else .f32;
                 switch (d.kind) {
                     .scvtf, .ucvtf => {
                         var src = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rn)) orelse return .out_of_memory;
@@ -1807,7 +1807,7 @@ pub fn liftBasicBlock(
                     .fcvtzs, .fcvtzu => {
                         const fv = emitReadFp(arena, out_func, b0, d.rn, d.is_f64) orelse return .out_of_memory;
                         const cop: Opcode = if (d.kind == .fcvtzs) .fcvt_to_sint_sat else .fcvt_to_uint_sat;
-                        const ity: types_mod.IrType = if (d.is_f64) .i64 else .i32;
+                        const ity: types_mod.SrkType = if (d.is_f64) .i64 else .i32;
                         var iv = out_func.appendInst(arena, b0, .{ .op = cop, .ty = ity, .flags = cop.defaultFlags(), .arg0 = fv }) orelse return .out_of_memory;
                         if (!d.is_f64) {
                             iv = out_func.appendInst(arena, b0, .{ .op = .zext, .ty = .i64, .flags = Opcode.zext.defaultFlags(), .arg0 = iv }) orelse return .out_of_memory;
@@ -2058,7 +2058,7 @@ pub fn liftBasicBlock(
 test "ARM64 Frontend lifts and executes A64 loop + stack store + SVC #0 over Sv48Mmu and SoftTlb" {
     const a64 = @import("../../backend/aarch64.zig");
     const frame_mod = @import("../../interp/frame.zig");
-    const dispatch = @import("../../interp/dispatch.zig");
+    const despatch = @import("../../interp/despatch.zig");
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
@@ -2115,7 +2115,7 @@ test "ARM64 Frontend lifts and executes A64 loop + stack store + SVC #0 over Sv4
         exited: bool = false,
         exit_code: u64 = 0,
         globals: *[CpuSlots.TOTAL_SLOTS]u64,
-        fn onSvc(ctx: ?*anyopaque, _: u16, _: []const u64, _: *u64) dispatch.HostCallOutcome {
+        fn onSvc(ctx: ?*anyopaque, _: u16, _: []const u64, _: *u64) despatch.HostCallOutcome {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             if (s.globals[8] == 93) {
                 s.exited = true;
@@ -2130,7 +2130,7 @@ test "ARM64 Frontend lifts and executes A64 loop + stack store + SVC #0 over Sv4
     cpu_globals[CpuSlots.PC] = code_va;
     var sctx: SyscallCtx = .{ .globals = &cpu_globals };
 
-    var env: dispatch.InterpEnv = .{
+    var env: despatch.InterpEnv = .{
         .arena = &arena,
         .globals = &cpu_globals,
         .soft_tlb = &tlb,
@@ -2142,14 +2142,14 @@ test "ARM64 Frontend lifts and executes A64 loop + stack store + SVC #0 over Sv4
     var pc: u64 = code_va;
     var steps: usize = 0;
     while (!sctx.exited and steps < 32) : (steps += 1) {
-        var blk_fn: func_mod.IrFunc = .{};
+        var blk_fn: func_mod.SrkFunc = .{};
         defer blk_fn.deinit(&arena);
         try std.testing.expectEqual(errors.VmError.none, liftBasicBlock(&arena, &mmu, &phys, &tlb, pc, &blk_fn));
 
         var fiber: frame_mod.Fiber = .{};
         defer fiber.deinit(&arena);
         try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, &blk_fn, &.{}, 0, false));
-        try std.testing.expectEqual(frame_mod.FiberState.completed, dispatch.runFiber(&env, &fiber));
+        try std.testing.expectEqual(frame_mod.FiberState.completed, despatch.runFiber(&env, &fiber));
         pc = fiber.return_value;
     }
 
@@ -2164,7 +2164,7 @@ test "ARM64 Frontend lifts and executes A64 loop + stack store + SVC #0 over Sv4
 
 test "ARM64 Frontend lifts and executes scalar FP (f64) and NEON v128 ops over Sv48Mmu" {
     const frame_mod = @import("../../interp/frame.zig");
-    const dispatch = @import("../../interp/dispatch.zig");
+    const despatch = @import("../../interp/despatch.zig");
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();
@@ -2231,7 +2231,7 @@ test "ARM64 Frontend lifts and executes scalar FP (f64) and NEON v128 ops over S
     cpu_globals[3] = data_va;
     cpu_globals[CpuSlots.PC] = code_va;
 
-    var env: dispatch.InterpEnv = .{
+    var env: despatch.InterpEnv = .{
         .arena = &arena,
         .globals = &cpu_globals,
         .soft_tlb = &tlb,
@@ -2239,14 +2239,14 @@ test "ARM64 Frontend lifts and executes scalar FP (f64) and NEON v128 ops over S
         .tlb_fill_fn = FaultCtx.fill,
     };
 
-    var blk_fn: func_mod.IrFunc = .{};
+    var blk_fn: func_mod.SrkFunc = .{};
     defer blk_fn.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, liftBasicBlock(&arena, &mmu, &phys, &tlb, code_va, &blk_fn));
 
     var fiber: frame_mod.Fiber = .{};
     defer fiber.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, fiber.pushFrame(&arena, &blk_fn, &.{}, 0, false));
-    try std.testing.expectEqual(frame_mod.FiberState.completed, dispatch.runFiber(&env, &fiber));
+    try std.testing.expectEqual(frame_mod.FiberState.completed, despatch.runFiber(&env, &fiber));
 
     try std.testing.expectEqual(@as(u64, 42), cpu_globals[2]);
     try std.testing.expectEqual(@as(u64, 0xFF), cpu_globals[4]);
