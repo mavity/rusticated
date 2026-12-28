@@ -65,7 +65,22 @@ fn parseStdioSpec(spec: []const u8) StdioSpec {
     if (std.mem.eql(u8, spec, "pipe")) return .{ .kind = .pipe };
     if (std.mem.eql(u8, spec, "null")) return .{ .kind = .null_stream };
     if (std.mem.eql(u8, spec, "pty") or std.mem.startsWith(u8, spec, "pty:")) {
-        return .{ .kind = .pty };
+        var s: StdioSpec = .{ .kind = .pty };
+        if (std.mem.startsWith(u8, spec, "pty:")) {
+            var it = std.mem.splitScalar(u8, spec[4..], ',');
+            if (it.next()) |c_str| {
+                const c = std.fmt.parseInt(u32, std.mem.trim(u8, c_str, " \t"), 10) catch 80;
+                if (c > 0) s.pty_cols = c;
+            }
+            if (it.next()) |r_str| {
+                const r = std.fmt.parseInt(u32, std.mem.trim(u8, r_str, " \t"), 10) catch 24;
+                if (r > 0) s.pty_rows = r;
+            }
+            if (it.next()) |t_str| {
+                if (t_str.len > 0) s.pty_term = t_str;
+            }
+        }
+        return s;
     }
     if (std.mem.startsWith(u8, spec, "fd:")) {
         const h = std.fmt.parseInt(u64, std.mem.trim(u8, spec[3..], " \t"), 10) catch 0;
@@ -384,8 +399,14 @@ pub const ChildProcManager = struct {
                     child.guest.fds[s_i] = .{ .kind = .pal_file, .host_fd = spec.fd_handle };
                     child.inherited_pal_fds[s_i] = spec.fd_handle;
                 },
-                .inherit, .pty => {
+                .inherit => {
                     child.guest.fds[s_i] = .{ .kind = .pal_file, .host_fd = s_i };
+                },
+                .pty => {
+                    child.guest.tty.is_tty = true;
+                    child.guest.tty.cols = @truncate(spec.pty_cols);
+                    child.guest.tty.rows = @truncate(spec.pty_rows);
+                    child.guest.fds[s_i] = .{ .kind = .stdio, .host_fd = s_i };
                 },
                 .null_stream => {
                     child.guest.fds[s_i] = .{ .kind = .dev_null };

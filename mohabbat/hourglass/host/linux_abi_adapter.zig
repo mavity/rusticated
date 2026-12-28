@@ -21,20 +21,30 @@ const CpuSlots = arm64_tr.CpuSlots;
 
 // Linux arm64 (asm-generic) syscall numbers
 pub const SYS_getcwd: u64 = 17;
+pub const SYS_eventfd2: u64 = 19;
 pub const SYS_epoll_create1: u64 = 20;
 pub const SYS_epoll_ctl: u64 = 21;
 pub const SYS_epoll_pwait: u64 = 22;
 pub const SYS_dup: u64 = 23;
 pub const SYS_dup3: u64 = 24;
 pub const SYS_fcntl: u64 = 25;
+pub const SYS_inotify_init1: u64 = 26;
+pub const SYS_inotify_add_watch: u64 = 27;
+pub const SYS_inotify_rm_watch: u64 = 28;
 pub const SYS_ioctl: u64 = 29;
+pub const SYS_flock: u64 = 32;
 pub const SYS_mkdirat: u64 = 34;
 pub const SYS_unlinkat: u64 = 35;
 pub const SYS_renameat: u64 = 38;
 pub const SYS_statfs: u64 = 43;
 pub const SYS_fstatfs: u64 = 44;
 pub const SYS_ftruncate: u64 = 46;
+pub const SYS_fallocate: u64 = 47;
 pub const SYS_chdir: u64 = 49;
+pub const SYS_fchdir: u64 = 50;
+pub const SYS_fchmod: u64 = 52;
+pub const SYS_fchmodat: u64 = 53;
+pub const SYS_fchownat: u64 = 54;
 pub const SYS_openat: u64 = 56;
 pub const SYS_close: u64 = 57;
 pub const SYS_pipe2: u64 = 59;
@@ -48,6 +58,9 @@ pub const SYS_lseek: u64 = 62;
 pub const SYS_readlinkat: u64 = 78;
 pub const SYS_newfstatat: u64 = 79;
 pub const SYS_fstat: u64 = 80;
+pub const SYS_fsync: u64 = 82;
+pub const SYS_fdatasync: u64 = 83;
+pub const SYS_utimensat: u64 = 88;
 pub const SYS_faccessat: u64 = 48;
 pub const SYS_faccessat2: u64 = 439;
 pub const SYS_personality: u64 = 92;
@@ -59,13 +72,16 @@ pub const SYS_set_robust_list: u64 = 99;
 pub const SYS_nanosleep: u64 = 101;
 pub const SYS_clock_gettime: u64 = 113;
 pub const SYS_clock_getres: u64 = 114;
+pub const SYS_sched_setaffinity: u64 = 122;
 pub const SYS_sched_getaffinity: u64 = 123;
 pub const SYS_sched_yield: u64 = 124;
 pub const SYS_kill: u64 = 129;
+pub const SYS_tkill: u64 = 130;
 pub const SYS_tgkill: u64 = 131;
 pub const SYS_sigaltstack: u64 = 132;
 pub const SYS_rt_sigaction: u64 = 134;
 pub const SYS_rt_sigprocmask: u64 = 135;
+pub const SYS_rt_sigpending: u64 = 136;
 pub const SYS_rt_sigreturn: u64 = 139;
 pub const SYS_times: u64 = 153;
 pub const SYS_setpgid: u64 = 154;
@@ -74,6 +90,7 @@ pub const SYS_getsid: u64 = 156;
 pub const SYS_setsid: u64 = 157;
 pub const SYS_uname: u64 = 160;
 pub const SYS_getrlimit: u64 = 163;
+pub const SYS_setrlimit: u64 = 164;
 pub const SYS_getrusage: u64 = 165;
 pub const SYS_umask: u64 = 166;
 pub const SYS_prctl: u64 = 167;
@@ -87,6 +104,7 @@ pub const SYS_getegid: u64 = 177;
 pub const SYS_gettid: u64 = 178;
 pub const SYS_sysinfo: u64 = 179;
 pub const SYS_socket: u64 = 198;
+pub const SYS_socketpair: u64 = 199;
 pub const SYS_bind: u64 = 200;
 pub const SYS_listen: u64 = 201;
 pub const SYS_accept: u64 = 202;
@@ -105,12 +123,15 @@ pub const SYS_clone: u64 = 220;
 pub const SYS_execve: u64 = 221;
 pub const SYS_mmap: u64 = 222;
 pub const SYS_mprotect: u64 = 226;
+pub const SYS_msync: u64 = 227;
+pub const SYS_mincore: u64 = 232;
 pub const SYS_madvise: u64 = 233;
 pub const SYS_accept4: u64 = 242;
 pub const SYS_wait4: u64 = 260;
 pub const SYS_prlimit64: u64 = 261;
 pub const SYS_renameat2: u64 = 276;
 pub const SYS_getrandom: u64 = 278;
+pub const SYS_memfd_create: u64 = 279;
 pub const SYS_statx: u64 = 291;
 pub const SYS_clone3: u64 = 435;
 
@@ -218,6 +239,176 @@ pub const FdKind = enum(u8) {
     proc_maps = 8,
     epoll = 9,
     pal_socket = 10,
+    eventfd = 11,
+    inotify = 12,
+    memfd = 13,
+};
+
+/// Per-`LinuxGuest` TTY termios & line-discipline state (zero globals / zero relocations).
+/// Fixes legacy `kwemu` bugs: handles `VINTR`/`VQUIT`/`VKILL`, respects `ECHO`/`ECHOE`/`ISIG`/`ICRNL`,
+/// and avoids dangling stack pointers during async echo writes.
+pub const TtyState = struct {
+    is_tty: bool = false,
+    rows: u16 = 24,
+    cols: u16 = 80,
+    fg_pgid: i32 = 1,
+    termios: [60]u8 = initTermios(),
+    edit_buf: [4096]u8 = undefined,
+    edit_len: usize = 0,
+    ready_buf: [4096]u8 = undefined,
+    ready_len: usize = 0,
+    pending_eof: bool = false,
+    pending_sig: u32 = 0,
+    echo_buf: [4096]u8 = undefined,
+    echo_len: usize = 0,
+
+    pub fn initTermios() [60]u8 {
+        var t: [60]u8 = @splat(0);
+        std.mem.writeInt(u32, t[0..4], 0x0500, .little); // c_iflag: ICRNL | IXON
+        std.mem.writeInt(u32, t[4..8], 0x0005, .little); // c_oflag: OPOST | ONLCR
+        std.mem.writeInt(u32, t[8..12], 0x00BF, .little); // c_cflag: B38400 | CS8 | CREAD
+        std.mem.writeInt(u32, t[12..16], 0x8A3B, .little); // c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
+        t[17 + 0] = 3; // VINTR (^C)
+        t[17 + 1] = 28; // VQUIT (^\)
+        t[17 + 2] = 127; // VERASE (DEL)
+        t[17 + 3] = 21; // VKILL (^U)
+        t[17 + 4] = 4; // VEOF (^D)
+        t[17 + 6] = 1; // VMIN
+        return t;
+    }
+
+    pub inline fn isCanonical(self: *const TtyState) bool {
+        return (std.mem.readInt(u32, self.termios[12..16], .little) & 2) != 0;
+    }
+
+    fn queueEcho(self: *TtyState, bytes: []const u8) void {
+        const n = @min(bytes.len, self.echo_buf.len - self.echo_len);
+        if (n > 0) {
+            @memcpy(self.echo_buf[self.echo_len .. self.echo_len + n], bytes[0..n]);
+            self.echo_len += n;
+        }
+    }
+
+    fn pushReady(self: *TtyState, b: u8) void {
+        if (self.ready_len < self.ready_buf.len) {
+            self.ready_buf[self.ready_len] = b;
+            self.ready_len += 1;
+        }
+    }
+
+    fn flushEditToReady(self: *TtyState) void {
+        for (self.edit_buf[0..self.edit_len]) |b| self.pushReady(b);
+        self.edit_len = 0;
+    }
+
+    pub fn processInput(self: *TtyState, raw: []const u8) void {
+        const c_iflag = std.mem.readInt(u32, self.termios[0..4], .little);
+        const c_lflag = std.mem.readInt(u32, self.termios[12..16], .little);
+        const is_sig = (c_lflag & 1) != 0;
+        const is_canon = (c_lflag & 2) != 0;
+        const do_echo = (c_lflag & 8) != 0;
+        const do_echoe = (c_lflag & 0x10) != 0;
+        const do_icrnl = (c_iflag & 0x0100) != 0;
+        const vintr = self.termios[17 + 0];
+        const vquit = self.termios[17 + 1];
+        const verase = self.termios[17 + 2];
+        const vkill = self.termios[17 + 3];
+        const veof = self.termios[17 + 4];
+
+        if (!is_canon) {
+            self.flushEditToReady();
+            for (raw) |b| {
+                if (is_sig and vintr != 0 and b == vintr) {
+                    self.pending_sig = 2; // SIGINT
+                    continue;
+                }
+                if (is_sig and vquit != 0 and b == vquit) {
+                    self.pending_sig = 3; // SIGQUIT
+                    continue;
+                }
+                const ch = if (do_icrnl and b == '\r') @as(u8, '\n') else b;
+                self.pushReady(ch);
+                if (do_echo) {
+                    if (ch == '\n') self.queueEcho("\r\n") else if (ch >= 0x20) self.queueEcho(&.{ch});
+                }
+            }
+            return;
+        }
+
+        for (raw) |b| {
+            if (is_sig and vintr != 0 and b == vintr) {
+                self.edit_len = 0;
+                self.pending_sig = 2; // SIGINT
+                if (do_echo) self.queueEcho("^C\r\n");
+                continue;
+            }
+            if (is_sig and vquit != 0 and b == vquit) {
+                self.edit_len = 0;
+                self.pending_sig = 3; // SIGQUIT
+                if (do_echo) self.queueEcho("^\\\r\n");
+                continue;
+            }
+            if (b == verase or b == 0x7F or b == 0x08) {
+                if (self.edit_len > 0) {
+                    self.edit_len -= 1;
+                    if (do_echo and do_echoe) self.queueEcho("\x08 \x08");
+                }
+                continue;
+            }
+            if (vkill != 0 and b == vkill) {
+                while (self.edit_len > 0) {
+                    self.edit_len -= 1;
+                    if (do_echo and do_echoe) self.queueEcho("\x08 \x08");
+                }
+                continue;
+            }
+            if (veof != 0 and b == veof) {
+                if (self.edit_len > 0) {
+                    self.flushEditToReady();
+                } else {
+                    self.pending_eof = true;
+                }
+                continue;
+            }
+            const ch = if (do_icrnl and b == '\r') @as(u8, '\n') else b;
+            if (self.edit_len < self.edit_buf.len) {
+                self.edit_buf[self.edit_len] = ch;
+                self.edit_len += 1;
+            }
+            if (do_echo) {
+                if (ch == '\n') {
+                    self.queueEcho("\r\n");
+                } else if (ch >= 0x20) {
+                    self.queueEcho(&.{ch});
+                }
+            }
+            if (ch == '\n') {
+                self.flushEditToReady();
+            }
+        }
+    }
+
+    pub fn drainReady(self: *TtyState, dst: []u8) ?usize {
+        if (self.ready_len > 0) {
+            const n = @min(dst.len, self.ready_len);
+            @memcpy(dst[0..n], self.ready_buf[0..n]);
+            const rem = self.ready_len - n;
+            if (rem > 0) std.mem.copyForwards(u8, self.ready_buf[0..rem], self.ready_buf[n..self.ready_len]);
+            self.ready_len = rem;
+            return n;
+        }
+        if (self.pending_eof) {
+            self.pending_eof = false;
+            return 0;
+        }
+        return null;
+    }
+
+    pub fn takeEcho(self: *TtyState) []const u8 {
+        const s = self.echo_buf[0..self.echo_len];
+        self.echo_len = 0;
+        return s;
+    }
 };
 
 pub const FdEntry = struct {
@@ -329,6 +520,9 @@ pub const LinuxGuest = struct {
     read_fn: ?ReadCallback = null,
     fds: [64]FdEntry = initFds(),
     pipes: [8]PipeBuf = @splat(.{}),
+    eventfds: [8]struct { used: bool = false, counter: u64 = 0 } = @splat(.{}),
+    memfds: [4]struct { used: bool = false, len: usize = 0, data: [16384]u8 = @splat(0) } = @splat(.{}),
+    tty: TtyState = .{},
     cwd_buf: [256]u8 = initCwd(),
     cwd_len: usize = 1,
     exe_buf: [256]u8 = @splat(0),
@@ -389,7 +583,22 @@ pub const LinuxGuest = struct {
         if (fd_num >= self.fds.len) return -9;
         const entry = &self.fds[@intCast(fd_num)];
         switch (entry.kind) {
-            .closed, .pipe_read, .proc_version, .proc_maps, .pal_file, .epoll, .pal_socket => return -9,
+            .closed, .pipe_read, .proc_version, .proc_maps, .pal_file, .epoll, .pal_socket, .inotify => return -9,
+            .eventfd => {
+                if (data.len < 8) return -22;
+                const add_v = std.mem.readInt(u64, data[0..8], .little);
+                self.eventfds[entry.pipe_idx].counter +|= add_v;
+                return 8;
+            },
+            .memfd => {
+                const mf = &self.memfds[entry.pipe_idx];
+                const off: usize = @intCast(@min(entry.offset, mf.data.len));
+                const n = @min(data.len, mf.data.len - off);
+                if (n > 0) @memcpy(mf.data[off .. off + n], data[0..n]);
+                entry.offset = off + n;
+                if (off + n > mf.len) mf.len = off + n;
+                return @intCast(n);
+            },
             .dev_null, .dev_zero => return @intCast(data.len),
             .stdio => {
                 if (self.write_fn) |wf| return wf(self.write_ctx, @truncate(entry.host_fd), data);
@@ -413,7 +622,24 @@ pub const LinuxGuest = struct {
         if (fd_num >= self.fds.len) return -9;
         const entry = &self.fds[@intCast(fd_num)];
         switch (entry.kind) {
-            .closed, .pipe_write, .epoll, .pal_socket => return -9,
+            .closed, .pipe_write, .epoll, .pal_socket, .inotify => return -9,
+            .eventfd => {
+                if (out.len < 8) return -22;
+                const ef = &self.eventfds[entry.pipe_idx];
+                if (ef.counter == 0) return -11; // EAGAIN
+                std.mem.writeInt(u64, out[0..8], ef.counter, .little);
+                ef.counter = 0;
+                return 8;
+            },
+            .memfd => {
+                const mf = &self.memfds[entry.pipe_idx];
+                if (entry.offset >= mf.len) return 0;
+                const off: usize = @intCast(entry.offset);
+                const n = @min(out.len, mf.len - off);
+                @memcpy(out[0..n], mf.data[off .. off + n]);
+                entry.offset = off + n;
+                return @intCast(n);
+            },
             .dev_null => return 0,
             .dev_zero => {
                 @memset(out, 0);
@@ -438,6 +664,29 @@ pub const LinuxGuest = struct {
                 return @intCast(n);
             },
             .stdio => {
+                if (self.tty.is_tty and entry.host_fd == 0) {
+                    if (self.tty.drainReady(out)) |n| return @intCast(n);
+                    if (self.read_fn) |rf| {
+                        var raw: [256]u8 = undefined;
+                        const got = rf(self.read_ctx, 0, &raw);
+                        if (got > 0) {
+                            self.tty.processInput(raw[0..@intCast(got)]);
+                            const echo = self.tty.takeEcho();
+                            if (echo.len > 0) {
+                                if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                            }
+                            if (self.tty.pending_sig != 0) {
+                                const sig = self.tty.pending_sig;
+                                self.tty.pending_sig = 0;
+                                _ = self.deliverSignal(sig);
+                            }
+                            if (self.tty.drainReady(out)) |n| return @intCast(n);
+                            return -11; // EAGAIN (incomplete canonical line)
+                        }
+                        return got;
+                    }
+                    return -11;
+                }
                 if (self.read_fn) |rf| return rf(self.read_ctx, @truncate(entry.host_fd), out);
                 return 0;
             },
@@ -1437,18 +1686,87 @@ pub const LinuxGuest = struct {
             SYS_ioctl => {
                 // a0=fd, a1=req, a2=arg
                 const req: u32 = @truncate(a1);
+                const is_tty = self.tty.is_tty and a0 < self.fds.len and
+                    (self.fds[@intCast(a0)].kind == .stdio or (self.fds[@intCast(a0)].kind == .pal_file and self.fds[@intCast(a0)].host_fd < 3));
                 switch (req) {
+                    0x5401 => { // TCGETS
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
+                        self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &self.tty.termios) == .none) 0 else EFAULT;
+                    },
+                    0x5402, 0x5403, 0x5404 => { // TCSETS, TCSETSW, TCSETSF
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a2, &self.tty.termios) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        if (self.abi) |a| {
+                            a.tty_set_mode(self.fds[@intCast(a0)].host_fd, if (self.tty.isCanonical()) 0 else 1);
+                        }
+                        self.cpu[0] = 0;
+                    },
+                    0x540F => { // TIOCGPGRP
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
+                        var pg: [4]u8 = undefined;
+                        std.mem.writeInt(i32, &pg, self.tty.fg_pgid, .little);
+                        self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &pg) == .none) 0 else EFAULT;
+                    },
+                    0x5410 => { // TIOCSPGRP
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
+                        var pg: [4]u8 = undefined;
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a2, &pg) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        self.tty.fg_pgid = std.mem.readInt(i32, &pg, .little);
+                        self.cpu[0] = 0;
+                    },
                     0x5413 => { // TIOCGWINSZ
+                        if (self.abi) |a| {
+                            if (is_tty) {
+                                const sz = a.tty_get_size(self.fds[@intCast(a0)].host_fd);
+                                const rows: u16 = @truncate(sz & 0xFFFF);
+                                const cols: u16 = @truncate((sz >> 16) & 0xFFFF);
+                                if (rows > 0) self.tty.rows = rows;
+                                if (cols > 0) self.tty.cols = cols;
+                            }
+                        }
                         var ws: [8]u8 = @splat(0);
-                        std.mem.writeInt(u16, ws[0..2], 24, .little);
-                        std.mem.writeInt(u16, ws[2..4], 80, .little);
+                        std.mem.writeInt(u16, ws[0..2], self.tty.rows, .little);
+                        std.mem.writeInt(u16, ws[2..4], self.tty.cols, .little);
                         self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &ws) == .none) 0 else EFAULT;
+                    },
+                    0x5414 => { // TIOCSWINSZ
+                        var ws: [8]u8 = undefined;
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a2, &ws) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        self.tty.rows = std.mem.readInt(u16, ws[0..2], .little);
+                        self.tty.cols = std.mem.readInt(u16, ws[2..4], .little);
+                        self.cpu[0] = 0;
                     },
                     0x5451, 0x5421 => self.cpu[0] = 0, // FIOCLEX, FIONBIO
                     0x541B => { // FIONREAD
                         var n_avail: u32 = 0;
-                        if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .pipe_read) {
-                            n_avail = @intCast(self.pipes[self.fds[@intCast(a0)].pipe_idx].len);
+                        if (a0 < self.fds.len) {
+                            const fe = self.fds[@intCast(a0)];
+                            if (fe.kind == .pipe_read) {
+                                n_avail = @intCast(self.pipes[fe.pipe_idx].len);
+                            } else if (fe.kind == .stdio and self.tty.is_tty) {
+                                n_avail = @intCast(self.tty.ready_len);
+                            }
                         }
                         var nb: [4]u8 = undefined;
                         std.mem.writeInt(u32, &nb, n_avail, .little);
@@ -1456,6 +1774,93 @@ pub const LinuxGuest = struct {
                     },
                     else => self.cpu[0] = ENOTTY,
                 }
+            },
+            SYS_eventfd2 => {
+                var eidx: ?u16 = null;
+                for (self.eventfds, 0..) |ef, ei| {
+                    if (!ef.used) {
+                        eidx = @intCast(ei);
+                        break;
+                    }
+                }
+                const slot = eidx orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                const fd = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.eventfds[slot] = .{ .used = true, .counter = a0 };
+                self.fds[fd] = .{ .kind = .eventfd, .pipe_idx = slot, .flags = @truncate(a1) };
+                self.cpu[0] = fd;
+            },
+            SYS_inotify_init1 => {
+                const fd = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[fd] = .{ .kind = .inotify, .flags = @truncate(a0) };
+                self.cpu[0] = fd;
+            },
+            SYS_inotify_add_watch => self.cpu[0] = 1,
+            SYS_inotify_rm_watch => self.cpu[0] = 0,
+            SYS_memfd_create => {
+                var midx: ?u16 = null;
+                for (self.memfds, 0..) |mf, mi| {
+                    if (!mf.used) {
+                        midx = @intCast(mi);
+                        break;
+                    }
+                }
+                const slot = midx orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                const fd = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.memfds[slot] = .{ .used = true, .len = 0 };
+                self.fds[fd] = .{ .kind = .memfd, .pipe_idx = slot, .flags = @truncate(a1) };
+                self.cpu[0] = fd;
+            },
+            SYS_socketpair => {
+                // a3 = int sv[2]: allocate a pipe pair as a simple bidirectional fd pair.
+                var pidx: ?u16 = null;
+                for (self.pipes, 0..) |p, pi| {
+                    if (!p.used) {
+                        pidx = @intCast(pi);
+                        break;
+                    }
+                }
+                const p_i = pidx orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                const fd0 = self.allocFd(3) orelse {
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[fd0] = .{ .kind = .pipe_read, .pipe_idx = p_i };
+                const fd1 = self.allocFd(fd0 + 1) orelse {
+                    self.fds[fd0] = .{};
+                    self.cpu[0] = EMFILE;
+                    return;
+                };
+                self.fds[fd1] = .{ .kind = .pipe_write, .pipe_idx = p_i };
+                self.pipes[p_i] = .{ .used = true, .readers = 1, .writers = 1 };
+                var out: [8]u8 = undefined;
+                std.mem.writeInt(u32, out[0..4], @intCast(fd0), .little);
+                std.mem.writeInt(u32, out[4..8], @intCast(fd1), .little);
+                self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a3, &out) == .none) 0 else EFAULT;
+            },
+            SYS_flock, SYS_fallocate, SYS_fchdir, SYS_fchmod, SYS_fchmodat, SYS_fchownat, SYS_fsync, SYS_fdatasync, SYS_utimensat, SYS_msync, SYS_mincore, SYS_setrlimit, SYS_sched_setaffinity, SYS_tkill => {
+                self.cpu[0] = 0;
+            },
+            SYS_rt_sigpending => {
+                var zero8: [8]u8 = @splat(0);
+                self.cpu[0] = if (a0 == 0 or self.mmu.copyIn(&self.phys, &self.tlb, a0, &zero8) == .none) 0 else EFAULT;
             },
             SYS_clock_gettime, SYS_gettimeofday => {
                 var ts: [16]u8 = @splat(0);
@@ -2282,6 +2687,10 @@ pub const LinuxGuest = struct {
                         const p = &self.pipes[e.pipe_idx];
                         if (p.writers > 0) p.writers -= 1;
                         if (p.readers == 0 and p.writers == 0) p.used = false;
+                    } else if (e.kind == .eventfd) {
+                        self.eventfds[e.pipe_idx] = .{};
+                    } else if (e.kind == .memfd) {
+                        self.memfds[e.pipe_idx] = .{};
                     } else if (e.kind == .pal_file or e.kind == .pal_socket) {
                         if (self.abi) |a| {
                             if (e.host_fd != 0) a.handle_close(e.host_fd);
@@ -2899,4 +3308,140 @@ test "LinuxGuest supports COW fork + wait4, [sigpage] signal delivery + rt_sigre
     guest.handleSyscall();
     try std.testing.expectEqual(@as(u64, 1), guest.cpu[0]);
     try std.testing.expectEqual(ThreadState.runnable, guest.threads[0].state);
+}
+
+test "TtyState line discipline handles canonical editing, VKILL, VEOF, VINTR, ICRNL, raw mode, and echo" {
+    var tty: TtyState = .{ .is_tty = true };
+
+    // Canonical mode: type "ab", backspace, "c", '\r' -> ready="ac\n", echo="ab\x08 \x08c\r\n"
+    tty.processInput("ab\x7fc\r");
+    try std.testing.expectEqualStrings("ab\x08 \x08c\r\n", tty.takeEcho());
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, 3), tty.drainReady(&buf));
+    try std.testing.expectEqualStrings("ac\n", buf[0..3]);
+    try std.testing.expectEqual(@as(?usize, null), tty.drainReady(&buf));
+
+    // VKILL (^U) clears current line and echoes erase sequence.
+    tty.processInput("xyz\x15ok\n");
+    try std.testing.expectEqualStrings("xyz\x08 \x08\x08 \x08\x08 \x08ok\r\n", tty.takeEcho());
+    try std.testing.expectEqual(@as(?usize, 3), tty.drainReady(&buf));
+    try std.testing.expectEqualStrings("ok\n", buf[0..3]);
+
+    // VEOF (^D) on empty line yields 0 (EOF).
+    tty.processInput("\x04");
+    try std.testing.expectEqual(@as(?usize, 0), tty.drainReady(&buf));
+
+    // VINTR (^C) with ISIG delivers pending SIGINT (2).
+    tty.processInput("wip\x03");
+    try std.testing.expectEqual(@as(u32, 2), tty.pending_sig);
+    try std.testing.expectEqual(@as(usize, 0), tty.edit_len);
+    tty.pending_sig = 0;
+
+    // Raw mode (~ICANON): delivers bytes immediately without waiting for '\n'.
+    const cur_lflag = std.mem.readInt(u32, tty.termios[12..16], .little);
+    std.mem.writeInt(u32, tty.termios[12..16], cur_lflag & ~@as(u32, 2), .little);
+    tty.processInput("q");
+    try std.testing.expectEqual(@as(?usize, 1), tty.drainReady(&buf));
+    try std.testing.expectEqualStrings("q", buf[0..1]);
+}
+
+test "LinuxGuest ported kwemu syscalls: TCGETS/TCSETS/TIOCSWINSZ/TIOCGPGRP, eventfd2, memfd_create, inotify, socketpair" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var guest = LinuxGuest.init(&arena, arena_mod.TestBacking.vtable(), 2 * 1024 * 1024).?;
+    defer guest.deinit();
+    guest.tty.is_tty = true;
+
+    const va: u64 = 0x0040_0000;
+    try std.testing.expect(guest.mmu.mapAnonRange(&guest.phys, &guest.tlb, va, sv48.PAGE, sv48.PTE_R | sv48.PTE_W));
+
+    // TCGETS -> modify -> TCSETS
+    guest.cpu[8] = SYS_ioctl;
+    guest.cpu[0] = 0;
+    guest.cpu[1] = 0x5401; // TCGETS
+    guest.cpu[2] = va;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+
+    var termios: [60]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, va, &termios));
+    const lflag = std.mem.readInt(u32, termios[12..16], .little);
+    std.mem.writeInt(u32, termios[12..16], lflag & ~@as(u32, 2), .little); // clear ICANON
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, va, &termios));
+    guest.cpu[8] = SYS_ioctl;
+    guest.cpu[1] = 0x5402; // TCSETS
+    guest.cpu[2] = va;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    try std.testing.expect(!guest.tty.isCanonical());
+
+    // TIOCSWINSZ / TIOCGWINSZ
+    var ws: [8]u8 = @splat(0);
+    std.mem.writeInt(u16, ws[0..2], 40, .little);
+    std.mem.writeInt(u16, ws[2..4], 120, .little);
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, va, &ws));
+    guest.cpu[8] = SYS_ioctl;
+    guest.cpu[1] = 0x5414; // TIOCSWINSZ
+    guest.cpu[2] = va;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    try std.testing.expectEqual(@as(u16, 40), guest.tty.rows);
+    try std.testing.expectEqual(@as(u16, 120), guest.tty.cols);
+
+    // TIOCSPGRP / TIOCGPGRP
+    var pg: [4]u8 = undefined;
+    std.mem.writeInt(i32, &pg, 42, .little);
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyIn(&guest.phys, &guest.tlb, va, &pg));
+    guest.cpu[8] = SYS_ioctl;
+    guest.cpu[1] = 0x5410; // TIOCSPGRP
+    guest.cpu[2] = va;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    guest.cpu[8] = SYS_ioctl;
+    guest.cpu[1] = 0x540F; // TIOCGPGRP
+    guest.cpu[2] = va + 16;
+    guest.handleSyscall();
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, va + 16, &pg));
+    try std.testing.expectEqual(@as(i32, 42), std.mem.readInt(i32, &pg, .little));
+
+    // eventfd2: init 5, write 7, read 12
+    guest.cpu[8] = SYS_eventfd2;
+    guest.cpu[0] = 5;
+    guest.cpu[1] = 0;
+    guest.handleSyscall();
+    const efd = guest.cpu[0];
+    try std.testing.expect(efd >= 3);
+    var v8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &v8, 7, .little);
+    try std.testing.expectEqual(@as(isize, 8), guest.writeToFd(efd, &v8));
+    try std.testing.expectEqual(@as(isize, 8), guest.readFromFd(efd, &v8));
+    try std.testing.expectEqual(@as(u64, 12), std.mem.readInt(u64, &v8, .little));
+
+    // memfd_create: write "HELLO", lseek 0, read "HELLO"
+    guest.cpu[8] = SYS_memfd_create;
+    guest.cpu[0] = va;
+    guest.cpu[1] = 0;
+    guest.handleSyscall();
+    const mfd = guest.cpu[0];
+    try std.testing.expect(mfd >= 3);
+    try std.testing.expectEqual(@as(isize, 5), guest.writeToFd(mfd, "HELLO"));
+    guest.fds[@intCast(mfd)].offset = 0;
+    var rbuf: [8]u8 = @splat(0);
+    try std.testing.expectEqual(@as(isize, 5), guest.readFromFd(mfd, rbuf[0..5]));
+    try std.testing.expectEqualStrings("HELLO", rbuf[0..5]);
+
+    // inotify_init1 & socketpair
+    guest.cpu[8] = SYS_inotify_init1;
+    guest.cpu[0] = 0;
+    guest.handleSyscall();
+    try std.testing.expect(guest.cpu[0] >= 3);
+
+    guest.cpu[8] = SYS_socketpair;
+    guest.cpu[0] = 1; // AF_UNIX
+    guest.cpu[1] = 1; // SOCK_STREAM
+    guest.cpu[2] = 0;
+    guest.cpu[3] = va + 32;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
 }
