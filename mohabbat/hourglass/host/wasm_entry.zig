@@ -114,6 +114,8 @@ var jit_arm64_ctx: hg.context.VmCtx = .{ .scratch = undefined };
 export fn hourglass_wasm_arm64_ctx_ptr() usize {
     jit_arm64_ctx.globals_ptr = @intFromPtr(&jit_arm64_globals);
     jit_arm64_ctx.globals_len = jit_arm64_globals.len;
+    jit_arm64_ctx.safepoint_countdown = std.math.maxInt(i64);
+    jit_arm64_ctx.trap_code = 0;
     return @intFromPtr(&jit_arm64_ctx);
 }
 

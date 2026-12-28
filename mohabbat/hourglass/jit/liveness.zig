@@ -12,20 +12,74 @@ pub const LivenessInfo = struct {
     /// instruction index that consumes `ValueId.fromIndex(i)`.
     last_use: []u32 = &.{},
     entries: arena_mod.PalVec(safepoint.SafepointEntry) = .{},
+    locs: arena_mod.PalVec(safepoint.PhysLoc) = .{},
     gc_bitmaps: arena_mod.PalVec(u8) = .{},
 
     pub fn deinit(self: *LivenessInfo, arena: *arena_mod.PalArena) void {
         arena.freeSlice(self.last_use);
         self.entries.deinit(arena);
+        self.locs.deinit(arena);
         self.gc_bitmaps.deinit(arena);
     }
 
     pub fn table(self: *const LivenessInfo) safepoint.SafepointTable {
         return .{
             .entries = self.entries.items,
-            .locs = &.{},
+            .locs = self.locs.items,
             .gc_bitmaps = self.gc_bitmaps.items,
         };
+    }
+
+    /// Populates `PhysLoc[]` deopt/suspend maps for every recorded safepoint
+    /// using the register allocator's physical location assignments.
+    pub fn populatePhysLocs(
+        self: *LivenessInfo,
+        arena: *arena_mod.PalArena,
+        f: *const func_mod.SrkFunc,
+        ra_locs: anytype,
+    ) bool {
+        self.locs.items.len = 0;
+        for (self.entries.items) |*entry| {
+            const sp_idx = entry.srk_inst_idx;
+            const start: u32 = @intCast(self.locs.items.len);
+            var count: u16 = 0;
+            const limit = @min(@as(usize, sp_idx), ra_locs.len);
+            for (0..limit) |v| {
+                if (self.last_use[v] <= sp_idx) continue;
+                const inst = f.insts.items[v];
+                if (inst.ty.isVoid() or inst.op == .nop) continue;
+                const rl = ra_locs[v];
+                const gc_tag: u8 = switch (inst.ty) {
+                    .gc_ref => 1,
+                    .dyn_val => 2,
+                    else => 0,
+                };
+                switch (rl.kind) {
+                    .reg => {
+                        if (!self.locs.append(arena, .{
+                            .slot_idx = @intCast(v),
+                            .kind = .gpr,
+                            .is_gc_traced = gc_tag,
+                            .location = rl.reg,
+                        })) return false;
+                        count += 1;
+                    },
+                    .spill => {
+                        if (!self.locs.append(arena, .{
+                            .slot_idx = @intCast(v),
+                            .kind = .stack_slot,
+                            .is_gc_traced = gc_tag,
+                            .location = rl.spill_slot,
+                        })) return false;
+                        count += 1;
+                    },
+                    .none => {},
+                }
+            }
+            entry.deopt_map_off = start;
+            entry.live_slots = count;
+        }
+        return true;
     }
 };
 

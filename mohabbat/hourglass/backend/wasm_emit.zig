@@ -655,7 +655,35 @@ pub fn emitWasmModule(
             const wty: ValType = if (is_64) .i64 else .i32;
 
             switch (inst.op) {
-                .nop, .block_param, .safepoint_poll => {},
+                .nop, .block_param => {},
+                .safepoint_poll => {
+                    if (opts.mode == .vmctx) {
+                        // Decrement `VmCtx.safepoint_countdown` ([vm_ctx + 40]); if <= 0,
+                        // store resume `srk_inst_idx` at `[vm_ctx + 56]`, set `trap_code = suspended` (18)
+                        // at `[vm_ctx + 104]`, and return 0 so the host/interpreter suspends cleanly.
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "safepoint_countdown"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 1)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_sub)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_store) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "safepoint_countdown"))) return .out_of_memory;
+
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_load) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "safepoint_countdown"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_le_s)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.if_op) or !body_buf.emitU8(arena, 0x40)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, @intCast(i))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_store) or !emitUleb32(&body_buf, arena, 3) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "active_frame"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, @intFromEnum(errors.VmError.suspended))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i32_store) or !emitUleb32(&body_buf, arena, 2) or !emitUleb32(&body_buf, arena, @offsetOf(context_mod.VmCtx, "trap_code"))) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, 0)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.return_op)) return .out_of_memory;
+                        if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
+                    }
+                },
                 .const_i32 => {
                     if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, @bitCast(inst.aux))) return .out_of_memory;
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;

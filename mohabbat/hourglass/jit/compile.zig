@@ -418,7 +418,29 @@ fn emitAArch64(
             const sf: u1 = if (inst.ty == .i32) 0 else 1;
 
             switch (inst.op) {
-                .nop, .block_param, .safepoint_poll => {},
+                .nop, .block_param => {},
+                .safepoint_poll => {
+                    if (use_vmctx_abi) {
+                        // Decrement `VmCtx.safepoint_countdown` ([x19 + 40]); if <= 0, record
+                        // resume `srk_inst_idx` at `[x19 + 56]`, set `trap_code = suspended` (18)
+                        // at `[x19 + 104]`, and unwind cleanly via epilogue.
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 5))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeSubImm(1, .x16, .x16, 1))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeStrUoff64(.x16, .x19_vmctx, 5))) return .out_of_memory;
+                        // `cmp x16, #0` (`subs xzr, x16, #0`)
+                        if (!out.emitU32(arena, 0xF100_021F)) return .out_of_memory;
+                        const skip_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeBcond(.gt, 0))) return .out_of_memory;
+                        if (!a64.emitMovImm64(out, arena, .x16, i)) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeStrUoff64(.x16, .x19_vmctx, 7))) return .out_of_memory;
+                        if (!a64.emitMovImm64(out, arena, .x16, @intFromEnum(errors.VmError.suspended))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeStrUoff32(.x16, .x19_vmctx, 26))) return .out_of_memory;
+                        if (!a64.emitMovImm64(out, arena, .x0, 0)) return .out_of_memory;
+                        if (!emitAArch64Epilogue(out, arena, frame_bytes, use_vmctx_abi, callee_mask)) return .out_of_memory;
+                        const delta_insns: i19 = @intCast(@divExact(@as(i32, @intCast(out.len())) - @as(i32, @intCast(skip_off)), 4));
+                        out.patchU32(skip_off, a64.encodeBcond(.gt, delta_insns));
+                    }
+                },
                 .const_i32 => {
                     if (skip_const[i]) continue;
                     if (!a64.emitMovImm64(out, arena, rd, @as(u64, inst.aux))) return .out_of_memory;
@@ -1455,7 +1477,29 @@ fn emitX86_64(
             const dloc = ra.locs[i];
             const dst = x64DstReg(dloc, .rax);
             switch (inst.op) {
-                .nop, .block_param, .safepoint_poll => {},
+                .nop, .block_param => {},
+                .safepoint_poll => {
+                    if (use_vmctx_abi) {
+                        // Decrement `VmCtx.safepoint_countdown` ([r15 + 40]); if <= 0, record
+                        // resume `srk_inst_idx` at `[r15 + 56]`, set `trap_code = suspended` (18)
+                        // at `[r15 + 104]`, and unwind cleanly via epilogue.
+                        if (!x64.emitLoad64Disp8(out, arena, .rax, .r15_vmctx, 40)) return .out_of_memory;
+                        if (!x64.emitMovImm64(out, arena, .r10, 1)) return .out_of_memory;
+                        if (!x64.emitSub64(out, arena, .rax, .r10)) return .out_of_memory;
+                        if (!x64.emitStore64Disp8(out, arena, .r15_vmctx, 40, .rax)) return .out_of_memory;
+                        if (!x64.emitMovImm64(out, arena, .r10, 0)) return .out_of_memory;
+                        if (!x64.emitCmp(out, arena, true, .rax, .r10)) return .out_of_memory;
+                        const jg_patch = x64.emitJgRel32(out, arena) orelse return .out_of_memory;
+                        if (!x64.emitMovImm64(out, arena, .rax, i)) return .out_of_memory;
+                        if (!x64.emitStore64Disp8(out, arena, .r15_vmctx, 56, .rax)) return .out_of_memory;
+                        if (!x64.emitMovImm64(out, arena, .rax, @intFromEnum(errors.VmError.suspended))) return .out_of_memory;
+                        if (!x64.emitStore32Disp8(out, arena, .r15_vmctx, 104, .rax)) return .out_of_memory;
+                        if (!x64.emitMovImm64(out, arena, .rax, 0)) return .out_of_memory;
+                        if (!emitX86_64Epilogue(out, arena, frame_bytes, use_vmctx_abi, callee_mask)) return .out_of_memory;
+                        const rel: i32 = @intCast(@as(i64, @intCast(out.len())) - @as(i64, @intCast(jg_patch + 4)));
+                        out.patchU32(jg_patch, @bitCast(rel));
+                    }
+                },
                 .const_i32 => {
                     if (!x64.emitMovImm64(out, arena, dst, @as(u64, inst.aux))) return .out_of_memory;
                     const err = x64StoreLoc(out, arena, dloc, n_locals, dst);
@@ -2172,6 +2216,10 @@ fn compileFuncInner(
         return .{ .err = .out_of_memory };
     };
     defer alloc_res.deinit(arena);
+    if (!live.populatePhysLocs(arena, f, alloc_res.locs)) {
+        live.deinit(arena);
+        return .{ .err = .out_of_memory };
+    }
     stats.spill_count = alloc_res.spill_count;
     stats.safepoint_count = @intCast(live.entries.items.len);
 
@@ -2635,3 +2683,64 @@ test "Inline SoftTlb JIT compiles tlb_store/tlb_load for both aarch64 and x86_64
         try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_CAFE_1234), std.mem.readInt(u64, host_page[0x40..0x48], .little));
     }
 }
+
+test "JIT safepoint_poll preempts when safepoint_countdown reaches zero and populates PhysLocs" {
+    const context_mod = @import("../core/context.zig");
+    const pal_abi = @import("pal_abi");
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    // (x) -> sum = x + 10; safepoint_poll; return sum + 5;
+    var f: func_mod.SrkFunc = .{ .id = 9, .param_count = 1, .local_count = 1, .result_type = .i32 };
+    defer f.deinit(&arena);
+    const b0 = f.createBlock(&arena).?;
+    const p0 = f.emitBlockParam(&arena, b0, .i32).?;
+    const c10 = f.emitConstI32(&arena, b0, 10).?;
+    const sum = f.emitBinary(&arena, b0, .add, .i32, p0, c10).?;
+    const poll = f.emitSafepointPoll(&arena, b0).?;
+    const c5 = f.emitConstI32(&arena, b0, 5).?;
+    const res = f.emitBinary(&arena, b0, .add, .i32, sum, c5).?;
+    _ = f.emitRet(&arena, b0, res).?;
+
+    const r_a64 = compileFuncWithCtx(&arena, &f, .aarch64);
+    try std.testing.expect(!r_a64.isErr());
+    var c_a64 = r_a64.ok;
+    defer c_a64.deinit(&arena);
+    try std.testing.expect(c_a64.live.entries.items.len >= 1);
+    try std.testing.expect(c_a64.live.locs.items.len >= 1);
+
+    const r_x64 = compileFuncWithCtx(&arena, &f, .x86_64);
+    try std.testing.expect(!r_x64.isErr());
+    var c_x64 = r_x64.ok;
+    defer c_x64.deinit(&arena);
+    try std.testing.expect(c_x64.live.entries.items.len >= 1);
+    try std.testing.expect(c_x64.live.locs.items.len >= 1);
+
+    if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) {
+        const bytes = c_a64.code.bytes.items;
+        const page = WinKernel32.VirtualAlloc(null, 4096, 0x3000, 0x40).?;
+        defer _ = WinKernel32.VirtualFree(page, 0, 0x8000);
+        @memcpy(page[0..bytes.len], bytes);
+        _ = WinKernel32.FlushInstructionCache(WinKernel32.GetCurrentProcess(), page, bytes.len);
+
+        const JitCtxFn = *const fn (*context_mod.VmCtx, [*]const u64) callconv(pal_abi.pal_cc) u64;
+        const entry: JitCtxFn = @ptrCast(@alignCast(page));
+        var scratch: context_mod.ScratchRegs = .{};
+        const args = [_]u64{7};
+
+        // 1. With budget = 1, countdown hits 0 -> suspends with trap_code = suspended and active_frame = poll index!
+        var ctx1: context_mod.VmCtx = .{ .safepoint_countdown = 1, .scratch = &scratch };
+        _ = entry(&ctx1, &args);
+        try std.testing.expectEqual(@as(u32, @intFromEnum(errors.VmError.suspended)), ctx1.trap_code);
+        try std.testing.expectEqual(@as(u64, poll.index()), ctx1.active_frame);
+
+        // 2. With budget = 5, countdown stays positive (4) -> completes and returns 7 + 10 + 5 = 22!
+        var ctx2: context_mod.VmCtx = .{ .safepoint_countdown = 5, .scratch = &scratch };
+        const out = entry(&ctx2, &args);
+        try std.testing.expectEqual(@as(u32, 0), ctx2.trap_code);
+        try std.testing.expectEqual(@as(i64, 4), ctx2.safepoint_countdown);
+        try std.testing.expectEqual(@as(u64, 22), @as(u32, @truncate(out)));
+    }
+}
+

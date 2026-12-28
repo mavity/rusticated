@@ -30,6 +30,7 @@ pub const ExecFormat = enum(u8) {
     native_host = 0,
     arm64_elf = 1,
     wasm_module = 2,
+    bash_script = 3,
 };
 
 pub const SpawnConfig = struct {
@@ -57,6 +58,17 @@ pub fn classifyHeader(hdr: []const u8) ExecFormat {
         std.mem.readInt(u16, hdr[18..20], .little) == 183)
     {
         return .arm64_elf;
+    }
+    if (hdr.len >= 2 and hdr[0] == '#' and hdr[1] == '!') {
+        const nl = std.mem.indexOfScalar(u8, hdr, '\n') orelse hdr.len;
+        const shebang = std.mem.trim(u8, hdr[2..nl], " \t\r");
+        if (std.mem.endsWith(u8, shebang, "/sh") or
+            std.mem.endsWith(u8, shebang, "/bash") or
+            std.mem.endsWith(u8, shebang, " sh") or
+            std.mem.endsWith(u8, shebang, " bash"))
+        {
+            return .bash_script;
+        }
     }
     return .native_host;
 }
