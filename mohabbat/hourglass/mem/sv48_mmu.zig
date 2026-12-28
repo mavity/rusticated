@@ -50,7 +50,7 @@ pub const PhysAlloc = struct {
 
     pub fn init(backing: arena_mod.BackingVtable, max_bytes: usize) ?PhysAlloc {
         const aligned = std.mem.alignForward(usize, @max(max_bytes, 64 * 1024), 4096);
-        const max_frames = aligned / PAGE;
+        const max_frames: usize = aligned / @as(usize, PAGE);
         const raw_mem = backing.alloc_fn(backing.ctx, aligned, 4096) orelse return null;
         const rc_bytes = std.mem.alignForward(usize, max_frames * @sizeOf(u16), 4096);
         const raw_rc = backing.alloc_fn(backing.ctx, rc_bytes, 4096) orelse {

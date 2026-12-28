@@ -552,7 +552,7 @@ Every delivery unit is defined and tracked strictly by its semantic workstream n
 
 ### Remaining Work
 
-- Finish `node` parity in `frontend/js/`: add strings, arrays, closures, multi-function modules, Promises/async-await over safepoints, `RegExp`, and async-PAL Node.js runtime modules (`process`, `fs`, `path`, `http`, `child_process`, CommonJS/ESM) before retiring `node.wasm`. (`kwemu.wasm` is now retired from native `MHBTPOOL` vegetables and runners—replaced in-engine by Hourglass's ARM64 frontend + `LinuxGuest` + `ChildProcManager`; `mohabbat/kwemu/` remains only for legacy browser-JS tests until `hourglass-wasm32.wasm` takes over.)
+- Finish `node` parity in `frontend/js/`: add strings, arrays, closures, multi-function modules, Promises/async-await over safepoints, `RegExp`, and async-PAL Node.js runtime modules (`process`, `fs`, `path`, `http`, `child_process`, CommonJS/ESM) before retiring `node.wasm`. (`kwemu.wasm` is now fully replaced across **both** native and WASM targets: native hosts run Hourglass's in-process ARM64 frontend + `LinuxGuest`, and browser/Node vegetables bundle `hourglass-wasm32.wasm`—+49 KiB zstd, exporting stackless async `run() i32`—as `"kwemu.wasm"`.)
 - Wire `ir/ssa_builder.zig` into `frontend/wasm/translate.zig` and lower parallel edge copies + floating-point ops in `jit/compile.zig` and `backend/wasm_emit.zig`.
 - Wire `backend/wasm_emit.zig` `env.jit_install` hook into `mohabbat/js/browser/` and `mohabbat/js/node/`.
 - Add cooperative `safepoint_poll` preemption emission inside JIT-compiled loops.

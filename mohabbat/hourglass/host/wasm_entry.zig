@@ -1,7 +1,13 @@
-//! Freestanding wasm32 entrypoint for the Hourglass Target Backend.
+//! Freestanding wasm32 entrypoint for the Hourglass Target Backend and
+//! drop-in `kwemu.wasm` replacement (`export fn run() i32`) running unmodified
+//! AArch64 Linux ELF64 binaries inside browser & Node.js hosts with zero JSPI
+//! and zero Asyncify.
 
+const std = @import("std");
+const pal_abi = @import("pal_abi");
 const hg = @import("hourglass");
 const build_options = @import("build_options");
+const wasm_pal = @import("wasm_env_pal.zig");
 
 var wasm_scratch_heap: [64 * 1024]u8 align(4096) = undefined;
 var wasm_heap_offset: usize = 0;
@@ -100,4 +106,185 @@ export fn hourglass_wasm_emit_factorial() i32 {
     if (out.bytes.items.len > emitted_wasm_buf.len) return -200;
     @memcpy(emitted_wasm_buf[0..out.bytes.items.len], out.bytes.items);
     return @intCast(out.bytes.items.len);
+}
+
+// ---------------------------------------------------------------------------
+// Stackless Async AArch64 ELF64 Emulator (`export fn run() i32`)
+// ---------------------------------------------------------------------------
+
+const RunnerState = enum(u8) {
+    uninit = 0,
+    opening_elf = 1,
+    reading_elf = 2,
+    opening_interp = 3,
+    reading_interp = 4,
+    running = 5,
+    exited = 6,
+};
+
+var g_state: RunnerState = .uninit;
+var g_arena: hg.arena.PalArena = undefined;
+var g_guest: ?*hg.linux_abi.LinuxGuest = null;
+var g_ov: pal_abi.Overlapped = .{};
+var g_file_h: u64 = 0;
+var g_elf_buf: hg.arena.PalVec(u8) = .{};
+var g_interp_buf: hg.arena.PalVec(u8) = .{};
+var g_chunk: [16384]u8 = undefined;
+var g_args_raw: [8192]u8 = undefined;
+var g_args_len: usize = 0;
+var g_env_raw: [8192]u8 = undefined;
+var g_env_len: usize = 0;
+var g_argv: [64][]const u8 = undefined;
+var g_argv_len: usize = 0;
+var g_envp: [64][]const u8 = undefined;
+var g_envp_len: usize = 0;
+var g_interp_path: [256]u8 = @splat(0);
+var g_exit_code: i32 = 0;
+
+fn parseNulList(raw: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    var pos: usize = 0;
+    while (pos < raw.len and n < out.len) {
+        const nul = std.mem.indexOfScalarPos(u8, raw, pos, 0) orelse raw.len;
+        const item = raw[pos..nul];
+        pos = if (nul < raw.len) nul + 1 else raw.len;
+        if (item.len == 0) continue;
+        out[n] = item;
+        n += 1;
+    }
+    return n;
+}
+
+fn finishAndExit(code: i32) i32 {
+    g_exit_code = code;
+    g_state = .exited;
+    _ = wasm_pal.env.process_exit(code, 0);
+    return code;
+}
+
+fn startGuest() i32 {
+    const guest = g_arena.create(hg.linux_abi.LinuxGuest) orelse return finishAndExit(126);
+    const initialized = hg.linux_abi.LinuxGuest.init(&g_arena, wasm_pal.WasmLinearAlloc.vtable(), 16 * 1024 * 1024) orelse return finishAndExit(126);
+    guest.* = initialized;
+    guest.abi = &wasm_pal.table;
+    guest.fds[0] = .{ .kind = .pal_file, .host_fd = 0 };
+    guest.fds[1] = .{ .kind = .pal_file, .host_fd = 1 };
+    guest.fds[2] = .{ .kind = .pal_file, .host_fd = 2 };
+
+    const interp: ?[]const u8 = if (g_interp_buf.items.len > 0) g_interp_buf.items else null;
+    if (guest.loadElfWithInterp(g_elf_buf.items, interp, g_argv[0..g_argv_len], g_envp[0..g_envp_len]) != .none) {
+        return finishAndExit(126);
+    }
+    g_guest = guest;
+    g_state = .running;
+    return -1;
+}
+
+/// Rusticated stackless async entrypoint (drop-in replacement for `kwemu.wasm`).
+/// Returns `-1` when parked on pending async `Overlapped` I/O, or `>= 0` on exit.
+export fn run() i32 {
+    if (g_state == .exited) return g_exit_code;
+
+    if (g_state == .uninit) {
+        g_arena = hg.arena.PalArena.init(wasm_pal.WasmLinearAlloc.vtable());
+        const an = wasm_pal.env.get_args(&g_args_raw, g_args_raw.len);
+        g_args_len = if (an > 0) @min(@as(usize, @intCast(an)), g_args_raw.len) else 0;
+        const en = wasm_pal.env.get_env(&g_env_raw, g_env_raw.len);
+        g_env_len = if (en > 0) @min(@as(usize, @intCast(en)), g_env_raw.len) else 0;
+
+        var raw_argv: [64][]const u8 = undefined;
+        const raw_argc = parseNulList(g_args_raw[0..g_args_len], &raw_argv);
+        if (raw_argc == 0) return finishAndExit(127);
+
+        // If invoked as `["kwemu.wasm", "<elf>", ...]`, skip argv[0].
+        var start_idx: usize = 0;
+        if (raw_argc >= 2 and (std.mem.endsWith(u8, raw_argv[0], "kwemu.wasm") or std.mem.endsWith(u8, raw_argv[0], "hourglass-wasm32.wasm"))) {
+            start_idx = 1;
+        }
+        g_argv_len = raw_argc - start_idx;
+        for (0..g_argv_len) |i| g_argv[i] = raw_argv[start_idx + i];
+        g_envp_len = parseNulList(g_env_raw[0..g_env_len], &g_envp);
+
+        const prog = g_argv[0];
+        g_ov = .{};
+        g_state = .opening_elf;
+        wasm_pal.env.path_open(&g_ov, prog.ptr, @truncate(prog.len), 0);
+    }
+
+    var iter: u32 = 0;
+    while (iter < 1024) : (iter += 1) {
+        switch (g_state) {
+            .opening_elf => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                if (g_ov.@"error" != 0) return finishAndExit(127);
+                g_file_h = g_ov.result_ext;
+                g_ov = .{};
+                g_state = .reading_elf;
+                wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
+            },
+            .reading_elf => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                if (g_ov.@"error" != 0) {
+                    wasm_pal.env.handle_close(g_file_h);
+                    return finishAndExit(126);
+                }
+                const n: usize = @intCast(@min(g_ov.result_ext, g_chunk.len));
+                if (n > 0) {
+                    _ = g_elf_buf.appendSlice(&g_arena, g_chunk[0..n]);
+                    g_ov = .{};
+                    wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
+                } else {
+                    wasm_pal.env.handle_close(g_file_h);
+                    if (hg.arm64_elf.extractInterpPath(g_elf_buf.items)) |ipath| {
+                        const cp = @min(ipath.len, g_interp_path.len);
+                        @memcpy(g_interp_path[0..cp], ipath[0..cp]);
+                        g_ov = .{};
+                        g_state = .opening_interp;
+                        wasm_pal.env.path_open(&g_ov, &g_interp_path, @truncate(cp), 0);
+                    } else {
+                        const rc = startGuest();
+                        if (rc >= 0) return rc;
+                    }
+                }
+            },
+            .opening_interp => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                if (g_ov.@"error" != 0) return finishAndExit(127);
+                g_file_h = g_ov.result_ext;
+                g_ov = .{};
+                g_state = .reading_interp;
+                wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
+            },
+            .reading_interp => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                if (g_ov.@"error" != 0) {
+                    wasm_pal.env.handle_close(g_file_h);
+                    return finishAndExit(126);
+                }
+                const n: usize = @intCast(@min(g_ov.result_ext, g_chunk.len));
+                if (n > 0) {
+                    _ = g_interp_buf.appendSlice(&g_arena, g_chunk[0..n]);
+                    g_ov = .{};
+                    wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
+                } else {
+                    wasm_pal.env.handle_close(g_file_h);
+                    const rc = startGuest();
+                    if (rc >= 0) return rc;
+                }
+            },
+            .running => {
+                const guest = g_guest orelse return finishAndExit(126);
+                const st = guest.step(64);
+                switch (st) {
+                    .yielded => {},
+                    .suspended => return -1,
+                    .exited => return finishAndExit(guest.exit_code),
+                    .trapped => return finishAndExit(139),
+                }
+            },
+            .exited => return g_exit_code,
+            .uninit => return -1,
+        }
+    }
+    return -1;
 }

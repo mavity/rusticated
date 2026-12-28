@@ -156,11 +156,47 @@ func TestHourglassZeroRelocationGate(t *testing.T) {
 	t.Logf("hourglass-wasm32.wasm: verified valid wasm module (%d bytes)", len(wasmBytes))
 
 	if nodePath, err := exec.LookPath("node"); err == nil {
-		script := `const fs=require('fs');(async()=>{const {instance:hg}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{});if(hg.exports.hourglass_wasm_selfcheck()!==1234)throw new Error('selfcheck');const n=hg.exports.hourglass_wasm_emit_factorial();if(n<=0)throw new Error('emit '+n);const b=new Uint8Array(hg.exports.memory.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,n).slice();if(!WebAssembly.validate(b))throw new Error('invalid');const {instance:d}=await WebAssembly.instantiate(b,{});if(d.exports.f(7)!==5040)throw new Error('f(7)');})().catch(e=>{console.error(e);process.exit(1);});`
+		script := `const fs=require('fs');(async()=>{
+const bytes=fs.readFileSync(process.argv[1]);
+const elf=new Uint8Array(256);
+elf[0]=0x7f;elf[1]=0x45;elf[2]=0x4c;elf[3]=0x46;elf[4]=2;elf[5]=1;elf[6]=1;
+const dv=new DataView(elf.buffer);
+dv.setUint16(16,2,true);dv.setUint16(18,183,true);dv.setUint32(20,1,true);
+dv.setBigUint64(24,0x400080n,true);dv.setBigUint64(32,64n,true);
+dv.setUint16(52,64,true);dv.setUint16(54,56,true);dv.setUint16(56,1,true);
+dv.setUint32(64,1,true);dv.setUint32(68,5,true);dv.setBigUint64(72,0n,true);
+dv.setBigUint64(80,0x400000n,true);dv.setBigUint64(88,0x400000n,true);
+dv.setBigUint64(96,256n,true);dv.setBigUint64(104,256n,true);dv.setBigUint64(112,4096n,true);
+[0xD2800020,0x100000E1,0xD2800042,0xD2800808,0xD4000001,0xD2800540,0xD2800BC8,0xD4000001].forEach((w,i)=>dv.setUint32(0x80+i*4,w,true));
+elf[0xA0]=0x68;elf[0xA1]=0x69;
+let mem,readOff=0,stdout='',exitCode=-1;
+const done=(ov,err,ext)=>{const v=new DataView(mem.buffer);v.setUint32(ov+4,err,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ext),true);v.setUint32(ov,1,true);};
+const env=new Proxy({
+  get_args:(p,cap)=>{const s=Buffer.from('kwemu.wasm\0/bin/hi\0');if(p&&cap>=s.length)new Uint8Array(mem.buffer,p>>>0,s.length).set(s);return BigInt(s.length);},
+  get_env:()=>0n,
+  path_open:(ov)=>{readOff=0;done(ov>>>0,0,77);},
+  read:(ov,h,p,n)=>{if(h!==77n){done(ov>>>0,9,0);return;}const c=Math.min(elf.length-readOff,n>>>0);if(c>0){new Uint8Array(mem.buffer,p>>>0,c).set(elf.subarray(readOff,readOff+c));readOff+=c;}done(ov>>>0,0,c);},
+  write:(ov,h,p,n)=>{if(h===1n)stdout+=Buffer.from(new Uint8Array(mem.buffer,p>>>0,n>>>0)).toString('utf8');done(ov>>>0,0,n>>>0);},
+  handle_close:()=>{},
+  process_exit:(code)=>{exitCode=code;return 0;},
+  get_time:()=>0n,
+  get_random:()=>{},
+},{get:(t,k)=>k in t?t[k]:()=>0});
+const {instance:hg}=await WebAssembly.instantiate(bytes,{env});
+mem=hg.exports.memory;
+if(hg.exports.hourglass_wasm_selfcheck()!==1234)throw new Error('selfcheck');
+const n=hg.exports.hourglass_wasm_emit_factorial();if(n<=0)throw new Error('emit '+n);
+const b=new Uint8Array(mem.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,n).slice();
+if(!WebAssembly.validate(b))throw new Error('invalid');
+const {instance:d}=await WebAssembly.instantiate(b,{});
+if(d.exports.f(7)!==5040)throw new Error('f(7)');
+const rc=hg.exports.run();
+if(rc!==42||exitCode!==42||stdout!=='hi')throw new Error('arm64 wasm run failed: rc='+rc+' exit='+exitCode+' out='+JSON.stringify(stdout));
+})().catch(e=>{console.error(e);process.exit(1);});`
 		ncmd := exec.Command(nodePath, "-e", script, wasmPath)
 		if out, err := ncmd.CombinedOutput(); err != nil {
-			t.Fatalf("node V8 dynamic wasm emit verification failed: %v\n%s", err, string(out))
+			t.Fatalf("node V8 hourglass-wasm32 verification failed: %v\n%s", err, string(out))
 		}
-		t.Logf("hourglass-wasm32.wasm: V8 WebAssembly.validate & dynamic f(7)==5040 verified")
+		t.Logf("hourglass-wasm32.wasm: V8 dynamic f(7)==5040 & AArch64 ELF64 run() stdout='hi' exit=42 verified")
 	}
 }

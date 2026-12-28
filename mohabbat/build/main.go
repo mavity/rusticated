@@ -609,6 +609,7 @@ func Build(opts Options) (string, error) {
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			BrainWasm:              brainWasmPath,
+			KwemuWasm:              filepath.Join(nextDir, "zig-out", "hourglass", "hourglass-wasm32.wasm"),
 			NodeWasm:               nodeWasmPath,
 			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
 			NodeZstdWasm:           nodeZstdWasmPath,
