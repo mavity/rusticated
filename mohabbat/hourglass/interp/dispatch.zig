@@ -253,6 +253,65 @@ fn jitTlbFillSlowBridge(
     };
 }
 
+fn jitTlbLoadSlowBridge(
+    vm_ctx: *context_mod.VmCtx,
+    va: u64,
+    aux: u32,
+) callconv(pal_abi.pal_cc) u64 {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const tlb = env.soft_tlb orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.tlb_fault);
+        return 0;
+    };
+    const width: usize = if ((aux & 0xFF) != 0) @intCast(aux & 0xFF) else 8;
+    const is_signed = (aux & 0x100) != 0;
+    var tmp: [8]u8 = @splat(0);
+    for (0..width) |bi| {
+        const bva = va +% bi;
+        const haddr = tlb.lookup(bva, .read) orelse
+            (if (env.tlb_fill_fn) |ff| ff(env.tlb_fill_ctx, bva, .read) else null) orelse {
+            vm_ctx.trap_code = @intFromEnum(errors.VmError.tlb_fault);
+            return 0;
+        };
+        const p: [*]const u8 = @ptrFromInt(@as(usize, @intCast(haddr)));
+        tmp[bi] = p[0];
+    }
+    const raw64 = std.mem.readInt(u64, &tmp, .little);
+    if (!is_signed) return raw64;
+    return switch (width) {
+        1 => @bitCast(@as(i64, @as(i8, @bitCast(@as(u8, @truncate(raw64)))))),
+        2 => @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(raw64)))))),
+        4 => @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(raw64)))))),
+        else => raw64,
+    };
+}
+
+fn jitTlbStoreSlowBridge(
+    vm_ctx: *context_mod.VmCtx,
+    va: u64,
+    val: u64,
+    width_in: u32,
+) callconv(pal_abi.pal_cc) void {
+    const env: *InterpEnv = @ptrFromInt(vm_ctx.env_ptr);
+    const tlb = env.soft_tlb orelse {
+        vm_ctx.trap_code = @intFromEnum(errors.VmError.tlb_fault);
+        return;
+    };
+    const width: usize = if (width_in != 0) @intCast(width_in) else 8;
+    var tmp: [8]u8 = undefined;
+    std.mem.writeInt(u64, &tmp, val, .little);
+    for (0..width) |bi| {
+        const bva = va +% bi;
+        const haddr = tlb.lookup(bva, .write) orelse
+            (if (env.tlb_fill_fn) |ff| ff(env.tlb_fill_ctx, bva, .write) else null) orelse {
+            vm_ctx.trap_code = @intFromEnum(errors.VmError.tlb_fault);
+            return;
+        };
+        const p: [*]u8 = @ptrFromInt(@as(usize, @intCast(haddr)));
+        p[0] = tmp[bi];
+    }
+}
+
 pub fn buildVmCtx(env: *InterpEnv, out: *context_mod.VmCtx) void {
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) {
         out.* = .{ .scratch = &env.jit_scratch };
@@ -267,6 +326,8 @@ pub fn buildVmCtx(env: *InterpEnv, out: *context_mod.VmCtx) void {
             .jit_mem_copy = @intFromPtr(&jitMemCopyBridge),
             .jit_mem_fill = @intFromPtr(&jitMemFillBridge),
             .jit_mem_grow = @intFromPtr(&jitMemGrowBridge),
+            .tlb_load_slow = @intFromPtr(&jitTlbLoadSlowBridge),
+            .tlb_store_slow = @intFromPtr(&jitTlbStoreSlowBridge),
         };
         env.jit_helpers_ready = true;
     }
@@ -350,6 +411,8 @@ pub fn tryCallJitWithCtx(
             .jit_mem_copy = @intFromPtr(&jitMemCopyBridge),
             .jit_mem_fill = @intFromPtr(&jitMemFillBridge),
             .jit_mem_grow = @intFromPtr(&jitMemGrowBridge),
+            .tlb_load_slow = @intFromPtr(&jitTlbLoadSlowBridge),
+            .tlb_store_slow = @intFromPtr(&jitTlbStoreSlowBridge),
         };
         env.jit_helpers_ready = true;
     }

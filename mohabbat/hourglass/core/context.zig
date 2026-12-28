@@ -25,6 +25,8 @@ pub const VmHelpers = extern struct {
     jit_mem_copy: usize = 0,
     jit_mem_fill: usize = 0,
     jit_mem_grow: usize = 0,
+    tlb_load_slow: usize = 0,
+    tlb_store_slow: usize = 0,
 };
 
 comptime {

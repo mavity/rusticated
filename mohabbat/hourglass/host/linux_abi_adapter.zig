@@ -178,6 +178,8 @@ const PendingIoKind = enum(u8) {
     exec_read = 12,
     exec_interp_open = 13,
     exec_interp_read = 14,
+    mmap_seek = 15,
+    mmap_read = 16,
 };
 
 pub const PendingIo = struct {
@@ -187,6 +189,9 @@ pub const PendingIo = struct {
     flags: u32 = 0,
     guest_buf_va: u64 = 0,
     guest_len: usize = 0,
+    mmap_va: u64 = 0,
+    mmap_done: usize = 0,
+    mmap_prot: u64 = 0,
     io_buf: [4096]u8 = undefined,
     io_buf2: [512]u8 = undefined,
     stat_buf: pal_abi.AbiStat = .{},
@@ -717,7 +722,7 @@ pub const LinuxGuest = struct {
                 if (err != 0) {
                     self.cpu[0] = palErrToLinux(err);
                 } else {
-                    // Convert PAL NUL-separated dir_read entries into Linux `struct linux_dirent64`:
+                    // Convert PAL `[kind:u8][name...][0]` dir_read entries into Linux `struct linux_dirent64`:
                     //   u64 d_ino (0), i64 d_off (8), u16 d_reclen (16), u8 d_type (18), char d_name[] (19)
                     const raw_n: usize = @intCast(@min(cont, self.pending_io.io_buf.len));
                     const raw = self.pending_io.io_buf[0..raw_n];
@@ -726,16 +731,28 @@ pub const LinuxGuest = struct {
                     var idx: u64 = 1;
                     while (pos < raw.len) {
                         const nul = std.mem.indexOfScalarPos(u8, raw, pos, 0) orelse raw.len;
-                        const name = raw[pos..nul];
+                        var entry_slice = raw[pos..nul];
                         pos = if (nul < raw.len) nul + 1 else raw.len;
-                        if (name.len == 0) continue;
+                        if (entry_slice.len == 0) continue;
+                        var d_type: u8 = 0; // DT_UNKNOWN
+                        if (entry_slice[0] <= 7) {
+                            d_type = switch (entry_slice[0]) {
+                                pal_abi.STAT_KIND_FILE => 8, // DT_REG
+                                pal_abi.STAT_KIND_DIR => 4, // DT_DIR
+                                pal_abi.STAT_KIND_SYMLINK => 10, // DT_LNK
+                                else => 0,
+                            };
+                            entry_slice = entry_slice[1..];
+                        }
+                        if (entry_slice.len == 0) continue;
+                        const name = entry_slice;
                         const reclen = std.mem.alignForward(usize, 19 + name.len + 1, 8);
                         if (out_off + reclen > self.pending_io.guest_len or reclen > 512) break;
                         var ent: [512]u8 = @splat(0);
                         std.mem.writeInt(u64, ent[0..8], idx, .little);
                         std.mem.writeInt(i64, ent[8..16], @intCast(out_off + reclen), .little);
                         std.mem.writeInt(u16, ent[16..18], @intCast(reclen), .little);
-                        ent[18] = 0; // DT_UNKNOWN
+                        ent[18] = d_type;
                         @memcpy(ent[19 .. 19 + name.len], name);
                         ent[19 + name.len] = 0;
                         if (self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va + out_off, ent[0..reclen]) != .none) {
@@ -858,6 +875,45 @@ pub const LinuxGuest = struct {
                     self.finishExecve();
                 }
             },
+            .mmap_seek => {
+                const a = self.abi orelse {
+                    self.cpu[0] = EBADF;
+                    self.pending_io.kind = .none;
+                    self.thread_state = .runnable;
+                    return true;
+                };
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else {
+                    const chunk = @min(self.pending_io.guest_len - self.pending_io.mmap_done, self.pending_io.io_buf.len);
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .mmap_read;
+                    a.read(&self.pending_io.ov, self.fds[self.pending_io.fd_slot].host_fd, &self.pending_io.io_buf, chunk);
+                    return self.pollPendingIo();
+                }
+            },
+            .mmap_read => {
+                const a = self.abi orelse {
+                    self.cpu[0] = self.pending_io.mmap_va;
+                    self.pending_io.kind = .none;
+                    self.thread_state = .runnable;
+                    return true;
+                };
+                const n: usize = if (err == 0) @intCast(@min(cont, self.pending_io.io_buf.len)) else 0;
+                if (n > 0) {
+                    _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.mmap_va + self.pending_io.mmap_done, self.pending_io.io_buf[0..n]);
+                    self.pending_io.mmap_done += n;
+                    if (self.pending_io.mmap_done < self.pending_io.guest_len) {
+                        const chunk = @min(self.pending_io.guest_len - self.pending_io.mmap_done, self.pending_io.io_buf.len);
+                        self.pending_io.ov = .{};
+                        a.read(&self.pending_io.ov, self.fds[self.pending_io.fd_slot].host_fd, &self.pending_io.io_buf, chunk);
+                        return self.pollPendingIo();
+                    }
+                }
+                self.mmu.protectRange(&self.phys, &self.tlb, self.pending_io.mmap_va, self.pending_io.guest_len, self.pending_io.mmap_prot);
+                @memset(&self.block_l1, 0);
+                self.cpu[0] = self.pending_io.mmap_va;
+            },
             .none => {},
         }
         self.pending_io.kind = .none;
@@ -928,6 +984,7 @@ pub const LinuxGuest = struct {
         const a2 = self.cpu[2];
         const a3 = self.cpu[3];
         const a4 = self.cpu[4];
+        const a5 = self.cpu[5];
 
         switch (nr) {
             SYS_exit => {
@@ -1235,13 +1292,20 @@ pub const LinuxGuest = struct {
                         self.cpu[0] = EMFILE;
                         return;
                     };
+                    // Translate Linux aarch64 open(2) flags to Rusticated PAL open flags.
+                    var pal_flags: u32 = @truncate(a2 & 3); // O_RDONLY/O_WRONLY/O_RDWR
+                    if ((a2 & 0x40) != 0) pal_flags |= pal_abi.OPEN_FLAG_CREATE;
+                    if ((a2 & 0x80) != 0) pal_flags |= pal_abi.OPEN_FLAG_EXCL;
+                    if ((a2 & 0x200) != 0) pal_flags |= pal_abi.OPEN_FLAG_TRUNC;
+                    if ((a2 & 0x400) != 0) pal_flags |= pal_abi.OPEN_FLAG_APPEND;
+                    if ((a2 & 0x4000) != 0) pal_flags |= pal_abi.OPEN_FLAG_DIRECTORY; // Linux aarch64 O_DIRECTORY
                     @memcpy(self.pending_io.io_buf[0..plen], path);
                     self.pending_io.ov = .{};
                     self.pending_io.kind = .openat;
                     self.pending_io.fd_slot = @intCast(fd);
                     self.pending_io.flags = @truncate(a2);
                     self.thread_state = .waiting_io;
-                    a.path_open(&self.pending_io.ov, &self.pending_io.io_buf, plen, @truncate(a2));
+                    a.path_open(&self.pending_io.ov, &self.pending_io.io_buf, plen, pal_flags);
                     _ = self.pollPendingIo();
                 } else {
                     self.cpu[0] = ENOENT;
@@ -1851,7 +1915,10 @@ pub const LinuxGuest = struct {
                 self.pending_io.guest_buf_va = a1;
                 self.pending_io.guest_len = @intCast(a2);
                 self.thread_state = .waiting_io;
-                a.dir_read(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd, &self.pending_io.io_buf, self.pending_io.io_buf.len);
+                // Cap raw dir_read bytes so every `[kind][name][0]` entry fits in `guest_len`
+                // after expanding to 8-byte aligned `struct linux_dirent64` (~24+ bytes each).
+                const raw_cap = @min(self.pending_io.io_buf.len, @max(@as(usize, 64), @as(usize, @intCast(a2)) / 6));
+                a.dir_read(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd, &self.pending_io.io_buf, raw_cap);
                 _ = self.pollPendingIo();
             },
             SYS_readlinkat => {
@@ -2028,18 +2095,40 @@ pub const LinuxGuest = struct {
                 const len = std.mem.alignForward(u64, @max(a1, 1), sv48.PAGE);
                 const prot_in = a2;
                 const flags = a3;
-                _ = flags;
+                const fd_signed: i64 = @bitCast(a4);
                 var prot: u64 = 0;
                 if ((prot_in & 1) != 0) prot |= sv48.PTE_R;
                 if ((prot_in & 2) != 0) prot |= sv48.PTE_W;
                 if ((prot_in & 4) != 0) prot |= sv48.PTE_X;
-                const va = if (a0 != 0) (a0 & sv48.PAGE_MASK) else blk: {
+                const is_fixed = (flags & 0x10) != 0; // MAP_FIXED
+                const is_anon = (flags & 0x20) != 0 or fd_signed < 0; // MAP_ANONYMOUS
+                const va = if (is_fixed and a0 != 0) (a0 & sv48.PAGE_MASK) else blk: {
                     self.mmu.mmap_top -= len;
                     break :blk self.mmu.mmap_top;
                 };
-                if (!self.mmu.mapAnonRange(&self.phys, &self.tlb, va, len, prot)) {
+                if (!self.mmu.mapAnonRange(&self.phys, &self.tlb, va, len, if (is_anon) prot else (prot | sv48.PTE_W))) {
                     self.cpu[0] = ENOMEM;
                     return;
+                }
+                if (!is_anon) {
+                    const fd_u: u64 = @intCast(fd_signed);
+                    if (fd_u >= self.fds.len or self.fds[@intCast(fd_u)].kind != .pal_file) {
+                        self.cpu[0] = EBADF;
+                        return;
+                    }
+                    if (self.abi) |a| {
+                        self.pending_io.ov = .{};
+                        self.pending_io.kind = .mmap_seek;
+                        self.pending_io.fd_slot = @intCast(fd_u);
+                        self.pending_io.mmap_va = va;
+                        self.pending_io.guest_len = @intCast(len);
+                        self.pending_io.mmap_done = 0;
+                        self.pending_io.mmap_prot = prot;
+                        self.thread_state = .waiting_io;
+                        a.seek(&self.pending_io.ov, self.fds[@intCast(fd_u)].host_fd, @bitCast(a5), 0); // SEEK_SET
+                        _ = self.pollPendingIo();
+                        return;
+                    }
                 }
                 self.cpu[0] = va;
             },
@@ -2411,6 +2500,10 @@ pub const LinuxGuest = struct {
                         continue;
                     },
                     .trap => |err| {
+                        if (err == .suspended) {
+                            if (self.thread_state == .waiting_child) return .yielded;
+                            return .suspended;
+                        }
                         self.last_error = err;
                         return .trapped;
                     },

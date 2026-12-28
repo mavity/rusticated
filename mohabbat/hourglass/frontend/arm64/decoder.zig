@@ -301,7 +301,7 @@ pub const A64Insn = union(enum) {
     fp_int_cvt: struct {
         sf: u1,
         is_f64: bool,
-        kind: enum(u3) { scvtf = 0, ucvtf = 1, fcvtzs = 2, fcvtzu = 3, fmov_to_gpr = 4, fmov_to_fp = 5 },
+        kind: enum(u3) { scvtf = 0, ucvtf = 1, fcvtzs = 2, fcvtzu = 3, fmov_to_gpr = 4, fmov_to_fp = 5, fmov_hi_to_gpr = 6, fmov_hi_to_fp = 7 },
         rn: u5,
         rd: u5,
     },
@@ -338,14 +338,121 @@ pub const A64Insn = union(enum) {
     },
     neon_movi: struct {
         is_128: bool,
-        is_64_mask: bool,
-        imm8: u8,
+        op_kind: enum(u2) { mov = 0, orr = 1, bic = 2 },
+        val64: u64,
         rd: u5,
     },
     neon_across: struct {
         is_128: bool,
         size: u2,
         is_min: bool, // false = umaxv, true = uminv
+        rn: u5,
+        rd: u5,
+    },
+    neon_shift_imm: struct {
+        is_128: bool,
+        is_scalar: bool,
+        size: u2, // 0=8b, 1=16b, 2=32b, 3=64b
+        shift: u6,
+        kind: enum(u3) { sshr = 0, ushr = 1, ssra = 2, usra = 3, shl = 4, sshll = 5, ushll = 6 },
+        rn: u5,
+        rd: u5,
+    },
+    neon_bsl: struct {
+        is_128: bool,
+        kind: enum(u2) { bsl = 1, bit = 2, bif = 3 },
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_ext: struct {
+        is_128: bool,
+        imm4: u4,
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_ins_elem: struct {
+        imm5: u5,
+        imm4: u4,
+        is_gpr: bool,
+        rn: u5,
+        rd: u5,
+    },
+    neon_permute: struct {
+        is_128: bool,
+        size: u2,
+        kind: enum(u3) { uzp1 = 1, trn1 = 2, zip1 = 3, uzp2 = 5, trn2 = 6, zip2 = 7 },
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_dup_elem: struct {
+        is_128: bool,
+        is_scalar: bool,
+        imm5: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_misc1: struct {
+        is_128: bool,
+        size: u2,
+        kind: enum(u3) { rev64 = 0, rev32 = 1, rev16 = 2, cnt = 3, not_op = 4, abs_op = 5, neg_op = 6, xtn = 7 },
+        rn: u5,
+        rd: u5,
+    },
+    neon_3same: struct {
+        is_128: bool,
+        size: u2,
+        kind: enum(u4) {
+            cmgt = 0,
+            cmge = 1,
+            cmhi = 2,
+            cmhs = 3,
+            cmtst = 4,
+            smax = 5,
+            smin = 6,
+            umax = 7,
+            umin = 8,
+            mul = 9,
+            smaxp = 10,
+            sminp = 11,
+            umaxp = 12,
+            uminp = 13,
+            addp = 14,
+        },
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
+    neon_scalar_fcvt: struct {
+        is_f64: bool,
+        kind: enum(u2) { scvtf = 0, ucvtf = 1, fcvtzs = 2, fcvtzu = 3 },
+        rn: u5,
+        rd: u5,
+    },
+    fp_mov_imm: struct {
+        bits: u64,
+        rd: u5,
+    },
+    neon_ld1_st1: struct {
+        is_load: bool,
+        is_128: bool,
+        is_single: bool,
+        is_replicate: bool,
+        post_idx: bool,
+        size: u2, // 0=b, 1=h, 2=s, 3=d
+        lane: u4,
+        n_regs: u3, // 1..4 for multi-reg
+        rm: u5, // 31 = imm post-index, else reg post-index
+        rn: u5,
+        rt: u5,
+    },
+    neon_tbl: struct {
+        is_128: bool,
+        is_tbx: bool,
+        n_regs: u3, // 1..4
+        rm: u5,
         rn: u5,
         rd: u5,
     },
@@ -412,6 +519,14 @@ pub fn decode(word: u32) A64Insn {
     // MRS Xt, CNTVCT_EL0: 0xD53BE040 | rt (virtual counter placeholder)
     if ((word & 0xFFFF_FFE0) == 0xD53B_E040) {
         return .{ .mrs_const = .{ .rt = @truncate(word & 0x1F), .val = 0 } };
+    }
+    // MRS Xt, FPCR / FPSR: 0xD53B4400 / 0xD53B4420 -> 0
+    if ((word & 0xFFFF_FFD0) == 0xD53B_4400) {
+        return .{ .mrs_const = .{ .rt = @truncate(word & 0x1F), .val = 0 } };
+    }
+    // MSR FPCR / FPSR, Xt: 0xD51B4400 / 0xD51B4420 -> nop
+    if ((word & 0xFFFF_FFD0) == 0xD51B_4400) {
+        return .nop;
     }
 
     // SVC #imm16: 11010100 000 imm16 00001
@@ -969,12 +1084,21 @@ pub fn decode(word: u32) A64Insn {
         }
     }
 
-    // Scalar FP <-> Integer Convert & Move: SCVTF / UCVTF / FCVTZS / FCVTZU / FMOV
+    // Scalar FP <-> Integer Convert & Move: SCVTF / UCVTF / FCVTZS / FCVTZU / FMOV (incl. d[1])
     if ((word & 0x7F20_FC00) == 0x1E20_0000) {
         const sf: u1 = @truncate(word >> 31);
         const ftype: u2 = @truncate((word >> 22) & 3);
         const rmode: u2 = @truncate((word >> 19) & 3);
         const opcode: u3 = @truncate((word >> 16) & 7);
+        if (ftype == 2 and rmode == 1 and (opcode == 6 or opcode == 7)) {
+            return .{ .fp_int_cvt = .{
+                .sf = sf,
+                .is_f64 = true,
+                .kind = if (opcode == 6) .fmov_hi_to_gpr else .fmov_hi_to_fp,
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
         if (ftype <= 1) {
             const kind_opt: ?@FieldType(@FieldType(A64Insn, "fp_int_cvt"), "kind") =
                 if (rmode == 0 and opcode == 2) .scvtf else if (rmode == 0 and opcode == 3) .ucvtf else if (rmode == 3 and opcode == 0) .fcvtzs else if (rmode == 3 and opcode == 1) .fcvtzu else if (rmode == 0 and opcode == 6) .fmov_to_gpr else if (rmode == 0 and opcode == 7) .fmov_to_fp else null;
@@ -1076,16 +1200,69 @@ pub fn decode(word: u32) A64Insn {
         } };
     }
 
-    // NEON MOVI (8-bit splat cmode=1110 op=0, or 64-bit byte-mask cmode=1110 op=1)
-    if ((word & 0x9FF8_FC00) == 0x0F00_E400) {
+    // NEON Modified Immediate: MOVI / MVNI / ORR (imm) / BIC (imm)
+    if ((word & 0x9FF8_0C00) == 0x0F00_0400) {
+        const q: u1 = @truncate((word >> 30) & 1);
+        const op: u1 = @truncate((word >> 29) & 1);
+        const cmode: u4 = @truncate((word >> 12) & 0xF);
         const abc: u8 = @truncate((word >> 16) & 7);
         const defgh: u8 = @truncate((word >> 5) & 0x1F);
-        return .{ .neon_movi = .{
-            .is_128 = ((word >> 30) & 1) != 0,
-            .is_64_mask = ((word >> 29) & 1) != 0,
-            .imm8 = (abc << 5) | defgh,
-            .rd = @truncate(word & 0x1F),
-        } };
+        const imm8: u8 = (abc << 5) | defgh;
+        var val64: u64 = 0;
+        var op_kind: @FieldType(@FieldType(A64Insn, "neon_movi"), "op_kind") = .mov;
+        var ok = true;
+        if ((cmode & 0b1001) == 0) {
+            // 32-bit shifted imm8: cmode = 0000/0010/0100/0110
+            const sh: u5 = @as(u5, cmode >> 1) * 8;
+            var w32: u32 = @as(u32, imm8) << sh;
+            if (op == 1) w32 = ~w32;
+            val64 = (@as(u64, w32) << 32) | @as(u64, w32);
+        } else if ((cmode & 0b1001) == 1) {
+            // 32-bit ORR (op=0) or BIC (op=1) imm8
+            const sh: u5 = @as(u5, cmode >> 1) * 8;
+            const w32: u32 = @as(u32, imm8) << sh;
+            val64 = (@as(u64, w32) << 32) | @as(u64, w32);
+            op_kind = if (op == 1) .bic else .orr;
+        } else if ((cmode & 0b1101) == 0b1000) {
+            // 16-bit shifted imm8: cmode = 1000/1010
+            const sh: u4 = if ((cmode & 2) != 0) 8 else 0;
+            var h16: u16 = @as(u16, imm8) << sh;
+            if (op == 1) h16 = ~h16;
+            const w32: u32 = (@as(u32, h16) << 16) | @as(u32, h16);
+            val64 = (@as(u64, w32) << 32) | @as(u64, w32);
+        } else if ((cmode & 0b1101) == 0b1001) {
+            // 16-bit ORR/BIC imm8
+            const sh: u4 = if ((cmode & 2) != 0) 8 else 0;
+            const h16: u16 = @as(u16, imm8) << sh;
+            const w32: u32 = (@as(u32, h16) << 16) | @as(u32, h16);
+            val64 = (@as(u64, w32) << 32) | @as(u64, w32);
+            op_kind = if (op == 1) .bic else .orr;
+        } else if (cmode == 0b1100 or cmode == 0b1101) {
+            // 32-bit shifting ones
+            var w32: u32 = if (cmode == 0b1100) ((@as(u32, imm8) << 8) | 0xFF) else ((@as(u32, imm8) << 16) | 0xFFFF);
+            if (op == 1) w32 = ~w32;
+            val64 = (@as(u64, w32) << 32) | @as(u64, w32);
+        } else if (cmode == 0b1110) {
+            if (op == 1) {
+                for (0..8) |b| {
+                    if (((imm8 >> @intCast(b)) & 1) != 0) {
+                        val64 |= @as(u64, 0xFF) << @intCast(b * 8);
+                    }
+                }
+            } else {
+                val64 = @as(u64, imm8) * 0x0101_0101_0101_0101;
+            }
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            return .{ .neon_movi = .{
+                .is_128 = (q == 1),
+                .op_kind = op_kind,
+                .val64 = val64,
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
     }
 
     // NEON UMINV / UMAXV (across vector)
@@ -1094,6 +1271,295 @@ pub fn decode(word: u32) A64Insn {
             .is_128 = ((word >> 30) & 1) != 0,
             .size = @truncate((word >> 22) & 3),
             .is_min = ((word >> 16) & 1) != 0,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON Shift by Immediate (Vector: 0 Q U 011110 immh immb opcode 1 Rn Rd;
+    //                          Scalar: 0 1 U 111110 immh immb opcode 1 Rn Rd)
+    if ((word & 0x9F80_0400) == 0x0F00_0400 or (word & 0xDF80_0400) == 0x5F00_0400) {
+        const is_scalar = ((word >> 28) & 1) != 0;
+        const immh: u4 = @truncate((word >> 19) & 0xF);
+        if (immh != 0) {
+            const immb: u3 = @truncate((word >> 16) & 7);
+            const u_bit: u1 = @truncate((word >> 29) & 1);
+            const opc: u5 = @truncate((word >> 11) & 0x1F);
+            const size: u2 = if ((immh & 8) != 0) 3 else if ((immh & 4) != 0) 2 else if ((immh & 2) != 0) 1 else 0;
+            const esize: u7 = @as(u7, 8) << size;
+            const immhb: u7 = (@as(u7, immh) << 3) | @as(u7, immb);
+            const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_shift_imm"), "kind") = switch (opc) {
+                0x00 => if (u_bit == 0) .sshr else .ushr,
+                0x02 => if (u_bit == 0) .ssra else .usra,
+                0x0A => if (u_bit == 0) .shl else null,
+                0x14 => if (u_bit == 0) .sshll else .ushll,
+                else => null,
+            };
+            if (kind_opt) |k| {
+                const sh: u6 = if (k == .shl or k == .sshll or k == .ushll) @truncate(immhb - esize) else @truncate((esize * 2) - immhb);
+                return .{ .neon_shift_imm = .{
+                    .is_128 = !is_scalar and (((word >> 30) & 1) != 0),
+                    .is_scalar = is_scalar,
+                    .size = size,
+                    .shift = sh,
+                    .kind = k,
+                    .rn = @truncate((word >> 5) & 0x1F),
+                    .rd = @truncate(word & 0x1F),
+                } };
+            }
+        }
+    }
+
+    // NEON BSL / BIT / BIF: 0 Q 1 01110 op2 1 Rm 000111 Rn Rd
+    if ((word & 0xBF20_FC00) == 0x2E20_1C00) {
+        const op2: u2 = @truncate((word >> 22) & 3);
+        if (op2 >= 1) {
+            return .{ .neon_bsl = .{
+                .is_128 = ((word >> 30) & 1) != 0,
+                .kind = @enumFromInt(op2),
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON EXT: 0 Q 1 01110 000 Rm 0 imm4 0 Rn Rd
+    if ((word & 0xBFE0_8400) == 0x2E00_0000) {
+        return .{ .neon_ext = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .imm4 = @truncate((word >> 11) & 0xF),
+            .rm = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON INS (general): 01001110000 imm5 000111 Rn Rd
+    if ((word & 0xFFE0_FC00) == 0x4E00_1C00) {
+        return .{ .neon_ins_elem = .{
+            .imm5 = @truncate((word >> 16) & 0x1F),
+            .imm4 = 0,
+            .is_gpr = true,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    // NEON INS (element): 01101110000 imm5 0 imm4 1 Rn Rd
+    if ((word & 0xFFE0_8400) == 0x6E00_0400) {
+        return .{ .neon_ins_elem = .{
+            .imm5 = @truncate((word >> 16) & 0x1F),
+            .imm4 = @truncate((word >> 11) & 0xF),
+            .is_gpr = false,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON Permute: UZP1 / TRN1 / ZIP1 / UZP2 / TRN2 / ZIP2
+    // 0 Q 0 01110 size 0 Rm 0 opcode 10 Rn Rd
+    if ((word & 0xBF20_8C00) == 0x0E00_0800) {
+        const opc: u3 = @truncate((word >> 12) & 7);
+        if (opc == 1 or opc == 2 or opc == 3 or opc == 5 or opc == 6 or opc == 7) {
+            return .{ .neon_permute = .{
+                .is_128 = ((word >> 30) & 1) != 0,
+                .size = @truncate((word >> 22) & 3),
+                .kind = @enumFromInt(opc),
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON DUP (element): Vector 0 Q 0 01110000 imm5 000001 Rn Rd; Scalar 0 1 0 11110000 imm5 000001 Rn Rd
+    if ((word & 0xBFE0_FC00) == 0x0E00_0400 or (word & 0xFFE0_FC00) == 0x5E00_0400) {
+        const is_scalar = ((word >> 28) & 1) != 0;
+        return .{ .neon_dup_elem = .{
+            .is_128 = !is_scalar and (((word >> 30) & 1) != 0),
+            .is_scalar = is_scalar,
+            .imm5 = @truncate((word >> 16) & 0x1F),
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+
+    // NEON 2-reg misc: REV64 / REV32 / REV16 / CNT / NOT / ABS / NEG / XTN
+    if ((word & 0x9F3E_0C00) == 0x0E20_0800) {
+        const u_bit: u1 = @truncate((word >> 29) & 1);
+        const opc: u5 = @truncate((word >> 12) & 0x1F);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_misc1"), "kind") =
+            if (u_bit == 0 and opc == 0x00) .rev64 else if (u_bit == 1 and opc == 0x00) .rev32 else if (u_bit == 0 and opc == 0x01) .rev16 else if (u_bit == 0 and opc == 0x05) .cnt else if (u_bit == 1 and opc == 0x05) .not_op else if (u_bit == 0 and opc == 0x0B) .abs_op else if (u_bit == 1 and opc == 0x0B) .neg_op else if (u_bit == 0 and opc == 0x12) .xtn else null;
+        if (kind_opt) |k| {
+            return .{ .neon_misc1 = .{
+                .is_128 = ((word >> 30) & 1) != 0,
+                .size = @truncate((word >> 22) & 3),
+                .kind = k,
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON 3-same integer: CMGT/CMGE/CMHI/CMHS/CMTST/SMAX/SMIN/UMAX/UMIN/MUL/SMAXP/SMINP/UMAXP/UMINP/ADDP
+    // 0 Q U 01110 size 1 Rm opcode 1 Rn Rd
+    if ((word & 0x9F20_0400) == 0x0E20_0400) {
+        const u_bit: u1 = @truncate((word >> 29) & 1);
+        const opc: u5 = @truncate((word >> 11) & 0x1F);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_3same"), "kind") = switch (opc) {
+            0x06 => if (u_bit == 0) .cmgt else .cmhi,
+            0x07 => if (u_bit == 0) .cmge else .cmhs,
+            0x0C => if (u_bit == 0) .smax else .umax,
+            0x0D => if (u_bit == 0) .smin else .umin,
+            0x11 => if (u_bit == 0) .cmtst else null,
+            0x13 => if (u_bit == 0) .mul else null,
+            0x14 => if (u_bit == 0) .smaxp else .umaxp,
+            0x15 => if (u_bit == 0) .sminp else .uminp,
+            0x17 => if (u_bit == 0) .addp else null,
+            else => null,
+        };
+        if (kind_opt) |k| {
+            return .{ .neon_3same = .{
+                .is_128 = ((word >> 30) & 1) != 0,
+                .size = @truncate((word >> 22) & 3),
+                .kind = k,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON Scalar 2-reg misc FP<->Int: SCVTF / UCVTF / FCVTZS / FCVTZU
+    // 0 1 U 11110 0 sz 10000 opcode:5 10 Rn Rd
+    if ((word & 0xDFBE_0C00) == 0x5E20_0800) {
+        const u_bit: u1 = @truncate((word >> 29) & 1);
+        const sz: u1 = @truncate((word >> 22) & 1);
+        const opc: u5 = @truncate((word >> 12) & 0x1F);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_scalar_fcvt"), "kind") =
+            if (opc == 0x1D) (if (u_bit == 0) .scvtf else .ucvtf) else if (opc == 0x1B or opc == 0x1A or opc == 0x1C or opc == 0x1E) (if (u_bit == 0) .fcvtzs else .fcvtzu) else null;
+        if (kind_opt) |k| {
+            return .{ .neon_scalar_fcvt = .{
+                .is_f64 = (sz == 1),
+                .kind = k,
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // Scalar FP Move Immediate: FMOV Sd/Dd, #imm8 (00011110 ftype 1 imm8 100 00000 Rd)
+    if ((word & 0xFF20_1FE0) == 0x1E20_1000) {
+        const ftype: u2 = @truncate((word >> 22) & 3);
+        if (ftype <= 1) {
+            const imm8: u64 = (word >> 13) & 0xFF;
+            const sign: u64 = (imm8 >> 7) & 1;
+            const b6: u64 = (imm8 >> 6) & 1;
+            const nb6: u64 = 1 - b6;
+            const exp_lo: u64 = (imm8 >> 4) & 3;
+            const frac: u64 = imm8 & 0xF;
+            const bits: u64 = if (ftype == 1)
+                (sign << 63) | (nb6 << 62) | ((if (b6 != 0) @as(u64, 0xFF) else 0) << 54) | (exp_lo << 52) | (frac << 48)
+            else
+                (sign << 31) | (nb6 << 30) | ((if (b6 != 0) @as(u64, 0x1F) else 0) << 25) | (exp_lo << 23) | (frac << 19);
+            return .{ .fp_mov_imm = .{
+                .bits = bits,
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON LD1 / ST1 / LD1R (single-structure & replicate):
+    //   0 Q 001101 0 L R 00000 opcode:3 S size:2 Rn Rt (no post-index)
+    //   0 Q 001101 1 L R Rm:5  opcode:3 S size:2 Rn Rt (post-index)
+    if ((word & 0xBF20_0000) == 0x0D00_0000) {
+        const q: u1 = @truncate((word >> 30) & 1);
+        const post_idx = ((word >> 23) & 1) != 0;
+        const is_load = ((word >> 22) & 1) != 0;
+        const r_bit: u1 = @truncate((word >> 21) & 1);
+        const opc: u3 = @truncate((word >> 13) & 7);
+        const s_bit: u1 = @truncate((word >> 12) & 1);
+        const sz_field: u2 = @truncate((word >> 10) & 3);
+        const rm: u5 = @truncate((word >> 16) & 0x1F);
+        if (r_bit == 0) {
+            if (is_load and opc == 6 and s_bit == 0) {
+                // LD1R {Vt.T}, [Xn]
+                return .{ .neon_ld1_st1 = .{
+                    .is_load = true,
+                    .is_128 = (q == 1),
+                    .is_single = true,
+                    .is_replicate = true,
+                    .post_idx = post_idx,
+                    .size = sz_field,
+                    .lane = 0,
+                    .n_regs = 1,
+                    .rm = rm,
+                    .rn = @truncate((word >> 5) & 0x1F),
+                    .rt = @truncate(word & 0x1F),
+                } };
+            } else if (opc == 0 or opc == 2 or opc == 4) {
+                // LD1/ST1 single-lane: opc=0 (8b), opc=2 (16b), opc=4 (32b if sz[0]==0, 64b if sz[0]==1)
+                const size: u2 = if (opc == 0) 0 else if (opc == 2) 1 else if ((sz_field & 1) == 0) 2 else 3;
+                const lane: u4 = switch (size) {
+                    0 => (@as(u4, q) << 3) | (@as(u4, s_bit) << 2) | @as(u4, sz_field),
+                    1 => (@as(u4, q) << 2) | (@as(u4, s_bit) << 1) | @as(u4, sz_field >> 1),
+                    2 => (@as(u4, q) << 1) | @as(u4, s_bit),
+                    3 => @as(u4, q),
+                };
+                return .{ .neon_ld1_st1 = .{
+                    .is_load = is_load,
+                    .is_128 = (q == 1),
+                    .is_single = true,
+                    .is_replicate = false,
+                    .post_idx = post_idx,
+                    .size = size,
+                    .lane = lane,
+                    .n_regs = 1,
+                    .rm = rm,
+                    .rn = @truncate((word >> 5) & 0x1F),
+                    .rt = @truncate(word & 0x1F),
+                } };
+            }
+        }
+    }
+
+    // NEON LD1 / ST1 (multiple structures, 1..4 regs):
+    //   0 Q 001100 0 L 000000 opcode:4 size:2 Rn Rt
+    //   0 Q 001100 1 L 0 Rm:5 opcode:4 size:2 Rn Rt
+    if ((word & 0xBF20_0000) == 0x0C00_0000) {
+        const opc: u4 = @truncate((word >> 12) & 0xF);
+        const n_regs: u3 = switch (opc) {
+            0x7 => 1,
+            0xA => 2,
+            0x6 => 3,
+            0x2 => 4,
+            else => 0,
+        };
+        if (n_regs != 0) {
+            return .{ .neon_ld1_st1 = .{
+                .is_load = ((word >> 22) & 1) != 0,
+                .is_128 = ((word >> 30) & 1) != 0,
+                .is_single = false,
+                .is_replicate = false,
+                .post_idx = ((word >> 23) & 1) != 0,
+                .size = @truncate((word >> 10) & 3),
+                .lane = 0,
+                .n_regs = n_regs,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
+    // NEON TBL / TBX: 0 Q 0 01110 000 Rm:5 0 len:2 op 00 Rn Rd
+    if ((word & 0xBFE0_8C00) == 0x0E00_0000) {
+        const len_f: u2 = @truncate((word >> 13) & 3);
+        return .{ .neon_tbl = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .is_tbx = ((word >> 12) & 1) != 0,
+            .n_regs = @as(u3, len_f) + 1,
+            .rm = @truncate((word >> 16) & 0x1F),
             .rn = @truncate((word >> 5) & 0x1F),
             .rd = @truncate(word & 0x1F),
         } };

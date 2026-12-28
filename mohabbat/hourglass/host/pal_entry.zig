@@ -22,6 +22,7 @@ const RootGuest = struct {
     mod: hg.wasm_decoder.WasmModule = .{},
     inst: hg.wasm_translate.WasmInstance = .{},
     env_adapter: hg.wasm_env_adapter.WasmEnvAdapter = .{},
+    child_abi: pal_abi.PalAbiTable = undefined,
     jit_cache: hg.jit_code_cache.JitCodeCache = undefined,
     fiber: hg.frame.Fiber = .{
         .budget_remaining = std.math.maxInt(i64),
@@ -31,6 +32,106 @@ const RootGuest = struct {
     started: bool = false,
     exited: bool = false,
 };
+
+fn rootGuestPtr() ?*RootGuest {
+    const p = hg.context.globals().root_guest orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+fn mountAwarePathOpen(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, flags: u32) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            const path = path_ptr[0..len];
+            if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
+                rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_OPEN, 0, 0, 0, flags, 0, hit.rel, ov, null, 0);
+                return;
+            }
+        }
+    }
+    hg.context.abi().path_open(ov, path_ptr, len, flags);
+}
+
+fn mountAwareRead(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
+                if (rg.env_adapter.user_mounts.findByHandle(oh.mount_handle)) |m| {
+                    rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, m, pal_abi.MOUNT_OP_READ, oh.fid, oh.handle, oh.offset, 0, @truncate(len), &.{}, ov, buf, @truncate(len));
+                    return;
+                }
+            }
+        }
+    }
+    hg.context.abi().read(ov, h, buf, len);
+}
+
+fn mountAwareDirRead(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
+                if (rg.env_adapter.user_mounts.findByHandle(oh.mount_handle)) |m| {
+                    rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, m, pal_abi.MOUNT_OP_READDIR, oh.fid, oh.handle, oh.offset, 0, @truncate(len), &.{}, ov, buf, @truncate(len));
+                    return;
+                }
+            }
+        }
+    }
+    hg.context.abi().dir_read(ov, h, buf, len);
+}
+
+fn mountAwarePathStat(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, flags: u32, out_ptr: [*]u8, out_len: usize) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            const path = path_ptr[0..len];
+            if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
+                rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_STAT, 0, 0, 0, flags, @truncate(out_len), hit.rel, ov, out_ptr, @truncate(out_len));
+                return;
+            }
+        }
+    }
+    hg.context.abi().path_stat(ov, path_ptr, len, flags, out_ptr, out_len);
+}
+
+fn mountAwarePathReadlink(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, out_ptr: [*]u8, out_len: usize) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            const path = path_ptr[0..len];
+            if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
+                rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_READLINK, 0, 0, 0, 0, @truncate(out_len), hit.rel, ov, out_ptr, @truncate(out_len));
+                return;
+            }
+        }
+    }
+    hg.context.abi().path_readlink(ov, path_ptr, len, out_ptr, out_len);
+}
+
+fn mountAwareSeek(ov: *pal_abi.Overlapped, h: u64, off: i64, whence: u32) callconv(pal_abi.pal_cc) void {
+    if (rootGuestPtr()) |rg| {
+        if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
+            const base: i64 = if (whence == 1) @intCast(oh.offset) else 0;
+            const next = base + off;
+            oh.offset = if (next < 0) 0 else @intCast(next);
+            hg.virtual_io.completeOverlapped(ov, 0, 0, oh.offset);
+            return;
+        }
+    }
+    hg.context.abi().seek(ov, h, off, whence);
+}
+
+fn mountAwareHandleClose(h: u64) callconv(pal_abi.pal_cc) void {
+    const g = hg.context.globals();
+    if (rootGuestPtr()) |rg| {
+        if (rg.inst.linear_mem != null) {
+            if (rg.env_adapter.user_mounts.closeHandle(&g.arena, &rg.inst.linear_mem.?, h)) return;
+        }
+    }
+    hg.context.abi().handle_close(h);
+}
 
 fn palJitAllocRw(_: ?*anyopaque, size: usize) ?[*]u8 {
     return hg.context.abi().alloc_mem(size, 4096, pal_abi.MEM_CODE_JIT_RW);
@@ -156,6 +257,15 @@ fn bootRootGuest(g: *hg.context.RuntimeGlobals) void {
     const env_res = hg.wasm_env_adapter.WasmEnvAdapter.bindModule(&g.arena, &guest.mod, a, slab_ptr);
     if (env_res.isErr()) panicMsg(env_res.err.message());
     guest.env_adapter = env_res.ok;
+    guest.child_abi = a.*;
+    guest.child_abi.path_open = &mountAwarePathOpen;
+    guest.child_abi.read = &mountAwareRead;
+    guest.child_abi.dir_read = &mountAwareDirRead;
+    guest.child_abi.path_stat = &mountAwarePathStat;
+    guest.child_abi.path_readlink = &mountAwarePathReadlink;
+    guest.child_abi.seek = &mountAwareSeek;
+    guest.child_abi.handle_close = &mountAwareHandleClose;
+    guest.env_adapter.child_abi = &guest.child_abi;
     guest.jit_cache = hg.jit_code_cache.JitCodeCache.init(makePalJitBacking());
     guest.env_adapter.child_mgr.jit_cache = &guest.jit_cache;
 
@@ -199,7 +309,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
     while (iter < 1024) : (iter += 1) {
         guest.env_adapter.user_mounts.did_complete = false;
         guest.env_adapter.child_mgr.did_progress = false;
-        guest.env_adapter.child_mgr.poll(&g.arena, hg.context.abi());
+        guest.env_adapter.child_mgr.poll(&g.arena, &guest.child_abi);
         guest.fiber.budget_remaining = std.math.maxInt(i64);
         guest.fiber.top_frame = null;
         guest.fiber.call_depth = 0;
@@ -214,7 +324,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
             panicMsg(guest.fiber.last_error.message());
         }
 
-        guest.env_adapter.child_mgr.poll(&g.arena, hg.context.abi());
+        guest.env_adapter.child_mgr.poll(&g.arena, &guest.child_abi);
 
         if (entry_fn.result_type == .i32) {
             const ret_i32: i32 = @bitCast(@as(u32, @truncate(guest.fiber.return_value)));

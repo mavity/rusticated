@@ -83,10 +83,16 @@ pub fn allocateRegisters(
                 const is_callee_saved = (arch == .aarch64 and r >= 20) or (arch == .x86_64 and (r == 3 or r == 6 or r == 7 or r >= 12));
                 if (is_callee_saved) continue;
                 const owner = reg_owner[r];
-                if (owner != 0xFFFF_FFFF and live.last_use[owner] > idx) {
-                    locs[owner] = .{ .kind = .spill, .spill_slot = spill_count };
-                    spill_count += 1;
-                    reg_owner[r] = 0xFFFF_FFFF;
+                if (owner != 0xFFFF_FFFF) {
+                    const clobbered = if (inst.op == .tlb_store)
+                        (live.last_use[owner] >= idx)
+                    else
+                        (live.last_use[owner] > idx);
+                    if (clobbered) {
+                        locs[owner] = .{ .kind = .spill, .spill_slot = spill_count };
+                        spill_count += 1;
+                        reg_owner[r] = 0xFFFF_FFFF;
+                    }
                 }
             }
         }

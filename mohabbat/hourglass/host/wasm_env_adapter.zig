@@ -127,6 +127,7 @@ pub fn resolveImportName(name: []const u8) ?EnvImportId {
 pub const WasmEnvAdapter = struct {
     arena: ?*arena_mod.PalArena = null,
     abi: ?*const pal_abi.PalAbiTable = null,
+    child_abi: ?*const pal_abi.PalAbiTable = null,
     linear_mem: ?*linear_slab.LinearSlab = null,
     user_mounts: mount_user.UserMountTable = .{},
     child_mgr: spawn_dispatch.ChildProcManager = .{},
@@ -507,7 +508,7 @@ pub const WasmEnvAdapter = struct {
                 const cfg = self.guestSlice(args[1], args[2]) orelse return .trap;
                 if (self.abi) |a| {
                     if (self.arena) |ar| {
-                        self.child_mgr.submitSpawn(ar, a, spawn_ov, cfg);
+                        self.child_mgr.submitSpawn(ar, self.child_abi orelse a, spawn_ov, cfg);
                     } else {
                         a.process_spawn(&spawn_ov.header, cfg.ptr, cfg.len);
                     }

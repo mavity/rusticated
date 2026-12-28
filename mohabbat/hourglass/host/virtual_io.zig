@@ -8,13 +8,13 @@ const pal_abi = @import("pal_abi");
 const arena_mod = @import("../core/arena.zig");
 
 /// Positive 31-bit `i32`-safe tag distinguishing in-runtime virtual handles
-/// from OS PAL handles (safe even when `wasm32` guests store `child_handle` in `int`/`i32`).
-pub const VIRTUAL_HANDLE_BIT: u64 = 0x4000_0000;
+/// from OS PAL handles and `mount_user` handles (`0x4000_0000`/`0x5000_0000`).
+pub const VIRTUAL_HANDLE_BIT: u64 = 0x6000_0000;
 pub const HANDLE_TAG_MASK: u64 = 0xFF00_0000;
 pub const HANDLE_INDEX_MASK: u64 = 0x00FF_FFFF;
-pub const PIPE_READ_TAG: u64 = 0x4100_0000;
-pub const PIPE_WRITE_TAG: u64 = 0x4200_0000;
-pub const CHILD_PROC_TAG: u64 = 0x4300_0000;
+pub const PIPE_READ_TAG: u64 = 0x6100_0000;
+pub const PIPE_WRITE_TAG: u64 = 0x6200_0000;
+pub const CHILD_PROC_TAG: u64 = 0x6300_0000;
 
 pub inline fn isVirtualHandle(h: u64) bool {
     return (h & 0xFC00_0000) == VIRTUAL_HANDLE_BIT and (h >> 32) == 0;
@@ -22,7 +22,7 @@ pub inline fn isVirtualHandle(h: u64) bool {
 
 pub inline fn completeOverlapped(ov: *pal_abi.Overlapped, err: u32, continued: u64, result_ext: u64) void {
     ov.@"error" = err;
-    ov.continued = continued;
+    if (continued != 0) ov.continued = continued;
     ov.result_ext = result_ext;
     @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
 }

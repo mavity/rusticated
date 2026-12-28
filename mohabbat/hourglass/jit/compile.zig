@@ -789,6 +789,17 @@ fn emitAArch64(
                     if (va_res.ok != .x16) {
                         if (!out.emitU32(arena, a64.encodeMovReg(1, .x16, va_res.ok))) return .out_of_memory;
                     }
+                    // Cross-page guard for width > 1: if ((va & 0xFFF) + width > 4096) call slow byte-by-byte bridge.
+                    var cross_branch_off: u32 = 0;
+                    if (width > 1) {
+                        // x1 = va & 0xFFF (and x1, x16, #0xFFF = 0x92402E01)
+                        if (!out.emitU32(arena, 0x9240_2E01)) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeAddImm(1, .x1, .x1, width))) return .out_of_memory;
+                        // cmp x1, #4096 (subs xzr, x1, #1, lsl #12 = 0xF140043F)
+                        if (!out.emitU32(arena, 0xF140_043F)) return .out_of_memory;
+                        cross_branch_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeBcond(.hi, 0))) return .out_of_memory;
+                    }
                     // Inline 32-byte SoftTlbEntry fast path:
                     if (!out.emitU32(arena, a64.encodeLsrImm(1, .x17, .x16, 12))) return .out_of_memory;
                     if (!out.emitU32(arena, a64.encodeLslImm(1, .x0, .x17, 12))) return .out_of_memory;
@@ -842,6 +853,39 @@ fn emitAArch64(
                             else => a64.encodeStrUoff64(val_res.ok, .x17, 0),
                         };
                         if (!out.emitU32(arena, w)) return .out_of_memory;
+                    }
+                    if (width > 1) {
+                        const done_fast_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeB(0))) return .out_of_memory;
+                        out.patchU32(cross_branch_off, a64.encodeBcond(.hi, @intCast(@divExact(out.len() - cross_branch_off, 4))));
+                        if (!out.emitU32(arena, a64.encodeMovReg(1, .x0, .x19_vmctx))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeMovReg(1, .x1, .x16))) return .out_of_memory;
+                        if (is_load) {
+                            if (!out.emitU32(arena, a64.encodeMovz(0, .x2, @truncate(inst.aux), 0))) return .out_of_memory;
+                            if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 6))) return .out_of_memory;
+                            if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, 15))) return .out_of_memory; // tlb_load_slow
+                            if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
+                        } else {
+                            const val_res2 = a64LoadLoc(out, arena, ra.locs[inst.arg1.index()], n_locals, .x2);
+                            if (val_res2.isErr()) return val_res2.err;
+                            if (val_res2.ok != .x2) {
+                                if (!out.emitU32(arena, a64.encodeMovReg(1, .x2, val_res2.ok))) return .out_of_memory;
+                            }
+                            if (!out.emitU32(arena, a64.encodeMovz(0, .x3, width, 0))) return .out_of_memory;
+                            if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 6))) return .out_of_memory;
+                            if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, 16))) return .out_of_memory; // tlb_store_slow
+                            if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
+                        }
+                        if (!out.emitU32(arena, a64.encodeLdrUoff32(.x1, .x19_vmctx, 26))) return .out_of_memory;
+                        const cross_ok_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeCbz(0, .x1, 0))) return .out_of_memory;
+                        if (!emitAArch64Epilogue(out, arena, frame_bytes, use_vmctx_abi, callee_mask)) return .out_of_memory;
+                        out.patchU32(cross_ok_off, a64.encodeCbz(0, .x1, @intCast(@divExact(out.len() - cross_ok_off, 4))));
+                        if (is_load) {
+                            const err2 = a64StoreLoc(out, arena, dloc, n_locals, .x0);
+                            if (err2 != .none) return err2;
+                        }
+                        out.patchU32(done_fast_off, a64.encodeB(@intCast(@divExact(out.len() - done_fast_off, 4))));
                     }
                 },
                 .tlb_ic_ivau => {},

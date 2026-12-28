@@ -1069,7 +1069,7 @@ pub const WasmInstance = struct {
                 inst.deinit(arena);
                 return .{ .err = .out_of_memory };
             };
-            const max_pages = @max(mod.mem_initial_pages, @min(mod.mem_max_pages, 16384));
+            const max_pages = @max(mod.mem_initial_pages, @min(mod.mem_max_pages, 32768));
             var slab = linear_slab.LinearSlab.init(backing, mod.mem_initial_pages, max_pages) orelse {
                 inst.deinit(arena);
                 return .{ .err = .out_of_memory };

@@ -23,7 +23,7 @@ comptime {
 
 pub fn completeOv(ov: *pal_abi.Overlapped, err: u32, continued: u64, result_ext: u64) void {
     ov.@"error" = err;
-    ov.continued = continued;
+    if (continued != 0) ov.continued = continued;
     ov.result_ext = result_ext;
     @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
 }
@@ -41,12 +41,14 @@ const QueuedReq = struct {
 const PendingCaller = struct {
     req_id: u64,
     op: u8,
-    ov_off: u32,
-    out_off: u32,
-    out_len: u32,
+    ov_off: u32 = 0,
+    out_off: u32 = 0,
+    out_len: u32 = 0,
     mount_handle: u64,
     open_handle: u64 = 0,
     is_positional: bool = false,
+    host_ov: ?*pal_abi.Overlapped = null,
+    host_out: ?[*]u8 = null,
 };
 
 pub const OpenHandle = struct {
@@ -315,6 +317,67 @@ pub const UserMountTable = struct {
             }
     }
 
+    /// Sends an async userland mount request on behalf of an in-process host
+    /// caller (`ChildProcManager` / `LinuxGuest`) whose `Overlapped` and output
+    /// buffer live in host memory rather than the root WASM `LinearSlab`.
+    pub fn sendHostRequest(
+        self: *UserMountTable,
+        arena: *arena_mod.PalArena,
+        slab: *linear_slab.LinearSlab,
+        m: *UserMount,
+        op: u8,
+        fid: u64,
+        open_handle: u64,
+        offset: u64,
+        flags: u32,
+        max_len: u32,
+        payload: []const u8,
+        host_ov: ?*pal_abi.Overlapped,
+        host_out: ?[*]u8,
+        out_len: u32,
+    ) void {
+        const req_id = m.next_req_id;
+        m.next_req_id += 1;
+
+        const frame_len = @sizeOf(pal_abi.MountRequestHeader) + payload.len;
+        const frame = arena.allocSlice(u8, frame_len) orelse {
+            if (host_ov) |ov| completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        const hdr: *pal_abi.MountRequestHeader = @ptrCast(@alignCast(frame.ptr));
+        hdr.* = .{
+            .req_id = req_id,
+            .fid = fid,
+            .offset = offset,
+            .flags = flags,
+            .max_len = max_len,
+            .payload_len = @intCast(payload.len),
+            .op = op,
+        };
+        if (payload.len > 0) {
+            @memcpy(frame[@sizeOf(pal_abi.MountRequestHeader)..], payload);
+        }
+
+        if (op != pal_abi.MOUNT_OP_CLOSE) {
+            if (!m.pending.append(arena, .{
+                .req_id = req_id,
+                .op = op,
+                .out_len = out_len,
+                .mount_handle = m.handle,
+                .open_handle = open_handle,
+                .host_ov = host_ov,
+                .host_out = host_out,
+            })) {
+                arena.freeSlice(frame);
+                if (host_ov) |ov| completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            }
+        }
+        if (m.deliverOrQueue(arena, slab, frame)) {
+            self.did_complete = true;
+        }
+    }
+
     pub fn mountReply(
         self: *UserMountTable,
         arena: *arena_mod.PalArena,
@@ -353,15 +416,18 @@ pub const UserMountTable = struct {
         m.pending.items[idx] = m.pending.items[last];
         m.pending.items.len = last;
 
-        const caller_ov_bytes = slab.slice(pc.ov_off, @sizeOf(pal_abi.Overlapped)) orelse {
-            completeOv(reply_ov, 0, 0, 0);
-            return;
+        const caller_ov: *pal_abi.Overlapped = if (pc.host_ov) |hov| hov else blk_ov: {
+            const caller_ov_bytes = slab.slice(pc.ov_off, @sizeOf(pal_abi.Overlapped)) orelse {
+                completeOv(reply_ov, 0, 0, 0);
+                return;
+            };
+            break :blk_ov @ptrCast(@alignCast(caller_ov_bytes.ptr));
         };
-        const caller_ov: *pal_abi.Overlapped = @ptrCast(@alignCast(caller_ov_bytes.ptr));
 
         if (hdr_copy.@"error" != 0) {
             completeOv(caller_ov, hdr_copy.@"error", 0, 0);
             completeOv(reply_ov, 0, 0, 0);
+            self.did_complete = true;
             return;
         }
 
@@ -389,6 +455,9 @@ pub const UserMountTable = struct {
         } else if (pc.op == pal_abi.MOUNT_OP_STAT) {
             if (copy_len < @sizeOf(pal_abi.AbiStat) or pc.out_len < @sizeOf(pal_abi.AbiStat)) {
                 completeOv(caller_ov, pal_abi.ERROR_IO, 0, 0);
+            } else if (pc.host_out) |ho| {
+                @memcpy(ho[0..@sizeOf(pal_abi.AbiStat)], payload[0..@sizeOf(pal_abi.AbiStat)]);
+                completeOv(caller_ov, 0, 0, 0);
             } else if (slab.slice(pc.out_off, @sizeOf(pal_abi.AbiStat))) |dst| {
                 @memcpy(dst, payload[0..@sizeOf(pal_abi.AbiStat)]);
                 completeOv(caller_ov, 0, 0, 0);
@@ -398,7 +467,11 @@ pub const UserMountTable = struct {
         } else if (pc.op == pal_abi.MOUNT_OP_READDIR) {
             const n = @min(copy_len, pc.out_len);
             if (n > 0) {
-                if (slab.slice(pc.out_off, n)) |dst| @memcpy(dst, payload[0..n]);
+                if (pc.host_out) |ho| {
+                    @memcpy(ho[0..n], payload[0..n]);
+                } else if (slab.slice(pc.out_off, n)) |dst| {
+                    @memcpy(dst, payload[0..n]);
+                }
             }
             if (self.findOpenHandle(pc.open_handle)) |oh| {
                 if (hdr_copy.aux > oh.offset) oh.offset = hdr_copy.aux;
@@ -407,7 +480,11 @@ pub const UserMountTable = struct {
         } else if (pc.op == pal_abi.MOUNT_OP_READ) {
             const n = @min(copy_len, pc.out_len);
             if (n > 0) {
-                if (slab.slice(pc.out_off, n)) |dst| @memcpy(dst, payload[0..n]);
+                if (pc.host_out) |ho| {
+                    @memcpy(ho[0..n], payload[0..n]);
+                } else if (slab.slice(pc.out_off, n)) |dst| {
+                    @memcpy(dst, payload[0..n]);
+                }
             }
             if (!pc.is_positional) {
                 if (self.findOpenHandle(pc.open_handle)) |oh| {
@@ -418,7 +495,9 @@ pub const UserMountTable = struct {
         } else {
             if (copy_len > 0 and pc.out_len > 0) {
                 const n = @min(copy_len, pc.out_len);
-                if (slab.slice(pc.out_off, n)) |dst| {
+                if (pc.host_out) |ho| {
+                    @memcpy(ho[0..n], payload[0..n]);
+                } else if (slab.slice(pc.out_off, n)) |dst| {
                     @memcpy(dst, payload[0..n]);
                 }
             }
