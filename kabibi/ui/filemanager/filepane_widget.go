@@ -360,6 +360,8 @@ type FilePaneWidget struct {
 	resultsCh     chan statBatch
 	stopCh        chan struct{}
 	workerDone    chan struct{}
+	workerCtx     context.Context
+	workerCancel  context.CancelFunc
 
 	Width  int
 	Height int
@@ -390,6 +392,9 @@ func (w *FilePaneWidget) Close() {
 		return
 	}
 	w.closed = true
+	if w.workerCancel != nil {
+		w.workerCancel()
+	}
 	close(w.stopCh)
 	<-w.workerDone
 }
@@ -609,6 +614,7 @@ func (w *FilePaneWidget) ensureStatWorker() {
 	w.resultsCh = make(chan statBatch, 64)
 	w.stopCh = make(chan struct{})
 	w.workerDone = make(chan struct{})
+	w.workerCtx, w.workerCancel = context.WithCancel(context.Background())
 	w.workerStarted = true
 	go w.runStatWorker()
 }
@@ -807,7 +813,7 @@ func (w *FilePaneWidget) runStatWorker() {
 		if h.refreshSelected && remaining == 0 && h.selectedName != "" {
 			upd := statOneEntry(current.svc, current.dir, h.selectedName, pathext)
 			if upd.name == ".git" && upd.err == nil && upd.gitBadge != "" {
-				if info, ok := gitcore.RepoBadge(upd.path); ok {
+				if info, ok := gitcore.RepoBadgeContext(w.workerCtx, upd.path); ok {
 					upd.gitBadge = formatGitBadge(info)
 				}
 			}
@@ -922,7 +928,7 @@ func (w *FilePaneWidget) runStatWorker() {
 				finishCurrent()
 				return
 			}
-			if info, ok := gitcore.RepoBadge(upd.path); ok {
+			if info, ok := gitcore.RepoBadgeContext(w.workerCtx, upd.path); ok {
 				upd.gitBadge = formatGitBadge(info)
 				batch = []statUpdate{upd}
 				if !flushBatch(remaining == 0) {

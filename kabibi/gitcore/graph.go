@@ -160,12 +160,22 @@ func repoBranchName(repo *Repository) string {
 // Uncommitted count is kept fast: it never walks large ignored build trees on
 // the stat worker path.
 func RepoBadge(path string) (RepoBadgeInfo, bool) {
+	return RepoBadgeContext(context.Background(), path)
+}
+
+func RepoBadgeContext(ctx context.Context, path string) (RepoBadgeInfo, bool) {
+	if ctx.Err() != nil {
+		return RepoBadgeInfo{}, false
+	}
 	repo, err := Open(normalizeRepoStartPath(path))
 	if err != nil {
 		return RepoBadgeInfo{}, false
 	}
 	branch := repoBranchName(repo)
-	added, modified, deleted := repoChangeCounts(context.Background(), repo)
+	added, modified, deleted := repoChangeCounts(ctx, repo)
+	if ctx.Err() != nil {
+		return RepoBadgeInfo{}, false
+	}
 	return RepoBadgeInfo{
 		Branch:      branch,
 		Uncommitted: added + modified + deleted,

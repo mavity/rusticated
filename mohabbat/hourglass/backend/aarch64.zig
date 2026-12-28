@@ -65,6 +65,11 @@ pub inline fn encodeMulReg(sf: u1, rd: Reg, rn: Reg, rm: Reg) u32 {
     return (@as(u32, sf) << 31) | (0b0011011000 << 21) | (@as(u32, @intFromEnum(rm)) << 16) | (0b011111 << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
 }
 
+/// Encodes `AND rd, rn, #((1 << k) - 1)` for `1 <= k <= (if (sf == 0) 31 else 63)`.
+pub inline fn encodeAndImmLowMask(sf: u1, rd: Reg, rn: Reg, k: u6) u32 {
+    return (@as(u32, sf) << 31) | (0b00_100100 << 23) | (@as(u32, sf) << 22) | (@as(u32, k - 1) << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
+}
+
 pub inline fn encodeSdivReg(sf: u1, rd: Reg, rn: Reg, rm: Reg) u32 {
     return (@as(u32, sf) << 31) | (0b0011010110 << 21) | (@as(u32, @intFromEnum(rm)) << 16) | (0b000011 << 10) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rd));
 }

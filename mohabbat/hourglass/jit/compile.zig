@@ -323,22 +323,44 @@ fn emitAArch64(
     defer arena.freeSlice(block_offsets);
     @memset(block_offsets, 0);
 
-    // Identify constants whose every use is folded into an immediate ARM64 op (`add/sub/cmp/shift`).
+    // Identify constants whose every use is folded into an immediate ARM64 op (`add/sub/cmp/shift/and-mask/lin-addr`).
+    const lowMaskBits = struct {
+        fn get(sf_v: u1, val: u64) ?u6 {
+            if (val == 0) return null;
+            const max_bits: u7 = if (sf_v == 0) 31 else 63;
+            const v = if (sf_v == 0) (val & 0xFFFF_FFFF) else val;
+            if (v == 0 or (v & (v + 1)) != 0) return null;
+            const ones: u7 = @intCast(@popCount(v));
+            if (ones >= 1 and ones <= max_bits) return @intCast(ones);
+            return null;
+        }
+    }.get;
     const skip_const = arena.allocSlice(bool, f.insts.items.len) orelse return .out_of_memory;
     defer arena.freeSlice(skip_const);
     for (f.insts.items, 0..) |ci, k| {
         skip_const[k] = if (constImmVal(f, op_mod.ValueId.fromIndex(@intCast(k)))) |imm|
-            (ci.op == .const_i32 or ci.op == .const_i64) and imm <= 4095
+            (ci.op == .const_i32 or ci.op == .const_i64) and (imm <= 4095 or lowMaskBits(1, imm) != null)
         else
             false;
     }
     for (f.insts.items) |uinst| {
         if (uinst.op == .nop) continue;
-        if (!uinst.arg0.isNone()) skip_const[uinst.arg0.index()] = false;
+        if (!uinst.arg0.isNone()) {
+            const folded_arg0 = switch (uinst.op) {
+                .lin_load, .lin_load8_s, .lin_load8_u, .lin_load16_s, .lin_load16_u, .lin_load32_s, .lin_load32_u, .lin_store, .lin_store8, .lin_store16, .lin_store32 => constImmVal(f, uinst.arg0) != null,
+                else => false,
+            };
+            if (!folded_arg0) skip_const[uinst.arg0.index()] = false;
+        }
         if (!uinst.arg1.isNone()) {
+            const u_sf: u1 = if (uinst.ty == .i32) 0 else 1;
             const folded_arg1 = switch (uinst.op) {
                 .add, .sub, .shl, .shr_u, .shr_s, .icmp_eq, .icmp_ne, .icmp_slt, .icmp_sle, .icmp_sgt, .icmp_sge, .icmp_ult, .icmp_ule, .icmp_ugt, .icmp_uge => blk: {
                     if (constImmVal(f, uinst.arg1)) |imm| break :blk imm <= 4095;
+                    break :blk false;
+                },
+                .bit_and => blk: {
+                    if (constImmVal(f, uinst.arg1)) |imm| break :blk lowMaskBits(u_sf, imm) != null;
                     break :blk false;
                 },
                 else => false,
@@ -459,6 +481,11 @@ fn emitAArch64(
                         } else if (inst.op == .sub and imm <= 4095) {
                             if (!out.emitU32(arena, a64.encodeSubImm(sf, rd, r0_res.ok, @intCast(imm)))) return .out_of_memory;
                             emitted_imm = true;
+                        } else if (inst.op == .bit_and) {
+                            if (lowMaskBits(sf, imm)) |k_bits| {
+                                if (!out.emitU32(arena, a64.encodeAndImmLowMask(sf, rd, r0_res.ok, k_bits))) return .out_of_memory;
+                                emitted_imm = true;
+                            }
                         } else if (inst.op == .shl or inst.op == .shr_u or inst.op == .shr_s) {
                             const sh: u6 = if (sf == 0) @as(u6, @truncate(imm & 31)) else @as(u6, @truncate(imm & 63));
                             if (sh == 0) {
