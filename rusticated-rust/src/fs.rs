@@ -1947,3 +1947,184 @@ pub fn push_path_for_pattern(path: &mut crate::path::PathBuf, piece: &str) {
     s.push_str(piece);
     *path = crate::path::PathBuf::from(s);
 }
+
+/// Async create a directory at `path`.
+pub async fn create_dir<P: AsRef<str>>(path: P) -> io::Result<()> {
+    #[cfg(target_family = "wasm")]
+    {
+        let path_bytes = path.as_ref().as_bytes().to_vec();
+        let ptr = path_bytes.as_ptr();
+        let len = path_bytes.len() as u32;
+        let (err, _, _) = crate::rt::wasm::OverlappedFuture::new(move |ov| {
+            unsafe { crate::abi::imports::path_mkdir(ov, ptr, len, 0o755) };
+        })
+        .await;
+        drop(path_bytes);
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "create_dir not implemented on this target",
+        ))
+    }
+}
+
+/// Async remove a regular file at `path`.
+pub async fn remove_file<P: AsRef<str>>(path: P) -> io::Result<()> {
+    #[cfg(target_family = "wasm")]
+    {
+        let path_bytes = path.as_ref().as_bytes().to_vec();
+        let ptr = path_bytes.as_ptr();
+        let len = path_bytes.len() as u32;
+        let (err, _, _) = crate::rt::wasm::OverlappedFuture::new(move |ov| {
+            unsafe { crate::abi::imports::path_remove(ov, ptr, len, 0) };
+        })
+        .await;
+        drop(path_bytes);
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remove_file not implemented on this target",
+        ))
+    }
+}
+
+/// Async remove an empty directory at `path`.
+pub async fn remove_dir<P: AsRef<str>>(path: P) -> io::Result<()> {
+    #[cfg(target_family = "wasm")]
+    {
+        const PATH_REMOVE_FLAG_DIR: u32 = 1 << 0;
+        let path_bytes = path.as_ref().as_bytes().to_vec();
+        let ptr = path_bytes.as_ptr();
+        let len = path_bytes.len() as u32;
+        let (err, _, _) = crate::rt::wasm::OverlappedFuture::new(move |ov| {
+            unsafe { crate::abi::imports::path_remove(ov, ptr, len, PATH_REMOVE_FLAG_DIR) };
+        })
+        .await;
+        drop(path_bytes);
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remove_dir not implemented on this target",
+        ))
+    }
+}
+
+/// Async rename/move a file or directory from `from` to `to`.
+pub async fn rename<P: AsRef<str>, Q: AsRef<str>>(from: P, to: Q) -> io::Result<()> {
+    #[cfg(target_family = "wasm")]
+    {
+        let from_bytes = from.as_ref().as_bytes().to_vec();
+        let to_bytes = to.as_ref().as_bytes().to_vec();
+        let f_ptr = from_bytes.as_ptr();
+        let f_len = from_bytes.len() as u32;
+        let t_ptr = to_bytes.as_ptr();
+        let t_len = to_bytes.len() as u32;
+        let (err, _, _) = crate::rt::wasm::OverlappedFuture::new(move |ov| {
+            unsafe { crate::abi::imports::path_rename(ov, f_ptr, f_len, t_ptr, t_len) };
+        })
+        .await;
+        drop(from_bytes);
+        drop(to_bytes);
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "rename not implemented on this target",
+        ))
+    }
+}
+
+/// Async read the entire contents of a file into a byte vector.
+pub async fn read<P: AsRef<str>>(path: P) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path).await?;
+    let mut out = Vec::new();
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        buf.clear();
+        let (res, returned) = file.read(buf).await;
+        buf = returned;
+        let n = res?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Async read the entire contents of a file as a UTF-8 string.
+pub async fn read_to_string<P: AsRef<str>>(path: P) -> io::Result<String> {
+    let bytes = read(path).await?;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file did not contain valid UTF-8"))
+}
+
+/// Async write `contents` to a file, creating or truncating it.
+pub async fn write<P: AsRef<str>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
+    let mut file = File::create(path).await?;
+    let mut remaining = contents.as_ref().to_vec();
+    while !remaining.is_empty() {
+        let (res, mut returned) = file.write(remaining).await;
+        let written = res?;
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"));
+        }
+        remaining = returned.split_off(written);
+    }
+    Ok(())
+}
+
+/// Async copy a regular file from `from` to `to`.
+pub async fn copy<P: AsRef<str>, Q: AsRef<str>>(from: P, to: Q) -> io::Result<u64> {
+    let mut src = File::open(from).await?;
+    let mut dst = File::create(to).await?;
+    let mut total = 0u64;
+    let mut buf = Vec::with_capacity(16384);
+    loop {
+        buf.clear();
+        let (res, returned) = src.read(buf).await;
+        buf = returned;
+        let n = res?;
+        if n == 0 {
+            break;
+        }
+        let mut chunk = buf[..n].to_vec();
+        while !chunk.is_empty() {
+            let (wres, mut wret) = dst.write(chunk).await;
+            let written = wres?;
+            if written == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "copy write zero"));
+            }
+            total += written as u64;
+            chunk = wret.split_off(written);
+        }
+    }
+    Ok(total)
+}

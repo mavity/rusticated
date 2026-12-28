@@ -283,6 +283,7 @@ pub const WasmEnvAdapter = struct {
             .cancel => {
                 if (args.len < 1) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
+                if (self.child_mgr.vio.cancel(ov)) return .completed;
                 if (self.linear_mem) |slab| {
                     if (self.user_mounts.cancelOp(slab, @truncate(args[0]))) return .completed;
                 }

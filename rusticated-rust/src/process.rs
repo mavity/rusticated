@@ -883,16 +883,127 @@ pub fn exit(code: i32) -> ! {
 #[cfg(target_family = "wasm")]
 use crate::abi::imports;
 #[cfg(target_family = "wasm")]
-use crate::rt::wasm::{OverlappedBufferFuture, OverlappedFuture};
+use crate::io::{AsyncRead, AsyncWrite};
+#[cfg(target_family = "wasm")]
+use crate::rt::wasm::{OverlappedBufferFuture, OverlappedFuture, ProcessSpawnFuture};
 #[cfg(target_family = "wasm")]
 use crate::string::String;
 #[cfg(target_family = "wasm")]
 use crate::vec::Vec;
 
+/// Async handle to a WASM child process's piped standard input.
+#[cfg(target_family = "wasm")]
+pub struct ChildStdin {
+    handle: u64,
+}
+
+#[cfg(target_family = "wasm")]
+impl AsyncWrite for ChildStdin {
+    async fn write(&mut self, buf: Vec<u8>) -> (crate::io::Result<usize>, Vec<u8>) {
+        let handle = self.handle;
+        let write_len = buf.len() as u32;
+        let (err, written, _, buf) =
+            OverlappedBufferFuture::new(buf, move |ov, ptr, _| {
+                unsafe { imports::write(ov, handle, ptr.cast_const(), write_len) };
+            })
+            .await;
+        if err != 0 {
+            return (Err(crate::io::Error::from_raw_os_error(err as i32)), buf);
+        }
+        (Ok(written as usize), buf)
+    }
+
+    async fn flush(&mut self) -> crate::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for ChildStdin {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe { imports::handle_close(self.handle) };
+            self.handle = 0;
+        }
+    }
+}
+
+/// Async handle to a WASM child process's piped standard output.
+#[cfg(target_family = "wasm")]
+pub struct ChildStdout {
+    handle: u64,
+}
+
+#[cfg(target_family = "wasm")]
+impl AsyncRead for ChildStdout {
+    async fn read(&mut self, buf: Vec<u8>) -> (crate::io::Result<usize>, Vec<u8>) {
+        let handle = self.handle;
+        let (err, read, _, mut buf) =
+            OverlappedBufferFuture::new(buf, move |ov, ptr, len| {
+                unsafe { imports::read(ov, handle, ptr, len) };
+            })
+            .await;
+        if err != 0 {
+            return (Err(crate::io::Error::from_raw_os_error(err as i32)), buf);
+        }
+        unsafe { buf.set_len(read as usize) };
+        (Ok(read as usize), buf)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for ChildStdout {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe { imports::handle_close(self.handle) };
+            self.handle = 0;
+        }
+    }
+}
+
+/// Async handle to a WASM child process's piped standard error.
+#[cfg(target_family = "wasm")]
+pub struct ChildStderr {
+    handle: u64,
+}
+
+#[cfg(target_family = "wasm")]
+impl AsyncRead for ChildStderr {
+    async fn read(&mut self, buf: Vec<u8>) -> (crate::io::Result<usize>, Vec<u8>) {
+        let handle = self.handle;
+        let (err, read, _, mut buf) =
+            OverlappedBufferFuture::new(buf, move |ov, ptr, len| {
+                unsafe { imports::read(ov, handle, ptr, len) };
+            })
+            .await;
+        if err != 0 {
+            return (Err(crate::io::Error::from_raw_os_error(err as i32)), buf);
+        }
+        unsafe { buf.set_len(read as usize) };
+        (Ok(read as usize), buf)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for ChildStderr {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe { imports::handle_close(self.handle) };
+            self.handle = 0;
+        }
+    }
+}
+
 /// WASM child process handle.
 #[cfg(target_family = "wasm")]
 pub struct Child {
     handle: u64,
+    /// Handle for writing to the child's standard input, if piped.
+    pub stdin: Option<ChildStdin>,
+    /// Handle for reading from the child's standard output, if piped.
+    pub stdout: Option<ChildStdout>,
+    /// Handle for reading from the child's standard error, if piped.
+    pub stderr: Option<ChildStderr>,
 }
 
 #[cfg(target_family = "wasm")]
@@ -959,6 +1070,7 @@ impl ChildExitStatus {
 
 /// I/O configuration for a WASM child process.
 #[cfg(target_family = "wasm")]
+#[derive(Clone, Copy)]
 pub enum Stdio {
     /// Inherit the parent's handle.
     Inherit,
@@ -968,12 +1080,40 @@ pub enum Stdio {
     Piped,
 }
 
+#[cfg(target_family = "wasm")]
+impl Stdio {
+    /// Create a `Stdio` that inherits the parent's handle.
+    pub fn inherit() -> Self {
+        Self::Inherit
+    }
+    /// Create a `Stdio` that discards all I/O.
+    pub fn null() -> Self {
+        Self::Null
+    }
+    /// Create a `Stdio` that sets up a pipe.
+    pub fn piped() -> Self {
+        Self::Piped
+    }
+
+    fn wire_str(self) -> &'static [u8] {
+        match self {
+            Self::Inherit => b"inherit",
+            Self::Null => b"null",
+            Self::Piped => b"pipe",
+        }
+    }
+}
+
 /// Builder for spawning WASM child processes.
 #[cfg(target_family = "wasm")]
 pub struct Command {
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    cwd: Option<String>,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
 }
 
 #[cfg(target_family = "wasm")]
@@ -984,6 +1124,10 @@ impl Command {
             program: program.into(),
             args: Vec::new(),
             env: Vec::new(),
+            cwd: None,
+            stdin: Stdio::Inherit,
+            stdout: Stdio::Inherit,
+            stderr: Stdio::Inherit,
         }
     }
 
@@ -1011,9 +1155,33 @@ impl Command {
         self
     }
 
+    /// Set the working directory for the child process.
+    pub fn current_dir<S: Into<String>>(&mut self, dir: S) -> &mut Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Configure stdin for the child process.
+    pub fn stdin(&mut self, cfg: Stdio) -> &mut Self {
+        self.stdin = cfg;
+        self
+    }
+
+    /// Configure stdout for the child process.
+    pub fn stdout(&mut self, cfg: Stdio) -> &mut Self {
+        self.stdout = cfg;
+        self
+    }
+
+    /// Configure stderr for the child process.
+    pub fn stderr(&mut self, cfg: Stdio) -> &mut Self {
+        self.stderr = cfg;
+        self
+    }
+
     /// Spawn the command.
     pub async fn spawn(&mut self) -> crate::io::Result<Child> {
-        // Format: program\0arg1\0arg2\0\0key=val\0\0
+        // Format: program\0arg1\0...\0\0key=val\0...\0\0cwd\0\0stdio0\0stdio1\0stdio2\0
         let mut config = Vec::new();
         config.extend_from_slice(self.program.as_bytes());
         config.push(0);
@@ -1031,17 +1199,96 @@ impl Command {
         }
         config.push(0); // end-of-env
 
-        let (err, handle, _, _config) = OverlappedBufferFuture::new(config, move |ov, ptr, len| {
-            // SAFETY: `ptr`/`len` describe the future-owned config buffer.
-            unsafe { imports::process_spawn(ov, ptr.cast_const(), len) };
-        })
-        .await;
+        if let Some(ref cwd) = self.cwd {
+            config.extend_from_slice(cwd.as_bytes());
+            config.push(0);
+            config.push(0);
+        } else {
+            config.push(0);
+        }
+
+        config.extend_from_slice(self.stdin.wire_str());
+        config.push(0);
+        config.extend_from_slice(self.stdout.wire_str());
+        config.push(0);
+        config.extend_from_slice(self.stderr.wire_str());
+        config.push(0);
+
+        let (err, result_ext, handles) = ProcessSpawnFuture::new(config).await;
 
         if err != 0 {
             return Err(crate::io::Error::from_raw_os_error(err as i32));
         }
 
-        Ok(Child { handle })
+        let child_h = if handles[0] != 0 { handles[0] } else { result_ext };
+        let in_h = handles[2];
+        let out_h = handles[3];
+        let err_h = handles[4];
+
+        Ok(Child {
+            handle: child_h,
+            stdin: if in_h != 0 { Some(ChildStdin { handle: in_h }) } else { None },
+            stdout: if out_h != 0 { Some(ChildStdout { handle: out_h }) } else { None },
+            stderr: if err_h != 0 { Some(ChildStderr { handle: err_h }) } else { None },
+        })
+    }
+
+    /// Execute the command as a child process, asynchronously collecting its
+    /// piped stdout/stderr concurrently and awaiting its exit status.
+    pub async fn output(&mut self) -> crate::io::Result<Output> {
+        self.stdin(Stdio::Null)
+            .stdout(Stdio::Piped)
+            .stderr(Stdio::Piped);
+        let mut child = self.spawn().await?;
+
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+
+        loop {
+            match (out_pipe.as_mut(), err_pipe.as_mut()) {
+                (Some(out), Some(err)) => {
+                    match crate::rt::select(
+                        out.read(Vec::with_capacity(4096)),
+                        err.read(Vec::with_capacity(4096)),
+                    )
+                    .await
+                    {
+                        crate::rt::Either::Left((res, chunk)) => match res {
+                            Ok(0) | Err(_) => out_pipe = None,
+                            Ok(n) => stdout_bytes.extend_from_slice(&chunk[..n]),
+                        },
+                        crate::rt::Either::Right((res, chunk)) => match res {
+                            Ok(0) | Err(_) => err_pipe = None,
+                            Ok(n) => stderr_bytes.extend_from_slice(&chunk[..n]),
+                        },
+                    }
+                }
+                (Some(out), None) => {
+                    let (res, chunk) = out.read(Vec::with_capacity(4096)).await;
+                    match res {
+                        Ok(0) | Err(_) => out_pipe = None,
+                        Ok(n) => stdout_bytes.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                (None, Some(err)) => {
+                    let (res, chunk) = err.read(Vec::with_capacity(4096)).await;
+                    match res {
+                        Ok(0) | Err(_) => err_pipe = None,
+                        Ok(n) => stderr_bytes.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+
+        let status = child.wait().await?;
+        Ok(Output {
+            status,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
     }
 }
 

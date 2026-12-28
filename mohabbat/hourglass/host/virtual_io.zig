@@ -156,6 +156,27 @@ pub const VirtualPipe = struct {
         if (self.writers > 0) self.writers -= 1;
         self.drain();
     }
+
+    fn cancelInVec(vec: *arena_mod.PalVec(PendingOp), ov: *pal_abi.Overlapped) bool {
+        for (vec.items, 0..) |op, i| {
+            if (op.ov == ov) {
+                var j = i + 1;
+                while (j < vec.items.len) : (j += 1) {
+                    vec.items[j - 1] = vec.items[j];
+                }
+                vec.items.len -= 1;
+                completeOverlapped(ov, pal_abi.ERROR_CANCELED, 0, 0);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn cancel(self: *VirtualPipe, ov: *pal_abi.Overlapped) bool {
+        if (cancelInVec(&self.pending_reads, ov)) return true;
+        if (cancelInVec(&self.pending_writes, ov)) return true;
+        return false;
+    }
 };
 
 pub const VirtualPty = struct {
@@ -253,6 +274,15 @@ pub const VirtualIoTable = struct {
         return true;
     }
 
+    pub fn cancel(self: *VirtualIoTable, ov: *pal_abi.Overlapped) bool {
+        for (self.pipes.items) |slot| {
+            if (slot) |p| {
+                if (p.cancel(ov)) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn close(self: *VirtualIoTable, arena: *arena_mod.PalArena, h: u64) bool {
         if (!isVirtualHandle(h)) return false;
         const tag = h & HANDLE_TAG_MASK;
@@ -312,6 +342,39 @@ test "VirtualPipe completes async parked Overlapped reads when writer pushes dat
     try std.testing.expect(vio.close(&arena, pair.write_h));
     try std.testing.expect((eof_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
     try std.testing.expectEqual(@as(u64, 0), eof_ov.result_ext);
+    try std.testing.expect(vio.close(&arena, pair.read_h));
+}
+
+test "VirtualPipe cancel removes parked Overlapped read without losing subsequent bytes" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var vio: VirtualIoTable = .{};
+    defer vio.deinit(&arena);
+
+    const pair = vio.createPipe(&arena).?;
+    var r1_ov: pal_abi.Overlapped = .{};
+    var r1_buf: [16]u8 = @splat(0);
+    try std.testing.expect(vio.read(&arena, &r1_ov, pair.read_h, &r1_buf));
+    try std.testing.expectEqual(@as(u32, 0), r1_ov.flags & pal_abi.FLAG_COMPLETED);
+
+    // Cancel parked read (as happens when rt::select drops the losing branch).
+    try std.testing.expect(vio.cancel(&r1_ov));
+    try std.testing.expect((r1_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
+    try std.testing.expectEqual(pal_abi.ERROR_CANCELED, r1_ov.@"error");
+
+    // Subsequent write must stay buffered for the next real reader, not lost to r1_buf.
+    var w_ov: pal_abi.Overlapped = .{};
+    try std.testing.expect(vio.write(&arena, &w_ov, pair.write_h, "KEPT"));
+    try std.testing.expectEqual(@as(u8, 0), r1_buf[0]);
+
+    var r2_ov: pal_abi.Overlapped = .{};
+    var r2_buf: [16]u8 = @splat(0);
+    try std.testing.expect(vio.read(&arena, &r2_ov, pair.read_h, &r2_buf));
+    try std.testing.expect((r2_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
+    try std.testing.expectEqual(@as(u64, 4), r2_ov.result_ext);
+    try std.testing.expectEqualStrings("KEPT", r2_buf[0..4]);
+    try std.testing.expect(vio.close(&arena, pair.write_h));
     try std.testing.expect(vio.close(&arena, pair.read_h));
 }
 

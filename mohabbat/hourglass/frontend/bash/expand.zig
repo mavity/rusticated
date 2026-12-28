@@ -20,8 +20,22 @@ pub const ExpandCtx = struct {
 
 fn appendInt(arena: *arena_mod.PalArena, out: *arena_mod.PalVec(u8), v: i64) bool {
     var buf: [32]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return false;
-    return out.appendSlice(arena, s);
+    var i: usize = buf.len;
+    var mag: u64 = @abs(v);
+    if (mag == 0) {
+        i -= 1;
+        buf[i] = '0';
+    } else {
+        while (mag > 0) : (mag /= 10) {
+            i -= 1;
+            buf[i] = @intCast('0' + (mag % 10));
+        }
+    }
+    if (v < 0) {
+        i -= 1;
+        buf[i] = '-';
+    }
+    return out.appendSlice(arena, buf[i..]);
 }
 
 const ArithParser = struct {

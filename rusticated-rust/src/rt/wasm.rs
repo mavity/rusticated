@@ -24,15 +24,18 @@ use crate::vec::Vec;
 
 type MainFuture = Pin<Box<dyn Future<Output = ()>>>;
 
-/// Standard overlapped header followed by the positioned-read request payload.
+/// Standard overlapped header followed by up to 5 `u64` extended payload fields.
 ///
-/// The `repr(C)` layout keeps `read_offset` at byte 24, immediately after the
-/// standard 24-byte header passed to host imports.
+/// The `repr(C)` layout keeps `extra[0]` at byte 24 (matching `read_offset` for
+/// positioned reads) and spans 64 bytes total (matching `ProcessSpawnOverlapped`:
+/// `[child_handle, pty_handle, in_handle, out_handle, err_handle]`).
 #[repr(C)]
 struct OverlappedStorage {
     header: Overlapped,
-    read_offset: u64,
+    extra: [u64; 5],
 }
+
+const _: [(); 64] = [(); core::mem::size_of::<OverlappedStorage>()];
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
@@ -64,7 +67,7 @@ impl OpState {
         Rc::new(Self {
             overlapped: UnsafeCell::new(OverlappedStorage {
                 header: Overlapped::default(),
-                read_offset: 0,
+                extra: [0; 5],
             }),
             buffer: UnsafeCell::new(None),
         })
@@ -85,7 +88,7 @@ impl OpState {
                     flags,
                     ..Overlapped::default()
                 },
-                read_offset,
+                extra: [read_offset, 0, 0, 0, 0],
             }),
             buffer: UnsafeCell::new(Some(buf)),
         })
@@ -105,6 +108,12 @@ impl OpState {
         // SAFETY: completion has been signalled; the host no longer writes.
         let ov = unsafe { &*self.overlapped_ptr() };
         (ov.error, ov.result_ext, ov.continued)
+    }
+
+    fn spawn_snapshot(&self) -> (u32, u64, [u64; 5]) {
+        // SAFETY: completion has been signalled; the host no longer writes.
+        let storage = unsafe { &*self.overlapped.get() };
+        (storage.header.error, storage.header.result_ext, storage.extra)
     }
 
     fn take_buffer(&self) -> Option<Vec<u8>> {
@@ -386,6 +395,65 @@ impl Future for OverlappedBufferFuture {
 }
 
 impl Drop for OverlappedBufferFuture {
+    fn drop(&mut self) {
+        if self.started && !self.state.is_complete() {
+            cancel_registered(&self.state);
+        }
+    }
+}
+
+// ─── ProcessSpawnFuture ──────────────────────────────────────────────────────
+
+/// Future awaiting a host `process_spawn` overlapped operation using the full
+/// 64-byte `ProcessSpawnOverlapped` layout (`[child, pty, in, out, err]`).
+pub(crate) struct ProcessSpawnFuture {
+    state: Rc<OpState>,
+    config_len: u32,
+    started: bool,
+}
+
+impl ProcessSpawnFuture {
+    pub(crate) fn new(config: Vec<u8>) -> Self {
+        let config_len = config.len() as u32;
+        Self {
+            state: OpState::with_buffer(config),
+            config_len,
+            started: false,
+        }
+    }
+}
+
+impl Future for ProcessSpawnFuture {
+    /// `(error, result_ext, [child_handle, pty_handle, in_handle, out_handle, err_handle])`.
+    type Output = (u32, u64, [u64; 5]);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.started {
+            self.started = true;
+            if let Some((ptr, _)) = self.state.buffer_ptr_len() {
+                unsafe {
+                    imports::process_spawn(
+                        self.state.overlapped_ptr(),
+                        ptr.cast_const(),
+                        self.config_len,
+                    );
+                }
+            }
+            if self.state.is_complete() {
+                return Poll::Ready(self.state.spawn_snapshot());
+            }
+            register(Rc::clone(&self.state), cx.waker().clone());
+            return Poll::Pending;
+        }
+        if self.state.is_complete() {
+            Poll::Ready(self.state.spawn_snapshot())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for ProcessSpawnFuture {
     fn drop(&mut self) {
         if self.started && !self.state.is_complete() {
             cancel_registered(&self.state);
