@@ -352,7 +352,15 @@ pub const ChildProcManager = struct {
         defer parsed.deinit(arena);
 
         var argv_buf: [64][]const u8 = undefined;
-        argv_buf[0] = parsed.program;
+        var prog_posix_buf: [512]u8 = undefined;
+        if (parsed.program.len > 0 and parsed.program[0] == '\\' and parsed.program.len <= prog_posix_buf.len) {
+            for (parsed.program, 0..) |ch, pi| {
+                prog_posix_buf[pi] = if (ch == '\\') '/' else ch;
+            }
+            argv_buf[0] = prog_posix_buf[0..parsed.program.len];
+        } else {
+            argv_buf[0] = parsed.program;
+        }
         const extra = @min(parsed.args.items.len, argv_buf.len - 1);
         for (0..extra) |i| argv_buf[i + 1] = parsed.args.items[i];
 
@@ -368,6 +376,7 @@ pub const ChildProcManager = struct {
         var in_h_parent: u64 = 0;
         var out_h_parent: u64 = 0;
         var err_h_parent: u64 = 0;
+        var pty_h_parent: u64 = 0;
 
         // Wire child stdio FDs 0/1/2 according to SpawnConfig.stdio specs.
         for (0..3) |s_i| {
@@ -407,6 +416,29 @@ pub const ChildProcManager = struct {
                     child.guest.tty.cols = @truncate(spec.pty_cols);
                     child.guest.tty.rows = @truncate(spec.pty_rows);
                     child.guest.fds[s_i] = .{ .kind = .stdio, .host_fd = s_i };
+                    if (s_i == 0) {
+                        if (child.in_read_h == 0) {
+                            if (self.vio.createPipe(arena)) |pair| {
+                                child.in_read_h = pair.read_h;
+                                in_h_parent = pair.write_h;
+                            }
+                        }
+                    } else if (s_i == 1) {
+                        if (child.out_write_h == 0) {
+                            if (self.vio.createPipe(arena)) |pair| {
+                                child.out_write_h = pair.write_h;
+                                out_h_parent = pair.read_h;
+                                pty_h_parent = pair.read_h;
+                            }
+                        }
+                    } else {
+                        if (child.out_write_h != 0) {
+                            child.err_write_h = child.out_write_h;
+                        } else if (self.vio.createPipe(arena)) |pair| {
+                            child.err_write_h = pair.write_h;
+                            err_h_parent = pair.read_h;
+                        }
+                    }
                 },
                 .null_stream => {
                     child.guest.fds[s_i] = .{ .kind = .dev_null };
@@ -431,7 +463,7 @@ pub const ChildProcManager = struct {
         probe.parent_ov.in_handle = in_h_parent;
         probe.parent_ov.out_handle = out_h_parent;
         probe.parent_ov.err_handle = err_h_parent;
-        probe.parent_ov.pty_handle = 0;
+        probe.parent_ov.pty_handle = pty_h_parent;
         virtual_io.completeOverlapped(&probe.parent_ov.header, 0, 0, child_h);
         self.did_progress = true;
     }
@@ -561,7 +593,9 @@ pub const ChildProcManager = struct {
                     c.out_write_h = 0;
                 }
                 if (c.err_write_h != 0) {
-                    _ = self.vio.close(arena, c.err_write_h);
+                    if (c.err_write_h != c.out_write_h) {
+                        _ = self.vio.close(arena, c.err_write_h);
+                    }
                     c.err_write_h = 0;
                 }
                 for (0..3) |s_i| {

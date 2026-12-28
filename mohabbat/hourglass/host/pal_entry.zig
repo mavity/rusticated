@@ -31,6 +31,8 @@ const RootGuest = struct {
     entry_local_idx: u32 = 0,
     started: bool = false,
     exited: bool = false,
+    yield_ov: pal_abi.Overlapped = .{},
+    yield_armed: bool = false,
 };
 
 fn rootGuestPtr() ?*RootGuest {
@@ -41,8 +43,12 @@ fn rootGuestPtr() ?*RootGuest {
 fn mountAwarePathOpen(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, flags: u32) callconv(pal_abi.pal_cc) void {
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
+        const path = path_ptr[0..len];
+        if (rg.env_adapter.user_mounts.isSyntheticAncestor(path)) {
+            rg.env_adapter.user_mounts.openSyntheticAncestor(&g.arena, ov, path);
+            return;
+        }
         if (rg.inst.linear_mem != null) {
-            const path = path_ptr[0..len];
             if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
                 rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_OPEN, 0, 0, 0, flags, 0, hit.rel, ov, null, 0);
                 return;
@@ -70,6 +76,7 @@ fn mountAwareRead(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callc
 fn mountAwareDirRead(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
+        if (rg.env_adapter.user_mounts.readSyntheticDir(ov, h, buf[0..len])) return;
         if (rg.inst.linear_mem != null) {
             if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
                 if (rg.env_adapter.user_mounts.findByHandle(oh.mount_handle)) |m| {
@@ -85,8 +92,12 @@ fn mountAwareDirRead(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) ca
 fn mountAwarePathStat(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize, flags: u32, out_ptr: [*]u8, out_len: usize) callconv(pal_abi.pal_cc) void {
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
+        const path = path_ptr[0..len];
+        if (rg.env_adapter.user_mounts.isSyntheticAncestor(path)) {
+            hg.mount_user.UserMountTable.statSyntheticAncestor(ov, out_ptr[0..out_len]);
+            return;
+        }
         if (rg.inst.linear_mem != null) {
-            const path = path_ptr[0..len];
             if (rg.env_adapter.user_mounts.findForPath(path)) |hit| {
                 rg.env_adapter.user_mounts.sendHostRequest(&g.arena, &rg.inst.linear_mem.?, hit.mount, pal_abi.MOUNT_OP_STAT, 0, 0, 0, flags, @truncate(out_len), hit.rel, ov, out_ptr, @truncate(out_len));
                 return;
@@ -380,6 +391,10 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         .jit_threshold = 64,
     };
 
+    if (guest.yield_armed and (@atomicLoad(u32, &guest.yield_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+        guest.yield_armed = false;
+    }
+
     var iter: u32 = 0;
     while (iter < 1024) : (iter += 1) {
         guest.env_adapter.user_mounts.did_complete = false;
@@ -411,6 +426,13 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         }
         if (guest.exited or guest.env_adapter.exited or guest.entry_kind != .run or (!guest.env_adapter.user_mounts.did_complete and !guest.env_adapter.child_mgr.did_progress)) {
             break;
+        }
+    }
+    if (iter == 1024 and !guest.exited and !guest.env_adapter.exited and guest.entry_kind == .run and !guest.yield_armed) {
+        if (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress) {
+            guest.yield_ov = .{};
+            guest.yield_armed = true;
+            hg.context.abi().timer_set(&guest.yield_ov, 1);
         }
     }
 }

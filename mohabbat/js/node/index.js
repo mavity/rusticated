@@ -4842,6 +4842,7 @@ async function resolveToolchainDownloadsNode(kind, fetchImpl = fetch) {
 
 export async function loadMounts(rawSpecs, opts = {}) {
   const appConfig = opts.appConfig || null;
+  if (appConfig && appConfig.userlandMounts === true) return null;
   const shallowMounts = appConfig && Array.isArray(appConfig.shallowMounts) ? appConfig.shallowMounts : [];
   const defaultMounts = appConfig && Array.isArray(appConfig.defaultMounts) ? appConfig.defaultMounts : [];
   const hasExplicit = Array.isArray(rawSpecs) && rawSpecs.length > 0;
@@ -5207,8 +5208,11 @@ export function createNodeWashmhost(options = {}) {
 }
 
 export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
-  const { mountSpecs, filteredArgs } = splitMountArgs(argv || []);
-  let mounts = await loadMounts(mountSpecs, {
+  const userlandMounts = Boolean(extra.appConfig && extra.appConfig.userlandMounts === true);
+  const { mountSpecs, filteredArgs } = userlandMounts
+    ? { mountSpecs: [], filteredArgs: argv || [] }
+    : splitMountArgs(argv || []);
+  let mounts = userlandMounts ? null : await loadMounts(mountSpecs, {
     brotWasm: extra.brotWasm || null,
     appConfig: extra.appConfig || null,
   });

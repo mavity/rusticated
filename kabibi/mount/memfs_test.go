@@ -1,6 +1,8 @@
 package mount
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/mavity/rusticated/kabibi/usermount"
@@ -89,4 +91,39 @@ func TestMemFSLazyLoadSkipsSoProbesAndTriggersOnOpen(t *testing.T) {
 		t.Fatalf("Read = (%q, %d)", string(data), errno)
 	}
 	fs.Close(fid)
+}
+
+func TestMemFSStatLazyLoadsWithoutShallowAndLoadShallowManifestPopulates(t *testing.T) {
+	// Without shallow nodes, Stat triggers LazyLoad once.
+	fs := NewMemFS()
+	loads := 0
+	fs.LazyLoad = func(_ string) error {
+		loads++
+		fs.InsertFile("bin/py", []byte("PY"), 0o755, 0)
+		return nil
+	}
+	st, errno := fs.Stat("bin/py", 0)
+	if errno != 0 || st.Size != 2 || loads != 1 {
+		t.Fatalf("Stat(bin/py) = (%+v, %d, loads=%d)", st, errno, loads)
+	}
+
+	// With a cached shallow manifest, Stat resolves immediately without LazyLoad.
+	dir := t.TempDir()
+	manifest := `{"v":2,"toolchain":"rust","mountPath":"/opt/rust","entries":[{"p":"/opt/rust/bin","k":2,"m":493},{"p":"/opt/rust/bin/rustc","k":1,"m":493,"s":72280,"t":1700000000}]}`
+	if err := os.WriteFile(filepath.Join(dir, "rust.shallow.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs2 := NewMemFS()
+	if !LoadShallowManifest(dir, "rust", "/opt/rust", fs2) {
+		t.Fatal("LoadShallowManifest returned false")
+	}
+	loads2 := 0
+	fs2.LazyLoad = func(_ string) error {
+		loads2++
+		return nil
+	}
+	st2, errno2 := fs2.Stat("bin/rustc", 0)
+	if errno2 != 0 || st2.Size != 72280 || loads2 != 0 {
+		t.Fatalf("Stat(bin/rustc) = (%+v, %d, loads=%d)", st2, errno2, loads2)
+	}
 }

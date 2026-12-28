@@ -667,23 +667,26 @@ pub const LinuxGuest = struct {
                 if (self.tty.is_tty and entry.host_fd == 0) {
                     if (self.tty.drainReady(out)) |n| return @intCast(n);
                     if (self.read_fn) |rf| {
-                        var raw: [256]u8 = undefined;
-                        const got = rf(self.read_ctx, 0, &raw);
-                        if (got > 0) {
-                            self.tty.processInput(raw[0..@intCast(got)]);
-                            const echo = self.tty.takeEcho();
-                            if (echo.len > 0) {
-                                if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                        while (true) {
+                            var raw: [256]u8 = undefined;
+                            const got = rf(self.read_ctx, 0, &raw);
+                            if (got > 0) {
+                                self.tty.processInput(raw[0..@intCast(got)]);
+                                const echo = self.tty.takeEcho();
+                                if (echo.len > 0) {
+                                    if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                                }
+                                if (self.tty.pending_sig != 0) {
+                                    const sig = self.tty.pending_sig;
+                                    self.tty.pending_sig = 0;
+                                    _ = self.deliverSignal(sig);
+                                    return -4; // EINTR
+                                }
+                                if (self.tty.drainReady(out)) |n| return @intCast(n);
+                                continue;
                             }
-                            if (self.tty.pending_sig != 0) {
-                                const sig = self.tty.pending_sig;
-                                self.tty.pending_sig = 0;
-                                _ = self.deliverSignal(sig);
-                            }
-                            if (self.tty.drainReady(out)) |n| return @intCast(n);
-                            return -11; // EAGAIN (incomplete canonical line)
+                            return got;
                         }
-                        return got;
                     }
                     return -11;
                 }
@@ -1160,7 +1163,9 @@ pub const LinuxGuest = struct {
                     }
                 }
                 self.mmu.protectRange(&self.phys, &self.tlb, self.pending_io.mmap_va, self.pending_io.guest_len, self.pending_io.mmap_prot);
-                @memset(&self.block_l1, 0);
+                if ((self.pending_io.mmap_prot & sv48.PTE_X) != 0) {
+                    self.invalidateBlockRange(self.pending_io.mmap_va, self.pending_io.guest_len);
+                }
                 self.cpu[0] = self.pending_io.mmap_va;
             },
             .none => {},
@@ -2539,7 +2544,7 @@ pub const LinuxGuest = struct {
             },
             SYS_munmap => {
                 self.mmu.unmapRange(&self.phys, &self.tlb, a0, a1);
-                @memset(&self.block_l1, 0);
+                self.invalidateBlockRange(a0, a1);
                 self.cpu[0] = 0;
             },
             SYS_mremap => {
@@ -2549,7 +2554,7 @@ pub const LinuxGuest = struct {
                 if (new_sz <= old_sz) {
                     if (new_sz < old_sz) {
                         self.mmu.unmapRange(&self.phys, &self.tlb, a0 + new_sz, old_sz - new_sz);
-                        @memset(&self.block_l1, 0);
+                        self.invalidateBlockRange(a0 + new_sz, old_sz - new_sz);
                     }
                     self.cpu[0] = a0;
                     return;
@@ -2569,7 +2574,7 @@ pub const LinuxGuest = struct {
                     }
                 }
                 self.mmu.unmapRange(&self.phys, &self.tlb, a0, old_sz);
-                @memset(&self.block_l1, 0);
+                self.invalidateBlockRange(a0, old_sz);
                 self.cpu[0] = new_va;
             },
             SYS_mprotect => {
@@ -2578,7 +2583,9 @@ pub const LinuxGuest = struct {
                 if ((a2 & 2) != 0) prot |= sv48.PTE_W;
                 if ((a2 & 4) != 0) prot |= sv48.PTE_X;
                 self.mmu.protectRange(&self.phys, &self.tlb, a0, a1, prot);
-                @memset(&self.block_l1, 0);
+                if ((prot & sv48.PTE_X) != 0) {
+                    self.invalidateBlockRange(a0, a1);
+                }
                 self.cpu[0] = 0;
             },
             SYS_rt_sigaction => {
@@ -2702,6 +2709,19 @@ pub const LinuxGuest = struct {
             },
             else => self.cpu[0] = ENOSYS,
         }
+    }
+
+    fn invalidateBlockRange(self: *LinuxGuest, start: u64, len: u64) void {
+        if (len == 0 or self.blocks.items.len == 0) return;
+        const end = start +% len;
+        var hit = false;
+        for (self.blocks.items) |*b| {
+            if (b.pc >= start and b.pc < end) {
+                hit = true;
+                break;
+            }
+        }
+        if (hit) @memset(&self.block_l1, 0);
     }
 
     fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.IrFunc {

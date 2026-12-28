@@ -368,6 +368,10 @@ pub const WasmEnvAdapter = struct {
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
                 if (self.arena) |ar| {
+                    if (self.user_mounts.isSyntheticAncestor(path)) {
+                        self.user_mounts.openSyntheticAncestor(ar, ov, path);
+                        return .completed;
+                    }
                     if (self.linear_mem) |slab| {
                         if (self.user_mounts.findForPath(path)) |hit| {
                             self.user_mounts.sendRequest(ar, slab, hit.mount, pal_abi.MOUNT_OP_OPEN, 0, 0, @truncate(args[3]), 0, hit.rel, @truncate(args[0]), 0, 0);
@@ -382,6 +386,7 @@ pub const WasmEnvAdapter = struct {
                 if (args.len < 4) return .trap;
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const buf = self.guestSlice(args[2], args[3]) orelse return .trap;
+                if (self.user_mounts.readSyntheticDir(ov, args[1], buf)) return .completed;
                 if (self.arena) |ar| {
                     if (self.linear_mem) |slab| {
                         if (self.user_mounts.findOpenHandle(args[1])) |oh| {
@@ -400,6 +405,10 @@ pub const WasmEnvAdapter = struct {
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
                 const buf = self.guestSlice(args[4], args[5]) orelse return .trap;
+                if (self.user_mounts.isSyntheticAncestor(path)) {
+                    mount_user.UserMountTable.statSyntheticAncestor(ov, buf);
+                    return .completed;
+                }
                 if (self.arena) |ar| {
                     if (self.linear_mem) |slab| {
                         if (self.user_mounts.findForPath(path)) |hit| {
@@ -432,6 +441,14 @@ pub const WasmEnvAdapter = struct {
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
                 const buf = self.guestSlice(args[3], args[4]) orelse return .trap;
+                if (self.arena) |ar| {
+                    if (self.linear_mem) |slab| {
+                        if (self.user_mounts.findForPath(path)) |hit| {
+                            self.user_mounts.sendRequest(ar, slab, hit.mount, pal_abi.MOUNT_OP_READLINK, 0, 0, 0, @truncate(args[4]), hit.rel, @truncate(args[0]), @truncate(args[3]), @truncate(args[4]));
+                            return .completed;
+                        }
+                    }
+                }
                 if (self.abi) |a| a.path_readlink(ov, path.ptr, path.len, buf.ptr, buf.len);
                 return .completed;
             },

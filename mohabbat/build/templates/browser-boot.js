@@ -125,12 +125,16 @@
     };
 
     const appConfigBytes = entries.get('app-config.json');
+    let userlandMounts = false;
     let defaultMounts = [];
     let shallowMounts = [];
     if (appConfigBytes) {
       try {
         const cfg = JSON.parse(dec.decode(appConfigBytes));
         if (cfg && typeof cfg === 'object') {
+          if (cfg.userlandMounts === true) {
+            userlandMounts = true;
+          }
           const addMounts = (list) => {
             if (!Array.isArray(list)) return;
             for (const s of list) {
@@ -152,10 +156,12 @@
               shallowMounts.push(sm);
             }
           };
-          addMounts(cfg.defaultMounts);
-          addMounts(cfg.webDefaultMounts);
-          addShallow(cfg.shallowMounts);
-          addShallow(cfg.webShallowMounts);
+          if (!userlandMounts) {
+            addMounts(cfg.defaultMounts);
+            addMounts(cfg.webDefaultMounts);
+            addShallow(cfg.shallowMounts);
+            addShallow(cfg.webShallowMounts);
+          }
         }
       } catch (err) {
         console.warn('Invalid app-config.json in MHBTPOOL:', err);
@@ -163,47 +169,60 @@
     }
     entries.clear();
 
-    const toolchains = [];
-    const customMounts = [];
-    if (shallowMounts.length === 0) {
-      for (const dm of defaultMounts) {
-        const spec = global.MohabbatMount.parseMountSpec(dm);
+    if (userlandMounts) {
+      // Guest owns --mount / userland mount servers via mount_open/mount_read/mount_reply.
+      // Forward any ?mount=... specs in args instead of mounting them on the host.
+      const forwardedArgs = Array.isArray(hostOptions.args) ? hostOptions.args.slice() : [];
+      for (const spec of parsedUrl.mounts) {
+        const raw = spec && (spec.raw || spec.source);
+        if (typeof raw === 'string' && raw.length > 0) {
+          forwardedArgs.push('--mount=' + raw);
+        }
+      }
+      hostOptions.args = forwardedArgs;
+    } else {
+      const toolchains = [];
+      const customMounts = [];
+      if (shallowMounts.length === 0) {
+        for (const dm of defaultMounts) {
+          const spec = global.MohabbatMount.parseMountSpec(dm);
+          if (spec.kind.startsWith('toolchain_')) {
+            toolchains.push(spec.kind.replace('toolchain_', ''));
+          } else {
+            customMounts.push(spec);
+          }
+        }
+      }
+      let hasExplicitToolchains = false;
+      for (const spec of parsedUrl.mounts) {
         if (spec.kind.startsWith('toolchain_')) {
-          toolchains.push(spec.kind.replace('toolchain_', ''));
+          hasExplicitToolchains = true;
+          const name = spec.kind.replace('toolchain_', '');
+          if (!toolchains.includes(name)) toolchains.push(name);
         } else {
           customMounts.push(spec);
         }
       }
-    }
-    let hasExplicitToolchains = false;
-    for (const spec of parsedUrl.mounts) {
-      if (spec.kind.startsWith('toolchain_')) {
-        hasExplicitToolchains = true;
-        const name = spec.kind.replace('toolchain_', '');
-        if (!toolchains.includes(name)) toolchains.push(name);
-      } else {
-        customMounts.push(spec);
+      if (shallowMounts.length > 0) {
+        hostOptions.shallowMounts = shallowMounts;
       }
-    }
-    if (shallowMounts.length > 0) {
-      hostOptions.shallowMounts = shallowMounts;
-    }
-    if (toolchains.length > 0) {
-      hostOptions.toolchains = toolchains;
-      if (!hasExplicitToolchains) {
-        hostOptions.backgroundToolchains = true;
+      if (toolchains.length > 0) {
+        hostOptions.toolchains = toolchains;
+        if (!hasExplicitToolchains) {
+          hostOptions.backgroundToolchains = true;
+        }
       }
-    }
-    if (customMounts.length > 0) {
-      const added = [];
-      const collectingFS = {
-        addMount(m) { added.push(m); }
-      };
-      await global.MohabbatMount.bootstrapMounts(collectingFS, customMounts, {
-        zstdDecompress,
-        ZipMount: global.washmhostExports.ZipMount
-      });
-      hostOptions.mounts = added;
+      if (customMounts.length > 0) {
+        const added = [];
+        const collectingFS = {
+          addMount(m) { added.push(m); }
+        };
+        await global.MohabbatMount.bootstrapMounts(collectingFS, customMounts, {
+          zstdDecompress,
+          ZipMount: global.washmhostExports.ZipMount
+        });
+        hostOptions.mounts = added;
+      }
     }
 
     await global.MohabbatBrowser.ensureBrowserStyles(document, { xtermCss });

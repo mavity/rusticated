@@ -121,13 +121,21 @@ func (m *Manager) mountGroup(mountPath string, specs []MountSpec) error {
 	}
 	if len(lazyKinds) > 0 {
 		kinds := append([]SourceKind(nil), lazyKinds...)
+		for _, k := range kinds {
+			_ = LoadShallowManifest(m.CacheDir, ToolchainCacheName(k), mountPath, fs)
+		}
+		var loadOnce sync.Once
+		var loadErr error
 		fs.LazyLoad = func(_ string) error {
-			for _, k := range kinds {
-				if err := LoadToolchainDynamic(m.Client, m.CacheDir, k, fs); err != nil {
-					return err
+			loadOnce.Do(func() {
+				for _, k := range kinds {
+					if err := LoadToolchainDynamic(m.Client, m.CacheDir, k, fs); err != nil {
+						loadErr = err
+						return
+					}
 				}
-			}
-			return nil
+			})
+			return loadErr
 		}
 	}
 

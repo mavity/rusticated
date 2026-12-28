@@ -345,7 +345,7 @@ pub const A64Insn = union(enum) {
     neon_across: struct {
         is_128: bool,
         size: u2,
-        is_min: bool, // false = umaxv, true = uminv
+        op: enum(u2) { umaxv = 0, uminv = 1, uaddlv = 2, saddlv = 3 },
         rn: u5,
         rd: u5,
     },
@@ -354,7 +354,7 @@ pub const A64Insn = union(enum) {
         is_scalar: bool,
         size: u2, // 0=8b, 1=16b, 2=32b, 3=64b
         shift: u6,
-        kind: enum(u3) { sshr = 0, ushr = 1, ssra = 2, usra = 3, shl = 4, sshll = 5, ushll = 6 },
+        kind: enum(u4) { sshr = 0, ushr = 1, ssra = 2, usra = 3, shl = 4, sshll = 5, ushll = 6, sri = 7, sli = 8 },
         rn: u5,
         rd: u5,
     },
@@ -1265,12 +1265,22 @@ pub fn decode(word: u32) A64Insn {
         }
     }
 
-    // NEON UMINV / UMAXV (across vector)
+    // NEON UMINV / UMAXV / UADDLV / SADDLV (across vector)
     if ((word & 0xBF3F_FC00) == 0x2E31_A800 or (word & 0xBF3F_FC00) == 0x2E30_A800) {
         return .{ .neon_across = .{
             .is_128 = ((word >> 30) & 1) != 0,
             .size = @truncate((word >> 22) & 3),
-            .is_min = ((word >> 16) & 1) != 0,
+            .op = if (((word >> 16) & 1) != 0) .uminv else .umaxv,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    if ((word & 0x9F3F_FC00) == 0x0E30_3800) {
+        const u_bit = ((word >> 29) & 1) != 0;
+        return .{ .neon_across = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .op = if (u_bit) .uaddlv else .saddlv,
             .rn = @truncate((word >> 5) & 0x1F),
             .rd = @truncate(word & 0x1F),
         } };
@@ -1286,17 +1296,18 @@ pub fn decode(word: u32) A64Insn {
             const u_bit: u1 = @truncate((word >> 29) & 1);
             const opc: u5 = @truncate((word >> 11) & 0x1F);
             const size: u2 = if ((immh & 8) != 0) 3 else if ((immh & 4) != 0) 2 else if ((immh & 2) != 0) 1 else 0;
-            const esize: u7 = @as(u7, 8) << size;
-            const immhb: u7 = (@as(u7, immh) << 3) | @as(u7, immb);
+            const esize: u8 = @as(u8, 8) << size;
+            const immhb: u8 = (@as(u8, immh) << 3) | @as(u8, immb);
             const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_shift_imm"), "kind") = switch (opc) {
                 0x00 => if (u_bit == 0) .sshr else .ushr,
                 0x02 => if (u_bit == 0) .ssra else .usra,
-                0x0A => if (u_bit == 0) .shl else null,
+                0x08 => if (u_bit == 1) .sri else null,
+                0x0A => if (u_bit == 0) .shl else .sli,
                 0x14 => if (u_bit == 0) .sshll else .ushll,
                 else => null,
             };
             if (kind_opt) |k| {
-                const sh: u6 = if (k == .shl or k == .sshll or k == .ushll) @truncate(immhb - esize) else @truncate((esize * 2) - immhb);
+                const sh: u6 = if (k == .shl or k == .sli or k == .sshll or k == .ushll) @truncate(immhb - esize) else @truncate((esize * 2) - immhb);
                 return .{ .neon_shift_imm = .{
                     .is_128 = !is_scalar and (((word >> 30) & 1) != 0),
                     .is_scalar = is_scalar,
@@ -1431,8 +1442,8 @@ pub fn decode(word: u32) A64Insn {
     }
 
     // NEON Scalar 2-reg misc FP<->Int: SCVTF / UCVTF / FCVTZS / FCVTZU
-    // 0 1 U 11110 0 sz 10000 opcode:5 10 Rn Rd
-    if ((word & 0xDFBE_0C00) == 0x5E20_0800) {
+    // 0 1 U 11110 x sz 10000 opcode:5 10 Rn Rd (bit 23: 0 for SCVTF/UCVTF, 1 for FCVTZ*)
+    if ((word & 0xDF3E_0C00) == 0x5E20_0800) {
         const u_bit: u1 = @truncate((word >> 29) & 1);
         const sz: u1 = @truncate((word >> 22) & 1);
         const opc: u5 = @truncate((word >> 12) & 0x1F);
@@ -1469,10 +1480,10 @@ pub fn decode(word: u32) A64Insn {
         }
     }
 
-    // NEON LD1 / ST1 / LD1R (single-structure & replicate):
+    // NEON LD1 / ST1 / LD1R-LD4R (single-structure & replicate):
     //   0 Q 001101 0 L R 00000 opcode:3 S size:2 Rn Rt (no post-index)
     //   0 Q 001101 1 L R Rm:5  opcode:3 S size:2 Rn Rt (post-index)
-    if ((word & 0xBF20_0000) == 0x0D00_0000) {
+    if ((word & 0xBF00_0000) == 0x0D00_0000) {
         const q: u1 = @truncate((word >> 30) & 1);
         const post_idx = ((word >> 23) & 1) != 0;
         const is_load = ((word >> 22) & 1) != 0;
@@ -1481,23 +1492,25 @@ pub fn decode(word: u32) A64Insn {
         const s_bit: u1 = @truncate((word >> 12) & 1);
         const sz_field: u2 = @truncate((word >> 10) & 3);
         const rm: u5 = @truncate((word >> 16) & 0x1F);
+        if (is_load and (opc == 6 or opc == 7) and s_bit == 0) {
+            // LD1R/LD2R/LD3R/LD4R {Vt.T..}, [Xn]
+            const n_regs: u3 = if (opc == 6) (if (r_bit == 0) 1 else 2) else (if (r_bit == 0) 3 else 4);
+            return .{ .neon_ld1_st1 = .{
+                .is_load = true,
+                .is_128 = (q == 1),
+                .is_single = true,
+                .is_replicate = true,
+                .post_idx = post_idx,
+                .size = sz_field,
+                .lane = 0,
+                .n_regs = n_regs,
+                .rm = rm,
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rt = @truncate(word & 0x1F),
+            } };
+        }
         if (r_bit == 0) {
-            if (is_load and opc == 6 and s_bit == 0) {
-                // LD1R {Vt.T}, [Xn]
-                return .{ .neon_ld1_st1 = .{
-                    .is_load = true,
-                    .is_128 = (q == 1),
-                    .is_single = true,
-                    .is_replicate = true,
-                    .post_idx = post_idx,
-                    .size = sz_field,
-                    .lane = 0,
-                    .n_regs = 1,
-                    .rm = rm,
-                    .rn = @truncate((word >> 5) & 0x1F),
-                    .rt = @truncate(word & 0x1F),
-                } };
-            } else if (opc == 0 or opc == 2 or opc == 4) {
+            if (opc == 0 or opc == 2 or opc == 4) {
                 // LD1/ST1 single-lane: opc=0 (8b), opc=2 (16b), opc=4 (32b if sz[0]==0, 64b if sz[0]==1)
                 const size: u2 = if (opc == 0) 0 else if (opc == 2) 1 else if ((sz_field & 1) == 0) 2 else 3;
                 const lane: u4 = switch (size) {

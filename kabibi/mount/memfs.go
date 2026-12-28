@@ -43,10 +43,11 @@ type MemFS struct {
 	nextIno atomic.Uint64
 
 	// Optional dynamic loader called with the relative path when a shallow file is opened/read.
-	LazyLoad func(relPath string) error
-	lazyMu   sync.Mutex
-	lazyDone map[string]bool
-	lazyFail map[string]error
+	LazyLoad   func(relPath string) error
+	hasShallow bool
+	lazyMu     sync.Mutex
+	lazyDone   map[string]bool
+	lazyFail   map[string]error
 
 	handleMu   sync.Mutex
 	nextFID    uint64
@@ -203,6 +204,9 @@ func (m *MemFS) InsertSymlink(rel, target string, mode uint32, mtimeNS int64) {
 }
 
 func (m *MemFS) InsertShallowNode(rel string, kind NodeKind, mode uint32, size int64, mtimeNS int64, target string) {
+	m.mu.Lock()
+	m.hasShallow = true
+	m.mu.Unlock()
 	rel = cleanRel(rel)
 	if rel == "" {
 		m.mu.Lock()
@@ -390,7 +394,16 @@ func (m *MemFS) Stat(relPath string, flags uint32) (usermount.Stat, uint32) {
 	follow := (flags & usermount.StatFlagNoFollow) == 0
 	m.mu.RLock()
 	node, _, errno := m.resolveLocked(relPath, follow)
+	hasShallow := m.hasShallow
 	m.mu.RUnlock()
+	if errno == usermount.ErrNoEnt && !hasShallow && m.LazyLoad != nil {
+		if lerr := m.maybeLazyLoad(cleanRel(relPath), nil); lerr != 0 {
+			return usermount.Stat{}, lerr
+		}
+		m.mu.RLock()
+		node, _, errno = m.resolveLocked(relPath, follow)
+		m.mu.RUnlock()
+	}
 	if errno != 0 {
 		return usermount.Stat{}, errno
 	}
@@ -403,9 +416,11 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 
 	m.mu.RLock()
 	node, resolvedRel, errno := m.resolveLocked(relPath, true)
+	hasShallow := m.hasShallow
+	emptyDir := errno == 0 && node != nil && node.Kind == NodeDir && len(node.Children) == 0
 	m.mu.RUnlock()
 
-	if errno == usermount.ErrNoEnt && !isWrite && m.LazyLoad != nil {
+	if ((errno == usermount.ErrNoEnt) || (emptyDir && !hasShallow)) && !isWrite && m.LazyLoad != nil {
 		if lerr := m.maybeLazyLoad(cleanRel(relPath), nil); lerr != 0 {
 			return 0, 0, lerr
 		}

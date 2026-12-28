@@ -11,6 +11,41 @@ const linear_slab = @import("../mem/linear_slab.zig");
 
 const MOUNT_HANDLE_BASE: u64 = 0x4000_0000;
 const FID_HANDLE_BASE: u64 = 0x5000_0000;
+const SYNTH_DIR_BASE: u64 = 0x5800_0000;
+
+fn isSep(c: u8) bool {
+    return c == '/' or c == '\\';
+}
+
+fn isWindowsDrivePath(p: []const u8) bool {
+    return p.len >= 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and isSep(p[2]);
+}
+
+fn isPathOp(op: u8) bool {
+    return op == pal_abi.MOUNT_OP_OPEN or
+        op == pal_abi.MOUNT_OP_STAT or
+        op == pal_abi.MOUNT_OP_READLINK or
+        op == pal_abi.MOUNT_OP_MKDIR or
+        op == pal_abi.MOUNT_OP_REMOVE;
+}
+
+fn prefixMatches(path: []const u8, prefix: []const u8) bool {
+    if (prefix.len > path.len) return false;
+    for (0..prefix.len) |i| {
+        if (isSep(prefix[i])) {
+            if (!isSep(path[i])) return false;
+        } else if (path[i] != prefix[i]) {
+            return false;
+        }
+    }
+    return (prefix.len == path.len) or isSep(prefix[prefix.len - 1]) or isSep(path[prefix.len]);
+}
+
+const SynthDir = struct {
+    handle: u64 = 0,
+    buf: []u8 = &.{},
+    off: usize = 0,
+};
 
 comptime {
     if (@sizeOf(pal_abi.MountRequestHeader) != 40) {
@@ -111,8 +146,10 @@ pub const UserMount = struct {
 pub const UserMountTable = struct {
     mounts: arena_mod.PalVec(*UserMount) = .{},
     open_handles: arena_mod.PalVec(OpenHandle) = .{},
+    synth_dirs: arena_mod.PalVec(SynthDir) = .{},
     next_mount_handle: u64 = MOUNT_HANDLE_BASE + 1,
     next_fid_handle: u64 = FID_HANDLE_BASE + 1,
+    next_synth_handle: u64 = SYNTH_DIR_BASE + 1,
     did_complete: bool = false,
 
     pub fn deinit(self: *UserMountTable, arena: *arena_mod.PalArena) void {
@@ -122,6 +159,10 @@ pub const UserMountTable = struct {
         }
         self.mounts.deinit(arena);
         self.open_handles.deinit(arena);
+        for (self.synth_dirs.items) |sd| {
+            if (sd.buf.len > 0) arena.freeSlice(sd.buf);
+        }
+        self.synth_dirs.deinit(arena);
     }
 
     pub fn mountOpen(
@@ -135,16 +176,20 @@ pub const UserMountTable = struct {
             completeOv(ov, pal_abi.ERROR_INVALID, 0, 0);
             return;
         }
+        var norm_len = raw_prefix.len;
+        while (norm_len > 1 and isSep(raw_prefix[norm_len - 1])) norm_len -= 1;
         const m = arena.create(UserMount) orelse {
             completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
-        const dup = arena.allocSlice(u8, raw_prefix.len) orelse {
+        const dup = arena.allocSlice(u8, norm_len) orelse {
             arena.destroy(m);
             completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
             return;
         };
-        @memcpy(dup, raw_prefix);
+        for (0..norm_len) |i| {
+            dup[i] = if (raw_prefix[i] == '\\') '/' else raw_prefix[i];
+        }
         const h = self.next_mount_handle;
         self.next_mount_handle += 1;
         m.* = .{
@@ -177,25 +222,139 @@ pub const UserMountTable = struct {
         return null;
     }
 
-    /// Matches absolute POSIX-style paths against registered mount prefixes (longest prefix wins).
+    /// Matches absolute POSIX-style paths (accepting `/` or `\` separators, skipping Windows
+    /// drive paths `X:\...`) against registered mount prefixes (longest prefix wins).
     pub fn findForPath(self: *UserMountTable, path: []const u8) ?struct { mount: *UserMount, rel: []const u8 } {
+        if (path.len == 0 or isWindowsDrivePath(path)) return null;
+        var trimmed = path;
+        while (trimmed.len > 1 and isSep(trimmed[trimmed.len - 1])) trimmed = trimmed[0 .. trimmed.len - 1];
         var best: ?*UserMount = null;
         var best_len: usize = 0;
         for (self.mounts.items) |m| {
             if (m.closed) continue;
             const p = m.prefix;
-            if (p.len > path.len) continue;
-            if (!std.mem.eql(u8, path[0..p.len], p)) continue;
-            const is_boundary = (p.len == path.len) or (p[p.len - 1] == '/') or (path[p.len] == '/');
-            if (is_boundary and p.len >= best_len) {
+            if (!prefixMatches(trimmed, p)) continue;
+            if (p.len >= best_len) {
                 best = m;
                 best_len = p.len;
             }
         }
         const hit = best orelse return null;
-        var rel = path[hit.prefix.len..];
-        while (rel.len > 0 and rel[0] == '/') rel = rel[1..];
+        var rel = trimmed[hit.prefix.len..];
+        while (rel.len > 0 and isSep(rel[0])) rel = rel[1..];
         return .{ .mount = hit, .rel = rel };
+    }
+
+    /// Returns true if `path` is a strict non-root ancestor of at least one active mount
+    /// (e.g. `/opt` when `/opt/go` is mounted) and no mount has exact prefix `path`.
+    pub fn isSyntheticAncestor(self: *const UserMountTable, path: []const u8) bool {
+        if (path.len <= 1 or isWindowsDrivePath(path) or !isSep(path[0])) return false;
+        var trimmed = path;
+        while (trimmed.len > 1 and isSep(trimmed[trimmed.len - 1])) trimmed = trimmed[0 .. trimmed.len - 1];
+        if (trimmed.len <= 1) return false;
+        var has_child = false;
+        for (self.mounts.items) |m| {
+            if (m.closed) continue;
+            if (m.prefix.len == trimmed.len and prefixMatches(trimmed, m.prefix)) return false;
+            if (m.prefix.len > trimmed.len and prefixMatches(m.prefix, trimmed)) {
+                has_child = true;
+            }
+        }
+        return has_child;
+    }
+
+    pub fn statSyntheticAncestor(ov: *pal_abi.Overlapped, out_buf: []u8) void {
+        if (out_buf.len >= @sizeOf(pal_abi.AbiStat)) {
+            var st: pal_abi.AbiStat = .{
+                .kind = pal_abi.STAT_KIND_DIR,
+                .mode = 0o040755,
+                .nlink = 2,
+                .size = 0,
+                .blksize = 4096,
+            };
+            @memcpy(out_buf[0..@sizeOf(pal_abi.AbiStat)], std.mem.asBytes(&st));
+        }
+        completeOv(ov, 0, 0, 0);
+    }
+
+    pub fn openSyntheticAncestor(
+        self: *UserMountTable,
+        arena: *arena_mod.PalArena,
+        ov: *pal_abi.Overlapped,
+        path: []const u8,
+    ) void {
+        var trimmed = path;
+        while (trimmed.len > 1 and isSep(trimmed[trimmed.len - 1])) trimmed = trimmed[0 .. trimmed.len - 1];
+        var packed_entries: arena_mod.PalVec(u8) = .{};
+        for (self.mounts.items) |m| {
+            if (m.closed) continue;
+            if (m.prefix.len <= trimmed.len or !prefixMatches(m.prefix, trimmed)) continue;
+            var rem = m.prefix[trimmed.len..];
+            while (rem.len > 0 and isSep(rem[0])) rem = rem[1..];
+            if (rem.len == 0) continue;
+            const slash = std.mem.indexOfScalar(u8, rem, '/') orelse rem.len;
+            const seg = rem[0..slash];
+            // Deduplicate immediate child directory names.
+            var dup_found = false;
+            var off: usize = 0;
+            while (off + 1 < packed_entries.items.len) {
+                const start = off + 1;
+                const nul = std.mem.indexOfScalarPos(u8, packed_entries.items, start, 0) orelse packed_entries.items.len;
+                if (std.mem.eql(u8, packed_entries.items[start..nul], seg)) {
+                    dup_found = true;
+                    break;
+                }
+                off = nul + 1;
+            }
+            if (dup_found) continue;
+            if (!packed_entries.append(arena, pal_abi.STAT_KIND_DIR) or
+                !packed_entries.appendSlice(arena, seg) or
+                !packed_entries.append(arena, 0))
+            {
+                packed_entries.deinit(arena);
+                completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            }
+        }
+        const h = self.next_synth_handle;
+        self.next_synth_handle += 1;
+        const buf = arena.allocSlice(u8, packed_entries.items.len) orelse {
+            packed_entries.deinit(arena);
+            completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        if (buf.len > 0) @memcpy(buf, packed_entries.items);
+        packed_entries.deinit(arena);
+        if (!self.synth_dirs.append(arena, .{ .handle = h, .buf = buf, .off = 0 })) {
+            if (buf.len > 0) arena.freeSlice(buf);
+            completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        }
+        completeOv(ov, 0, 0, h);
+    }
+
+    pub fn readSyntheticDir(self: *UserMountTable, ov: *pal_abi.Overlapped, handle: u64, out_buf: []u8) bool {
+        if (handle < SYNTH_DIR_BASE) return false;
+        for (self.synth_dirs.items) |*sd| {
+            if (sd.handle != handle) continue;
+            if (sd.off >= sd.buf.len) {
+                completeOv(ov, 0, 0, 0);
+                return true;
+            }
+            var end = sd.off;
+            while (end + 1 < sd.buf.len) {
+                const nul = std.mem.indexOfScalarPos(u8, sd.buf, end + 1, 0) orelse sd.buf.len;
+                const next_end = if (nul < sd.buf.len) nul + 1 else sd.buf.len;
+                if (next_end - sd.off > out_buf.len and end > sd.off) break;
+                end = next_end;
+            }
+            const n = @min(end - sd.off, out_buf.len);
+            if (n > 0) @memcpy(out_buf[0..n], sd.buf[sd.off..][0..n]);
+            sd.off += n;
+            completeOv(ov, 0, 0, n);
+            return true;
+        }
+        return false;
     }
 
     pub fn mountRead(
@@ -291,7 +450,13 @@ pub const UserMountTable = struct {
             .op = op,
         };
         if (payload.len > 0) {
-            @memcpy(frame[@sizeOf(pal_abi.MountRequestHeader)..], payload);
+            const dst = frame[@sizeOf(pal_abi.MountRequestHeader)..];
+            @memcpy(dst, payload);
+            if (isPathOp(op)) {
+                for (dst) |*b| {
+                    if (b.* == '\\') b.* = '/';
+                }
+            }
         }
 
         if (op != pal_abi.MOUNT_OP_CLOSE) {
@@ -355,7 +520,13 @@ pub const UserMountTable = struct {
             .op = op,
         };
         if (payload.len > 0) {
-            @memcpy(frame[@sizeOf(pal_abi.MountRequestHeader)..], payload);
+            const dst = frame[@sizeOf(pal_abi.MountRequestHeader)..];
+            @memcpy(dst, payload);
+            if (isPathOp(op)) {
+                for (dst) |*b| {
+                    if (b.* == '\\') b.* = '/';
+                }
+            }
         }
 
         if (op != pal_abi.MOUNT_OP_CLOSE) {
@@ -513,6 +684,18 @@ pub const UserMountTable = struct {
     }
 
     pub fn closeHandle(self: *UserMountTable, arena: *arena_mod.PalArena, slab: *linear_slab.LinearSlab, handle: u64) bool {
+        if (handle >= SYNTH_DIR_BASE) {
+            for (self.synth_dirs.items, 0..) |sd, i| {
+                if (sd.handle == handle) {
+                    if (sd.buf.len > 0) arena.freeSlice(sd.buf);
+                    const last = self.synth_dirs.items.len - 1;
+                    self.synth_dirs.items[i] = self.synth_dirs.items[last];
+                    self.synth_dirs.items.len = last;
+                    return true;
+                }
+            }
+            return true;
+        }
         if (handle >= FID_HANDLE_BASE) {
             for (self.open_handles.items, 0..) |oh, i| {
                 if (oh.handle == handle) {
@@ -595,4 +778,59 @@ test "UserMountTable registers mount, delivers queued request, and routes reply"
     const open_ov: *pal_abi.Overlapped = @ptrCast(@alignCast(slab.slice(64, 24).?.ptr));
     try std.testing.expectEqual(@as(u32, pal_abi.FLAG_COMPLETED), open_ov.flags);
     try std.testing.expect(open_ov.result_ext >= FID_HANDLE_BASE);
+}
+
+test "UserMountTable normalizes Windows backslash paths, skips drive paths, and synthesizes ancestors" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+    var slab = linear_slab.LinearSlab.init(linear_slab.TestSlabBacking.vtable(), 1, 1).?;
+    defer slab.deinit();
+
+    var tbl: UserMountTable = .{};
+    defer tbl.deinit(&arena);
+
+    var ov: pal_abi.Overlapped = .{};
+    tbl.mountOpen(&arena, &ov, "/", pal_abi.MOUNT_FLAG_READONLY);
+    const root_mh = ov.result_ext;
+    ov = .{};
+    tbl.mountOpen(&arena, &ov, "/opt/go", pal_abi.MOUNT_FLAG_READONLY);
+    ov = .{};
+    tbl.mountOpen(&arena, &ov, "/opt/rust", pal_abi.MOUNT_FLAG_READONLY);
+
+    // Windows drive paths bypass userland mounts.
+    try std.testing.expect(tbl.findForPath("C:\\Windows\\System32\\cmd.exe") == null);
+    try std.testing.expect(tbl.findForPath("C:/Users/mihai") == null);
+
+    // Backslash POSIX paths match and normalize payload separators to '/'.
+    const py_hit = tbl.findForPath("\\usr\\bin\\python").?;
+    try std.testing.expectEqual(root_mh, py_hit.mount.handle);
+    tbl.sendRequest(&arena, &slab, py_hit.mount, pal_abi.MOUNT_OP_STAT, 0, 0, 0, 64, py_hit.rel, 64, 128, 64);
+    tbl.mountRead(&arena, &slab, 256, root_mh, 320, 256);
+    const req_payload = slab.slice(320 + 40, "usr/bin/python".len).?;
+    try std.testing.expectEqualStrings("usr/bin/python", req_payload);
+
+    // Longest-prefix match with backslashes.
+    const go_hit = tbl.findForPath("\\opt\\go\\bin\\go").?;
+    try std.testing.expectEqualStrings("/opt/go", go_hit.mount.prefix);
+    try std.testing.expectEqualStrings("bin\\go", go_hit.rel);
+
+    // Synthetic ancestor /opt lists both go and rust.
+    try std.testing.expect(tbl.isSyntheticAncestor("/opt"));
+    try std.testing.expect(tbl.isSyntheticAncestor("\\opt"));
+    try std.testing.expect(!tbl.isSyntheticAncestor("/opt/go"));
+    try std.testing.expect(!tbl.isSyntheticAncestor("/"));
+
+    ov = .{};
+    tbl.openSyntheticAncestor(&arena, &ov, "/opt");
+    try std.testing.expectEqual(@as(u32, 0), ov.@"error");
+    const dh = ov.result_ext;
+    try std.testing.expect(dh >= SYNTH_DIR_BASE);
+
+    var dir_out: [64]u8 = undefined;
+    ov = .{};
+    try std.testing.expect(tbl.readSyntheticDir(&ov, dh, &dir_out));
+    const n: usize = @intCast(ov.result_ext);
+    try std.testing.expect(std.mem.indexOf(u8, dir_out[0..n], "go\x00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dir_out[0..n], "rust\x00") != null);
+    try std.testing.expect(tbl.closeHandle(&arena, &slab, dh));
 }

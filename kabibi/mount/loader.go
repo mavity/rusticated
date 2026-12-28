@@ -436,3 +436,75 @@ func LoadToolchainDynamic(client *http.Client, cacheBase string, kind SourceKind
 	}
 	return nil
 }
+
+func ToolchainCacheName(kind SourceKind) string {
+	switch kind {
+	case SourceToolchainC:
+		return "c"
+	case SourceToolchainZig:
+		return "zig"
+	case SourceToolchainGo:
+		return "go"
+	case SourceToolchainRust:
+		return "rust"
+	case SourceToolchainPython:
+		return "python"
+	default:
+		return ""
+	}
+}
+
+type shallowManifest struct {
+	Entries []struct {
+		P string `json:"p"`
+		K int    `json:"k"`
+		M uint32 `json:"m"`
+		S int64  `json:"s"`
+		T int64  `json:"t"`
+		L string `json:"l"`
+	} `json:"entries"`
+}
+
+// LoadShallowManifest populates fs with cached shallow placeholder entries from
+// <cacheBase>/<name>.shallow.json so Stat/which/ls work immediately without
+// unpacking full archives up front.
+func LoadShallowManifest(cacheBase, name, mountPath string, fs *MemFS) bool {
+	if cacheBase == "" || name == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(cacheBase, name+".shallow.json"))
+	if err != nil {
+		return false
+	}
+	var mf shallowManifest
+	if err := json.Unmarshal(data, &mf); err != nil || len(mf.Entries) == 0 {
+		return false
+	}
+	prefix := strings.TrimRight(strings.ReplaceAll(mountPath, "\\", "/"), "/")
+	loaded := 0
+	for _, e := range mf.Entries {
+		p := strings.ReplaceAll(e.P, "\\", "/")
+		var rel string
+		if prefix == "" {
+			rel = strings.TrimPrefix(p, "/")
+		} else if p == prefix {
+			rel = ""
+		} else if strings.HasPrefix(p, prefix+"/") {
+			rel = p[len(prefix)+1:]
+		} else {
+			continue
+		}
+		var kind NodeKind
+		switch e.K {
+		case 2:
+			kind = NodeDir
+		case 3:
+			kind = NodeSymlink
+		default:
+			kind = NodeFile
+		}
+		fs.InsertShallowNode(rel, kind, e.M, e.S, e.T*1_000_000_000, e.L)
+		loaded++
+	}
+	return loaded > 0
+}
