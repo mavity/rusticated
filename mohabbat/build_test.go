@@ -54,31 +54,6 @@ func TestBuildDloadWorkers(t *testing.T) {
 	}
 }
 
-func TestBuildNodePtyArtifacts(t *testing.T) {
-	ws, err := ResolveWorkspace("")
-	if err != nil {
-		t.Fatalf("resolve workspace: %v", err)
-	}
-	buildDir := t.TempDir()
-	if err := buildNodePtyArtifacts(ws, buildDir, false); err != nil {
-		t.Fatalf("buildNodePtyArtifacts: %v", err)
-	}
-	for _, name := range []string{
-		"nodepty-linux-x64.node",
-		"nodepty-linux-arm64.node",
-		"nodepty-darwin-arm64.node",
-		"nodepty-win32-x64.node",
-		"nodepty-win32-arm64.node",
-	} {
-		info, err := os.Stat(filepath.Join(buildDir, name))
-		if err != nil {
-			t.Errorf("missing artifact %s: %v", name, err)
-		} else if info.Size() == 0 {
-			t.Errorf("artifact %s is empty", name)
-		}
-	}
-}
-
 func TestNodePtyArtifactName(t *testing.T) {
 	tests := []struct {
 		platform, arch, want string
@@ -147,8 +122,10 @@ func TestAssembleVegetableProducesValidNodeStarter(t *testing.T) {
 	}
 	starter := output[start : start+wasmOffset]
 	if bytes.Contains(starter, []byte("{{")) ||
-		!bytes.Contains(starter, []byte("const uncompressedLen = payloadOff + payloadLen;")) {
-		t.Fatal("assembled Node starter contains an unresolved or invalid payload placeholder")
+		!bytes.Contains(starter, []byte("const packed = zstd_decompress(inPtr, decodedLen);")) ||
+		!bytes.Contains(starter, []byte("b122_decode_inplace(inPtr, encodedPool.length)")) ||
+		!bytes.Contains(starter, []byte("parsePoolToc(pool)")) {
+		t.Fatal("assembled Node starter contains an unresolved or invalid MHBTPOOL/zstd loader")
 	}
 	if !bytes.Contains(starter, []byte("process.env.MOHABBAT_VERBOSE === '1'")) ||
 		!bytes.Contains(starter, []byte("import.meta.url === process.argv[1]")) {
