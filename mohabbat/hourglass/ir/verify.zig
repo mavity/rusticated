@@ -111,6 +111,22 @@ pub fn verifyFunc(f: *const func_mod.IrFunc) ?VerifyFailure {
         }
     }
 
+    for (f.value_facts.items) |fact| {
+        if (fact.val_id.isNone() or fact.val_id.index() >= total_insts) {
+            return .{ .err = .invalid_ir, .inst_idx = if (fact.val_id.isNone()) 0 else fact.val_id.index() };
+        }
+        if (fact.flags.has_range) {
+            if (fact.min_i64 > fact.max_i64) {
+                return .{ .err = .invalid_ir, .inst_idx = fact.val_id.index() };
+            }
+            if (f.getInst(fact.val_id).ty == .i32) {
+                if (fact.min_i64 < std.math.minInt(i32) or fact.max_i64 > std.math.maxInt(i32)) {
+                    return .{ .err = .invalid_ir, .inst_idx = fact.val_id.index() };
+                }
+            }
+        }
+    }
+
     return null;
 }
 

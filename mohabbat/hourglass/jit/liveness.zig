@@ -126,7 +126,10 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.IrFunc) ?L
                 if (last_use[v] > sp_idx) {
                     live_count += 1;
                     if (f.insts.items[v].ty.isGcTraced()) {
-                        info.gc_bitmaps.items[bm_off + (v >> 3)] |= @as(u8, 1) << @as(u3, @truncate(v));
+                        const ff = f.getFactFlags(op_mod.ValueId.fromIndex(@intCast(v)));
+                        if (!ff.not_gcref) {
+                            info.gc_bitmaps.items[bm_off + (v >> 3)] |= @as(u8, 1) << @as(u3, @truncate(v));
+                        }
                     }
                 }
             }
@@ -168,4 +171,25 @@ test "analyzeLiveness records precise GC-root bitmaps across safepoints" {
     const sp = &tbl.entries[0];
     try std.testing.expect(!tbl.isSlotGcRoot(sp, 0)); // p_int is dead & not GC-traced
     try std.testing.expect(tbl.isSlotGcRoot(sp, 1)); // p_gc is live across safepoint_poll!
+}
+
+test "analyzeLiveness prunes dyn_val slots marked not_gcref from GC bitmap" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var f: func_mod.IrFunc = .{ .id = 2, .param_count = 2, .result_type = .dyn_val };
+    defer f.deinit(&arena);
+    const b0 = f.createBlock(&arena).?;
+    const p_num = f.emitBlockParam(&arena, b0, .dyn_val).?;
+    const p_obj = f.emitBlockParam(&arena, b0, .dyn_val).?;
+    try std.testing.expect(f.setFactFlags(&arena, p_num, .{ .not_gcref = true }));
+    _ = f.emitSafepointPoll(&arena, b0).?;
+    _ = f.emitRet(&arena, b0, p_obj).?;
+
+    var live = analyzeLiveness(&arena, &f).?;
+    defer live.deinit(&arena);
+    const tbl = live.table();
+    const sp = &tbl.entries[0];
+    try std.testing.expect(!tbl.isSlotGcRoot(sp, 0)); // not_gcref pruned
+    try std.testing.expect(tbl.isSlotGcRoot(sp, 1)); // unannotated dyn_val stays rooted
 }

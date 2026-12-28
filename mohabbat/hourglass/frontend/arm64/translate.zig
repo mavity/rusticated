@@ -140,8 +140,15 @@ fn emitNeonHalfOp(
         return switch (kind) {
             .add => f.emitBinary(arena, blk, .add, .i64, lhs, rhs),
             .sub => f.emitBinary(arena, blk, .sub, .i64, lhs, rhs),
-            .cmeq, .cmeq_zero => blk_eq: {
-                const eq = f.emitBinary(arena, blk, .icmp_eq, .i32, lhs, rhs) orelse return null;
+            .cmeq, .cmeq_zero, .cmgt_zero, .cmge_zero, .cmlt_zero, .cmle_zero => blk_eq: {
+                const cmp_op: Opcode = switch (kind) {
+                    .cmgt_zero => .icmp_sgt,
+                    .cmge_zero => .icmp_sge,
+                    .cmlt_zero => .icmp_slt,
+                    .cmle_zero => .icmp_sle,
+                    else => .icmp_eq,
+                };
+                const eq = f.emitBinary(arena, blk, cmp_op, .i32, lhs, rhs) orelse return null;
                 const all1 = f.emitConstI64(arena, blk, -1) orelse return null;
                 const z = f.emitConstI64(arena, blk, 0) orelse return null;
                 break :blk_eq f.appendInst(arena, blk, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = all1, .arg1 = z, .aux = @intFromEnum(eq) });
@@ -170,9 +177,23 @@ fn emitNeonHalfOp(
                 const s = f.emitBinary(arena, blk, .sub, .i64, a_l, b_l) orelse return null;
                 break :blk_s f.emitBinary(arena, blk, .bit_and, .i64, s, mask_v) orelse return null;
             },
-            .cmeq, .cmeq_zero => blk_c: {
-                const eq = f.emitBinary(arena, blk, .icmp_eq, .i32, a_l, b_l) orelse return null;
-                break :blk_c f.appendInst(arena, blk, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = mask_v, .arg1 = zero_v, .aux = @intFromEnum(eq) }) orelse return null;
+            .cmeq, .cmeq_zero, .cmgt_zero, .cmge_zero, .cmlt_zero, .cmle_zero => blk_c: {
+                var cmp_a = a_l;
+                var cmp_op: Opcode = .icmp_eq;
+                switch (kind) {
+                    .cmgt_zero => cmp_op = .icmp_sgt,
+                    .cmge_zero => cmp_op = .icmp_sge,
+                    .cmlt_zero => cmp_op = .icmp_slt,
+                    .cmle_zero => cmp_op = .icmp_sle,
+                    else => {},
+                }
+                if (cmp_op != .icmp_eq) {
+                    const sx_sh = f.emitConstI64(arena, blk, 64 - @as(i64, lane_bits)) orelse return null;
+                    const up = f.emitBinary(arena, blk, .shl, .i64, cmp_a, sx_sh) orelse return null;
+                    cmp_a = f.emitBinary(arena, blk, .shr_s, .i64, up, sx_sh) orelse return null;
+                }
+                const cond = f.emitBinary(arena, blk, cmp_op, .i32, cmp_a, b_l) orelse return null;
+                break :blk_c f.appendInst(arena, blk, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = mask_v, .arg1 = zero_v, .aux = @intFromEnum(cond) }) orelse return null;
             },
         };
         const placed = if (sh_amt == 0) r_l else (f.emitBinary(arena, blk, .shl, .i64, r_l, sh_v) orelse return null);
@@ -1133,12 +1154,13 @@ pub fn liftBasicBlock(
             .neon_arith => |d| {
                 const a_lo = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rn)) orelse return .out_of_memory;
                 const zero_v = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
-                const b_lo = if (d.kind == .cmeq_zero) zero_v else (emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rm)) orelse return .out_of_memory);
+                const is_zero_cmp = (d.kind == .cmeq_zero or d.kind == .cmgt_zero or d.kind == .cmge_zero or d.kind == .cmlt_zero or d.kind == .cmle_zero);
+                const b_lo = if (is_zero_cmp) zero_v else (emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rm)) orelse return .out_of_memory);
                 const r_lo = emitNeonHalfOp(arena, out_func, b0, d.size, d.kind, a_lo, b_lo) orelse return .out_of_memory;
                 var r_hi: ?ValueId = null;
                 if (d.is_128) {
                     const a_hi = emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rn)) orelse return .out_of_memory;
-                    const b_hi = if (d.kind == .cmeq_zero) zero_v else (emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rm)) orelse return .out_of_memory);
+                    const b_hi = if (is_zero_cmp) zero_v else (emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rm)) orelse return .out_of_memory);
                     r_hi = emitNeonHalfOp(arena, out_func, b0, d.size, d.kind, a_hi, b_hi) orelse return .out_of_memory;
                 }
                 if (!emitWriteV(arena, out_func, b0, d.rd, r_lo, r_hi)) return .out_of_memory;
@@ -1197,50 +1219,58 @@ pub fn liftBasicBlock(
                 }
             },
             .neon_across => |d| {
-                // UMINV / UMAXV / UADDLV / SADDLV across 8/16/32-bit lanes.
-                if (d.size > 2) return .unimplemented;
-                const lane_bits: u6 = @as(u6, 8) << d.size;
-                const lanes_per_half: usize = @as(usize, 64) / lane_bits;
-                const lane_mask: u64 = (@as(u64, 1) << lane_bits) - 1;
-                const mask_v = out_func.emitConstI64(arena, b0, @bitCast(lane_mask)) orelse return .out_of_memory;
-                const lo = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rn)) orelse return .out_of_memory;
-                const hi = if (d.is_128) (emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rn)) orelse return .out_of_memory) else lo;
-                const total_lanes: usize = if (d.is_128) lanes_per_half * 2 else lanes_per_half;
-                const is_add = (d.op == .uaddlv or d.op == .saddlv);
-                const is_signed = (d.op == .saddlv);
-                var acc = out_func.emitBinary(arena, b0, .bit_and, .i64, lo, mask_v) orelse return .out_of_memory;
-                if (is_signed) {
-                    const sx_sh = out_func.emitConstI64(arena, b0, 64 - @as(i64, lane_bits)) orelse return .out_of_memory;
-                    const up = out_func.emitBinary(arena, b0, .shl, .i64, acc, sx_sh) orelse return .out_of_memory;
-                    acc = out_func.emitBinary(arena, b0, .shr_s, .i64, up, sx_sh) orelse return .out_of_memory;
-                }
-                const cmp_op: Opcode = if (d.op == .uminv) .icmp_ult else .icmp_ugt;
-                for (1..total_lanes) |lane| {
-                    const half = if (lane >= lanes_per_half) hi else lo;
-                    const sh_amt: u64 = @as(u64, @intCast(lane % lanes_per_half)) * lane_bits;
-                    const sh_v = out_func.emitConstI64(arena, b0, @bitCast(sh_amt)) orelse return .out_of_memory;
-                    const shifted = if (sh_amt == 0) half else (out_func.emitBinary(arena, b0, .shr_u, .i64, half, sh_v) orelse return .out_of_memory);
-                    var cur = out_func.emitBinary(arena, b0, .bit_and, .i64, shifted, mask_v) orelse return .out_of_memory;
-                    if (is_add) {
-                        if (is_signed) {
-                            const sx_sh = out_func.emitConstI64(arena, b0, 64 - @as(i64, lane_bits)) orelse return .out_of_memory;
-                            const up = out_func.emitBinary(arena, b0, .shl, .i64, cur, sx_sh) orelse return .out_of_memory;
-                            cur = out_func.emitBinary(arena, b0, .shr_s, .i64, up, sx_sh) orelse return .out_of_memory;
+                // Scalar ADDP Dd, Vn.2D
+                if (d.op == .addp_2d) {
+                    const lo = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rn)) orelse return .out_of_memory;
+                    const hi = emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rn)) orelse return .out_of_memory;
+                    const sum = out_func.emitBinary(arena, b0, .add, .i64, lo, hi) orelse return .out_of_memory;
+                    if (!emitWriteV(arena, out_func, b0, d.rd, sum, null)) return .out_of_memory;
+                } else {
+                    // UMINV / UMAXV / UADDLV / SADDLV / ADDV across 8/16/32-bit lanes.
+                    if (d.size > 2) return .unimplemented;
+                    const lane_bits: u6 = @as(u6, 8) << d.size;
+                    const lanes_per_half: usize = @as(usize, 64) / lane_bits;
+                    const lane_mask: u64 = (@as(u64, 1) << lane_bits) - 1;
+                    const mask_v = out_func.emitConstI64(arena, b0, @bitCast(lane_mask)) orelse return .out_of_memory;
+                    const lo = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rn)) orelse return .out_of_memory;
+                    const hi = if (d.is_128) (emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rn)) orelse return .out_of_memory) else lo;
+                    const total_lanes: usize = if (d.is_128) lanes_per_half * 2 else lanes_per_half;
+                    const is_add = (d.op == .uaddlv or d.op == .saddlv or d.op == .addv);
+                    const is_signed = (d.op == .saddlv);
+                    var acc = out_func.emitBinary(arena, b0, .bit_and, .i64, lo, mask_v) orelse return .out_of_memory;
+                    if (is_signed) {
+                        const sx_sh = out_func.emitConstI64(arena, b0, 64 - @as(i64, lane_bits)) orelse return .out_of_memory;
+                        const up = out_func.emitBinary(arena, b0, .shl, .i64, acc, sx_sh) orelse return .out_of_memory;
+                        acc = out_func.emitBinary(arena, b0, .shr_s, .i64, up, sx_sh) orelse return .out_of_memory;
+                    }
+                    const cmp_op: Opcode = if (d.op == .uminv) .icmp_ult else .icmp_ugt;
+                    for (1..total_lanes) |lane| {
+                        const half = if (lane >= lanes_per_half) hi else lo;
+                        const sh_amt: u64 = @as(u64, @intCast(lane % lanes_per_half)) * lane_bits;
+                        const sh_v = out_func.emitConstI64(arena, b0, @bitCast(sh_amt)) orelse return .out_of_memory;
+                        const shifted = if (sh_amt == 0) half else (out_func.emitBinary(arena, b0, .shr_u, .i64, half, sh_v) orelse return .out_of_memory);
+                        var cur = out_func.emitBinary(arena, b0, .bit_and, .i64, shifted, mask_v) orelse return .out_of_memory;
+                        if (is_add) {
+                            if (is_signed) {
+                                const sx_sh = out_func.emitConstI64(arena, b0, 64 - @as(i64, lane_bits)) orelse return .out_of_memory;
+                                const up = out_func.emitBinary(arena, b0, .shl, .i64, cur, sx_sh) orelse return .out_of_memory;
+                                cur = out_func.emitBinary(arena, b0, .shr_s, .i64, up, sx_sh) orelse return .out_of_memory;
+                            }
+                            acc = out_func.emitBinary(arena, b0, .add, .i64, acc, cur) orelse return .out_of_memory;
+                        } else {
+                            const take = out_func.emitBinary(arena, b0, cmp_op, .i32, cur, acc) orelse return .out_of_memory;
+                            acc = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = cur, .arg1 = acc, .aux = @intFromEnum(take) }) orelse return .out_of_memory;
                         }
-                        acc = out_func.emitBinary(arena, b0, .add, .i64, acc, cur) orelse return .out_of_memory;
-                    } else {
-                        const take = out_func.emitBinary(arena, b0, cmp_op, .i32, cur, acc) orelse return .out_of_memory;
-                        acc = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = cur, .arg1 = acc, .aux = @intFromEnum(take) }) orelse return .out_of_memory;
                     }
-                }
-                if (is_add) {
-                    const out_bits: u7 = @as(u7, lane_bits) * 2;
-                    if (out_bits < 64) {
-                        const om = out_func.emitConstI64(arena, b0, @bitCast((@as(u64, 1) << @as(u6, @truncate(out_bits))) - 1)) orelse return .out_of_memory;
-                        acc = out_func.emitBinary(arena, b0, .bit_and, .i64, acc, om) orelse return .out_of_memory;
+                    if (is_add) {
+                        const out_bits: u7 = if (d.op == .addv) @as(u7, lane_bits) else @as(u7, lane_bits) * 2;
+                        if (out_bits < 64) {
+                            const om = out_func.emitConstI64(arena, b0, @bitCast((@as(u64, 1) << @as(u6, @truncate(out_bits))) - 1)) orelse return .out_of_memory;
+                            acc = out_func.emitBinary(arena, b0, .bit_and, .i64, acc, om) orelse return .out_of_memory;
+                        }
                     }
+                    if (!emitWriteV(arena, out_func, b0, d.rd, acc, null)) return .out_of_memory;
                 }
-                if (!emitWriteV(arena, out_func, b0, d.rd, acc, null)) return .out_of_memory;
             },
             .neon_shift_imm => |d| {
                 if (d.kind == .sshll or d.kind == .ushll) {

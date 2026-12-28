@@ -193,6 +193,12 @@ const ChildLinuxProc = struct {
         if (fd != 0 or self.in_read_h == 0) return 0;
         return self.vio.tryRead(self.in_read_h, out);
     }
+
+    fn onGuestReadAsync(ctx: ?*anyopaque, ov: *pal_abi.Overlapped, out: []u8) bool {
+        const self: *ChildLinuxProc = @ptrCast(@alignCast(ctx.?));
+        if (self.in_read_h == 0) return false;
+        return self.vio.read(self.arena, ov, self.in_read_h, out);
+    }
 };
 
 pub const ChildProcManager = struct {
@@ -342,6 +348,7 @@ pub const ChildProcManager = struct {
         child.guest.write_fn = ChildLinuxProc.onGuestWrite;
         child.guest.read_ctx = child;
         child.guest.read_fn = ChildLinuxProc.onGuestRead;
+        child.guest.read_async_fn = ChildLinuxProc.onGuestReadAsync;
 
         var parsed = parseSpawnConfig(arena, probe.cfg_copy) orelse {
             child.guest.deinit();
@@ -486,6 +493,16 @@ pub const ChildProcManager = struct {
     }
 
     /// Polls all in-flight async `SpawnProbe`s and steps runnable in-process `LinuxGuest` children.
+    pub fn hasRunnableChildren(self: *const ChildProcManager) bool {
+        for (self.children.items) |slot| {
+            if (slot) |c| {
+                if (c.guest.exited and !c.finished_notified) return true;
+                if (!c.guest.exited and c.guest.thread_state == .runnable) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn poll(self: *ChildProcManager, arena: *arena_mod.PalArena, abi: *const pal_abi.PalAbiTable) void {
         var i: usize = 0;
         while (i < self.probes.items.len) {
@@ -610,12 +627,13 @@ pub const ChildProcManager = struct {
                     _ = self.vio.close(arena, c.in_read_h);
                     c.in_read_h = 0;
                 }
+                const closed_out = c.out_write_h;
                 if (c.out_write_h != 0) {
                     _ = self.vio.close(arena, c.out_write_h);
                     c.out_write_h = 0;
                 }
                 if (c.err_write_h != 0) {
-                    if (c.err_write_h != c.out_write_h) {
+                    if (c.err_write_h != closed_out) {
                         _ = self.vio.close(arena, c.err_write_h);
                     }
                     c.err_write_h = 0;

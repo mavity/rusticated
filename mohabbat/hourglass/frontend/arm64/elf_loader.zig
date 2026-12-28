@@ -220,7 +220,7 @@ pub fn setupInitialStack(
         if (e2 != .none) return .{ .err = e2 };
     }
 
-    var envp_vas: [64]u64 = @splat(0);
+    var envp_vas: [256]u64 = @splat(0);
     const n_envc = @min(envp.len, envp_vas.len);
     for (0..n_envc) |i| {
         const s = envp[i];

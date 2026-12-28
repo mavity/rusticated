@@ -640,6 +640,21 @@ pub fn translateFunction(
                     .arg0 = addr,
                     .aux = offset,
                 }) orelse return .out_of_memory;
+                switch (op) {
+                    .lin_load8_u => {
+                        _ = out_func.setFactFlags(arena, v, .{ .non_negative = true });
+                        _ = out_func.setFactRange(arena, v, 0, 0xFF);
+                    },
+                    .lin_load16_u => {
+                        _ = out_func.setFactFlags(arena, v, .{ .non_negative = true });
+                        _ = out_func.setFactRange(arena, v, 0, 0xFFFF);
+                    },
+                    .lin_load32_u => {
+                        _ = out_func.setFactFlags(arena, v, .{ .non_negative = true });
+                        _ = out_func.setFactRange(arena, v, 0, 0xFFFF_FFFF);
+                    },
+                    else => {},
+                }
                 stack[sp - 1] = .{ .val = v, .ty = ty };
             },
             // Linear memory stores (0x36..0x3E)
@@ -674,6 +689,7 @@ pub fn translateFunction(
                     .ty = .i32,
                     .flags = Opcode.lin_memory_size.defaultFlags(),
                 }) orelse return .out_of_memory;
+                _ = out_func.setFactFlags(arena, v, .{ .non_negative = true });
                 stack[sp] = .{ .val = v, .ty = .i32 };
                 sp += 1;
             },
@@ -730,6 +746,7 @@ pub fn translateFunction(
                 else
                     out_func.emitConstI64(arena, cur_blk, 0) orelse return .out_of_memory;
                 const v = out_func.emitBinary(arena, cur_blk, .icmp_eq, .i32, x, zero) orelse return .out_of_memory;
+                _ = out_func.setFactFlags(arena, v, .{ .is_bool = true, .non_negative = true });
                 stack[sp - 1] = .{ .val = v, .ty = .i32 };
             },
             // i32 & i64 comparisons (0x46..0x4F, 0x51..0x5A)
@@ -752,6 +769,7 @@ pub fn translateFunction(
                     else => unreachable,
                 };
                 const v = out_func.emitBinary(arena, cur_blk, op, .i32, lhs, rhs) orelse return .out_of_memory;
+                _ = out_func.setFactFlags(arena, v, .{ .is_bool = true, .non_negative = true });
                 stack[sp - 2] = .{ .val = v, .ty = .i32 };
                 sp -= 1;
             },

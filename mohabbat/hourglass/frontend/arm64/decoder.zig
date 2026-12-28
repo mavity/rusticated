@@ -324,7 +324,7 @@ pub const A64Insn = union(enum) {
     neon_arith: struct {
         is_128: bool,
         size: u2, // 0=8b/16b, 1=4h/8h, 2=2s/4s, 3=2d
-        kind: enum(u2) { add = 0, sub = 1, cmeq = 2, cmeq_zero = 3 },
+        kind: enum(u3) { add = 0, sub = 1, cmeq = 2, cmeq_zero = 3, cmgt_zero = 4, cmge_zero = 5, cmlt_zero = 6, cmle_zero = 7 },
         rm: u5,
         rn: u5,
         rd: u5,
@@ -345,7 +345,7 @@ pub const A64Insn = union(enum) {
     neon_across: struct {
         is_128: bool,
         size: u2,
-        op: enum(u2) { umaxv = 0, uminv = 1, uaddlv = 2, saddlv = 3 },
+        op: enum(u3) { umaxv = 0, uminv = 1, uaddlv = 2, saddlv = 3, addv = 4, addp_2d = 5 },
         rn: u5,
         rd: u5,
     },
@@ -1178,15 +1178,21 @@ pub fn decode(word: u32) A64Insn {
             .rd = @truncate(word & 0x1F),
         } };
     }
-    if ((word & 0xBF3F_FC00) == 0x0E20_9800) {
-        return .{ .neon_arith = .{
-            .is_128 = ((word >> 30) & 1) != 0,
-            .size = @truncate((word >> 22) & 3),
-            .kind = .cmeq_zero,
-            .rm = 0,
-            .rn = @truncate((word >> 5) & 0x1F),
-            .rd = @truncate(word & 0x1F),
-        } };
+    if ((word & 0x9F3F_EC00) == 0x0E20_8800 or (word & 0xBF3F_FC00) == 0x0E20_A800) {
+        const u_bit: u1 = @truncate((word >> 29) & 1);
+        const opc: u5 = @truncate((word >> 12) & 0x1F);
+        const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_arith"), "kind") =
+            if (u_bit == 0 and opc == 0x08) .cmgt_zero else if (u_bit == 1 and opc == 0x08) .cmge_zero else if (u_bit == 0 and opc == 0x09) .cmeq_zero else if (u_bit == 1 and opc == 0x09) .cmle_zero else if (u_bit == 0 and opc == 0x0A) .cmlt_zero else null;
+        if (kind_opt) |k| {
+            return .{ .neon_arith = .{
+                .is_128 = ((word >> 30) & 1) != 0,
+                .size = @truncate((word >> 22) & 3),
+                .kind = k,
+                .rm = 0,
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
     }
 
     // NEON DUP (general) & UMOV
@@ -1281,6 +1287,25 @@ pub fn decode(word: u32) A64Insn {
             .is_128 = ((word >> 30) & 1) != 0,
             .size = @truncate((word >> 22) & 3),
             .op = if (u_bit) .uaddlv else .saddlv,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    if ((word & 0xBF3F_FC00) == 0x0E31_B800) {
+        return .{ .neon_across = .{
+            .is_128 = ((word >> 30) & 1) != 0,
+            .size = @truncate((word >> 22) & 3),
+            .op = .addv,
+            .rn = @truncate((word >> 5) & 0x1F),
+            .rd = @truncate(word & 0x1F),
+        } };
+    }
+    // NEON Scalar ADDP Dd, Vn.2D
+    if ((word & 0xFFFF_FC00) == 0x5EF1_B800) {
+        return .{ .neon_across = .{
+            .is_128 = true,
+            .size = 3,
+            .op = .addp_2d,
             .rn = @truncate((word >> 5) & 0x1F),
             .rd = @truncate(word & 0x1F),
         } };

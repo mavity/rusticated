@@ -84,7 +84,13 @@ type DiffFile struct {
 	Binary    bool
 }
 
+const defaultObjectCacheBytes cache.FileSize = 2 * 1024 * 1024
+
 func Open(path string) (*Repository, error) {
+	return openWithCacheSize(path, defaultObjectCacheBytes)
+}
+
+func openWithCacheSize(path string, cacheBytes cache.FileSize) (*Repository, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("git repository start directory is empty")
 	}
@@ -101,9 +107,9 @@ func Open(path string) (*Repository, error) {
 		return nil, fmt.Errorf("git repository start path %q is not a directory", start)
 	}
 
-	repo, err := openWithPathAwareFS(start, false)
+	repo, err := openWithPathAwareFS(start, false, cacheBytes)
 	if errors.Is(err, git.ErrRepositoryNotExists) {
-		repo, err = openWithPathAwareFS(start, true)
+		repo, err = openWithPathAwareFS(start, true, cacheBytes)
 	}
 	if err != nil {
 		if errors.Is(err, git.ErrRepositoryNotExists) {
@@ -127,7 +133,7 @@ func Open(path string) (*Repository, error) {
 	return &Repository{root: filepath.Clean(root), repo: repo, worktree: worktree}, nil
 }
 
-func openWithPathAwareFS(start string, detect bool) (*git.Repository, error) {
+func openWithPathAwareFS(start string, detect bool, cacheBytes cache.FileSize) (*git.Repository, error) {
 	path := start
 	for {
 		worktreeFS := gitfs.New(path)
@@ -157,7 +163,7 @@ func openWithPathAwareFS(start string, detect bool) (*git.Repository, error) {
 			return nil, err
 		}
 		repositoryFS := dotgit.NewRepositoryFilesystem(dotGitFS, commonDirFS)
-		storer := filesystem.NewStorage(repositoryFS, cache.NewObjectLRUDefault())
+		storer := filesystem.NewStorage(repositoryFS, cache.NewObjectLRU(cacheBytes))
 		repo, err := git.Open(storer, worktree)
 		if !detect || !errors.Is(err, git.ErrRepositoryNotExists) {
 			return repo, err

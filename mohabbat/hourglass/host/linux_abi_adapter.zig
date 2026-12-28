@@ -158,6 +158,7 @@ const EAFNOSUPPORT: u64 = @bitCast(@as(i64, -97));
 
 pub const WriteCallback = *const fn (?*anyopaque, u32, []const u8) isize;
 pub const ReadCallback = *const fn (?*anyopaque, u32, []u8) isize;
+pub const ReadAsyncCallback = *const fn (?*anyopaque, *pal_abi.Overlapped, []u8) bool;
 
 pub const ThreadState = enum(u8) {
     runnable = 0,
@@ -201,6 +202,8 @@ const PendingIoKind = enum(u8) {
     exec_interp_read = 14,
     mmap_seek = 15,
     mmap_read = 16,
+    tty_read = 17,
+    openat_stat = 18,
 };
 
 pub const PendingIo = struct {
@@ -417,6 +420,11 @@ pub const FdEntry = struct {
     pipe_idx: u16 = 0,
     flags: u32 = 0,
     offset: u64 = 0,
+    stat_dev: u64 = 0,
+    stat_ino: u64 = 0,
+    stat_size: u64 = 0,
+    stat_mode: u32 = 0,
+    stat_kind: u32 = 0,
     sock_addr: [64]u8 = @splat(0),
     sock_addr_len: u8 = 0,
     sock_port: u16 = 0,
@@ -518,6 +526,7 @@ pub const LinuxGuest = struct {
     write_fn: ?WriteCallback = null,
     read_ctx: ?*anyopaque = null,
     read_fn: ?ReadCallback = null,
+    read_async_fn: ?ReadAsyncCallback = null,
     fds: [64]FdEntry = initFds(),
     pipes: [8]PipeBuf = @splat(.{}),
     eventfds: [8]struct { used: bool = false, counter: u64 = 0 } = @splat(.{}),
@@ -922,8 +931,28 @@ pub const LinuxGuest = struct {
                         .flags = self.pending_io.flags,
                         .offset = 0,
                     };
+                    if (self.abi) |a| {
+                        if (self.pending_io.guest_len > 0) {
+                            self.pending_io.ov = .{};
+                            self.pending_io.kind = .openat_stat;
+                            self.pending_io.stat_buf = .{};
+                            a.path_stat(&self.pending_io.ov, &self.pending_io.io_buf, self.pending_io.guest_len, 0, @ptrCast(&self.pending_io.stat_buf), @sizeOf(pal_abi.AbiStat));
+                            return self.pollPendingIo();
+                        }
+                    }
                     self.cpu[0] = slot;
                 }
+            },
+            .openat_stat => {
+                const slot = self.pending_io.fd_slot;
+                if (err == 0) {
+                    self.fds[slot].stat_dev = self.pending_io.stat_buf.dev;
+                    self.fds[slot].stat_ino = self.pending_io.stat_buf.ino;
+                    self.fds[slot].stat_size = self.pending_io.stat_buf.size;
+                    self.fds[slot].stat_mode = self.pending_io.stat_buf.mode;
+                    self.fds[slot].stat_kind = self.pending_io.stat_buf.kind;
+                }
+                self.cpu[0] = slot;
             },
             .read => {
                 if (err != 0) {
@@ -935,6 +964,52 @@ pub const LinuxGuest = struct {
                     } else {
                         self.fds[self.pending_io.fd_slot].offset += n;
                         self.cpu[0] = n;
+                    }
+                }
+            },
+            .tty_read => {
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else if (cont == 0) {
+                    self.cpu[0] = 0; // EOF
+                } else if (!self.tty.is_tty) {
+                    const n: usize = @intCast(@min(cont, self.pending_io.guest_len));
+                    if (n > 0 and self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, self.pending_io.io_buf[0..n]) != .none) {
+                        self.cpu[0] = EFAULT;
+                    } else {
+                        self.cpu[0] = n;
+                    }
+                } else {
+                    const got: usize = @intCast(@min(cont, 256));
+                    self.tty.processInput(self.pending_io.io_buf[0..got]);
+                    const echo = self.tty.takeEcho();
+                    if (echo.len > 0) {
+                        if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                    }
+                    if (self.tty.pending_sig != 0) {
+                        const sig = self.tty.pending_sig;
+                        self.tty.pending_sig = 0;
+                        _ = self.deliverSignal(sig);
+                        self.cpu[0] = @bitCast(@as(i64, -4)); // EINTR
+                    } else {
+                        var out_tmp: [4096]u8 = undefined;
+                        const cap = @min(self.pending_io.guest_len, out_tmp.len);
+                        if (self.tty.drainReady(out_tmp[0..cap])) |n| {
+                            if (n > 0 and self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, out_tmp[0..n]) != .none) {
+                                self.cpu[0] = EFAULT;
+                            } else {
+                                self.cpu[0] = n;
+                            }
+                        } else if (self.read_async_fn) |raf| {
+                            // Canonical line still incomplete: park another async Overlapped read (zero busy-wait).
+                            self.pending_io.ov = .{};
+                            if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..256])) {
+                                return self.pollPendingIo();
+                            }
+                            self.cpu[0] = 0;
+                        } else {
+                            self.cpu[0] = 0;
+                        }
                     }
                 }
             },
@@ -1217,7 +1292,7 @@ pub const LinuxGuest = struct {
         self.mmu.deinit(self.arena, &self.phys, &self.tlb);
         self.mmu = new_mmu;
         var argv_buf: [64][]const u8 = undefined;
-        var envp_buf: [64][]const u8 = undefined;
+        var envp_buf: [256][]const u8 = undefined;
         var argc = splitNulStrings(self.pending_io.exec_args[0..self.pending_io.exec_args_len], &argv_buf);
         if (argc == 0) {
             argv_buf[0] = self.pending_io.exec_prog[0..self.pending_io.exec_prog_len];
@@ -1382,6 +1457,35 @@ pub const LinuxGuest = struct {
                     _ = self.pollPendingIo();
                     return;
                 }
+                if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .stdio and self.fds[@intCast(a0)].host_fd == 0 and (self.tty.is_tty or (self.fds[@intCast(a0)].flags & 0o4000) == 0)) {
+                    if (self.read_async_fn) |raf| {
+                        if (self.tty.is_tty) {
+                            var tmp: [4096]u8 = undefined;
+                            const cap: usize = @intCast(@min(a2, tmp.len));
+                            if (self.tty.drainReady(tmp[0..cap])) |n| {
+                                if (n > 0 and self.mmu.copyIn(&self.phys, &self.tlb, a1, tmp[0..n]) != .none) {
+                                    self.cpu[0] = EFAULT;
+                                    return;
+                                }
+                                self.cpu[0] = n;
+                                return;
+                            }
+                        }
+                        const read_cap: usize = if (self.tty.is_tty) 256 else @intCast(@min(a2, self.pending_io.io_buf.len));
+                        self.pending_io.ov = .{};
+                        self.pending_io.kind = .tty_read;
+                        self.pending_io.fd_slot = @intCast(a0);
+                        self.pending_io.guest_buf_va = a1;
+                        self.pending_io.guest_len = @intCast(@min(a2, self.pending_io.io_buf.len));
+                        self.thread_state = .waiting_io;
+                        if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..read_cap])) {
+                            _ = self.pollPendingIo();
+                            return;
+                        }
+                        self.pending_io.kind = .none;
+                        self.thread_state = .runnable;
+                    }
+                }
                 const len: usize = @intCast(@min(a2, 65536));
                 var tmp: [4096]u8 = undefined;
                 const chunk = @min(len, tmp.len);
@@ -1468,16 +1572,38 @@ pub const LinuxGuest = struct {
                 }
                 const entry = self.fds[@intCast(a0)];
                 var st: [128]u8 = @splat(0);
-                const mode: u32 = switch (entry.kind) {
-                    .pipe_read, .pipe_write => 0o010666, // S_IFIFO
-                    .pal_file, .proc_version, .proc_maps => 0o100644, // S_IFREG
-                    else => 0o020666, // S_IFCHR
-                };
-                std.mem.writeInt(u32, st[16..20], mode, .little);
-                std.mem.writeInt(u32, st[20..24], 1, .little);
-                std.mem.writeInt(u32, st[24..28], 1000, .little);
-                std.mem.writeInt(u32, st[28..32], 1000, .little);
-                std.mem.writeInt(i64, st[56..64], 4096, .little);
+                if (entry.kind == .pal_file and (entry.stat_ino != 0 or entry.stat_dev != 0)) {
+                    const kind_bits: u32 = switch (entry.stat_kind) {
+                        pal_abi.STAT_KIND_DIR => 0o040000,
+                        pal_abi.STAT_KIND_SYMLINK => 0o120000,
+                        pal_abi.STAT_KIND_CHAR => 0o020000,
+                        pal_abi.STAT_KIND_FIFO => 0o010000,
+                        pal_abi.STAT_KIND_SOCKET => 0o140000,
+                        else => 0o100000,
+                    };
+                    const perms: u32 = if ((entry.stat_mode & 0o7777) != 0) (entry.stat_mode & 0o7777) else 0o644;
+                    std.mem.writeInt(u64, st[0..8], entry.stat_dev, .little);
+                    std.mem.writeInt(u64, st[8..16], entry.stat_ino, .little);
+                    std.mem.writeInt(u32, st[16..20], kind_bits | perms, .little);
+                    std.mem.writeInt(u32, st[20..24], 1, .little);
+                    std.mem.writeInt(u32, st[24..28], 1000, .little);
+                    std.mem.writeInt(u32, st[28..32], 1000, .little);
+                    std.mem.writeInt(i64, st[48..56], @intCast(entry.stat_size), .little);
+                    std.mem.writeInt(i64, st[56..64], 4096, .little);
+                } else {
+                    const mode: u32 = switch (entry.kind) {
+                        .pipe_read, .pipe_write => 0o010666, // S_IFIFO
+                        .pal_file, .proc_version, .proc_maps => 0o100644, // S_IFREG
+                        else => 0o020666, // S_IFCHR
+                    };
+                    std.mem.writeInt(u64, st[0..8], 1, .little); // st_dev
+                    std.mem.writeInt(u64, st[8..16], if (entry.host_fd != 0) entry.host_fd else a0 + 1, .little); // st_ino
+                    std.mem.writeInt(u32, st[16..20], mode, .little);
+                    std.mem.writeInt(u32, st[20..24], 1, .little);
+                    std.mem.writeInt(u32, st[24..28], 1000, .little);
+                    std.mem.writeInt(u32, st[28..32], 1000, .little);
+                    std.mem.writeInt(i64, st[56..64], 4096, .little);
+                }
                 self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a1, &st) == .none) 0 else EFAULT;
             },
             SYS_newfstatat => {
@@ -1558,6 +1684,7 @@ pub const LinuxGuest = struct {
                     self.pending_io.kind = .openat;
                     self.pending_io.fd_slot = @intCast(fd);
                     self.pending_io.flags = @truncate(a2);
+                    self.pending_io.guest_len = plen;
                     self.thread_state = .waiting_io;
                     a.path_open(&self.pending_io.ov, &self.pending_io.io_buf, plen, pal_flags);
                     _ = self.pollPendingIo();
@@ -2748,6 +2875,7 @@ pub const LinuxGuest = struct {
         var f: func_mod.IrFunc = .{};
         const err = arm64_tr.liftBasicBlock(self.arena, &self.mmu, &self.phys, &self.tlb, pc, &f);
         if (err != .none) {
+            self.last_error = err;
             f.deinit(self.arena);
             return null;
         }
@@ -2929,7 +3057,9 @@ pub const LinuxGuest = struct {
         while (!self.exited and count < max_blocks) : (count += 1) {
             const pc = self.cpu[CpuSlots.PC];
             const blk_fn = self.getOrLiftBlock(pc) orelse {
-                self.last_error = .tlb_fault;
+                if (self.last_error == .unimplemented and self.deliverSignal(4)) {
+                    continue; // SIGILL delivered to guest CPU-feature probe handler
+                }
                 return .trapped;
             };
             if (vm_ctx_ready) {
@@ -3124,6 +3254,10 @@ test "LinuxGuest supports pipe2, writev, readv, fstat, and mprotect/munmap" {
     guest.cpu[1] = buf_va + 256;
     guest.handleSyscall();
     try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    var st_dev_ino: [16]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, buf_va + 256, &st_dev_ino));
+    try std.testing.expect(std.mem.readInt(u64, st_dev_ino[0..8], .little) != 0);
+    try std.testing.expect(std.mem.readInt(u64, st_dev_ino[8..16], .little) != 0);
     var st_mode: [4]u8 = undefined;
     try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, buf_va + 256 + 16, &st_mode));
     try std.testing.expectEqual(@as(u32, 0o010666), std.mem.readInt(u32, &st_mode, .little));
@@ -3152,6 +3286,14 @@ test "LinuxGuest parks on incomplete async PalAbiTable Overlapped and resumes on
             // Deliberately do NOT set FLAG_COMPLETED -> forces stackless async suspension!
             last_ov = ov;
         }
+        fn pathStat(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32, out_ptr: [*]u8, out_len: usize) callconv(pal_abi.pal_cc) void {
+            if (out_len >= @sizeOf(pal_abi.AbiStat)) {
+                const st: *pal_abi.AbiStat = @ptrCast(@alignCast(out_ptr));
+                st.* = .{ .kind = pal_abi.STAT_KIND_FILE, .mode = 0o755, .size = 4096, .dev = 0x55AA, .ino = 0x1234 };
+            }
+            ov.@"error" = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
     };
 
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
@@ -3162,6 +3304,7 @@ test "LinuxGuest parks on incomplete async PalAbiTable Overlapped and resumes on
 
     var mock_abi: pal_abi.PalAbiTable = undefined;
     mock_abi.path_open = MockPal.pathOpen;
+    mock_abi.path_stat = MockPal.pathStat;
     guest.abi = &mock_abi;
     MockPal.last_ov = null;
 
@@ -3190,6 +3333,18 @@ test "LinuxGuest parks on incomplete async PalAbiTable Overlapped and resumes on
     try std.testing.expect(fd >= 3);
     try std.testing.expectEqual(FdKind.pal_file, guest.fds[@intCast(fd)].kind);
     try std.testing.expectEqual(@as(u64, 99), guest.fds[@intCast(fd)].host_fd);
+    try std.testing.expectEqual(@as(u64, 0x55AA), guest.fds[@intCast(fd)].stat_dev);
+    try std.testing.expectEqual(@as(u64, 0x1234), guest.fds[@intCast(fd)].stat_ino);
+    // SYS_fstat must return the real (st_dev, st_ino) from AbiStat.
+    guest.cpu[8] = SYS_fstat;
+    guest.cpu[0] = fd;
+    guest.cpu[1] = va + 256;
+    guest.handleSyscall();
+    try std.testing.expectEqual(@as(u64, 0), guest.cpu[0]);
+    var real_di: [16]u8 = undefined;
+    try std.testing.expectEqual(errors.VmError.none, guest.mmu.copyOut(&guest.phys, &guest.tlb, va + 256, &real_di));
+    try std.testing.expectEqual(@as(u64, 0x55AA), std.mem.readInt(u64, real_di[0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x1234), std.mem.readInt(u64, real_di[8..16], .little));
 }
 
 test "LinuxGuest supports COW fork + wait4, [sigpage] signal delivery + rt_sigreturn, and CLONE_VM + futex" {

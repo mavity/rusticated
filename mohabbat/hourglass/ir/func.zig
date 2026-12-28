@@ -48,6 +48,23 @@ pub const JitState = enum(u8) {
     rejected = 2,
 };
 
+pub const ValueFactFlags = packed struct(u8) {
+    is_bool: bool = false,
+    non_negative: bool = false,
+    non_null: bool = false,
+    not_gcref: bool = false,
+    has_range: bool = false,
+    _reserved: u3 = 0,
+};
+
+pub const ValueFact = extern struct {
+    val_id: ValueId = .none,
+    flags: ValueFactFlags = .{},
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    min_i64: i64 = std.math.minInt(i64),
+    max_i64: i64 = std.math.maxInt(i64),
+};
+
 pub const IrFunc = struct {
     id: u32 = 0,
     param_count: u16 = 0,
@@ -70,6 +87,7 @@ pub const IrFunc = struct {
     br_targets: arena_mod.PalVec(u32) = .{},
     safepoints: arena_mod.PalVec(safepoint.SafepointEntry) = .{},
     gc_root_bitmap: arena_mod.PalVec(u8) = .{},
+    value_facts: arena_mod.PalVec(ValueFact) = .{},
 
     pub fn deinit(self: *IrFunc, arena: *arena_mod.PalArena) void {
         self.insts.deinit(arena);
@@ -83,6 +101,65 @@ pub const IrFunc = struct {
         self.br_targets.deinit(arena);
         self.safepoints.deinit(arena);
         self.gc_root_bitmap.deinit(arena);
+        self.value_facts.deinit(arena);
+    }
+
+    pub fn findFact(self: *const IrFunc, v: ValueId) ?*const ValueFact {
+        if (self.value_facts.items.len == 0 or v.isNone()) return null;
+        for (self.value_facts.items) |*fact| {
+            if (fact.val_id == v) return fact;
+        }
+        return null;
+    }
+
+    fn findFactMut(self: *IrFunc, v: ValueId) ?*ValueFact {
+        if (self.value_facts.items.len == 0 or v.isNone()) return null;
+        for (self.value_facts.items) |*fact| {
+            if (fact.val_id == v) return fact;
+        }
+        return null;
+    }
+
+    pub fn getFactFlags(self: *const IrFunc, v: ValueId) ValueFactFlags {
+        return if (self.findFact(v)) |fact| fact.flags else .{};
+    }
+
+    pub fn getFactRange(self: *const IrFunc, v: ValueId) ?struct { min: i64, max: i64 } {
+        const fact = self.findFact(v) orelse return null;
+        if (!fact.flags.has_range) return null;
+        return .{ .min = fact.min_i64, .max = fact.max_i64 };
+    }
+
+    pub fn setFactFlags(self: *IrFunc, arena: *arena_mod.PalArena, v: ValueId, flags: ValueFactFlags) bool {
+        if (v.isNone()) return false;
+        if (self.findFactMut(v)) |fact| {
+            const raw: u8 = @bitCast(fact.flags);
+            const add: u8 = @bitCast(flags);
+            fact.flags = @bitCast(raw | add);
+            return true;
+        }
+        return self.value_facts.append(arena, .{ .val_id = v, .flags = flags });
+    }
+
+    pub fn setFactRange(self: *IrFunc, arena: *arena_mod.PalArena, v: ValueId, min_v: i64, max_v: i64) bool {
+        if (v.isNone() or min_v > max_v) return false;
+        if (self.findFactMut(v)) |fact| {
+            if (fact.flags.has_range) {
+                fact.min_i64 = @max(fact.min_i64, min_v);
+                fact.max_i64 = @min(fact.max_i64, max_v);
+            } else {
+                fact.min_i64 = min_v;
+                fact.max_i64 = max_v;
+                fact.flags.has_range = true;
+            }
+            return true;
+        }
+        return self.value_facts.append(arena, .{
+            .val_id = v,
+            .flags = .{ .has_range = true },
+            .min_i64 = min_v,
+            .max_i64 = max_v,
+        });
     }
 
     /// Computes and caches immutable frame-allocation metadata (`has_v128`,

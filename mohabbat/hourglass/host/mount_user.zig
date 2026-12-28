@@ -717,6 +717,7 @@ pub const UserMountTable = struct {
                     m.waiter = null;
                     if (slab.slice(w.ov_off, @sizeOf(pal_abi.Overlapped))) |ob| {
                         completeOv(@ptrCast(@alignCast(ob.ptr)), pal_abi.ERROR_CANCELED, 0, 0);
+                        self.did_complete = true;
                     }
                 }
             }
@@ -732,6 +733,7 @@ pub const UserMountTable = struct {
                     m.waiter = null;
                     if (slab.slice(w.ov_off, @sizeOf(pal_abi.Overlapped))) |ob| {
                         completeOv(@ptrCast(@alignCast(ob.ptr)), pal_abi.ERROR_CANCELED, 0, 0);
+                        self.did_complete = true;
                     }
                     return true;
                 }

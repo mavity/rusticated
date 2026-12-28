@@ -310,24 +310,10 @@ func DownloadCached(client *http.Client, cacheDir string, dl ResolvedDownload) (
 }
 
 // LoadCachedToolchainArchives loads already-cached archives for a toolchain preset
-// from cacheBase/<name> without requiring network access.
+// from cacheBase/<name> without requiring network access, preferring the disk-backed
+// unpacked cache at cacheBase/<name>.unpacked/ so archives are decompressed once.
 func LoadCachedToolchainArchives(cacheBase, name string, strip int, fs *MemFS) (int, error) {
-	dir := filepath.Join(cacheBase, name)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".sha256") || strings.HasSuffix(e.Name(), ".tmp") {
-			continue
-		}
-		if err := UnpackArchiveFileIntoMount(fs, filepath.Join(dir, e.Name()), strip); err != nil {
-			return count, fmt.Errorf("unpack cached %s: %w", e.Name(), err)
-		}
-		count++
-	}
-	return count, nil
+	return LoadOrBuildUnpackedToolchainCache(cacheBase, name, strip, fs)
 }
 
 // LoadToolchainDynamic resolves a toolchain preset, preferring local cache
@@ -455,6 +441,7 @@ func ToolchainCacheName(kind SourceKind) string {
 }
 
 type shallowManifest struct {
+	Version int `json:"v"`
 	Entries []struct {
 		P string `json:"p"`
 		K int    `json:"k"`
@@ -477,7 +464,7 @@ func LoadShallowManifest(cacheBase, name, mountPath string, fs *MemFS) bool {
 		return false
 	}
 	var mf shallowManifest
-	if err := json.Unmarshal(data, &mf); err != nil || len(mf.Entries) == 0 {
+	if err := json.Unmarshal(data, &mf); err != nil || mf.Version < 3 || len(mf.Entries) == 0 {
 		return false
 	}
 	prefix := strings.TrimRight(strings.ReplaceAll(mountPath, "\\", "/"), "/")

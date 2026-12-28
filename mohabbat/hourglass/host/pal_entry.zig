@@ -428,8 +428,8 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
             break;
         }
     }
-    if (iter == 1024 and !guest.exited and !guest.env_adapter.exited and guest.entry_kind == .run and !guest.yield_armed) {
-        if (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress) {
+    if (!guest.exited and !guest.env_adapter.exited and guest.entry_kind == .run and !guest.yield_armed) {
+        if ((iter == 1024 and (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress)) or guest.env_adapter.child_mgr.hasRunnableChildren()) {
             guest.yield_ov = .{};
             guest.yield_armed = true;
             hg.context.abi().timer_set(&guest.yield_ov, 1);
