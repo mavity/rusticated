@@ -194,6 +194,10 @@ pub const PendingIo = struct {
     exec_interp: arena_mod.PalVec(u8) = .{},
     exec_prog: [256]u8 = @splat(0),
     exec_prog_len: usize = 0,
+    exec_args: [2048]u8 = undefined,
+    exec_args_len: usize = 0,
+    exec_env: [2048]u8 = undefined,
+    exec_env_len: usize = 0,
 };
 
 pub const FdKind = enum(u8) {
@@ -860,6 +864,37 @@ pub const LinuxGuest = struct {
         return true;
     }
 
+    fn captureGuestStrArray(self: *LinuxGuest, arr_va: u64, out: []u8) usize {
+        if (arr_va == 0) return 0;
+        var pos: usize = 0;
+        var idx: usize = 0;
+        while (idx < 64) : (idx += 1) {
+            var ptr_b: [8]u8 = undefined;
+            if (self.mmu.copyOut(&self.phys, &self.tlb, arr_va + idx * 8, &ptr_b) != .none) break;
+            const s_va = std.mem.readInt(u64, &ptr_b, .little);
+            if (s_va == 0) break;
+            var tmp: [256]u8 = undefined;
+            const slen = self.readGuestCString(s_va, &tmp) orelse break;
+            if (pos + slen + 1 > out.len) break;
+            @memcpy(out[pos .. pos + slen], tmp[0..slen]);
+            out[pos + slen] = 0;
+            pos += slen + 1;
+        }
+        return pos;
+    }
+
+    fn splitNulStrings(raw: []const u8, out: [][]const u8) usize {
+        var n: usize = 0;
+        var pos: usize = 0;
+        while (pos < raw.len and n < out.len) {
+            const nul = std.mem.indexOfScalarPos(u8, raw, pos, 0) orelse raw.len;
+            out[n] = raw[pos..nul];
+            n += 1;
+            pos = if (nul < raw.len) nul + 1 else raw.len;
+        }
+        return n;
+    }
+
     fn finishExecve(self: *LinuxGuest) void {
         const new_mmu = sv48.AddressSpace.init(&self.phys) orelse {
             self.cpu[0] = ENOMEM;
@@ -870,10 +905,16 @@ pub const LinuxGuest = struct {
         @memset(&self.block_l1, 0);
         self.mmu.deinit(self.arena, &self.phys, &self.tlb);
         self.mmu = new_mmu;
-        const prog = self.pending_io.exec_prog[0..self.pending_io.exec_prog_len];
-        const argv = [_][]const u8{prog};
+        var argv_buf: [64][]const u8 = undefined;
+        var envp_buf: [64][]const u8 = undefined;
+        var argc = splitNulStrings(self.pending_io.exec_args[0..self.pending_io.exec_args_len], &argv_buf);
+        if (argc == 0) {
+            argv_buf[0] = self.pending_io.exec_prog[0..self.pending_io.exec_prog_len];
+            argc = 1;
+        }
+        const envc = splitNulStrings(self.pending_io.exec_env[0..self.pending_io.exec_env_len], &envp_buf);
         const interp: ?[]const u8 = if (self.pending_io.exec_interp.items.len > 0) self.pending_io.exec_interp.items else null;
-        if (self.loadElfWithInterp(self.pending_io.exec_elf.items, interp, &argv, &.{}) != .none) {
+        if (self.loadElfWithInterp(self.pending_io.exec_elf.items, interp, argv_buf[0..argc], envp_buf[0..envc]) != .none) {
             self.exited = true;
             self.exit_code = 127;
         }
@@ -1537,6 +1578,8 @@ pub const LinuxGuest = struct {
                 };
                 @memcpy(self.pending_io.exec_prog[0..plen], pbuf[0..plen]);
                 self.pending_io.exec_prog_len = plen;
+                self.pending_io.exec_args_len = self.captureGuestStrArray(a1, &self.pending_io.exec_args);
+                self.pending_io.exec_env_len = self.captureGuestStrArray(a2, &self.pending_io.exec_env);
                 self.pending_io.ov = .{};
                 self.pending_io.kind = .exec_open;
                 self.thread_state = .waiting_io;
