@@ -1033,18 +1033,53 @@ fn emitAArch64(
                         if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, 10))) return .out_of_memory;
                         if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
                         out.patchU32(done_fast_off, a64.encodeB(@intCast(@divExact(out.len() - done_fast_off, 4))));
-                    } else {
-                        if (inst.op == .call_indirect) {
-                            const ti_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
-                            if (ti_res.isErr()) return ti_res.err;
-                            if (!out.emitU32(arena, a64.encodeMovReg(0, .x1, ti_res.ok))) return .out_of_memory;
-                        } else {
-                            if (!a64.emitMovImm64(out, arena, .x1, span.target_id)) return .out_of_memory;
-                        }
+                    } else if (inst.op == .call_indirect) {
+                        const ti_res = a64LoadLoc(out, arena, ra.locs[inst.arg0.index()], n_locals, .x16);
+                        if (ti_res.isErr()) return ti_res.err;
+                        if (!out.emitU32(arena, a64.encodeMovReg(0, .x1, ti_res.ok))) return .out_of_memory;
+                        // Inline JIT->JIT fast path via VmCtx.func_table (11/12) -> jit_entries (16/17).
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x17, .x19_vmctx, 12))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeCmpReg(1, .x1, .x17))) return .out_of_memory;
+                        const oob_tbl_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeBcond(.cs, 0))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 11))) return .out_of_memory;
+                        const no_ft_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeCbz(1, .x16, 0))) return .out_of_memory;
+                        // ldr w16, [x16, x1, lsl #2]
+                        if (!out.emitU32(arena, 0xB861_7A10)) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x17, .x19_vmctx, 17))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeCmpReg(1, .x16, .x17))) return .out_of_memory;
+                        const oob_je_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeBcond(.cs, 0))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x17, .x19_vmctx, 16))) return .out_of_memory;
+                        const no_je_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeCbz(1, .x17, 0))) return .out_of_memory;
+                        // ldr x16, [x17, x16, lsl #3]
+                        if (!out.emitU32(arena, 0xF870_7A30)) return .out_of_memory;
+                        const not_jit_ind_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeCbz(1, .x16, 0))) return .out_of_memory;
+                        // Fast path: fn(*VmCtx, [*]const u64) -> x0=vm_ctx, x1=args_ptr (from x2).
+                        if (!out.emitU32(arena, a64.encodeMovReg(1, .x1, .x2))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
+                        const done_ind_off = out.len();
+                        if (!out.emitU32(arena, a64.encodeB(0))) return .out_of_memory;
+                        // Slow path: call jitCallIndirectBridge(vm_ctx, table_idx, args_ptr, count).
+                        const slow_ind_off = out.len();
+                        out.patchU32(oob_tbl_off, a64.encodeBcond(.cs, @intCast(@divExact(slow_ind_off - oob_tbl_off, 4))));
+                        out.patchU32(no_ft_off, a64.encodeCbz(1, .x16, @intCast(@divExact(slow_ind_off - no_ft_off, 4))));
+                        out.patchU32(oob_je_off, a64.encodeBcond(.cs, @intCast(@divExact(slow_ind_off - oob_je_off, 4))));
+                        out.patchU32(no_je_off, a64.encodeCbz(1, .x17, @intCast(@divExact(slow_ind_off - no_je_off, 4))));
+                        out.patchU32(not_jit_ind_off, a64.encodeCbz(1, .x16, @intCast(@divExact(slow_ind_off - not_jit_ind_off, 4))));
                         if (!a64.emitMovImm64(out, arena, .x3, span.count)) return .out_of_memory;
                         if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 6))) return .out_of_memory;
-                        const helper_slot: u12 = if (inst.op == .call_host) 7 else 11;
-                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, helper_slot))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, 11))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
+                        out.patchU32(done_ind_off, a64.encodeB(@intCast(@divExact(out.len() - done_ind_off, 4))));
+                    } else {
+                        if (!a64.emitMovImm64(out, arena, .x1, span.target_id)) return .out_of_memory;
+                        if (!a64.emitMovImm64(out, arena, .x3, span.count)) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x19_vmctx, 6))) return .out_of_memory;
+                        if (!out.emitU32(arena, a64.encodeLdrUoff64(.x16, .x16, 7))) return .out_of_memory;
                         if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
                     }
                     // Check `VmCtx.trap_code` (offset 104 = 26*4) and unwind immediately on trap.

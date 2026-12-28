@@ -3,6 +3,7 @@ package mount
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
@@ -158,17 +159,18 @@ func UnpackArchiveFileIntoMount(fs *MemFS, filePath string, strip int) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	br := bufio.NewReaderSize(f, 2*1024*1024)
 	switch DetectFormat(magic[:n]) {
 	case FormatZip:
-		data, err := io.ReadAll(f)
+		data, err := io.ReadAll(br)
 		if err != nil {
 			return err
 		}
 		return UnpackZipIntoMount(fs, data, strip)
 	case FormatTar:
-		return UnpackTarReaderIntoMount(fs, f, strip)
+		return UnpackTarReaderIntoMount(fs, br, strip)
 	case FormatGzip:
-		gr, err := gzip.NewReader(f)
+		gr, err := gzip.NewReader(br)
 		if err != nil {
 			return fmt.Errorf("open gzip: %w", err)
 		}
@@ -176,20 +178,20 @@ func UnpackArchiveFileIntoMount(fs *MemFS, filePath string, strip int) error {
 		gr.Multistream(true)
 		return UnpackTarReaderIntoMount(fs, gr, strip)
 	case FormatXZ:
-		xr, err := xz.NewReader(f)
+		xr, err := xz.NewReader(br)
 		if err != nil {
 			return fmt.Errorf("open xz: %w", err)
 		}
 		return UnpackTarReaderIntoMount(fs, xr, strip)
 	case FormatZstd:
-		zr, err := zstd.NewReader(f)
+		zr, err := zstd.NewReader(br)
 		if err != nil {
 			return fmt.Errorf("open zstd: %w", err)
 		}
 		defer zr.Close()
 		return UnpackTarReaderIntoMount(fs, zr, strip)
 	case FormatBzip2:
-		return UnpackTarReaderIntoMount(fs, bzip2.NewReader(f), strip)
+		return UnpackTarReaderIntoMount(fs, bzip2.NewReader(br), strip)
 	default:
 		return fmt.Errorf("unsupported or unrecognized archive format: %s", filePath)
 	}

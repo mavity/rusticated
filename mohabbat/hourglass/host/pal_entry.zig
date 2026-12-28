@@ -388,7 +388,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         .host = guest.env_adapter.hostBridge(),
         .jit_cache = &guest.jit_cache,
         .jit_entries = guest.inst.jit_entries,
-        .jit_threshold = 64,
+        .jit_threshold = 8,
     };
 
     if (guest.yield_armed and (@atomicLoad(u32, &guest.yield_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {

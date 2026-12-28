@@ -560,16 +560,25 @@ pub const WasmEnvAdapter = struct {
             },
             .tty_set_mode => {
                 if (args.len < 2) return .trap;
+                if (virtual_io.isVirtualHandle(args[0])) return .completed;
                 if (self.abi) |a| a.tty_set_mode(args[0], @truncate(args[1]));
                 return .completed;
             },
             .tty_get_size => {
                 if (args.len < 1) return .trap;
+                if (virtual_io.isVirtualHandle(args[0])) {
+                    out_val.* = (80 << 16) | 24;
+                    return .completed;
+                }
                 out_val.* = if (self.abi) |a| a.tty_get_size(args[0]) else 0;
                 return .completed;
             },
             .tty_set_size => {
                 if (args.len < 3) return .trap;
+                if (virtual_io.isVirtualHandle(args[0])) {
+                    out_val.* = 0;
+                    return .completed;
+                }
                 out_val.* = if (self.abi) |a| a.tty_set_size(args[0], @truncate(args[1]), @truncate(args[2])) else 0;
                 return .completed;
             },

@@ -378,71 +378,88 @@ pub const ChildProcManager = struct {
         var err_h_parent: u64 = 0;
         var pty_h_parent: u64 = 0;
 
-        // Wire child stdio FDs 0/1/2 according to SpawnConfig.stdio specs.
-        for (0..3) |s_i| {
-            const spec = parsed.stdio[s_i];
-            switch (spec.kind) {
-                .pipe => {
-                    const pair = self.vio.createPipe(arena) orelse {
-                        if (child.in_read_h != 0) _ = self.vio.close(arena, child.in_read_h);
-                        if (in_h_parent != 0) _ = self.vio.close(arena, in_h_parent);
-                        if (child.out_write_h != 0) _ = self.vio.close(arena, child.out_write_h);
-                        if (out_h_parent != 0) _ = self.vio.close(arena, out_h_parent);
-                        child.guest.deinit();
-                        arena.destroy(child);
-                        virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
-                        return;
-                    };
-                    if (s_i == 0) {
-                        child.in_read_h = pair.read_h;
-                        in_h_parent = pair.write_h;
-                    } else if (s_i == 1) {
-                        child.out_write_h = pair.write_h;
-                        out_h_parent = pair.read_h;
-                    } else {
-                        child.err_write_h = pair.write_h;
-                        err_h_parent = pair.read_h;
-                    }
-                },
-                .fd => {
-                    child.guest.fds[s_i] = .{ .kind = .pal_file, .host_fd = spec.fd_handle };
-                    child.inherited_pal_fds[s_i] = spec.fd_handle;
-                },
-                .inherit => {
-                    child.guest.fds[s_i] = .{ .kind = .pal_file, .host_fd = s_i };
-                },
-                .pty => {
-                    child.guest.tty.is_tty = true;
-                    child.guest.tty.cols = @truncate(spec.pty_cols);
-                    child.guest.tty.rows = @truncate(spec.pty_rows);
-                    child.guest.fds[s_i] = .{ .kind = .stdio, .host_fd = s_i };
-                    if (s_i == 0) {
-                        if (child.in_read_h == 0) {
-                            if (self.vio.createPipe(arena)) |pair| {
-                                child.in_read_h = pair.read_h;
-                                in_h_parent = pair.write_h;
-                            }
-                        }
-                    } else if (s_i == 1) {
-                        if (child.out_write_h == 0) {
-                            if (self.vio.createPipe(arena)) |pair| {
-                                child.out_write_h = pair.write_h;
-                                out_h_parent = pair.read_h;
-                                pty_h_parent = pair.read_h;
-                            }
-                        }
-                    } else {
-                        if (child.out_write_h != 0) {
-                            child.err_write_h = child.out_write_h;
-                        } else if (self.vio.createPipe(arena)) |pair| {
+        // `pty.Start` emits a single `pty:cols,rows,term` spec in `stdio[0]` covering all 3 FDs.
+        if (parsed.stdio_count == 1 and parsed.stdio[0].kind == .pty) {
+            const spec = parsed.stdio[0];
+            child.guest.tty.is_tty = true;
+            child.guest.tty.cols = @truncate(spec.pty_cols);
+            child.guest.tty.rows = @truncate(spec.pty_rows);
+            for (0..3) |s_i| {
+                child.guest.fds[s_i] = .{ .kind = .stdio, .host_fd = s_i };
+            }
+            const in_pair = self.vio.createPipe(arena) orelse {
+                child.guest.deinit();
+                arena.destroy(child);
+                virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            const out_pair = self.vio.createPipe(arena) orelse {
+                _ = self.vio.close(arena, in_pair.read_h);
+                _ = self.vio.close(arena, in_pair.write_h);
+                child.guest.deinit();
+                arena.destroy(child);
+                virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            const pty_master = self.vio.createPtyMaster(arena, out_pair.read_h, in_pair.write_h) orelse {
+                _ = self.vio.close(arena, in_pair.read_h);
+                _ = self.vio.close(arena, in_pair.write_h);
+                _ = self.vio.close(arena, out_pair.read_h);
+                _ = self.vio.close(arena, out_pair.write_h);
+                child.guest.deinit();
+                arena.destroy(child);
+                virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            child.in_read_h = in_pair.read_h;
+            child.out_write_h = out_pair.write_h;
+            child.err_write_h = out_pair.write_h;
+            pty_h_parent = pty_master;
+            out_h_parent = pty_master;
+        } else {
+            // Wire child stdio FDs 0/1/2 according to SpawnConfig.stdio specs.
+            for (0..3) |s_i| {
+                const spec = parsed.stdio[s_i];
+                switch (spec.kind) {
+                    .pipe => {
+                        const pair = self.vio.createPipe(arena) orelse {
+                            if (child.in_read_h != 0) _ = self.vio.close(arena, child.in_read_h);
+                            if (in_h_parent != 0) _ = self.vio.close(arena, in_h_parent);
+                            if (child.out_write_h != 0) _ = self.vio.close(arena, child.out_write_h);
+                            if (out_h_parent != 0) _ = self.vio.close(arena, out_h_parent);
+                            child.guest.deinit();
+                            arena.destroy(child);
+                            virtual_io.completeOverlapped(&probe.parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                            return;
+                        };
+                        if (s_i == 0) {
+                            child.in_read_h = pair.read_h;
+                            in_h_parent = pair.write_h;
+                        } else if (s_i == 1) {
+                            child.out_write_h = pair.write_h;
+                            out_h_parent = pair.read_h;
+                        } else {
                             child.err_write_h = pair.write_h;
                             err_h_parent = pair.read_h;
                         }
-                    }
-                },
-                .null_stream => {
-                    child.guest.fds[s_i] = .{ .kind = .dev_null };
-                },
+                    },
+                    .fd => {
+                        child.guest.fds[s_i] = .{ .kind = .pal_file, .host_fd = spec.fd_handle };
+                        child.inherited_pal_fds[s_i] = spec.fd_handle;
+                    },
+                    .inherit => {
+                        child.guest.fds[s_i] = .{ .kind = .pal_file, .host_fd = s_i };
+                    },
+                    .pty => {
+                        child.guest.tty.is_tty = true;
+                        child.guest.tty.cols = @truncate(spec.pty_cols);
+                        child.guest.tty.rows = @truncate(spec.pty_rows);
+                        child.guest.fds[s_i] = .{ .kind = .stdio, .host_fd = s_i };
+                    },
+                    .null_stream => {
+                        child.guest.fds[s_i] = .{ .kind = .dev_null };
+                    },
+                }
             }
         }
 
@@ -573,13 +590,18 @@ pub const ChildProcManager = struct {
         for (self.children.items) |slot| {
             const c = slot orelse continue;
             if (!c.guest.exited) {
-                const st = c.guest.step(4096);
-                if (st == .exited or st == .yielded or st == .trapped) {
-                    self.did_progress = true;
-                }
-                if (st == .trapped) {
-                    c.guest.exited = true;
-                    c.guest.exit_code = 139; // SIGSEGV
+                var slices: u32 = 0;
+                while (!c.guest.exited and slices < 16) : (slices += 1) {
+                    const st = c.guest.step(4096);
+                    if (st == .exited or st == .yielded or st == .trapped) {
+                        self.did_progress = true;
+                    }
+                    if (st == .trapped) {
+                        c.guest.exited = true;
+                        c.guest.exit_code = 139; // SIGSEGV
+                        break;
+                    }
+                    if (st != .yielded) break;
                 }
             }
             if (c.guest.exited and !c.finished_notified) {

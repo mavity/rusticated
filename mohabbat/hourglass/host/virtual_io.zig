@@ -15,9 +15,10 @@ pub const HANDLE_INDEX_MASK: u64 = 0x00FF_FFFF;
 pub const PIPE_READ_TAG: u64 = 0x6100_0000;
 pub const PIPE_WRITE_TAG: u64 = 0x6200_0000;
 pub const CHILD_PROC_TAG: u64 = 0x6300_0000;
+pub const PTY_MASTER_TAG: u64 = 0x6400_0000;
 
 pub inline fn isVirtualHandle(h: u64) bool {
-    return (h & 0xFC00_0000) == VIRTUAL_HANDLE_BIT and (h >> 32) == 0;
+    return (h & 0xF800_0000) == VIRTUAL_HANDLE_BIT and (h >> 32) == 0;
 }
 
 pub inline fn completeOverlapped(ov: *pal_abi.Overlapped, err: u32, continued: u64, result_ext: u64) void {
@@ -157,8 +158,15 @@ pub const VirtualPipe = struct {
     }
 };
 
+pub const VirtualPty = struct {
+    read_h: u64 = 0, // child stdout/stderr -> parent reads here
+    write_h: u64 = 0, // parent writes keystrokes here -> child stdin
+    closed: bool = false,
+};
+
 pub const VirtualIoTable = struct {
     pipes: arena_mod.PalVec(?*VirtualPipe) = .{},
+    ptys: arena_mod.PalVec(VirtualPty) = .{},
 
     pub fn deinit(self: *VirtualIoTable, arena: *arena_mod.PalArena) void {
         for (self.pipes.items) |slot| {
@@ -168,6 +176,13 @@ pub const VirtualIoTable = struct {
             }
         }
         self.pipes.deinit(arena);
+        self.ptys.deinit(arena);
+    }
+
+    pub fn createPtyMaster(self: *VirtualIoTable, arena: *arena_mod.PalArena, out_read_h: u64, in_write_h: u64) ?u64 {
+        const idx: u64 = @intCast(self.ptys.items.len);
+        if (!self.ptys.append(arena, .{ .read_h = out_read_h, .write_h = in_write_h })) return null;
+        return PTY_MASTER_TAG | idx;
     }
 
     pub fn createPipe(self: *VirtualIoTable, arena: *arena_mod.PalArena) ?struct { read_h: u64, write_h: u64 } {
@@ -191,6 +206,14 @@ pub const VirtualIoTable = struct {
     }
 
     pub fn read(self: *VirtualIoTable, arena: *arena_mod.PalArena, ov: *pal_abi.Overlapped, h: u64, dst: []u8) bool {
+        if ((h & HANDLE_TAG_MASK) == PTY_MASTER_TAG) {
+            const idx: usize = @intCast(h & HANDLE_INDEX_MASK);
+            if (idx >= self.ptys.items.len or self.ptys.items[idx].closed) {
+                completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
+                return true;
+            }
+            return self.read(arena, ov, self.ptys.items[idx].read_h, dst);
+        }
         if ((h & HANDLE_TAG_MASK) != PIPE_READ_TAG) return false;
         const p = self.pipeFor(h) orelse {
             completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
@@ -213,6 +236,14 @@ pub const VirtualIoTable = struct {
     }
 
     pub fn write(self: *VirtualIoTable, arena: *arena_mod.PalArena, ov: *pal_abi.Overlapped, h: u64, src: []const u8) bool {
+        if ((h & HANDLE_TAG_MASK) == PTY_MASTER_TAG) {
+            const idx: usize = @intCast(h & HANDLE_INDEX_MASK);
+            if (idx >= self.ptys.items.len or self.ptys.items[idx].closed) {
+                completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
+                return true;
+            }
+            return self.write(arena, ov, self.ptys.items[idx].write_h, src);
+        }
         if ((h & HANDLE_TAG_MASK) != PIPE_WRITE_TAG) return false;
         const p = self.pipeFor(h) orelse {
             completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
@@ -226,6 +257,16 @@ pub const VirtualIoTable = struct {
         if (!isVirtualHandle(h)) return false;
         const tag = h & HANDLE_TAG_MASK;
         const idx: usize = @intCast(h & HANDLE_INDEX_MASK);
+        if (tag == PTY_MASTER_TAG) {
+            if (idx < self.ptys.items.len and !self.ptys.items[idx].closed) {
+                self.ptys.items[idx].closed = true;
+                const rh = self.ptys.items[idx].read_h;
+                const wh = self.ptys.items[idx].write_h;
+                if (rh != 0) _ = self.close(arena, rh);
+                if (wh != 0) _ = self.close(arena, wh);
+            }
+            return true;
+        }
         if (idx >= self.pipes.items.len) return true;
         const p = self.pipes.items[idx] orelse return true;
         if (tag == PIPE_READ_TAG) p.closeReader() else if (tag == PIPE_WRITE_TAG) p.closeWriter();
@@ -272,4 +313,37 @@ test "VirtualPipe completes async parked Overlapped reads when writer pushes dat
     try std.testing.expect((eof_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
     try std.testing.expectEqual(@as(u64, 0), eof_ov.result_ext);
     try std.testing.expect(vio.close(&arena, pair.read_h));
+}
+
+test "VirtualPty master multiplexes bidirectional read and write handles" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var vio: VirtualIoTable = .{};
+    defer vio.deinit(&arena);
+
+    const in_pair = vio.createPipe(&arena).?;
+    const out_pair = vio.createPipe(&arena).?;
+    const pty_h = vio.createPtyMaster(&arena, out_pair.read_h, in_pair.write_h).?;
+    try std.testing.expect(isVirtualHandle(pty_h));
+
+    // Parent writes keystroke to pty_h -> child reads from in_pair.read_h.
+    var w_ov: pal_abi.Overlapped = .{};
+    try std.testing.expect(vio.write(&arena, &w_ov, pty_h, "k"));
+    var cin: [4]u8 = @splat(0);
+    try std.testing.expectEqual(@as(isize, 1), vio.tryRead(in_pair.read_h, &cin));
+    try std.testing.expectEqual(@as(u8, 'k'), cin[0]);
+
+    // Child writes output to out_pair.write_h -> parent reads from pty_h.
+    var cw_ov: pal_abi.Overlapped = .{};
+    try std.testing.expect(vio.write(&arena, &cw_ov, out_pair.write_h, "Python 3.14"));
+    var r_ov: pal_abi.Overlapped = .{};
+    var pout: [32]u8 = @splat(0);
+    try std.testing.expect(vio.read(&arena, &r_ov, pty_h, &pout));
+    try std.testing.expectEqual(@as(u64, 11), r_ov.result_ext);
+    try std.testing.expectEqualStrings("Python 3.14", pout[0..11]);
+
+    try std.testing.expect(vio.close(&arena, pty_h));
+    try std.testing.expect(vio.close(&arena, in_pair.read_h));
+    try std.testing.expect(vio.close(&arena, out_pair.write_h));
 }
