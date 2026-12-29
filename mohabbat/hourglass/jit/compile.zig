@@ -398,8 +398,8 @@ fn emitAArch64(
         }
     } else {
         const arg_regs = [_]a64.Reg{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
-        const n_params = @min(f.param_count, arg_regs.len);
-        for (0..n_params) |p| {
+        const n_reg_params = @min(f.param_count, arg_regs.len);
+        for (0..n_reg_params) |p| {
             if (!a64EmitStoreStackSlot(out, arena, arg_regs[p], @intCast(p))) return .out_of_memory;
             if (f.blocks.items.len > 0 and p < f.blocks.items[0].param_count) {
                 const bp_idx = f.blocks.items[0].param_start + @as(u32, @intCast(p));
@@ -407,8 +407,27 @@ fn emitAArch64(
                 if (err != .none) return err;
             }
         }
+        if (f.param_count > arg_regs.len) {
+            var saved_bytes: u32 = if (host_native) 16 else 0;
+            if ((callee_mask & ((1 << 20) | (1 << 21))) != 0) saved_bytes += 16;
+            if ((callee_mask & ((1 << 22) | (1 << 23))) != 0) saved_bytes += 16;
+            if ((callee_mask & ((1 << 24) | (1 << 25))) != 0) saved_bytes += 16;
+            if ((callee_mask & (1 << 26)) != 0) saved_bytes += 16;
+            if ((callee_mask & ((1 << 27) | (1 << 28))) != 0) saved_bytes += 16;
+            const incoming_base_slot: u32 = (frame_bytes + saved_bytes) / 8;
+            for (arg_regs.len..f.param_count) |p| {
+                const in_slot: u32 = incoming_base_slot + @as(u32, @intCast(p - arg_regs.len));
+                if (!a64EmitLoadStackSlot(out, arena, .x16, in_slot)) return .out_of_memory;
+                if (!a64EmitStoreStackSlot(out, arena, .x16, @intCast(p))) return .out_of_memory;
+                if (f.blocks.items.len > 0 and p < f.blocks.items[0].param_count) {
+                    const bp_idx = f.blocks.items[0].param_start + @as(u32, @intCast(p));
+                    const err = a64StoreLoc(out, arena, ra.locs[bp_idx], n_locals, .x16);
+                    if (err != .none) return err;
+                }
+            }
+        }
     }
-    const zero_start: usize = if (use_vmctx_abi) f.param_count else @min(f.param_count, 8);
+    const zero_start: usize = f.param_count;
     if (n_locals > zero_start) {
         if (!out.emitU32(arena, a64.encodeMovz(1, .x16, 0, 0))) return .out_of_memory;
         for (zero_start..n_locals) |loc| {
@@ -2148,12 +2167,20 @@ fn emitX86_64(
         const sysv_regs = [_]x64.Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
         const win_regs = [_]x64.Reg{ .rcx, .rdx, .r8, .r9 };
         const arg_regs: []const x64.Reg = if (host_native and is_sysv64) &sysv_regs else &win_regs;
-        const n_params = @min(f.param_count, arg_regs.len);
-        for (0..n_params) |p| {
+        const n_reg_params = @min(f.param_count, arg_regs.len);
+        for (0..n_reg_params) |p| {
             if (!x64.emitStoreRspDisp32(out, arena, arg_regs[p], @intCast(p * 8))) return .out_of_memory;
         }
+        if (f.param_count > arg_regs.len) {
+            const incoming_base: u32 = frame_bytes + push_count * 8 + 8 + shadow_bytes;
+            for (arg_regs.len..f.param_count) |p| {
+                const off: u32 = incoming_base + @as(u32, @intCast((p - arg_regs.len) * 8));
+                if (!x64.emitLoadRspDisp32(out, arena, .rax, @intCast(off))) return .out_of_memory;
+                if (!x64.emitStoreRspDisp32(out, arena, .rax, @intCast(p * 8))) return .out_of_memory;
+            }
+        }
         if (f.blocks.items.len > 0) {
-            const bp_cnt = @min(n_params, f.blocks.items[0].param_count);
+            const bp_cnt = @min(f.param_count, f.blocks.items[0].param_count);
             for (0..bp_cnt) |p| {
                 const bp_idx = f.blocks.items[0].param_start + @as(u32, @intCast(p));
                 const bploc = ra.locs[bp_idx];
@@ -2164,7 +2191,7 @@ fn emitX86_64(
             }
         }
     }
-    const zero_start: usize = if (use_vmctx_abi) f.param_count else @min(f.param_count, if (host_native and is_sysv64) @as(usize, 6) else @as(usize, 4));
+    const zero_start: usize = f.param_count;
     if (n_locals > zero_start) {
         if (!x64.emitXor64(out, arena, .r10, .r10)) return .out_of_memory;
         for (zero_start..n_locals) |loc| {

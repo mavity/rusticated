@@ -1323,7 +1323,22 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 }
                 ProjectionElem::Index(idx_local) => {
                     let elem_ty = match cur_ty.kind() {
-                        TyKind::Array(t, _) | TyKind::Slice(t) => *t,
+                        TyKind::Array(t, _) => *t,
+                        TyKind::Slice(t) => {
+                            addr = self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::LinLoad,
+                                    SrkType::RawPtr,
+                                    InstFlags(InstFlags::CAN_FAULT),
+                                    addr,
+                                    0,
+                                    const_off,
+                                ),
+                            );
+                            const_off = 0;
+                            *t
+                        }
                         _ => return None,
                     };
                     let layout_env =
@@ -1372,9 +1387,21 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                                     InstFlags(InstFlags::CAN_FAULT),
                                     addr,
                                     0,
-                                    ptr_width,
+                                    const_off + ptr_width,
                                 ),
                             );
+                            let data_ptr = self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::LinLoad,
+                                    SrkType::RawPtr,
+                                    InstFlags(InstFlags::CAN_FAULT),
+                                    addr,
+                                    0,
+                                    const_off,
+                                ),
+                            );
+                            const_off = 0;
                             let off_v = self.emit_const_srk(blk_idx, SrkType::I64, offset);
                             let eff_idx = self.func.emit_inst(
                                 blk_idx,
@@ -1394,7 +1421,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                                     Opcode::Bitcast,
                                     SrkType::I64,
                                     InstFlags(0),
-                                    addr,
+                                    data_ptr,
                                     0,
                                     0,
                                 ),
@@ -1437,7 +1464,21 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             };
                             (*t, eff)
                         }
-                        TyKind::Slice(t) if !from_end => (*t, offset),
+                        TyKind::Slice(t) if !from_end => {
+                            addr = self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::LinLoad,
+                                    SrkType::RawPtr,
+                                    InstFlags(InstFlags::CAN_FAULT),
+                                    addr,
+                                    0,
+                                    const_off,
+                                ),
+                            );
+                            const_off = 0;
+                            (*t, offset)
+                        }
                         _ => return None,
                     };
                     let layout_env =
@@ -3106,7 +3147,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             attach_type_facts(self.tcx, &mut self.func, v, mono_target);
                             return v;
                         }
-                        if src_srk == dst_srk {
+                        let mut v = if src_srk == dst_srk {
                             src
                         } else if matches!((src_srk, dst_srk), (SrkType::I32, SrkType::I64)) {
                             let cast_op = if is_signed_ty(src_ty) {
@@ -3114,25 +3155,90 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             } else {
                                 Opcode::Zext
                             };
-                            let v = self.func.emit_inst(
+                            self.func.emit_inst(
                                 blk_idx,
                                 SrkInst::new(cast_op, dst_srk, InstFlags(0), src, 0, 0),
-                            );
-                            attach_type_facts(self.tcx, &mut self.func, v, mono_target);
-                            v
+                            )
                         } else if matches!((src_srk, dst_srk), (SrkType::I64, SrkType::I32)) {
-                            let v = self.func.emit_inst(
+                            self.func.emit_inst(
                                 blk_idx,
                                 SrkInst::new(Opcode::Trunc, dst_srk, InstFlags(0), src, 0, 0),
-                            );
-                            attach_type_facts(self.tcx, &mut self.func, v, mono_target);
-                            v
+                            )
                         } else {
                             self.func.emit_inst(
                                 blk_idx,
                                 SrkInst::new(Opcode::Bitcast, dst_srk, InstFlags(0), src, 0, 0),
                             )
+                        };
+                        if *cast_kind == CastKind::IntToInt {
+                            match mono_target.kind() {
+                                TyKind::Uint(UintTy::U8) => {
+                                    let mask = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, 0xFF),
+                                    );
+                                    v = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(
+                                            Opcode::BitAnd,
+                                            SrkType::I32,
+                                            InstFlags(InstFlags::COMMUTATIVE),
+                                            v,
+                                            mask,
+                                            0,
+                                        ),
+                                    );
+                                }
+                                TyKind::Uint(UintTy::U16) => {
+                                    let mask = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, 0xFFFF),
+                                    );
+                                    v = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(
+                                            Opcode::BitAnd,
+                                            SrkType::I32,
+                                            InstFlags(InstFlags::COMMUTATIVE),
+                                            v,
+                                            mask,
+                                            0,
+                                        ),
+                                    );
+                                }
+                                TyKind::Int(IntTy::I8) => {
+                                    let sh = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, 24),
+                                    );
+                                    v = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::Shl, SrkType::I32, InstFlags(0), v, sh, 0),
+                                    );
+                                    v = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::ShrS, SrkType::I32, InstFlags(0), v, sh, 0),
+                                    );
+                                }
+                                TyKind::Int(IntTy::I16) => {
+                                    let sh = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, 16),
+                                    );
+                                    v = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::Shl, SrkType::I32, InstFlags(0), v, sh, 0),
+                                    );
+                                    v = self.func.emit_inst(
+                                        blk_idx,
+                                        SrkInst::new(Opcode::ShrS, SrkType::I32, InstFlags(0), v, sh, 0),
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
+                        attach_type_facts(self.tcx, &mut self.func, v, mono_target);
+                        v
                     }
                     CastKind::PointerCoercion(pc, _) => {
                         use rustc_middle::ty::adjustment::PointerCoercion;
