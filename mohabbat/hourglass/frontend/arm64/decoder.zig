@@ -407,7 +407,7 @@ pub const A64Insn = union(enum) {
     neon_misc1: struct {
         is_128: bool,
         size: u2,
-        kind: enum(u3) { rev64 = 0, rev32 = 1, rev16 = 2, cnt = 3, not_op = 4, abs_op = 5, neg_op = 6, xtn = 7 },
+        kind: enum(u4) { rev64 = 0, rev32 = 1, rev16 = 2, cnt = 3, not_op = 4, abs_op = 5, neg_op = 6, xtn = 7, fabs_vec = 8, fneg_vec = 9 },
         rn: u5,
         rd: u5,
     },
@@ -1437,7 +1437,7 @@ pub fn decode(word: u32) A64Insn {
         const u_bit: u1 = @truncate((word >> 29) & 1);
         const opc: u5 = @truncate((word >> 12) & 0x1F);
         const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_misc1"), "kind") =
-            if (u_bit == 0 and opc == 0x00) .rev64 else if (u_bit == 1 and opc == 0x00) .rev32 else if (u_bit == 0 and opc == 0x01) .rev16 else if (u_bit == 0 and opc == 0x05) .cnt else if (u_bit == 1 and opc == 0x05) .not_op else if (u_bit == 0 and opc == 0x0B) .abs_op else if (u_bit == 1 and opc == 0x0B) .neg_op else if (u_bit == 0 and opc == 0x12) .xtn else null;
+            if (u_bit == 0 and opc == 0x00) .rev64 else if (u_bit == 1 and opc == 0x00) .rev32 else if (u_bit == 0 and opc == 0x01) .rev16 else if (u_bit == 0 and opc == 0x05) .cnt else if (u_bit == 1 and opc == 0x05) .not_op else if (u_bit == 0 and opc == 0x0B) .abs_op else if (u_bit == 1 and opc == 0x0B) .neg_op else if (u_bit == 0 and opc == 0x12) .xtn else if (opc == 0x0F and ((word >> 23) & 1) == 1) (if (u_bit == 0) .fabs_vec else .fneg_vec) else null;
         if (kind_opt) |k| {
             return .{ .neon_misc1 = .{
                 .is_128 = ((word >> 30) & 1) != 0,

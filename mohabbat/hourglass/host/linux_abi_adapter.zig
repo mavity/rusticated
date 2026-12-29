@@ -516,6 +516,7 @@ pub const LinuxGuest = struct {
     cpu: [CpuSlots.TOTAL_SLOTS]u64 = @splat(0),
     blocks: arena_mod.PalVec(CachedBlock) = .{},
     block_l1: [65536]u32 = @splat(0), // O(1) direct-mapped cache: (pc >> 2) & 65535 -> index + 1
+    jit_chain: []context_mod.JitChainEntry = &.{}, // Direct JIT-to-JIT tail-chaining table (16384 entries)
     pid: u32 = 1,
     ppid: u32 = 0,
     exited: bool = false,
@@ -734,16 +735,22 @@ pub const LinuxGuest = struct {
             return null;
         };
         const tlb = soft_tlb.SoftTlb.init(tlb_storage).?;
+        const jit_chain: []context_mod.JitChainEntry = if (arena.allocSlice(context_mod.JitChainEntry, 16384)) |jc| blk: {
+            @memset(jc, .{});
+            break :blk jc;
+        } else &.{};
         return .{
             .arena = arena,
             .phys = phys,
             .mmu = mmu,
             .tlb_storage = tlb_storage,
             .tlb = tlb,
+            .jit_chain = jit_chain,
         };
     }
 
     pub fn deinit(self: *LinuxGuest) void {
+        if (self.jit_chain.len > 0) self.arena.freeSlice(self.jit_chain);
         self.pending_io.exec_elf.deinit(self.arena);
         self.pending_io.exec_interp.deinit(self.arena);
         for (self.forked_children.items) |ch| {
@@ -3270,7 +3277,10 @@ pub const LinuxGuest = struct {
                 break;
             }
         }
-        if (hit) @memset(&self.block_l1, 0);
+        if (hit) {
+            @memset(&self.block_l1, 0);
+            if (self.jit_chain.len > 0) @memset(self.jit_chain, .{});
+        }
     }
 
     fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.SrkFunc {
@@ -3476,6 +3486,10 @@ pub const LinuxGuest = struct {
         var vm_ctx_ready = false;
         if (self.jit_cache != null or self.wasm_jit_compile_fn != null) {
             despatch.buildVmCtx(&env, &vm_ctx);
+            if (self.jit_chain.len > 0) {
+                vm_ctx.jit_chain_ptr = @intFromPtr(self.jit_chain.ptr);
+                vm_ctx.jit_chain_mask = self.jit_chain.len - 1;
+            }
             vm_ctx_ready = true;
         }
 
@@ -3493,8 +3507,17 @@ pub const LinuxGuest = struct {
             };
             if (vm_ctx_ready) {
                 vm_ctx.trap_code = 0;
+                const rem_slice: i64 = @intCast(@min(max_blocks - count, 256));
+                vm_ctx.chain_budget = rem_slice;
                 switch (despatch.tryCallJitWithCtx(&env, 0, blk_fn, &.{}, &vm_ctx)) {
                     .ok => {
+                        if (blk_fn.jit_state == .compiled and blk_fn.jit_entry != 0 and self.jit_chain.len > 0) {
+                            const cslot: usize = @intCast((pc >> 2) & (self.jit_chain.len - 1));
+                            self.jit_chain[cslot] = .{ .pc = pc, .entry = blk_fn.jit_entry };
+                        }
+                        if (vm_ctx.chain_budget < rem_slice) {
+                            count += @intCast(rem_slice - vm_ctx.chain_budget);
+                        }
                         if (self.thread_state == .waiting_io) return .suspended;
                         if (self.thread_state == .waiting_child) return .yielded;
                         if ((count & 255) == 255) {

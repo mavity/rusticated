@@ -144,3 +144,59 @@ func TestKabibiPythonReplInteractive(t *testing.T) {
 		_ = pt.Close()
 	}
 }
+
+func TestKabibiPythonFloatZero(t *testing.T) {
+	exe, err := filepath.Abs(filepath.Join("..", "..", "dist", "kabibi.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "--disable-ai", "--mount", "python")
+	cmd.Dir = filepath.Dir(filepath.Dir(exe))
+	pt, err := pty.Start(cmd, pty.Options{Cols: 100, Rows: 30, Term: "xterm-256color"})
+	if err != nil {
+		t.Fatalf("pty.Start failed: %v", err)
+	}
+	defer pt.Close()
+	var mu sync.Mutex
+	var out bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := pt.Read(buf)
+			if n > 0 {
+				if bytes.Contains(buf[:n], []byte("\x1b[6n")) {
+					_, _ = pt.Write([]byte("\x1b[1;1R"))
+				}
+				mu.Lock()
+				out.Write(buf[:n])
+				mu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	snap := func() string {
+		mu.Lock()
+		s := out.String()
+		mu.Unlock()
+		return ansiCSIRe.ReplaceAllString(s, "")
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(snap(), promptReadyMarker) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	_, _ = pt.Write([]byte("python -c 'print(0.0 + 1.25)'\r"))
+	time.Sleep(3 * time.Second)
+	_, _ = pt.Write([]byte("exit\r"))
+	time.Sleep(500 * time.Millisecond)
+	_ = pt.Close()
+	<-done
+	clean := snap()
+	t.Logf("output:\n%s", clean)
+	if !strings.Contains(clean, "1.25") || strings.Contains(clean, "[hourglass trap") {
+		t.Fatalf("expected 1.25 without trap in output")
+	}
+}

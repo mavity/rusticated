@@ -459,6 +459,7 @@ fn liftBasicBlockDiagInner(
 
     var cur_pc = start_pc;
     var count: usize = 0;
+    var branch_hops: usize = 0;
 
     while (count < MAX_BLOCK_INSNS) : (count += 1) {
         var raw_insn: [4]u8 = undefined;
@@ -918,6 +919,12 @@ fn liftBasicBlockDiagInner(
                     if (!emitWriteReg(arena, out_func, b0, 30, lr, 1, false)) return .out_of_memory;
                 }
                 const target = cur_pc +% @as(u64, @bitCast(d.offset));
+                // Superblock fusion: follow intra-page unconditional `b` up to 4 hops.
+                if (!d.is_link and branch_hops < 4 and count + 1 < MAX_BLOCK_INSNS and target != cur_pc and target != start_pc and (target >> 12) == (cur_pc >> 12)) {
+                    branch_hops += 1;
+                    cur_pc = target;
+                    continue;
+                }
                 const tv = out_func.emitConstI64(arena, b0, @bitCast(target)) orelse return .out_of_memory;
                 if (!emitSetSlot(arena, out_func, b0, CpuSlots.PC, tv)) return .out_of_memory;
                 _ = out_func.emitRet(arena, b0, tv) orelse return .out_of_memory;
@@ -1729,6 +1736,11 @@ fn liftBasicBlockDiagInner(
                     fn run(ar: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, sz: u2, kind: @FieldType(@FieldType(decoder.A64Insn, "neon_misc1"), "kind"), src: ValueId, ones: ValueId) ?ValueId {
                         switch (kind) {
                             .not_op => return f.emitBinary(ar, blk, .bit_xor, .i64, src, ones),
+                            .fabs_vec, .fneg_vec => {
+                                const sign_mask: u64 = if ((sz & 1) != 0) 0x8000_0000_0000_0000 else 0x8000_0000_8000_0000;
+                                const mask_v = f.emitConstI64(ar, blk, @bitCast(if (kind == .fabs_vec) ~sign_mask else sign_mask)) orelse return null;
+                                return f.emitBinary(ar, blk, if (kind == .fabs_vec) .bit_and else .bit_xor, .i64, src, mask_v);
+                            },
                             .rev64 => {
                                 if (sz == 0) return f.appendInst(ar, blk, .{ .op = .bswap, .ty = .i64, .flags = Opcode.bswap.defaultFlags(), .arg0 = src });
                                 if (sz == 2) {

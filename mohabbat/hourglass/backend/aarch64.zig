@@ -45,6 +45,8 @@ pub const Cond = enum(u4) {
     ne = 0x1,
     cs = 0x2, // uge
     cc = 0x3, // ult
+    mi = 0x4, // negative (N==1)
+    pl = 0x5, // non-negative (N==0)
     hi = 0x8, // ugt
     ls = 0x9, // ule
     ge = 0xA, // sge

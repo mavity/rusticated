@@ -423,8 +423,8 @@ pub fn emitStore16Base0(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, base:
         buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
 }
 
-/// `shl`/`shr`/`sar dst, cl` (32-bit or 64-bit)
-/// reg_op: 4 = shl, 5 = shr (logical), 7 = sar (arithmetic)
+/// `shl`/`shr`/`sar`/`rol`/`ror dst, cl` (32-bit or 64-bit)
+/// reg_op: 0 = rol, 1 = ror, 4 = shl, 5 = shr (logical), 7 = sar (arithmetic)
 pub fn emitShiftCl(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, dst: Reg, reg_op: u3) bool {
     const r = rex(if (is_64) 1 else 0, .rax, dst);
     if (is_64 or r != 0x40) {
@@ -432,6 +432,53 @@ pub fn emitShiftCl(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: boo
     }
     return buf.emitU8(arena, 0xD3) and
         buf.emitU8(arena, modrm(0b11, reg_op, @truncate(dst.low3())));
+}
+
+/// `bsr dst, src` (32-bit or 64-bit; sets ZF=1 if src==0)
+pub fn emitBsr(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, dst: Reg, src: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, dst, src);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0xBD) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `bsf dst, src` (32-bit or 64-bit; sets ZF=1 if src==0)
+pub fn emitBsf(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, dst: Reg, src: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, dst, src);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0xBC) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `popcnt dst, src` (32-bit or 64-bit)
+pub fn emitPopcnt(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, dst: Reg, src: Reg) bool {
+    if (!buf.emitU8(arena, 0xF3)) return false;
+    const r = rex(if (is_64) 1 else 0, dst, src);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0xB8) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), @truncate(src.low3())));
+}
+
+/// `cdq` (32-bit) or `cqo` (64-bit): sign-extend `eax/rax` into `edx:eax` / `rdx:rax`
+pub fn emitCqoCdq(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool) bool {
+    if (is_64 and !buf.emitU8(arena, 0x48)) return false;
+    return buf.emitU8(arena, 0x99);
+}
+
+/// `div`/`idiv rhs` (32-bit or 64-bit): divides `rdx:rax` by `rhs` -> quotient in `rax`, remainder in `rdx`
+pub fn emitDiv(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, is_signed: bool, rhs: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, .rax, rhs);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0xF7) and
+        buf.emitU8(arena, modrm(0b11, if (is_signed) 7 else 6, @truncate(rhs.low3())));
 }
 
 /// `ret`
