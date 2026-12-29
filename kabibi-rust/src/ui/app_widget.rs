@@ -66,6 +66,7 @@ pub enum AppEffect {
     SaveEditor,
     SaveAndCloseEditor,
     WizardCompleted { tag: String, value: String },
+    WizardCancelled { tag: String },
 }
 
 /// Composite root UI coordinator implementing `ui::Widget`.
@@ -530,9 +531,10 @@ impl Widget for AppWidget {
             let h = shell_sz.h.max(dlg_sz.h + 3).min(max_h);
             return Size { w: max_w, h };
         }
-        if self.wizard.is_some() {
+        if let Some(wiz) = &self.wizard {
             let shell_sz = self.shell.measure(c);
-            let h = shell_sz.h.max(14).min(max_h);
+            let wiz_sz = wiz.box_size(max_w, max_h);
+            let h = shell_sz.h.max(wiz_sz.h + 3).min(max_h);
             return Size { w: max_w, h };
         }
         self.shell.measure(c)
@@ -578,12 +580,15 @@ impl Widget for AppWidget {
                 }
             }
         }
-        if self.wizard.is_some() && shell_buf.width > 0 && shell_buf.height > 0 {
-            let needed_h = h.min(14);
-            if !self.panels_visible && shell_buf.height < needed_h {
-                let mut expanded = CellBuf::new(shell_buf.width, needed_h);
-                expanded.blit(&shell_buf, 0, 0);
-                shell_buf = expanded;
+        if let Some(wiz) = &self.wizard {
+            if shell_buf.width > 0 && shell_buf.height > 0 {
+                let wiz_sz = wiz.box_size(shell_buf.width, h);
+                let needed_h = h.min(wiz_sz.h + 3);
+                if !self.panels_visible && shell_buf.height < needed_h {
+                    let mut expanded = CellBuf::new(shell_buf.width, needed_h);
+                    expanded.blit(&shell_buf, 0, 0);
+                    shell_buf = expanded;
+                }
             }
         }
 
@@ -630,12 +635,11 @@ impl Widget for AppWidget {
             }
         }
 
-        if let Some(wiz) = self.wizard.as_ref() {
+        if let Some(wiz) = self.wizard.as_mut() {
             if shell_buf.width > 0 && shell_buf.height > 0 {
                 let sw = shell_buf.width;
                 let sh = shell_buf.height;
-                wiz.render_overlay(&mut shell_buf, sw, sh);
-                cursor.visible = false;
+                cursor = wiz.render_overlay(&mut shell_buf, &mut self.compositor, ctx, sw, sh);
             }
         }
 
@@ -721,7 +725,8 @@ impl Widget for AppWidget {
                             .push(AppEffect::WizardCompleted { tag, value });
                     }
                     WizardOutcome::Cancelled => {
-                        self.on_shell_command_finished();
+                        self.pending_effects
+                            .push(AppEffect::WizardCancelled { tag });
                     }
                 }
             }

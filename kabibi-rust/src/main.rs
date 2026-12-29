@@ -331,6 +331,80 @@ fn build_coreutil_env(cwd: &str, cols: usize, rows: usize) -> std::collections::
     env
 }
 
+#[derive(Default)]
+struct ModelWizardDraft {
+    provider: String,
+    model: String,
+    endpoint: String,
+    api_key: String,
+}
+
+impl ModelWizardDraft {
+    fn default_model(provider: &str) -> &'static str {
+        match provider {
+            "openai" => "gpt-4o",
+            "anthropic" => "claude-3-7-sonnet-latest",
+            "ollama" => "llama3.2",
+            _ => "gemini-2.5-flash",
+        }
+    }
+
+    fn default_endpoint(provider: &str) -> &'static str {
+        match provider {
+            "openai" => "https://api.openai.com/v1",
+            "anthropic" => "https://api.anthropic.com/v1",
+            "ollama" => "http://127.0.0.1:11434/v1",
+            _ => "https://generativelanguage.googleapis.com/v1beta",
+        }
+    }
+
+    fn env_key_hint(provider: &str) -> &'static str {
+        match provider {
+            "openai" => "Leave empty to use OPENAI_API_KEY",
+            "anthropic" => "Leave empty to use ANTHROPIC_API_KEY",
+            "ollama" => "Optional for local Ollama (press Enter to skip)",
+            _ => "Leave empty to use GEMINI_API_KEY",
+        }
+    }
+
+    fn completed_rows(&self, include_key: bool) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        if !self.provider.is_empty() {
+            rows.push((String::from("Provider"), self.provider.clone()));
+        }
+        if !self.model.is_empty() {
+            rows.push((String::from("Model"), self.model.clone()));
+        }
+        if !self.endpoint.is_empty() {
+            rows.push((String::from("Endpoint"), self.endpoint.clone()));
+        }
+        if include_key {
+            rows.push((
+                String::from("API Key"),
+                ui::wizard::mask_secret(&self.api_key),
+            ));
+        }
+        rows
+    }
+
+    fn format_transcript(&self, include_key: bool, footer: &str) -> String {
+        let mut out = String::new();
+        for (k, v) in self.completed_rows(include_key) {
+            out.push_str(&format!("\x1b[32m✓\x1b[0m {k:<9}: {v}\n"));
+        }
+        out.push_str(footer);
+        out.push('\n');
+        out
+    }
+
+    fn clear(&mut self) {
+        self.provider.clear();
+        self.model.clear();
+        self.endpoint.clear();
+        self.api_key.clear();
+    }
+}
+
 async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let _raw_guard = RawModeGuard::new();
 
@@ -362,8 +436,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let mut active_cmd_text = String::new();
     let mut interrupt_sent = false;
     let mut ai_config = ai::ModelConfig::load_from_disk().await;
-    let mut wizard_provider = String::new();
-    let mut wizard_model = String::new();
+    let mut model_wizard = ModelWizardDraft::default();
     let mut pending_rebase_todo: Option<(String, String, String)> = None; // (cwd, onto, todo_path)
     let mut ai_history: Vec<(String, String)> = Vec::new();
     let mut completion_gen: u64 = 0;
@@ -536,66 +609,123 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 AppEffect::WizardCompleted { tag, value } => {
                     match tag.as_str() {
                         "model_provider" => {
-                            wizard_provider = value.to_lowercase();
-                            let default_model = match wizard_provider.as_str() {
-                                "anthropic" => "claude-3-7-sonnet-latest",
-                                "gemini" => "gemini-2.5-pro",
-                                _ => "gpt-4o",
-                            };
-                            host.root.wizard = Some(ui::wizard::WizardWidget::text(
-                                "model_name",
-                                "AI Model Setup (2/3)",
-                                format!("Enter model name for {wizard_provider}:"),
-                                default_model,
-                                default_model,
-                            ));
+                            model_wizard.clear();
+                            model_wizard.provider = value.to_lowercase();
+                            let default_model = ModelWizardDraft::default_model(&model_wizard.provider);
+                            host.root.wizard = Some(
+                                ui::wizard::WizardWidget::text(
+                                    "model_name",
+                                    "AI Model Setup — Model",
+                                    format!("Model name for {}:", model_wizard.provider),
+                                    default_model,
+                                    default_model,
+                                )
+                                .with_completed(model_wizard.completed_rows(false)),
+                            );
                         }
                         "model_name" => {
-                            wizard_model = value;
-                            host.root.wizard = Some(ui::wizard::WizardWidget::secret(
-                                "model_apikey",
-                                "AI Model Setup (3/3)",
-                                format!("Enter API key for {wizard_provider}/{wizard_model}:"),
-                                "sk-...",
-                            ));
+                            let trimmed = value.trim();
+                            model_wizard.model = if trimmed.is_empty() {
+                                ModelWizardDraft::default_model(&model_wizard.provider).to_string()
+                            } else {
+                                trimmed.to_string()
+                            };
+                            let default_ep = ModelWizardDraft::default_endpoint(&model_wizard.provider);
+                            host.root.wizard = Some(
+                                ui::wizard::WizardWidget::text(
+                                    "model_endpoint",
+                                    "AI Model Setup — Endpoint",
+                                    format!("API base URL for {}:", model_wizard.provider),
+                                    default_ep,
+                                    default_ep,
+                                )
+                                .with_completed(model_wizard.completed_rows(false)),
+                            );
+                        }
+                        "model_endpoint" => {
+                            let trimmed = value.trim();
+                            model_wizard.endpoint = if trimmed.is_empty() {
+                                ModelWizardDraft::default_endpoint(&model_wizard.provider).to_string()
+                            } else {
+                                trimmed.to_string()
+                            };
+                            let hint = ModelWizardDraft::env_key_hint(&model_wizard.provider);
+                            host.root.wizard = Some(
+                                ui::wizard::WizardWidget::secret(
+                                    "model_apikey",
+                                    "AI Model Setup — API Key",
+                                    format!("API key for {}/{}:", model_wizard.provider, model_wizard.model),
+                                    hint,
+                                )
+                                .with_completed(model_wizard.completed_rows(false)),
+                            );
                         }
                         "model_apikey" => {
-                            let endpoint = match wizard_provider.as_str() {
-                                "anthropic" => "https://api.anthropic.com/v1/messages",
-                                "gemini" => "https://generativelanguage.googleapis.com/v1beta",
-                                _ => "https://api.openai.com/v1/chat/completions",
-                            };
-                            let cmd = format!("{wizard_provider} {wizard_model} {endpoint} {value}");
+                            model_wizard.api_key = value.trim().to_string();
+                            host.root.wizard = Some(
+                                ui::wizard::WizardWidget::confirm(
+                                    "model_confirm",
+                                    "AI Model Setup — Confirm",
+                                    "Save this configuration to ~/.kabibi/config.json?",
+                                    true,
+                                )
+                                .with_completed(model_wizard.completed_rows(true)),
+                            );
+                        }
+                        "model_confirm" => {
                             let bid = host.root.shell.push_block(
                                 BlockKind::Command,
                                 "/model",
                                 BlockStatus::Active,
                             );
-                            match ai::ModelConfig::parse_command(&cmd) {
-                                Ok(cfg) => {
-                                    ai_config = cfg;
-                                    let saved_note = match ai_config.save_to_disk().await {
-                                        Ok(p) => format!(" (saved to {p})"),
-                                        Err(_) => String::new(),
-                                    };
-                                    host.root.shell.append_output(
-                                        bid,
-                                        &format!(
-                                            "Model configured: {}{saved_note}\n",
-                                            ai_config.summary()
-                                        ),
-                                    );
-                                    host.root.shell.finish_block(bid, 0);
-                                }
-                                Err(e) => {
-                                    host.root.shell.append_output(bid, &format!("{e}\n"));
-                                    host.root.shell.finish_block(bid, 1);
-                                }
+                            if value == "yes" {
+                                let cfg = ai::ModelConfig {
+                                    provider: model_wizard.provider.clone(),
+                                    model: model_wizard.model.clone(),
+                                    endpoint: model_wizard.endpoint.clone(),
+                                    api_key: model_wizard.api_key.clone(),
+                                };
+                                ai_config = cfg;
+                                let footer = match ai_config.save_to_disk().await {
+                                    Ok(p) => format!("\x1b[32m✓\x1b[0m Saved    : {p}"),
+                                    Err(e) => format!("\x1b[33m!\x1b[0m Active in session (not saved: {e})"),
+                                };
+                                let summary = model_wizard.format_transcript(true, &footer);
+                                host.root.shell.append_output(bid, &summary);
+                                host.root.shell.finish_block(bid, 0);
+                            } else {
+                                let footer = format!(
+                                    "\x1b[33m✗\x1b[0m Cancelled — kept {}",
+                                    ai_config.summary()
+                                );
+                                let summary = model_wizard.format_transcript(true, &footer);
+                                host.root.shell.append_output(bid, &summary);
+                                host.root.shell.finish_block(bid, 1);
                             }
+                            model_wizard.clear();
                             host.root.on_shell_command_finished();
                         }
                         _ => {}
                     }
+                }
+                AppEffect::WizardCancelled { tag } => {
+                    if tag.starts_with("model_") {
+                        let bid = host.root.shell.push_block(
+                            BlockKind::Command,
+                            "/model",
+                            BlockStatus::Active,
+                        );
+                        let include_key = tag == "model_confirm";
+                        let footer = format!(
+                            "\x1b[33m✗\x1b[0m Cancelled — kept {}",
+                            ai_config.summary()
+                        );
+                        let summary = model_wizard.format_transcript(include_key, &footer);
+                        host.root.shell.append_output(bid, &summary);
+                        host.root.shell.finish_block(bid, 1);
+                        model_wizard.clear();
+                    }
+                    host.root.on_shell_command_finished();
                 }
                 AppEffect::RequestCompletion => {
                     completion_gen += 1;
@@ -945,14 +1075,16 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     if line.starts_with("/model") {
                         let args = line.strip_prefix("/model").unwrap_or("").trim();
                         if args.is_empty() {
+                            model_wizard.clear();
                             host.root.wizard = Some(ui::wizard::WizardWidget::choose(
                                 "model_provider",
-                                "AI Model Setup (1/3)",
+                                "AI Model Setup — Provider",
                                 format!("Current: {} — choose provider:", ai_config.summary()),
                                 vec![
+                                    String::from("Gemini"),
                                     String::from("OpenAI"),
                                     String::from("Anthropic"),
-                                    String::from("Gemini"),
+                                    String::from("Ollama"),
                                 ],
                             ));
                             continue;

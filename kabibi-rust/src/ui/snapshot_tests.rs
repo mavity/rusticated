@@ -433,14 +433,25 @@ fn test_in_process_pipeline_pager_wizard_and_git_color() {
         Some(WizardOutcome::Submitted(String::from("Anthropic")))
     );
 
-    // Regression test: `/model` wizard must visibly render in humble-stack mode (panels hidden)
+    // Regression test: `/model` wizard renders completed choices trail + opaque box in humble-stack mode
+    assert_eq!(crate::ui::wizard::mask_secret("sk-1234567890abcd"), "sk-1••••abcd");
+    assert_eq!(crate::ui::wizard::mask_secret(""), "(env / none)");
+
     let mut app = AppWidget::new("/work", false, false, Some("፧"));
-    app.wizard = Some(WizardWidget::choose(
-        "model_provider",
-        "AI Model Setup (1/3)",
-        "Choose provider:",
-        vec![String::from("OpenAI"), String::from("Anthropic"), String::from("Gemini")],
-    ));
+    app.wizard = Some(
+        WizardWidget::confirm(
+            "model_confirm",
+            "AI Model Setup — Confirm",
+            "Save this configuration to ~/.kabibi/config.json?",
+            true,
+        )
+        .with_completed(vec![
+            (String::from("Provider"), String::from("openai")),
+            (String::from("Model"), String::from("gpt-4o")),
+            (String::from("Endpoint"), String::from("https://api.openai.com/v1")),
+            (String::from("API Key"), String::from("sk-1••••abcd")),
+        ]),
+    );
     let mut host = Host::new(app, HostHandle::new());
     let _ = host.run_frame(80, 24);
     let buf = host.last_buffer();
@@ -452,8 +463,39 @@ fn test_in_process_pipeline_pager_wizard_and_git_color() {
         screen.push('\n');
     }
     assert!(buf.height >= 14, "wizard must expand humble-stack height, got {}", buf.height);
-    assert!(screen.contains("AI Model Setup (1/3)"), "wizard title missing:\n{screen}");
-    assert!(screen.contains("OpenAI"), "wizard options missing:\n{screen}");
+    assert!(screen.contains("AI Model Setup"), "wizard title missing:\n{screen}");
+    assert!(screen.contains("Confirm"), "wizard step label missing:\n{screen}");
+    assert!(screen.contains("✓ Provider"), "completed provider missing:\n{screen}");
+    assert!(screen.contains("gpt-4o"), "completed model missing:\n{screen}");
+    assert!(screen.contains("sk-1••••abcd"), "masked secret missing:\n{screen}");
+
+    // Typing step in WizardWidget reuses TextInput and emits a visible hardware cursor inside the field
+    let mut app_txt = AppWidget::new("/work", false, false, Some("፧"));
+    let mut wiz_sec = WizardWidget::secret(
+        "model_apikey",
+        "AI Model Setup — API Key",
+        "API key:",
+        "Enter key",
+    );
+    wiz_sec.handle_event(&Event::Key(KeyEvent::char('s')));
+    wiz_sec.handle_event(&Event::Key(KeyEvent::char('k')));
+    app_txt.wizard = Some(wiz_sec);
+    let mut host_txt = Host::new(app_txt, HostHandle::new());
+    let ansi_txt = host_txt.run_frame(80, 24);
+    assert!(
+        ansi_txt.contains("\x1b[?25h"),
+        "typing wizard step must show hardware cursor"
+    );
+    let sec_buf = host_txt.last_buffer();
+    let mut sec_screen = String::new();
+    for y in 0..sec_buf.height {
+        for x in 0..sec_buf.width {
+            sec_screen.push_str(&sec_buf.get(x as i32, y as i32).grapheme);
+        }
+        sec_screen.push('\n');
+    }
+    assert!(sec_screen.contains("••"), "secret TextInput must mask typed chars:\n{sec_screen}");
+    assert!(!sec_screen.contains("sk"), "secret TextInput must not leak raw chars:\n{sec_screen}");
 
     // Multiline RouteIncomplete continuation: Enter on unclosed quote appends newline instead of submitting
     let mut sh = crate::ui::shell_widget::ShellWidget::new("/work", false, Some("፧"));

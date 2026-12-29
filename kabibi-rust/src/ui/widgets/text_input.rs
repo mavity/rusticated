@@ -29,6 +29,8 @@ pub struct TextInput {
     pub allow_newlines: bool,
     pub ctrl_a_home: bool,
     pub max_lines: usize,
+    pub mask_char: Option<char>,
+    pub placeholder: String,
     pub style_input: Option<Box<dyn Fn(&str) -> Vec<Style>>>,
     pub submitted: Option<String>,
 }
@@ -56,6 +58,8 @@ impl TextInput {
             allow_newlines: false,
             ctrl_a_home: false,
             max_lines: 0,
+            mask_char: None,
+            placeholder: String::new(),
             style_input: None,
             submitted: None,
         }
@@ -289,26 +293,34 @@ impl TextInput {
 
         let mut cur_x = col;
         let mut cur_y = row;
-        for (idx, &ch) in self.value.iter().enumerate() {
-            if idx == self.cursor {
+        if self.value.is_empty() && !self.placeholder.is_empty() {
+            let ph_style = Style::new(Color(0x6B7280), blank_style.background(), 0);
+            for ch in self.placeholder.chars() {
+                put_ch(&mut rows, &mut soft_wraps, &mut row, &mut col, ch, ph_style);
+            }
+        } else {
+            for (idx, &ch) in self.value.iter().enumerate() {
+                if idx == self.cursor {
+                    cur_x = col;
+                    cur_y = row;
+                }
+                let mut st = per_char_styles
+                    .get(idx)
+                    .copied()
+                    .filter(|s| s.0 != 0)
+                    .unwrap_or(default_style);
+                if let Some((s, e)) = sel {
+                    if idx >= s && idx < e {
+                        st = selected_style;
+                    }
+                }
+                let shown = self.mask_char.unwrap_or(ch);
+                put_ch(&mut rows, &mut soft_wraps, &mut row, &mut col, shown, st);
+            }
+            if self.cursor >= self.value.len() {
                 cur_x = col;
                 cur_y = row;
             }
-            let mut st = per_char_styles
-                .get(idx)
-                .copied()
-                .filter(|s| s.0 != 0)
-                .unwrap_or(default_style);
-            if let Some((s, e)) = sel {
-                if idx >= s && idx < e {
-                    st = selected_style;
-                }
-            }
-            put_ch(&mut rows, &mut soft_wraps, &mut row, &mut col, ch, st);
-        }
-        if self.cursor >= self.value.len() {
-            cur_x = col;
-            cur_y = row;
         }
         if cur_x >= w {
             cur_x = w - 1;
