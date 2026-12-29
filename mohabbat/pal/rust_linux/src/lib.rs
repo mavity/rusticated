@@ -1720,6 +1720,88 @@ extern "C" fn abi_net_accept(ov: *mut Overlapped, listener: u64) {
     }
 }
 
+unsafe fn lookup_hosts_file(name_ptr: *const u8, name_len: usize, out_ip: &mut [u8; 4]) -> bool {
+    let fd = unsafe {
+        __srk_host_syscall4(
+            NR_OPENAT,
+            AT_FDCWD as u64,
+            b"/etc/hosts\0".as_ptr() as usize as u64,
+            O_RDONLY as u64,
+            0,
+        )
+    };
+    if sys_errno(fd) != 0 {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { __srk_host_syscall3(NR_READ, fd as u64, buf.as_mut_ptr() as usize as u64, 4096) };
+    unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); }
+    if n <= 0 {
+        return false;
+    }
+    let len = n as usize;
+    let mut pos = 0usize;
+    while pos < len {
+        let line_start = pos;
+        while pos < len && buf[pos] != b'\n' {
+            pos = pos.wrapping_add(1);
+        }
+        let mut line_end = pos;
+        if pos < len {
+            pos = pos.wrapping_add(1);
+        }
+        let mut c = line_start;
+        while c < line_end {
+            if buf[c] == b'#' {
+                line_end = c;
+                break;
+            }
+            c = c.wrapping_add(1);
+        }
+        let mut p = line_start;
+        while p < line_end && (buf[p] == b' ' || buf[p] == b'\t' || buf[p] == b'\r') {
+            p = p.wrapping_add(1);
+        }
+        let ip_start = p;
+        while p < line_end && buf[p] != b' ' && buf[p] != b'\t' && buf[p] != b'\r' {
+            p = p.wrapping_add(1);
+        }
+        let ip_len = p - ip_start;
+        if ip_len == 0 || !unsafe { parse_ipv4(buf.as_ptr().add(ip_start), ip_len, out_ip) } {
+            continue;
+        }
+        while p < line_end {
+            while p < line_end && (buf[p] == b' ' || buf[p] == b'\t' || buf[p] == b'\r') {
+                p = p.wrapping_add(1);
+            }
+            let h_start = p;
+            while p < line_end && buf[p] != b' ' && buf[p] != b'\t' && buf[p] != b'\r' {
+                p = p.wrapping_add(1);
+            }
+            let h_len = p - h_start;
+            if h_len == name_len {
+                let mut eq = true;
+                let mut k = 0usize;
+                while k < name_len {
+                    let a = buf[h_start + k];
+                    let b = unsafe { *name_ptr.add(k) };
+                    let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+                    let bl = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+                    if al != bl {
+                        eq = false;
+                        break;
+                    }
+                    k = k.wrapping_add(1);
+                }
+                if eq {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn read_resolv_ns() -> [u8; 4] {
     let mut buf = [0u8; 1024];
     let fd = unsafe {
@@ -1875,7 +1957,9 @@ extern "C" fn abi_net_lookup(
         }
         return;
     }
-    if unsafe { parse_ipv4(name_ptr, name_len, &mut ip4) } {
+    if unsafe { parse_ipv4(name_ptr, name_len, &mut ip4) }
+        || unsafe { lookup_hosts_file(name_ptr, name_len, &mut ip4) }
+    {
         unsafe {
             *(out as *mut u32) = 13;
             *(out.add(4) as *mut u32) = 1;
@@ -1976,6 +2060,38 @@ extern "C" fn abi_net_lookup(
     }
 }
 
+unsafe fn fmt_proc_self_fd(fd: i32, dst: *mut u8) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let prefix = b"/proc/self/fd/";
+    let mut pos = 0usize;
+    while pos < prefix.len() {
+        unsafe { *dst.add(pos) = prefix[pos]; }
+        pos = pos.wrapping_add(1);
+    }
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    let mut v = fd as u32;
+    if v == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while v > 0 && dlen < 16 {
+            digits[dlen] = b'0' + (v % 10) as u8;
+            dlen = dlen.wrapping_add(1);
+            v /= 10;
+        }
+    }
+    while dlen > 0 {
+        dlen = dlen.wrapping_sub(1);
+        unsafe { *dst.add(pos) = digits[dlen]; }
+        pos = pos.wrapping_add(1);
+    }
+    unsafe { *dst.add(pos) = 0; }
+    true
+}
+
 extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
     let s = unsafe { state_ptr() };
     let idx = match unsafe { find_handle_idx(s, handle) } {
@@ -1985,6 +2101,29 @@ extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len
             return;
         }
     };
+    let dir_fd = unsafe { (*s).handles[idx].fd };
+    let mut link_path = [0u8; 64];
+    if !unsafe { fmt_proc_self_fd(dir_fd, link_path.as_mut_ptr()) } {
+        unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+        return;
+    }
+    let mut real_path = [0u8; 4096];
+    let rl = unsafe {
+        __srk_host_syscall4(
+            NR_READLINKAT,
+            AT_FDCWD as u64,
+            link_path.as_ptr() as usize as u64,
+            real_path.as_mut_ptr() as usize as u64,
+            4095,
+        )
+    };
+    let re = sys_errno(rl);
+    if re != 0 || rl <= 0 {
+        unsafe { complete_inline(ov, map_linux_errno(re), 0, 0); }
+        return;
+    }
+    real_path[rl as usize] = 0;
+
     let ifd_res = unsafe { __srk_host_syscall1(NR_INOTIFY_INIT1, IN_NONBLOCK | IN_CLOEXEC) };
     let ie = sys_errno(ifd_res);
     if ie != 0 {
@@ -1992,19 +2131,19 @@ extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len
         return;
     }
     let ifd = ifd_res as i32;
-    let _ = unsafe { (*s).handles[idx].fd };
     let wr = unsafe {
         __srk_host_syscall3(
             NR_INOTIFY_ADD_WATCH,
             ifd as u64,
-            b".\0".as_ptr() as usize as u64,
+            real_path.as_ptr() as usize as u64,
             IN_ALL_EVENTS,
         )
     };
-    if sys_errno(wr) != 0 {
+    let we = sys_errno(wr);
+    if we != 0 {
         unsafe {
             let _ = __srk_host_syscall1(NR_CLOSE, ifd as u64);
-            complete_inline(ov, ERROR_IO, 0, 0);
+            complete_inline(ov, map_linux_errno(we), 0, 0);
         }
         return;
     }
@@ -2443,9 +2582,6 @@ extern "C" fn abi_unsup_ov_2p(ov: *mut Overlapped, _: *const u8, _: usize, _: *c
 extern "C" fn abi_unsup_ov(ov: *mut Overlapped) {
     unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
 }
-extern "C" fn abi_unsup_ov_u64_m_u(ov: *mut Overlapped, _: u64, _: *mut u8, _: usize) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
 
 unsafe fn poll_pending_ops(s: *mut PalState) {
     let mut pfds_raw = core::mem::MaybeUninit::<[PollFd; MAX_OPS]>::uninit();
@@ -2679,24 +2815,74 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                             unsafe { complete_inline(gov, ERROR_NOENT, 0, 0); }
                         }
                     } else if kind == OP_WATCH_READ {
-                        let mut raw = [0u8; 1024];
+                        let mut raw = [0u8; 4096];
                         let rn = unsafe {
-                            __srk_host_syscall3(NR_READ, fd as u64, raw.as_mut_ptr() as usize as u64, 1024)
+                            __srk_host_syscall3(NR_READ, fd as u64, raw.as_mut_ptr() as usize as u64, 4096)
                         };
                         unsafe {
                             let _ = __srk_host_syscall1(NR_CLOSE, fd as u64);
                             free_op(s, oi);
                         }
-                        if rn > 0 && len >= 16 {
-                            unsafe {
-                                *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
-                                *(buf.add(4) as *mut u32) = 0;
-                                *(buf.add(8) as *mut u32) = 0;
-                                *(buf.add(12) as *mut u32) = 0;
-                                complete_inline(gov, 0, 0, 16);
-                            }
-                        } else {
+                        if rn <= 0 || len < 16 {
                             unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
+                        } else {
+                            let total = rn as usize;
+                            let mut pos = 0usize;
+                            let mut out_pos = 0usize;
+                            while pos.wrapping_add(16) <= total {
+                                let mask = unsafe { *(raw.as_ptr().add(pos + 4) as *const u32) };
+                                let cookie = unsafe { *(raw.as_ptr().add(pos + 8) as *const u32) };
+                                let nfield = unsafe { *(raw.as_ptr().add(pos + 12) as *const u32) } as usize;
+                                let rec_end = pos.wrapping_add(16).wrapping_add(nfield);
+                                if rec_end > total {
+                                    break;
+                                }
+                                let mut ev_flags: u32 = 0;
+                                if (mask & 0x0000_0100) != 0 { ev_flags |= 1 << 0; } // IN_CREATE
+                                if (mask & 0x0000_0002) != 0 || (mask & 0x0000_0008) != 0 { ev_flags |= 1 << 1; } // IN_MODIFY | IN_CLOSE_WRITE
+                                if (mask & 0x0000_0200) != 0 { ev_flags |= 1 << 2; } // IN_DELETE
+                                if (mask & 0x0000_0040) != 0 { ev_flags |= 1 << 3; } // IN_MOVED_FROM
+                                if (mask & 0x0000_0080) != 0 { ev_flags |= 1 << 4; } // IN_MOVED_TO
+                                if (mask & 0x0000_0004) != 0 { ev_flags |= 1 << 5; } // IN_ATTRIB
+                                if (mask & 0x4000_0000) != 0 { ev_flags |= 1 << 6; } // IN_ISDIR
+                                if (mask & 0x0000_4000) != 0 { ev_flags |= 1 << 31; } // IN_Q_OVERFLOW -> RESCAN
+                                if ev_flags == 0 {
+                                    ev_flags = 1 << 31;
+                                }
+                                let name_ptr = unsafe { raw.as_ptr().add(pos + 16) };
+                                let mut plen = 0usize;
+                                while plen < nfield && unsafe { *name_ptr.add(plen) } != 0 {
+                                    plen = plen.wrapping_add(1);
+                                }
+                                let need = 16usize.wrapping_add(plen);
+                                if out_pos.wrapping_add(need) > len {
+                                    break;
+                                }
+                                unsafe {
+                                    *(buf.add(out_pos) as *mut u32) = ev_flags;
+                                    *(buf.add(out_pos + 4) as *mut u32) = cookie;
+                                    *(buf.add(out_pos + 8) as *mut u32) = plen as u32;
+                                    *(buf.add(out_pos + 12) as *mut u32) = 0;
+                                    let mut k = 0usize;
+                                    while k < plen {
+                                        *buf.add(out_pos + 16 + k) = *name_ptr.add(k);
+                                        k = k.wrapping_add(1);
+                                    }
+                                }
+                                out_pos = out_pos.wrapping_add(need);
+                                pos = rec_end;
+                            }
+                            if out_pos == 0 {
+                                unsafe {
+                                    *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
+                                    *(buf.add(4) as *mut u32) = 0;
+                                    *(buf.add(8) as *mut u32) = 0;
+                                    *(buf.add(12) as *mut u32) = 0;
+                                    complete_inline(gov, 0, 0, 16);
+                                }
+                            } else {
+                                unsafe { complete_inline(gov, 0, 0, out_pos as u64); }
+                            }
                         }
                     } else if kind == OP_SIGNAL_WAIT {
                         let mut sinfo = [0u8; 128];

@@ -133,6 +133,7 @@ func (s *stepPrinter) done() {
 type Options struct {
 	Verbose    bool
 	RunnerMode bool
+	RustPals   bool
 	OutputPath string
 	Target     string
 }
@@ -174,6 +175,7 @@ func Main() {
 	fs := pflag.NewFlagSet("mohabbat build", pflag.ContinueOnError)
 	fs.BoolVarP(&opts.Verbose, "verbose", "v", false, "Verbose build output")
 	fs.BoolVar(&opts.RunnerMode, "runner", false, "Build payload-free Windows WASM runner")
+	fs.BoolVar(&opts.RustPals, "rust-pals", false, "Use relocation-free Rust+SRK-AOT PAL binaries instead of Zig PALs")
 	fs.StringVarP(&opts.OutputPath, "out", "o", "", "Output executable path")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: go run . [flags] <target>")
@@ -295,6 +297,7 @@ func Build(opts Options) (string, error) {
 	var (
 		compileWg         sync.WaitGroup
 		zigErr            error
+		rustPalsErr       error
 		nodeWasmErr       error
 		dotnetErr         error
 		dotnetX64Err      error
@@ -317,6 +320,9 @@ func Build(opts Options) (string, error) {
 			return
 		}
 		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
+		if zigErr == nil && opts.RustPals {
+			rustPalsErr = runZigBuild(nextDir, "rust-pals", zwasmRootPath, verbose)
+		}
 	}()
 
 	// Unified ddlj.wasm (built by `zig build hourglass`) delivers both ARM64
@@ -483,6 +489,9 @@ func Build(opts Options) (string, error) {
 	if zigErr != nil {
 		errs = append(errs, zigErr)
 	}
+	if rustPalsErr != nil {
+		errs = append(errs, fmt.Errorf("building Rust PALs: %w", rustPalsErr))
+	}
 	if nodeWasmErr != nil {
 		errs = append(errs, fmt.Errorf("node.wasm: %w", nodeWasmErr))
 	}
@@ -508,6 +517,17 @@ func Build(opts Options) (string, error) {
 	builtBins := make(map[string]string)
 	for _, def := range flatDefs {
 		if runnerMode && !strings.HasPrefix(def.Name, "runtime-") && !strings.HasPrefix(def.Name, "platform-windows-") {
+			continue
+		}
+		if opts.RustPals && strings.HasPrefix(def.Name, "platform-") {
+			srcBin := filepath.Join(zigOutDir, "components", def.Name+".bin")
+			dstBin := filepath.Join(componentsDir, def.OutFileName+".bin")
+			binPath, err := stageZigArtifact(srcBin, dstBin, 0o644)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("rust PAL %s: %w", def.Name, err))
+				continue
+			}
+			builtBins[def.OutFileName] = binPath
 			continue
 		}
 		binPath, err := finalizeZigFlatComponent(zigOutDir, componentsDir, def)
