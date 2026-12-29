@@ -38,11 +38,7 @@ std::thread_local! {
     static NEXT_CHILD_ID: Cell<u32> = Cell::new(100);
 }
 
-#[link(wasm_import_module = "env")]
-unsafe extern "C" {
-    fn fd_isatty(fd: u32) -> u32;
-    fn tty_get_size(handle: u64) -> u32;
-}
+use std::abi::imports::{fd_isatty, tty_get_size};
 
 std::thread_local! {
     static START_NS: Cell<u64> = Cell::new(0);

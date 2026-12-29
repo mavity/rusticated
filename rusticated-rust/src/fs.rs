@@ -955,7 +955,14 @@ impl File {
         }
         #[cfg(target_family = "windows")]
         {
-            false // TODO
+            #[link(name = "kernel32", kind = "raw-dylib")]
+            unsafe extern "system" {
+                fn GetConsoleMode(hConsoleHandle: usize, lpMode: *mut u32) -> i32;
+            }
+            let mut mode = 0u32;
+            // SAFETY: `self.handle` is a valid Windows handle or invalid handle sentinel;
+            // `GetConsoleMode` returns 0 for non-console/invalid handles.
+            unsafe { GetConsoleMode(self.handle as usize, &mut mode) != 0 }
         }
         #[cfg(not(any(target_family = "unix", target_family = "windows")))]
         {

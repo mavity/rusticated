@@ -508,6 +508,8 @@ pub mod imports {
         pub fn tty_set_mode(handle: u64, mode: u32);
         /// Get window size (Sync). Returns columns << 16 | rows.
         pub fn tty_get_size(handle: u64) -> u32;
+        /// Return non-zero if `fd` refers to a terminal device.
+        pub fn fd_isatty(fd: u32) -> u32;
 
         /// Fill buffer with random bytes.
         pub fn get_random(buffer_ptr: *mut u8, buffer_len: u32);

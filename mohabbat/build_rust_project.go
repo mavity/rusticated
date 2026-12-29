@@ -67,6 +67,9 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 }
 
 func isStaleSysrootCacheError(output string) bool {
+	if strings.Contains(output, "E0463") {
+		return true
+	}
 	if !strings.Contains(output, "E0152") && !strings.Contains(output, "E0460") {
 		return false
 	}

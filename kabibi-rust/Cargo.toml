@@ -4,5 +4,3 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-
-ratatui = { version = "0.30.0", default-features = false }

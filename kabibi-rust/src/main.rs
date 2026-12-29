@@ -1,21 +1,20 @@
-use ratatui::Terminal;
-use ratatui::backend::Backend;
-use ratatui::layout::Rect;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout};
-use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::io::{AsyncRead, AsyncWrite};
 use std::mem;
 use std::tty::{Tty, disable_raw_mode, enable_raw_mode, size, stderr, stdin, stdout};
 
 mod app;
+mod classifier;
 mod cli;
+mod complete;
+#[allow(dead_code)]
+mod coreutil_ctx;
 mod editor;
 mod file_ops;
 mod shell;
-mod truant;
+mod ui;
 
 use app::{App, ChatState, FileItem, Modal};
+use classifier::{InputRoute, classify_input};
 use cli::CliAction;
 use editor::{Editor, EditorOutcome};
 use shell::ShellStep;
@@ -78,14 +77,16 @@ async fn async_main() {
             std::process::exit(code);
         }
         CliAction::Piped => {
-            let code = cli::run_piped_stdin().await;
+            let code = cli::run_piped_stdin(cfg.verbose, cfg.disable_ai).await;
             std::process::exit(code);
         }
         CliAction::Edit(path) => {
             run_tui(cfg.disable_ai, Some(path)).await;
+            std::process::exit(0);
         }
         CliAction::Tui => {
             run_tui(cfg.disable_ai, None).await;
+            std::process::exit(0);
         }
     }
 }
@@ -98,22 +99,28 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let mut size_stream = size();
 
     let (width, height) = size_stream.next().await;
-    let backend = truant::TruantBackend::new(width, height);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal.clear().unwrap();
+    let mut host = ui::Host::new(width as usize, height as usize);
+    let mut was_inline = false;
 
     let mut app = App::new(disable_ai).await;
     if let Some(path) = initial_edit_path {
         app.editor = Some(Editor::open(path, true).await);
     }
 
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
-    write_all(&mut out, terminal.backend().buffer.as_bytes()).await;
-    terminal.backend_mut().buffer.clear();
+    let inline_now = !app.show_panels && app.editor.is_none() && app.modal.is_none();
+    if inline_now {
+        let frame = render_inline_shell(&mut host, &app);
+        write_all(&mut out, frame.scrollback.as_bytes()).await;
+        write_all(&mut out, frame.active.as_bytes()).await;
+        was_inline = true;
+    } else {
+        let out_ansi = render_full_screen(&host, &app);
+        write_all(&mut out, out_ansi.as_bytes()).await;
+    }
 
     while !app.should_quit {
-        let current_width = getattr_width(&terminal);
-        let current_height = getattr_height(&terminal);
+        let current_width = host.width as u16;
+        let current_height = host.height as u16;
         let inner_height = current_height.saturating_sub(2) as usize;
 
         if let Some(sentinel) = app.running_sentinel.clone() {
@@ -133,17 +140,21 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
             match ui_or_shell {
                 std::rt::Either::Left(std::rt::Either::Left((new_width, new_height))) => {
                     if new_width != current_width || new_height != current_height {
-                        terminal.backend_mut().resize(new_width, new_height);
-                        terminal.clear().unwrap();
+                        host.resize(new_width as usize, new_height as usize);
                     }
                 }
-                std::rt::Either::Left(std::rt::Either::Right((result, returned))) => {
-                    if let Ok(count) = result {
-                        if count > 0 && returned[..count].contains(&0x03) {
+                std::rt::Either::Left(std::rt::Either::Right((result, returned))) => match result {
+                    Ok(0) | Err(_) => {
+                        app.cancel_running_command();
+                        app.should_quit = true;
+                        break;
+                    }
+                    Ok(count) => {
+                        if returned[..count].contains(&0x03) {
                             app.cancel_running_command();
                         }
                     }
-                }
+                },
                 std::rt::Either::Right(step) => match step {
                     ShellStep::Output => {}
                     ShellStep::Done { exit_code, cwd } => {
@@ -158,28 +169,127 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
             match std::rt::select(size_stream.next(), input.read(Vec::with_capacity(64))).await {
                 std::rt::Either::Left((new_width, new_height)) => {
                     if new_width != current_width || new_height != current_height {
-                        terminal.backend_mut().resize(new_width, new_height);
-                        terminal.clear().unwrap();
+                        host.resize(new_width as usize, new_height as usize);
                     }
                 }
-                std::rt::Either::Right((result, returned)) => {
-                    if let Ok(count) = result {
-                        if count > 0 {
-                            handle_input(&mut app, &returned[..count], inner_height).await;
-                        }
+                std::rt::Either::Right((result, returned)) => match result {
+                    Ok(0) | Err(_) => {
+                        app.should_quit = true;
+                        break;
                     }
-                }
+                    Ok(count) => {
+                        handle_input(&mut app, &returned[..count], inner_height).await;
+                    }
+                },
             }
         }
 
-        terminal.draw(|f| draw_ui(f, &app)).unwrap();
-        write_all(&mut out, terminal.backend().buffer.as_bytes()).await;
-        terminal.backend_mut().buffer.clear();
+        let inline_now = !app.show_panels && app.editor.is_none() && app.modal.is_none();
+        if inline_now {
+            if !was_inline {
+                write_all(&mut out, b"\x1b[2J\x1b[1;1H").await;
+                host.resize(host.width, host.height);
+            }
+            let frame = render_inline_shell(&mut host, &app);
+            if !frame.scrollback.is_empty() {
+                write_all(&mut out, frame.scrollback.as_bytes()).await;
+            }
+            if !frame.active.is_empty() {
+                write_all(&mut out, frame.active.as_bytes()).await;
+            }
+            was_inline = true;
+        } else {
+            let out_ansi = render_full_screen(&host, &app);
+            write_all(&mut out, out_ansi.as_bytes()).await;
+            was_inline = false;
+        }
     }
 
     let mut clear = Vec::new();
     clear.extend_from_slice(b"\x1b[2J\x1b[1;1H\x1b[?25h\x1b[0m");
     write_all(&mut out, &clear).await;
+}
+
+/// Renders the inline shell (no alt-screen) through `ui::Host` + `CellBuf`,
+/// implementing bottom gravity and monotonic scrollback ejection.
+fn render_inline_shell(host: &mut ui::Host, app: &App) -> ui::FrameOutput {
+    let w = host.width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for block in &app.blocks {
+        lines.extend(block.render_lines());
+    }
+    let mut blocks_buf = ui::CellBuf::new(w, lines.len());
+    let block_style = ui::Style {
+        fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
+        bg: ui::Color::Default,
+        flags: 0,
+    };
+    for (row, line) in lines.iter().enumerate() {
+        blocks_buf.write_str(0, row, line, block_style);
+    }
+    ui::classify_soft_wraps(&mut blocks_buf);
+
+    let prompt_prefix = if app.chat_state == ChatState::Open {
+        "AI> "
+    } else {
+        "$ "
+    };
+    let prompt_body = if app.chat_state == ChatState::Open {
+        app.chat_input.as_str()
+    } else {
+        app.prompt.as_str()
+    };
+    let prompt_line = format!("{prompt_prefix}{prompt_body}");
+    let cursor_chars = if app.chat_state == ChatState::Open {
+        prompt_prefix.chars().count() + app.chat_input.chars().count()
+    } else {
+        prompt_prefix.chars().count() + app.prompt_cursor
+    };
+
+    let footer_text = if let Some(ref msg) = app.status_msg {
+        format!(" {msg} ")
+    } else if app.running_sentinel.is_some() {
+        String::from(" [running] Press ^C to interrupt ")
+    } else {
+        String::from(" ^O Panels  F4 Edit  F5 Copy  F6 Move  F7 Mkdir  F8 Del  ^Q Quit ")
+    };
+
+    let mut chrome_buf = ui::CellBuf::new(w, 2);
+    let prompt_style = if app.chat_state == ChatState::Open {
+        ui::Style {
+            fg: ui::Color::Rgb(0xff, 0xff, 0xff),
+            bg: ui::Color::Default,
+            flags: ui::cellbuf::STYLE_BOLD,
+        }
+    } else {
+        match classify_input(&app.prompt, app.disable_ai) {
+            InputRoute::Shell | InputRoute::Builtin | InputRoute::Incomplete => ui::Style {
+                fg: ui::Color::Rgb(0x7a, 0xc7, 0xe8),
+                bg: ui::Color::Default,
+                flags: 0,
+            },
+            InputRoute::Empty | InputRoute::Ai => ui::Style {
+                fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
+                bg: ui::Color::Default,
+                flags: 0,
+            },
+        }
+    };
+    let footer_style = ui::Style {
+        fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+        bg: ui::Color::Rgb(0x2a, 0x2f, 0x36),
+        flags: 0,
+    };
+    chrome_buf.write_str(0, 0, &prompt_line, prompt_style);
+    chrome_buf.fill_rect(0, 1, w, 1, footer_style);
+    chrome_buf.write_str(0, 1, &footer_text, footer_style);
+
+    let cursor = ui::CursorPos {
+        x: cursor_chars.min(w.saturating_sub(1)),
+        y: 0,
+        visible: true,
+    };
+    host.render_frame(&blocks_buf, &chrome_buf, cursor)
 }
 
 async fn write_all(out: &mut Tty, bytes: &[u8]) {
@@ -195,250 +305,355 @@ async fn write_all(out: &mut Tty, bytes: &[u8]) {
     }
 }
 
-fn draw_ui(f: &mut ratatui::Frame, app: &App) {
-    let area = f.area();
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
+/// Renders full-viewport views (dual file panels, AI chat sidebar, F4 editor,
+/// F5–F8 modals) directly onto `ui::CellBuf` without alternate screen or `ratatui`.
+fn render_full_screen(host: &ui::Host, app: &App) -> String {
+    let w = host.width.max(1);
+    let h = host.height.max(1);
 
-    if let Some(ref editor) = app.editor {
-        editor.draw(f, area);
-        return;
+    let (buf, cursor) = if let Some(ref editor) = app.editor {
+        editor.render_cellbuf(w, h)
+    } else {
+        render_panels_cellbuf(w, h, app)
+    };
+
+    let mut out = String::from("\x1b[1;1H");
+    out.push_str(&ui::to_ansi(buf.sub_buf(0, h)));
+    out.push_str(&format!("\x1b[{};{}H", cursor.y + 1, cursor.x + 1));
+    if cursor.visible {
+        out.push_str("\x1b[?25h");
+    } else {
+        out.push_str("\x1b[?25l");
     }
+    out
+}
+
+fn render_panels_cellbuf(w: usize, h: usize, app: &App) -> (ui::CellBuf, ui::CursorPos) {
+    let base_bg = ui::Style {
+        fg: ui::Color::Rgb(0xc0, 0xc0, 0xc0),
+        bg: ui::Color::Rgb(0x00, 0x00, 0x00),
+        flags: 0,
+    };
+    let mut buf = ui::CellBuf::filled(w, h, base_bg);
 
     let prompt_prefix = if app.chat_state == ChatState::Open {
         "AI> "
     } else {
         "$ "
     };
-    let prompt_content = if app.chat_state == ChatState::Open {
-        format!("{}{}▏", prompt_prefix, app.chat_input)
+    let prompt_body = if app.chat_state == ChatState::Open {
+        app.chat_input.as_str()
     } else {
-        let b_idx = app
-            .prompt
-            .char_indices()
-            .nth(app.prompt_cursor)
-            .map(|(i, _)| i)
-            .unwrap_or(app.prompt.len());
-        format!(
-            "{}{}▏{}",
-            prompt_prefix,
-            &app.prompt[..b_idx],
-            &app.prompt[b_idx..]
-        )
+        app.prompt.as_str()
     };
-    let prompt_height = prompt_line_count(area.width, prompt_content.chars().count());
-    let status_height = if area.height > prompt_height + 1 { 1u16 } else { 0u16 };
-    let bottom_reserved = prompt_height.saturating_add(status_height);
+    let prompt_line = format!("{prompt_prefix}{prompt_body}");
+    let prompt_h = prompt_line_count(w as u16, prompt_line.chars().count()) as usize;
+    let status_h = usize::from(h > prompt_h + 1);
+    let bottom_reserved = (prompt_h + status_h).min(h);
 
-    let panel_top_margin = 1u16;
-    let plume_footer_lines = 4u16;
-    let panel_reserved_bottom = bottom_reserved.saturating_add(plume_footer_lines);
-    let panel_height = area
-        .height
-        .saturating_sub(panel_top_margin)
-        .saturating_sub(panel_reserved_bottom)
-        .max(1);
-    let overlay_area = Rect {
-        x: area.x,
-        y: area.y.saturating_add(panel_top_margin),
-        width: area.width,
-        height: panel_height,
-    };
-    let status_area = Rect {
-        x: area.x,
-        y: area.y + area.height.saturating_sub(bottom_reserved),
-        width: area.width,
-        height: status_height,
-    };
-    let prompt_area = Rect {
-        x: area.x,
-        y: area.y + area.height.saturating_sub(prompt_height),
-        width: area.width,
-        height: prompt_height,
-    };
-    let plume_area = Rect {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: area.height.saturating_sub(bottom_reserved),
-    };
-
-    let plume_canvas = Paragraph::new(bottom_aligned_plume_text(app, plume_area.height))
-        .style(Style::default().bg(Color::Black).fg(Color::Gray));
-    f.render_widget(plume_canvas, plume_area);
+    // Bottom-aligned plume history background.
+    let plume_h = h.saturating_sub(bottom_reserved);
+    let plume_text = bottom_aligned_plume_text(app, plume_h as u16);
+    for (row, line) in plume_text.split('\n').take(plume_h).enumerate() {
+        buf.write_str(0, row, line, base_bg);
+    }
 
     if app.show_panels {
-        let chat_full_width = sidebar_chat_width(area.width);
-        let peek_width = if app.disable_ai {
-            0u16
+        let panel_top = usize::from(h > bottom_reserved + 2);
+        let plume_footer_lines = 4usize;
+        let panel_h = h
+            .saturating_sub(panel_top)
+            .saturating_sub(bottom_reserved + plume_footer_lines)
+            .max(1);
+
+        let chat_full_w = sidebar_chat_width(w as u16) as usize;
+        let peek_w = if app.disable_ai {
+            0usize
         } else {
-            8u16.min(area.width.saturating_sub(2)).max(1)
+            8usize.min(w.saturating_sub(2)).max(1)
         };
-        let (files_area, chat_rect) = if app.chat_state == ChatState::Open && !app.disable_ai {
-            let files_width = overlay_area.width.saturating_sub(chat_full_width).max(2);
-            (
-                Rect {
-                    x: overlay_area.x,
-                    y: overlay_area.y,
-                    width: files_width,
-                    height: overlay_area.height,
-                },
-                Some(Rect {
-                    x: overlay_area.x.saturating_add(files_width),
-                    y: overlay_area.y,
-                    width: chat_full_width,
-                    height: overlay_area.height,
-                }),
-            )
-        } else if peek_width > 0 {
-            let files_width = overlay_area.width.saturating_sub(peek_width).max(2);
-            (
-                Rect {
-                    x: overlay_area.x,
-                    y: overlay_area.y,
-                    width: files_width,
-                    height: overlay_area.height,
-                },
-                Some(Rect {
-                    x: overlay_area.x.saturating_add(files_width),
-                    y: overlay_area.y,
-                    width: chat_full_width,
-                    height: overlay_area.height,
-                }),
-            )
+        let (files_w, chat_x, chat_w) = if app.chat_state == ChatState::Open && !app.disable_ai {
+            let fw = w.saturating_sub(chat_full_w).max(2);
+            (fw, fw, chat_full_w.min(w.saturating_sub(fw)))
+        } else if peek_w > 0 {
+            let fw = w.saturating_sub(peek_w).max(2);
+            (fw, fw, w.saturating_sub(fw))
         } else {
-            (overlay_area, None)
+            (w, w, 0)
         };
 
-        let panel_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
-            .split(files_area);
-
-        draw_file_panel(
-            f,
-            panel_chunks[0],
+        let left_w = files_w / 2;
+        let right_w = files_w.saturating_sub(left_w);
+        draw_file_panel_buf(
+            &mut buf,
+            0,
+            panel_top,
+            left_w,
+            panel_h,
             &app.left_files,
             app.left_selected,
             app.active_pane == 0,
             &dir_title_name(&app.current_left_dir),
         );
-        draw_file_panel(
-            f,
-            panel_chunks[1],
+        draw_file_panel_buf(
+            &mut buf,
+            left_w,
+            panel_top,
+            right_w,
+            panel_h,
             &app.right_files,
             app.right_selected,
             app.active_pane == 1,
             &dir_title_name(&app.current_right_dir),
         );
 
-        if let Some(chat_rect) = chat_rect {
-            let chat_inner = chat_inner_area(chat_rect, app.chat_state == ChatState::Open);
-            let chat_text_width = chat_inner.width.saturating_sub(1).max(1);
-            let wrapped_chat_lines =
-                wrap_lines(chat_messages_with_input(app), chat_text_width as usize);
-            let visible_chat_lines = chat_inner.height.max(1) as usize;
-            let start = chat_view_start(
-                wrapped_chat_lines.len(),
-                visible_chat_lines,
-                app.chat_scroll,
-            );
-            let end = (start + visible_chat_lines).min(wrapped_chat_lines.len());
-            let mut visible = wrapped_chat_lines[start..end].join("\n");
-            if !visible.is_empty() {
-                visible.push('\n');
-            }
-
-            f.render_widget(
-                Block::default().style(Style::default().bg(Color::DarkGray).fg(Color::White)),
-                chat_rect,
-            );
-            let chat_title = if app.chat_state == ChatState::Open {
-                " AI Chat "
-            } else {
-                " AI> "
-            };
-            let chat_borders = if app.chat_state == ChatState::Open {
-                Borders::ALL
-            } else {
-                Borders::LEFT | Borders::TOP | Borders::BOTTOM
-            };
-            let chat_title_style = if app.active_pane == 2 {
-                Style::default().bg(Color::Yellow).fg(Color::DarkGray)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            f.render_widget(
-                Block::default()
-                    .borders(chat_borders)
-                    .title(ratatui::text::Line::from(chat_title).style(chat_title_style))
-                    .border_style(Style::default().fg(Color::Indexed(242)))
-                    .style(Style::default().bg(Color::DarkGray).fg(Color::White)),
-                chat_rect,
-            );
-
-            let chat_text_area = Rect {
-                x: chat_inner.x,
-                y: chat_inner.y,
-                width: chat_inner.width.saturating_sub(1).max(1),
-                height: chat_inner.height,
-            };
-            let chat_paragraph = Paragraph::new(visible)
-                .style(Style::default().bg(Color::DarkGray).fg(Color::White))
-                .wrap(Wrap { trim: false });
-            f.render_widget(chat_paragraph, chat_text_area);
-
-            render_scrollbar(
-                f,
-                wrapped_chat_lines.len(),
-                visible_chat_lines,
-                start,
-                Rect {
-                    x: chat_inner.x + chat_inner.width.saturating_sub(1),
-                    y: chat_inner.y,
-                    width: 1,
-                    height: chat_inner.height,
-                },
-            );
+        if chat_w >= 2 {
+            draw_chat_panel_buf(&mut buf, chat_x, panel_top, chat_w, panel_h, app);
         }
     }
 
-    if status_height > 0 {
+    if status_h > 0 {
+        let status_y = h.saturating_sub(bottom_reserved);
+        let status_style = ui::Style {
+            fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+            bg: ui::Color::Rgb(0x2a, 0x2f, 0x36),
+            flags: 0,
+        };
         let status_text = if let Some(ref msg) = app.status_msg {
-            format!(" {} ", msg)
+            format!(" {msg} ")
         } else if app.running_sentinel.is_some() {
             String::from(" [running] Press ^C to interrupt ")
         } else {
             String::from(" F4 Edit  F5 Copy  F6 Move  F7 Mkdir  F8 Del  ^O Panels  ^Q Quit ")
         };
-        f.render_widget(
-            Paragraph::new(status_text)
-                .style(Style::default().bg(Color::Indexed(236)).fg(Color::Yellow)),
-            status_area,
-        );
+        buf.fill_rect(0, status_y, w, 1, status_style);
+        buf.write_str(0, status_y, &status_text, status_style);
     }
 
-    let prompt_paragraph = Paragraph::new(prompt_content)
-        .style(Style::default().bg(Color::Black).fg(Color::White))
-        .wrap(Wrap { trim: false });
-    f.render_widget(prompt_paragraph, prompt_area);
+    let prompt_y = h.saturating_sub(prompt_h);
+    let prompt_style = ui::Style {
+        fg: ui::Color::Rgb(0xff, 0xff, 0xff),
+        bg: ui::Color::Rgb(0x00, 0x00, 0x00),
+        flags: ui::cellbuf::STYLE_BOLD,
+    };
+    buf.fill_rect(0, prompt_y, w, prompt_h, prompt_style);
+    buf.write_str(0, prompt_y, &prompt_line, prompt_style);
+
+    let mut cursor = ui::CursorPos {
+        x: if app.chat_state == ChatState::Open {
+            prompt_prefix.chars().count() + app.chat_input.chars().count()
+        } else {
+            prompt_prefix.chars().count() + app.prompt_cursor
+        }
+        .min(w.saturating_sub(1)),
+        y: prompt_y.min(h.saturating_sub(1)),
+        visible: true,
+    };
 
     if let Some(ref modal) = app.modal {
-        draw_modal(f, area, modal);
+        cursor = draw_modal_buf(&mut buf, w, h, modal);
+    }
+
+    (buf, cursor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_file_panel_buf(
+    buf: &mut ui::CellBuf,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    files: &[FileItem],
+    selected: usize,
+    is_active: bool,
+    title: &str,
+) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    let panel_bg = ui::Style {
+        fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
+        bg: ui::Color::Rgb(0x00, 0x00, 0xa8),
+        flags: 0,
+    };
+    let border_style = ui::Style {
+        fg: ui::Color::Rgb(0x7a, 0x7a, 0x7a),
+        bg: ui::Color::Rgb(0x00, 0x00, 0xa8),
+        flags: 0,
+    };
+    let title_style = if is_active {
+        ui::Style {
+            fg: ui::Color::Rgb(0x3a, 0x3a, 0x3a),
+            bg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+            flags: ui::cellbuf::STYLE_BOLD,
+        }
+    } else {
+        ui::Style {
+            fg: ui::Color::Rgb(0x7a, 0x7a, 0x7a),
+            bg: ui::Color::Rgb(0x00, 0x00, 0xa8),
+            flags: ui::cellbuf::STYLE_BOLD,
+        }
+    };
+
+    buf.fill_rect(x, y, w, h, panel_bg);
+    let inner_w = w.saturating_sub(2);
+    let top_bar = format!("┌{}┐", "─".repeat(inner_w));
+    let bot_bar = format!("└{}┘", "─".repeat(inner_w));
+    buf.write_str(x, y, &top_bar, border_style);
+    buf.write_str(x, y + h - 1, &bot_bar, border_style);
+    for ry in 1..h - 1 {
+        buf.write_str(x, y + ry, "│", border_style);
+        buf.write_str(x + w - 1, y + ry, "│", border_style);
+    }
+
+    let title_label = format!(" {title} ");
+    let title_len = title_label.chars().count().min(inner_w);
+    let title_x = x + 1 + inner_w.saturating_sub(title_len) / 2;
+    buf.write_str(title_x, y, &title_label, title_style);
+
+    let inner_h = h.saturating_sub(2);
+    if inner_h == 0 || inner_w == 0 {
+        return;
+    }
+
+    let num_cols = (inner_w / 18).max(1);
+    let col_w = (inner_w / num_cols).max(1);
+    let items_per_page = inner_h * num_cols;
+    let page = selected / items_per_page.max(1);
+    let start_idx = page * items_per_page;
+
+    for c in 0..num_cols {
+        let cx = x + 1 + c * col_w;
+        for r in 0..inner_h {
+            let idx = start_idx + c * inner_h + r;
+            if idx >= files.len() {
+                break;
+            }
+            let item = &files[idx];
+            let is_sel = is_active && idx == selected;
+            let style = if is_sel {
+                if item.is_dir {
+                    ui::Style {
+                        fg: ui::Color::Rgb(0x30, 0x30, 0x30),
+                        bg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+                        flags: ui::cellbuf::STYLE_BOLD,
+                    }
+                } else {
+                    ui::Style {
+                        fg: ui::Color::Rgb(0x00, 0x00, 0x80),
+                        bg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+                        flags: 0,
+                    }
+                }
+            } else if item.is_dir {
+                ui::Style {
+                    fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
+                    bg: ui::Color::Rgb(0x00, 0x00, 0xa8),
+                    flags: ui::cellbuf::STYLE_BOLD,
+                }
+            } else {
+                ui::Style {
+                    fg: ui::Color::Rgb(0x00, 0xd9, 0xff),
+                    bg: ui::Color::Rgb(0x00, 0x00, 0xa8),
+                    flags: 0,
+                }
+            };
+            let padded = pad_or_trim(&item.name, col_w);
+            buf.write_str(cx, y + 1 + r, &padded, style);
+        }
     }
 }
 
-fn draw_modal(f: &mut ratatui::Frame, area: Rect, modal: &Modal) {
-    let w = 56u16.min(area.width.saturating_sub(4)).max(20);
-    let h = 6u16.min(area.height.saturating_sub(2)).max(4);
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
+fn draw_chat_panel_buf(
+    buf: &mut ui::CellBuf,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    app: &App,
+) {
+    if w < 2 || h < 2 {
+        return;
+    }
+    let open = app.chat_state == ChatState::Open;
+    let bg = ui::Style {
+        fg: ui::Color::Rgb(0xff, 0xff, 0xff),
+        bg: ui::Color::Rgb(0x2d, 0x2d, 0x30),
+        flags: 0,
     };
-    f.render_widget(Clear, popup);
+    let border = ui::Style {
+        fg: ui::Color::Rgb(0x76, 0x76, 0x76),
+        bg: ui::Color::Rgb(0x2d, 0x2d, 0x30),
+        flags: 0,
+    };
+    let title_style = if app.active_pane == 2 {
+        ui::Style {
+            fg: ui::Color::Rgb(0x20, 0x20, 0x20),
+            bg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+            flags: ui::cellbuf::STYLE_BOLD,
+        }
+    } else {
+        bg
+    };
+
+    buf.fill_rect(x, y, w, h, bg);
+    let inner_w = w.saturating_sub(if open { 2 } else { 1 });
+    for ry in 1..h - 1 {
+        buf.write_str(x, y + ry, "│", border);
+        if open {
+            buf.write_str(x + w - 1, y + ry, "│", border);
+        }
+    }
+    let top = if open {
+        format!("┌{}┐", "─".repeat(inner_w))
+    } else {
+        format!("┌{}", "─".repeat(inner_w))
+    };
+    let bot = if open {
+        format!("└{}┘", "─".repeat(inner_w))
+    } else {
+        format!("└{}", "─".repeat(inner_w))
+    };
+    buf.write_str(x, y, &top, border);
+    buf.write_str(x, y + h - 1, &bot, border);
+
+    let title = if open { " AI Chat " } else { " AI> " };
+    buf.write_str(x + 1, y, title, title_style);
+
+    let text_w = inner_w.saturating_sub(1).max(1);
+    let wrapped = wrap_lines(chat_messages_with_input(app), text_w);
+    let inner_h = h.saturating_sub(2);
+    let start = chat_view_start(wrapped.len(), inner_h, app.chat_scroll);
+    for (row, line) in wrapped.iter().skip(start).take(inner_h).enumerate() {
+        buf.write_str(x + 1, y + 1 + row, line, bg);
+    }
+}
+
+fn draw_modal_buf(buf: &mut ui::CellBuf, w: usize, h: usize, modal: &Modal) -> ui::CursorPos {
+    let mw = 56usize.min(w.saturating_sub(4)).max(20);
+    let mh = 6usize.min(h.saturating_sub(2)).max(4);
+    let mx = w.saturating_sub(mw) / 2;
+    let my = h.saturating_sub(mh) / 2;
+    let style = ui::Style {
+        fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+        bg: ui::Color::Rgb(0x1a, 0x1f, 0x26),
+        flags: 0,
+    };
+    let text_style = ui::Style {
+        fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
+        bg: ui::Color::Rgb(0x1a, 0x1f, 0x26),
+        flags: 0,
+    };
+    buf.fill_rect(mx, my, mw, mh, style);
+    let inner_w = mw.saturating_sub(2);
+    buf.write_str(mx, my, &format!("┌{}┐", "─".repeat(inner_w)), style);
+    buf.write_str(mx, my + mh - 1, &format!("└{}┘", "─".repeat(inner_w)), style);
+    for ry in 1..mh - 1 {
+        buf.write_str(mx, my + ry, "│", style);
+        buf.write_str(mx + mw - 1, my + ry, "│", style);
+    }
+
     match modal {
         Modal::Input {
             title,
@@ -446,28 +661,31 @@ fn draw_modal(f: &mut ratatui::Frame, area: Rect, modal: &Modal) {
             value,
             ..
         } => {
-            let body = format!("{}\n> {}▏\n[Enter] OK   [Esc] Cancel", label, value);
-            let widget = Paragraph::new(body)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(title.as_str())
-                        .style(Style::default().bg(Color::DarkGray).fg(Color::White)),
-                )
-                .style(Style::default().bg(Color::DarkGray).fg(Color::Yellow));
-            f.render_widget(widget, popup);
+            buf.write_str(mx + 2, my, &format!(" {title} "), style);
+            buf.write_str(mx + 2, my + 1, label, text_style);
+            let input_line = format!("> {value}");
+            buf.write_str(mx + 2, my + 2, &input_line, style);
+            buf.write_str(mx + 2, my + mh - 2, "[Enter] OK   [Esc] Cancel", text_style);
+            ui::CursorPos {
+                x: (mx + 4 + value.chars().count()).min(w.saturating_sub(1)),
+                y: my + 2,
+                visible: true,
+            }
         }
         Modal::Confirm { title, message, .. } => {
-            let widget = Paragraph::new(message.as_str())
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(title.as_str())
-                        .style(Style::default().bg(Color::DarkGray).fg(Color::White)),
-                )
-                .style(Style::default().bg(Color::DarkGray).fg(Color::Yellow))
-                .wrap(Wrap { trim: false });
-            f.render_widget(widget, popup);
+            buf.write_str(mx + 2, my, &format!(" {title} "), style);
+            for (i, line) in wrap_lines(vec![message.clone()], inner_w.saturating_sub(2))
+                .iter()
+                .take(mh.saturating_sub(2))
+                .enumerate()
+            {
+                buf.write_str(mx + 2, my + 1 + i, line, text_style);
+            }
+            ui::CursorPos {
+                x: 0,
+                y: 0,
+                visible: false,
+            }
         }
     }
 }
@@ -495,117 +713,9 @@ fn dir_title_name(path: &str) -> String {
     }
 }
 
-fn draw_file_panel(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    files: &[FileItem],
-    selected: usize,
-    is_active: bool,
-    title: &str,
-) {
-    let list_style = Style::default().bg(Color::Blue).fg(Color::White);
-    let selection_bg = Color::Yellow;
-    let file_selection_fg = Color::Rgb(0, 0, 128); // Navy
-    let dir_selection_fg = Color::DarkGray;
-
-    let border_style = Style::default().fg(Color::Indexed(242));
-    let title_style = if is_active {
-        Style::default().bg(selection_bg).fg(dir_selection_fg)
-    } else {
-        Style::default().fg(Color::White)
-    };
-
-    f.render_widget(Block::default().style(list_style), area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(ratatui::text::Line::from(format!(" {} ", title)).style(title_style))
-        .title_alignment(Alignment::Center)
-        .border_style(border_style)
-        .style(list_style);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    let items_per_col = inner.height as usize;
-    let num_cols = (inner.width / 18).max(1) as usize;
-    let constraints = (0..num_cols)
-        .map(|_| Constraint::Percentage(100 / num_cols as u16))
-        .collect::<Vec<_>>();
-    let col_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .split(inner);
-
-    let items_per_page = items_per_col * num_cols;
-    let page = selected / items_per_page.max(1);
-    let start_idx = page * items_per_page;
-
-    let mut cols_items = (0..num_cols).map(|_| Vec::new()).collect::<Vec<_>>();
-    let mut cols_states = (0..num_cols)
-        .map(|_| ListState::default())
-        .collect::<Vec<_>>();
-
-    for c in 0..num_cols {
-        let row_width = col_chunks[c].width.max(1) as usize;
-        for r in 0..items_per_col {
-            let idx = start_idx + c * items_per_col + r;
-            if idx < files.len() {
-                let item = &files[idx];
-                let is_selected = is_active && idx == selected;
-
-                let (fg, bg) = if is_selected {
-                    if item.is_dir {
-                        (dir_selection_fg, selection_bg)
-                    } else {
-                        (file_selection_fg, selection_bg)
-                    }
-                } else {
-                    if item.is_dir {
-                        (Color::White, Color::Blue)
-                    } else {
-                        (Color::Cyan, Color::Blue)
-                    }
-                };
-
-                let style = Style::default().fg(fg).bg(bg);
-                cols_items[c].push(ListItem::new(pad_or_trim(&item.name, row_width)).style(style));
-            }
-        }
-    }
-
-    if is_active {
-        let local_sel = selected.saturating_sub(start_idx);
-        let sel_col = local_sel / items_per_col;
-        let sel_row = local_sel % items_per_col;
-        if sel_col < num_cols {
-            cols_states[sel_col].select(Some(sel_row));
-        }
-    }
-
-    for c in 0..num_cols {
-        f.render_widget(Block::default().style(list_style), col_chunks[c]);
-        let list = List::new(cols_items[c].clone()).style(list_style);
-        // We don't use list.highlight_style here because we applied it manually to ListItem to handle dir/file distinction
-        f.render_stateful_widget(list, col_chunks[c], &mut cols_states[c]);
-    }
-}
-
 fn sidebar_chat_width(total_width: u16) -> u16 {
     let preferred = ((total_width as u32 * 35) / 100) as u16;
     preferred.clamp(30, total_width.saturating_sub(1).max(1))
-}
-
-fn chat_inner_area(chat_rect: Rect, has_right_border: bool) -> Rect {
-    let border_width = if has_right_border { 2 } else { 1 };
-    Rect {
-        x: chat_rect.x.saturating_add(1),
-        y: chat_rect.y.saturating_add(1),
-        width: chat_rect.width.saturating_sub(border_width),
-        height: chat_rect.height.saturating_sub(2),
-    }
 }
 
 fn chat_messages_with_input(app: &App) -> Vec<String> {
@@ -651,42 +761,6 @@ fn chat_view_start(total_lines: usize, visible_lines: usize, scroll: usize) -> u
     max_start.saturating_sub(scroll.min(max_start))
 }
 
-fn render_scrollbar(
-    f: &mut ratatui::Frame,
-    total_lines: usize,
-    visible_lines: usize,
-    start: usize,
-    area: Rect,
-) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-
-    let mut track = vec![" ".to_string(); area.height as usize];
-    if total_lines > 0 && visible_lines > 0 {
-        let thumb_height = ((visible_lines as u64 * area.height as u64) / total_lines as u64)
-            .max(1)
-            .min(area.height as u64) as usize;
-        let max_top = area.height as usize - thumb_height;
-        let thumb_top = if total_lines <= visible_lines {
-            0
-        } else {
-            ((start as u64 * max_top as u64) / (total_lines - visible_lines) as u64) as usize
-        };
-
-        for i in 0..thumb_height {
-            track[thumb_top + i] = "█".to_string();
-        }
-    }
-
-    let track_widget = Paragraph::new(track.join("\n")).style(
-        Style::default()
-            .bg(Color::Indexed(234))
-            .fg(Color::Indexed(242)),
-    );
-    f.render_widget(track_widget, area);
-}
-
 fn bottom_aligned_plume_text(app: &App, height: u16) -> String {
     let max_lines = height.max(1) as usize;
     let mut rendered = Vec::new();
@@ -724,28 +798,6 @@ fn pad_or_trim(value: &str, width: usize) -> String {
         out.push_str(&" ".repeat(width - len));
     }
     out
-}
-
-fn getattr_width(terminal: &Terminal<truant::TruantBackend>) -> u16 {
-    terminal
-        .backend()
-        .size()
-        .unwrap_or(ratatui::layout::Size {
-            width: 0,
-            height: 0,
-        })
-        .width
-}
-
-fn getattr_height(terminal: &Terminal<truant::TruantBackend>) -> u16 {
-    terminal
-        .backend()
-        .size()
-        .unwrap_or(ratatui::layout::Size {
-            width: 0,
-            height: 0,
-        })
-        .height
 }
 
 async fn handle_input(app: &mut App, bytes: &[u8], inner_height: usize) {
@@ -862,9 +914,16 @@ async fn handle_input(app: &mut App, bytes: &[u8], inner_height: usize) {
             app.show_panels = !app.show_panels;
             return;
         }
+        b"\x00" => {
+            // Ctrl+Space: explicit completion regardless of panel visibility.
+            apply_prompt_completion(app).await;
+            return;
+        }
         b"\t" => {
             if app.show_panels {
                 app.handle_tab();
+            } else {
+                apply_prompt_completion(app).await;
             }
             return;
         }
@@ -1039,9 +1098,43 @@ async fn handle_input(app: &mut App, bytes: &[u8], inner_height: usize) {
             }
 
             if !app.prompt.is_empty() {
-                let cmd = mem::take(&mut app.prompt);
-                app.prompt_cursor = 0;
-                app.start_prompt_command(cmd).await;
+                match classify_input(&app.prompt, app.disable_ai) {
+                    InputRoute::Empty => {
+                        app.prompt.clear();
+                        app.prompt_cursor = 0;
+                    }
+                    InputRoute::Incomplete => {
+                        app.insert_prompt_char('\n');
+                    }
+                    InputRoute::Builtin => {
+                        let cmd = mem::take(&mut app.prompt);
+                        app.prompt_cursor = 0;
+                        match cmd.trim() {
+                            "exit" | "quit" => app.should_quit = true,
+                            "help" => {
+                                app.status_msg = Some(String::from(
+                                    "^O Panels  F4 Edit  F5-F8 File ops  ^C Cancel  ^Q Quit",
+                                ));
+                            }
+                            _ => app.start_prompt_command(cmd).await,
+                        }
+                    }
+                    InputRoute::Ai => {
+                        let user_msg = mem::take(&mut app.prompt);
+                        app.prompt_cursor = 0;
+                        app.chat_state = ChatState::Open;
+                        app.chat_messages.push(format!("You: {}", user_msg));
+                        for line in mock_ai_reply(&user_msg) {
+                            app.chat_messages.push(format!("AI: {}", line));
+                        }
+                        app.chat_scroll = 0;
+                    }
+                    InputRoute::Shell => {
+                        let cmd = mem::take(&mut app.prompt);
+                        app.prompt_cursor = 0;
+                        app.start_prompt_command(cmd).await;
+                    }
+                }
                 return;
             }
 
@@ -1067,6 +1160,40 @@ async fn handle_input(app: &mut App, bytes: &[u8], inner_height: usize) {
                 app.insert_prompt_char(byte as char);
             }
         }
+    }
+}
+
+async fn apply_prompt_completion(app: &mut App) {
+    let cwd = if app.active_pane == 1 {
+        app.current_right_dir.as_str()
+    } else {
+        app.current_left_dir.as_str()
+    };
+    let result = complete::complete(&app.prompt, app.prompt_cursor, cwd, 1).await;
+    if result.candidates.is_empty() {
+        app.status_msg = Some(String::from("No completions"));
+        return;
+    }
+
+    let insertion = if result.candidates.len() == 1 {
+        result.candidates[0].clone()
+    } else {
+        complete::common_prefix(&result.candidates)
+    };
+    if insertion.len() > result.replace_end.saturating_sub(result.replace_start) {
+        let mut next = String::with_capacity(app.prompt.len() + insertion.len());
+        next.push_str(&app.prompt[..result.replace_start]);
+        next.push_str(&insertion);
+        next.push_str(&app.prompt[result.replace_end..]);
+        app.prompt_cursor = app.prompt[..result.replace_start].chars().count()
+            + insertion.chars().count();
+        app.prompt = next;
+    }
+
+    if result.candidates.len() == 1 {
+        app.status_msg = None;
+    } else {
+        app.status_msg = Some(complete::format_footer_candidates(&result.candidates, 100));
     }
 }
 

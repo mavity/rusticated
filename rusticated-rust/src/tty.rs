@@ -1320,9 +1320,8 @@ mod wasm_tty {
 
     impl crate::io::IsTerminal for Tty {
         fn is_terminal(&self) -> bool {
-            // On WASM, assume handles 0 and 1 (stdin/stdout) are always TTYs.
-            // The host may override this assumption in future via a host import.
-            self.handle <= 1
+            // SAFETY: `fd_isatty` is a side-effect-free host import.
+            unsafe { imports::fd_isatty(self.handle as u32) != 0 }
         }
     }
 

@@ -1,6 +1,4 @@
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use crate::ui;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorPrompt {
@@ -315,20 +313,25 @@ impl Editor {
         }
     }
 
-    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
-        if area.height < 2 || area.width < 4 {
-            return;
+    pub fn render_cellbuf(&self, width: usize, height: usize) -> (ui::CellBuf, ui::CursorPos) {
+        let mut buf = ui::CellBuf::filled(
+            width,
+            height,
+            ui::Style {
+                fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
+                bg: ui::Color::Rgb(0x00, 0x00, 0x00),
+                flags: 0,
+            },
+        );
+        if height < 2 || width < 4 {
+            return (buf, ui::CursorPos::default());
         }
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .split(area);
-
+        let header_style = ui::Style {
+            fg: ui::Color::Rgb(0xff, 0xff, 0xff),
+            bg: ui::Color::Rgb(0x00, 0x44, 0xaa),
+            flags: ui::cellbuf::STYLE_BOLD,
+        };
         let dirty_mark = if self.dirty { " *" } else { "" };
         let header = format!(
             " EDIT: {}{}  |  Ln {}, Col {} ",
@@ -337,74 +340,94 @@ impl Editor {
             self.cursor_row + 1,
             self.cursor_col + 1
         );
-        f.render_widget(
-            Paragraph::new(header).style(
-                Style::default()
-                    .bg(Color::Blue)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            chunks[0],
-        );
+        buf.fill_rect(0, 0, width, 1, header_style);
+        buf.write_str(0, 0, &header, header_style);
 
-        let body_area = chunks[1];
-        let vh = body_area.height as usize;
-        let gutter_width = 5usize;
-        let mut rendered = Vec::with_capacity(vh);
-        for row_offset in 0..vh {
+        let body_h = height.saturating_sub(2);
+        let body_style = ui::Style {
+            fg: ui::Color::Rgb(0xff, 0xff, 0xff),
+            bg: ui::Color::Rgb(0x00, 0x00, 0x00),
+            flags: 0,
+        };
+        let gutter_style = ui::Style {
+            fg: ui::Color::Rgb(0x8a, 0x95, 0xa5),
+            bg: ui::Color::Rgb(0x00, 0x00, 0x00),
+            flags: 0,
+        };
+        let gutter_width = 7usize; // "1234 │ "
+        for row_offset in 0..body_h {
+            let y = 1 + row_offset;
             let line_idx = self.scroll_y + row_offset;
             if line_idx < self.lines.len() {
-                let text = &self.lines[line_idx];
-                if line_idx == self.cursor_row {
-                    let b_idx = Self::byte_idx_at_col(text, self.cursor_col);
-                    let before = &text[..b_idx];
-                    let after = &text[b_idx..];
-                    rendered.push(format!("{:>4} │ {}▏{}", line_idx + 1, before, after));
-                } else {
-                    rendered.push(format!("{:>4} │ {}", line_idx + 1, text));
-                }
+                let gutter = format!("{:>4} │ ", line_idx + 1);
+                buf.write_str(0, y, &gutter, gutter_style);
+                buf.write_str(gutter_width, y, &self.lines[line_idx], body_style);
             } else {
-                rendered.push(format!("{:>width$} │ ~", "", width = gutter_width - 1));
+                buf.write_str(0, y, "     │ ~", gutter_style);
             }
         }
-        f.render_widget(
-            Paragraph::new(rendered.join("\n"))
-                .style(Style::default().bg(Color::Black).fg(Color::White)),
-            body_area,
-        );
 
+        let footer_style = ui::Style {
+            fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+            bg: ui::Color::Rgb(0x2a, 0x2f, 0x36),
+            flags: 0,
+        };
         let footer = match &self.prompt {
             EditorPrompt::None => format!(
                 " ^S Save  ^F Find  ^G Next  ^Q/Esc Quit  |  {}",
                 self.status
             ),
-            EditorPrompt::Find(q) => format!(" Find: {}▏  (Enter to search, Esc to cancel)", q),
+            EditorPrompt::Find(q) => format!(" Find: {}  (Enter to search, Esc to cancel)", q),
             EditorPrompt::ConfirmQuit => {
                 String::from(" Unsaved changes! Save before closing? [Y]es / [N]o / [C]ancel ")
             }
         };
-        f.render_widget(
-            Paragraph::new(footer).style(Style::default().bg(Color::DarkGray).fg(Color::Yellow)),
-            chunks[2],
-        );
+        buf.fill_rect(0, height - 1, width, 1, footer_style);
+        buf.write_str(0, height - 1, &footer, footer_style);
 
-        if matches!(self.prompt, EditorPrompt::ConfirmQuit) && area.width >= 44 && area.height >= 7 {
-            let popup = Rect {
-                x: area.x + (area.width.saturating_sub(42)) / 2,
-                y: area.y + (area.height.saturating_sub(5)) / 2,
-                width: 42,
-                height: 5,
+        if matches!(self.prompt, EditorPrompt::ConfirmQuit) && width >= 44 && height >= 7 {
+            let pw = 42usize;
+            let ph = 5usize;
+            let px = (width.saturating_sub(pw)) / 2;
+            let py = (height.saturating_sub(ph)) / 2;
+            let modal_style = ui::Style {
+                fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
+                bg: ui::Color::Rgb(0x1a, 0x1f, 0x26),
+                flags: 0,
             };
-            f.render_widget(Clear, popup);
-            let modal = Paragraph::new("Save changes before closing?\n[Y]es   [N]o   [C]ancel")
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Unsaved Changes ")
-                        .style(Style::default().bg(Color::DarkGray).fg(Color::White)),
-                )
-                .style(Style::default().bg(Color::DarkGray).fg(Color::Yellow));
-            f.render_widget(modal, popup);
+            buf.fill_rect(px, py, pw, ph, modal_style);
+            let title = "─ Unsaved Changes ";
+            let top = format!("┌{}{}┐", title, "─".repeat(pw.saturating_sub(2 + title.chars().count())));
+            let bot = format!("└{}┘", "─".repeat(pw.saturating_sub(2)));
+            buf.write_str(px, py, &top, modal_style);
+            for ry in 1..ph - 1 {
+                buf.write_str(px, py + ry, "│", modal_style);
+                buf.write_str(px + pw - 1, py + ry, "│", modal_style);
+            }
+            buf.write_str(px, py + ph - 1, &bot, modal_style);
+            buf.write_str(px + 2, py + 1, "Save changes before closing?", modal_style);
+            buf.write_str(px + 2, py + 2, "[Y]es   [N]o   [C]ancel", modal_style);
         }
+
+        let cursor_y = (1 + self.cursor_row.saturating_sub(self.scroll_y)).min(height - 2);
+        let cursor_x = (gutter_width + self.cursor_col).min(width.saturating_sub(1));
+        let cursor = match &self.prompt {
+            EditorPrompt::None => ui::CursorPos {
+                x: cursor_x,
+                y: cursor_y,
+                visible: true,
+            },
+            EditorPrompt::Find(q) => ui::CursorPos {
+                x: (" Find: ".len() + q.chars().count()).min(width.saturating_sub(1)),
+                y: height - 1,
+                visible: true,
+            },
+            EditorPrompt::ConfirmQuit => ui::CursorPos {
+                x: 0,
+                y: 0,
+                visible: false,
+            },
+        };
+        (buf, cursor)
     }
 }

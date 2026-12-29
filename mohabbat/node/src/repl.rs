@@ -9,11 +9,7 @@ use std::tty::{stdin, stdout};
 
 use crate::{VM_BUDGET, esm_loader, event_loop, fs_ops, proc_ops};
 
-#[link(wasm_import_module = "env")]
-unsafe extern "C" {
-    fn fd_isatty(fd: u32) -> u32;
-    fn tty_get_size(handle: u64) -> u32;
-}
+use std::abi::imports::{fd_isatty, tty_get_size};
 
 const HISTORY_LIMIT: usize = 1000;
 
