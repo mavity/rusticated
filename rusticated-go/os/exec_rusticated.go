@@ -30,13 +30,7 @@ func splitPathList(value string) []string {
 }
 
 func lookupEnvAnyCase(key string) (string, bool) {
-	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && strings.EqualFold(k, key) {
-			return v, true
-		}
-	}
-	return "", false
+	return os.LookupEnv(key)
 }
 
 func expandWindowsEnvVars(value string) string {

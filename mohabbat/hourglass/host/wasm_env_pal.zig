@@ -32,12 +32,17 @@ pub const env = struct {
     pub extern "env" fn path_symlink(ov: *pal_abi.Overlapped, target_ptr: [*]const u8, target_len: u32, link_ptr: [*]const u8, link_len: u32, kind: u32) void;
     pub extern "env" fn path_readlink(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: u32, out_ptr: [*]u8, out_len: u32) void;
     pub extern "env" fn path_chmod(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: u32, mode: u32) void;
+    pub extern "env" fn path_set_times(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: u32, atime_sec: i64, atime_nsec: u32, mtime_sec: i64, mtime_nsec: u32, flags: u32) void;
     pub extern "env" fn path_remove(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: u32, flags: u32) void;
     pub extern "env" fn path_mkdir(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: u32, mode: u32) void;
     pub extern "env" fn path_rename(ov: *pal_abi.Overlapped, old_ptr: [*]const u8, old_len: u32, new_ptr: [*]const u8, new_len: u32) void;
     pub extern "env" fn net_open(ov: *pal_abi.Overlapped, addr_ptr: [*]const u8, addr_len: u32, port: u32, flags: u32) void;
     pub extern "env" fn net_accept(ov: *pal_abi.Overlapped, listener_handle: u64) void;
     pub extern "env" fn net_lookup(ov: *pal_abi.Overlapped, host_ptr: [*]const u8, host_len: u32, out_ptr: [*]u8, out_len: u32) void;
+    pub extern "env" fn net_cert_verify(ov: *pal_abi.Overlapped, host_ptr: [*]const u8, host_len: u32, chain_ptr: [*]const u8, chain_len: u32) void;
+    pub extern "env" fn kw_host_jit_caps() u32;
+    pub extern "env" fn kw_host_jit_compile(wasm_ptr: [*]const u8, wasm_len: u32, slot: u32, flags: u32) i32;
+    pub extern "env" fn kw_host_jit_free(slot: u32) void;
     pub extern "env" fn process_spawn(ov: *pal_abi.Overlapped, cfg_ptr: [*]const u8, cfg_len: u32) void;
     pub extern "env" fn process_pipe(ov: *pal_abi.Overlapped) void;
     pub extern "env" fn process_wait(ov: *pal_abi.Overlapped, proc_handle: u64) void;
@@ -194,8 +199,8 @@ fn palPathReadlink(ov: *pal_abi.Overlapped, p: [*]const u8, n: usize, o: [*]u8, 
 fn palPathChmod(ov: *pal_abi.Overlapped, p: [*]const u8, n: usize, m: u32) callconv(pal_abi.pal_cc) void {
     env.path_chmod(ov, p, @truncate(n), m);
 }
-fn palPathSetTimes(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: i64, _: u32, _: i64, _: u32, _: u32) callconv(pal_abi.pal_cc) void {
-    hg.virtual_io.completeOverlapped(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+fn palPathSetTimes(ov: *pal_abi.Overlapped, p: [*]const u8, n: usize, a_s: i64, a_ns: u32, m_s: i64, m_ns: u32, fl: u32) callconv(pal_abi.pal_cc) void {
+    env.path_set_times(ov, p, @truncate(n), a_s, a_ns, m_s, m_ns, fl);
 }
 fn palPathRemove(ov: *pal_abi.Overlapped, p: [*]const u8, n: usize, fl: u32) callconv(pal_abi.pal_cc) void {
     env.path_remove(ov, p, @truncate(n), fl);
@@ -215,8 +220,8 @@ fn palNetAccept(ov: *pal_abi.Overlapped, h: u64) callconv(pal_abi.pal_cc) void {
 fn palNetLookup(ov: *pal_abi.Overlapped, h: [*]const u8, hl: usize, o: [*]u8, ol: usize) callconv(pal_abi.pal_cc) void {
     env.net_lookup(ov, h, @truncate(hl), o, @truncate(ol));
 }
-fn palNetCertVerify(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(pal_abi.pal_cc) void {
-    hg.virtual_io.completeOverlapped(ov, pal_abi.ERROR_UNSUPPORTED, 0, 0);
+fn palNetCertVerify(ov: *pal_abi.Overlapped, h: [*]const u8, hl: usize, c: [*]const u8, cl: usize) callconv(pal_abi.pal_cc) void {
+    env.net_cert_verify(ov, h, @truncate(hl), c, @truncate(cl));
 }
 fn palProcSpawn(ov: *pal_abi.Overlapped, c: [*]const u8, cl: usize) callconv(pal_abi.pal_cc) void {
     env.process_spawn(ov, c, @truncate(cl));

@@ -212,10 +212,13 @@ func VerifyVegetableFile(path, expectedPoolSHA256 string) (HeaderMarker, map[str
 
 func checkRequiredEntries(entries map[string][]byte) error {
 	platName, rtName := CurrentComponentNames()
-	for _, name := range []string{platName, rtName, "brain.wasm", "kwemu.wasm"} {
+	for _, name := range []string{platName, rtName, "brain.wasm"} {
 		if len(entries[name]) == 0 {
 			return fmt.Errorf("missing required pool entry %q", name)
 		}
+	}
+	if len(entries["ddlj.wasm"]) == 0 && len(entries["kwemu.wasm"]) == 0 {
+		return fmt.Errorf("missing required pool entry %q", "ddlj.wasm")
 	}
 	return nil
 }

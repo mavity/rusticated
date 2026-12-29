@@ -1080,6 +1080,7 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 		// runtime signal backend (generated patch)
 		{"src/runtime/os_wasm.go", canon(genOsWasm)},
 		// syscall
+		{"src/syscall/env_unix.go", canon(filepath.Join(overlayDir, "syscall/env_rusticated.go"))},
 		{"src/syscall/fs_wasip1.go", canon(filepath.Join(overlayDir, "syscall/fs_rusticated.go"))},
 		{"src/syscall/syscall_wasip1.go", canon(filepath.Join(overlayDir, "syscall/syscall_rusticated.go"))},
 		{"src/syscall/net_wasip1.go", canon(filepath.Join(overlayDir, "syscall/net_rusticated.go"))},

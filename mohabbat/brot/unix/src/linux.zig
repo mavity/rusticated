@@ -166,8 +166,8 @@ pub fn runMain(argv: []const [*:0]const u8, envp: []const [*:0]const u8) noretur
     const runtime_name = if (builtin.cpu.arch == .x86_64) "runtime-x86_64" else "runtime-aarch64";
     const runtime_slice = pool.findEntry(raw_pool, runtime_name) orelse die("brot: runtime not found in pool\n", 22);
     const wasm_slice = pool.findEntry(raw_pool, "brain.wasm") orelse die("brot: application brain not found in pool\n", 28);
-    const kwemu_slice = pool.findEntry(raw_pool, "kwemu.wasm");
-    const node_slice = pool.findEntry(raw_pool, "node.wasm");
+    const kwemu_slice = pool.findEntry(raw_pool, "ddlj.wasm") orelse pool.findEntry(raw_pool, "kwemu.wasm");
+    const node_slice = pool.findEntry(raw_pool, "node.wasm") orelse kwemu_slice;
 
     const code_aligned = (pal_slice.len + 4095) & ~@as(usize, 4095);
     const total_map = PREFIX_ABI_OFFSET + code_aligned;

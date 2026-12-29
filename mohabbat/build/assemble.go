@@ -225,7 +225,7 @@ func buildSharedPool(assets AssemblyAssets) ([]byte, error) {
 		brainItem,
 	}
 	if assets.KwemuWasm != "" {
-		items = append(items, poolItem{name: "kwemu.wasm", path: assets.KwemuWasm})
+		items = append(items, poolItem{name: "ddlj.wasm", path: assets.KwemuWasm})
 	}
 	if assets.NodeWasm != "" {
 		items = append(items, poolItem{name: "node.wasm", path: assets.NodeWasm})
@@ -269,7 +269,7 @@ func buildRunnerSharedPool(assets AssemblyAssets) ([]byte, error) {
 		{name: "runtime-aarch64", path: assets.RuntimeAarch64},
 	}
 	if assets.KwemuWasm != "" {
-		items = append(items, poolItem{name: "kwemu.wasm", path: assets.KwemuWasm})
+		items = append(items, poolItem{name: "ddlj.wasm", path: assets.KwemuWasm})
 	}
 	if assets.NodeWasm != "" {
 		items = append(items, poolItem{name: "node.wasm", path: assets.NodeWasm})

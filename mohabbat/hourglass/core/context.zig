@@ -50,6 +50,11 @@ pub const ScratchRegs = extern struct {
     _pad: u32 = 0,
 };
 
+pub const JitChainEntry = extern struct {
+    pc: u64 = 0,
+    entry: usize = 0,
+};
+
 /// Pinned VM context register (`r15` on `x86_64`, `x19` on `aarch64`).
 /// Hot fields sit at small positive offsets (< 128 bytes) for compact 1-byte
 /// displacements in both AMD64 and ARM64 addressing modes.
@@ -74,6 +79,9 @@ pub const VmCtx = extern struct {
     _pad_depth: u32 = 0,
     jit_entries_ptr: u64 = 0,
     jit_entries_len: u64 = 0,
+    jit_chain_ptr: u64 = 0,
+    jit_chain_mask: u64 = 0,
+    chain_budget: i64 = 0,
 };
 
 comptime {
@@ -91,6 +99,9 @@ comptime {
         if (@offsetOf(VmCtx, "env_ptr") != 112) @compileError("env_ptr must be at offset 112");
         if (@offsetOf(VmCtx, "jit_entries_ptr") != 128) @compileError("jit_entries_ptr must be at offset 128");
         if (@offsetOf(VmCtx, "jit_entries_len") != 136) @compileError("jit_entries_len must be at offset 136");
+        if (@offsetOf(VmCtx, "jit_chain_ptr") != 144) @compileError("jit_chain_ptr must be at offset 144");
+        if (@offsetOf(VmCtx, "jit_chain_mask") != 152) @compileError("jit_chain_mask must be at offset 152");
+        if (@offsetOf(VmCtx, "chain_budget") != 160) @compileError("chain_budget must be at offset 160");
     }
 }
 

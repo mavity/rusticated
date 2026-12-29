@@ -348,6 +348,11 @@ fn emitExtend(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, va
 
 /// Lifts a single AArch64 basic block starting at `start_pc` from `mmu` into
 /// `out_func` (which takes 0 params and returns the next guest `pc` as `i64`).
+pub const LiftDiag = struct {
+    bad_pc: u64 = 0,
+    bad_word: u32 = 0,
+};
+
 pub fn liftBasicBlock(
     arena: *arena_mod.PalArena,
     mmu: *sv48.AddressSpace,
@@ -355,6 +360,93 @@ pub fn liftBasicBlock(
     tlb: *soft_tlb.SoftTlb,
     start_pc: u64,
     out_func: *func_mod.SrkFunc,
+) errors.VmError {
+    return liftBasicBlockDiag(arena, mmu, phys, tlb, start_pc, out_func, null);
+}
+
+fn optimizeSingleBlockGlobals(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc) void {
+    if (f.blocks.items.len != 1) return;
+    const n = f.insts.items.len;
+    if (n == 0) return;
+
+    const remap = arena.allocSlice(ValueId, n) orelse return;
+    defer arena.freeSlice(remap);
+    for (0..n) |i| remap[i] = ValueId.fromIndex(@intCast(i));
+
+    var last_val: [CpuSlots.TOTAL_SLOTS]ValueId = @splat(.none);
+    var last_store: [CpuSlots.TOTAL_SLOTS]u32 = @splat(std.math.maxInt(u32));
+
+    for (0..n) |i| {
+        const inst = &f.insts.items[i];
+        if (!inst.arg0.isNone()) inst.arg0 = remap[inst.arg0.index()];
+        if (!inst.arg1.isNone()) inst.arg1 = remap[inst.arg1.index()];
+        if (inst.op == .select and inst.aux != 0) {
+            const cv: ValueId = @enumFromInt(inst.aux);
+            if (!cv.isNone()) inst.aux = @intFromEnum(remap[cv.index()]);
+        } else if (inst.op == .call or inst.op == .call_indirect or inst.op == .call_host) {
+            if (inst.aux < f.call_spans.items.len) {
+                const sp = f.call_spans.items[inst.aux];
+                for (f.arg_pool.items[sp.start .. sp.start + sp.count]) |*av| {
+                    if (!av.isNone()) av.* = remap[av.index()];
+                }
+            }
+            @memset(&last_val, .none);
+            @memset(&last_store, std.math.maxInt(u32));
+            continue;
+        }
+
+        switch (inst.op) {
+            .global_get => {
+                const slot = inst.aux;
+                if (slot < CpuSlots.TOTAL_SLOTS) {
+                    const prev = last_val[slot];
+                    if (!prev.isNone() and f.getInst(prev).ty == inst.ty) {
+                        remap[i] = prev;
+                        inst.* = .{ .op = .nop, .ty = .void, .flags = .{} };
+                    } else {
+                        last_val[slot] = ValueId.fromIndex(@intCast(i));
+                    }
+                }
+            },
+            .global_set => {
+                const slot = inst.aux;
+                if (slot < CpuSlots.TOTAL_SLOTS) {
+                    if (last_store[slot] != std.math.maxInt(u32)) {
+                        f.insts.items[last_store[slot]] = .{ .op = .nop, .ty = .void, .flags = .{} };
+                    }
+                    last_val[slot] = inst.arg0;
+                    last_store[slot] = @intCast(i);
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+pub fn liftBasicBlockDiag(
+    arena: *arena_mod.PalArena,
+    mmu: *sv48.AddressSpace,
+    phys: *sv48.PhysAlloc,
+    tlb: *soft_tlb.SoftTlb,
+    start_pc: u64,
+    out_func: *func_mod.SrkFunc,
+    diag: ?*LiftDiag,
+) errors.VmError {
+    const err = liftBasicBlockDiagInner(arena, mmu, phys, tlb, start_pc, out_func, diag);
+    if (err == .none) {
+        optimizeSingleBlockGlobals(arena, out_func);
+    }
+    return err;
+}
+
+fn liftBasicBlockDiagInner(
+    arena: *arena_mod.PalArena,
+    mmu: *sv48.AddressSpace,
+    phys: *sv48.PhysAlloc,
+    tlb: *soft_tlb.SoftTlb,
+    start_pc: u64,
+    out_func: *func_mod.SrkFunc,
+    diag: ?*LiftDiag,
 ) errors.VmError {
     out_func.* = .{
         .id = @truncate(start_pc >> 2),
@@ -367,6 +459,7 @@ pub fn liftBasicBlock(
 
     var cur_pc = start_pc;
     var count: usize = 0;
+    var branch_hops: usize = 0;
 
     while (count < MAX_BLOCK_INSNS) : (count += 1) {
         var raw_insn: [4]u8 = undefined;
@@ -826,6 +919,12 @@ pub fn liftBasicBlock(
                     if (!emitWriteReg(arena, out_func, b0, 30, lr, 1, false)) return .out_of_memory;
                 }
                 const target = cur_pc +% @as(u64, @bitCast(d.offset));
+                // Superblock fusion: follow intra-page unconditional `b` up to 4 hops.
+                if (!d.is_link and branch_hops < 4 and count + 1 < MAX_BLOCK_INSNS and target != cur_pc and target != start_pc and (target >> 12) == (cur_pc >> 12)) {
+                    branch_hops += 1;
+                    cur_pc = target;
+                    continue;
+                }
                 const tv = out_func.emitConstI64(arena, b0, @bitCast(target)) orelse return .out_of_memory;
                 if (!emitSetSlot(arena, out_func, b0, CpuSlots.PC, tv)) return .out_of_memory;
                 _ = out_func.emitRet(arena, b0, tv) orelse return .out_of_memory;
@@ -1637,6 +1736,11 @@ pub fn liftBasicBlock(
                     fn run(ar: *arena_mod.PalArena, f: *func_mod.SrkFunc, blk: BlockId, sz: u2, kind: @FieldType(@FieldType(decoder.A64Insn, "neon_misc1"), "kind"), src: ValueId, ones: ValueId) ?ValueId {
                         switch (kind) {
                             .not_op => return f.emitBinary(ar, blk, .bit_xor, .i64, src, ones),
+                            .fabs_vec, .fneg_vec => {
+                                const sign_mask: u64 = if ((sz & 1) != 0) 0x8000_0000_0000_0000 else 0x8000_0000_8000_0000;
+                                const mask_v = f.emitConstI64(ar, blk, @bitCast(if (kind == .fabs_vec) ~sign_mask else sign_mask)) orelse return null;
+                                return f.emitBinary(ar, blk, if (kind == .fabs_vec) .bit_and else .bit_xor, .i64, src, mask_v);
+                            },
                             .rev64 => {
                                 if (sz == 0) return f.appendInst(ar, blk, .{ .op = .bswap, .ty = .i64, .flags = Opcode.bswap.defaultFlags(), .arg0 = src });
                                 if (sz == 2) {
@@ -1712,7 +1816,7 @@ pub fn liftBasicBlock(
                 const m_hi = emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rm)) orelse return .out_of_memory;
 
                 const is_pairwise = (d.kind == .smaxp or d.kind == .sminp or d.kind == .umaxp or d.kind == .uminp or d.kind == .addp);
-                const is_signed = (d.kind == .cmgt or d.kind == .cmge or d.kind == .smax or d.kind == .smin or d.kind == .smaxp or d.kind == .sminp);
+                const is_signed = (d.kind == .cmgt or d.kind == .cmge or d.kind == .smax or d.kind == .smin or d.kind == .smaxp or d.kind == .sminp or d.kind == .sshl);
                 const pairs = total_lanes / 2;
 
                 var r_lo = zero_v;
@@ -1778,6 +1882,28 @@ pub fn liftBasicBlock(
                             const c = out_func.emitBinary(arena, b0, cop, .i32, a_l, b_l) orelse return .out_of_memory;
                             break :blk_mm out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = a_l, .arg1 = b_l, .aux = @intFromEnum(c) }) orelse return .out_of_memory;
                         },
+                        .sshl, .ushl => blk_shl: {
+                            // Low signed 8-bit byte of Rm lane is the shift count:
+                            //   shift >= 0: left shift by shift (0 if shift >= lbits)
+                            //   shift <  0: right shift by -shift (arithmetic for sshl, logical for ushl)
+                            const sh8 = out_func.appendInst(arena, b0, .{ .op = .extend8_s, .ty = .i64, .flags = Opcode.extend8_s.defaultFlags(), .arg0 = b_l }) orelse return .out_of_memory;
+                            const is_neg = out_func.emitBinary(arena, b0, .icmp_slt, .i32, sh8, zero_v) orelse return .out_of_memory;
+                            const lbits_v = out_func.emitConstI64(arena, b0, @intCast(lbits)) orelse return .out_of_memory;
+                            // Left shift path (shift >= 0)
+                            const l_in_range = out_func.emitBinary(arena, b0, .icmp_slt, .i32, sh8, lbits_v) orelse return .out_of_memory;
+                            const l_val = out_func.emitBinary(arena, b0, .shl, .i64, a_l, sh8) orelse return .out_of_memory;
+                            const l_res = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = l_val, .arg1 = zero_v, .aux = @intFromEnum(l_in_range) }) orelse return .out_of_memory;
+                            // Right shift path (shift < 0 -> ramt = -sh8)
+                            const ramt = out_func.emitBinary(arena, b0, .sub, .i64, zero_v, sh8) orelse return .out_of_memory;
+                            const r_in_range = out_func.emitBinary(arena, b0, .icmp_slt, .i32, ramt, lbits_v) orelse return .out_of_memory;
+                            const r_val = out_func.emitBinary(arena, b0, if (d.kind == .sshl) .shr_s else .shr_u, .i64, a_l, ramt) orelse return .out_of_memory;
+                            const r_oob = if (d.kind == .sshl) blk_oob: {
+                                const c63 = out_func.emitConstI64(arena, b0, 63) orelse return .out_of_memory;
+                                break :blk_oob out_func.emitBinary(arena, b0, .shr_s, .i64, a_l, c63) orelse return .out_of_memory;
+                            } else zero_v;
+                            const r_res = out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = r_val, .arg1 = r_oob, .aux = @intFromEnum(r_in_range) }) orelse return .out_of_memory;
+                            break :blk_shl out_func.appendInst(arena, b0, .{ .op = .select, .ty = .i64, .flags = Opcode.select.defaultFlags(), .arg0 = r_res, .arg1 = l_res, .aux = @intFromEnum(is_neg) }) orelse return .out_of_memory;
+                        },
                     };
                     if (lbits < 64) {
                         res_l = out_func.emitBinary(arena, b0, .bit_and, .i64, res_l, mask_v) orelse return .out_of_memory;
@@ -1791,6 +1917,62 @@ pub fn liftBasicBlock(
                     }
                 }
                 if (!emitWriteV(arena, out_func, b0, d.rd, r_lo, if (d.is_128) r_hi else null)) return .out_of_memory;
+            },
+            .neon_3diff => |d| {
+                const n_lo = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rn)) orelse return .out_of_memory;
+                const n_hi = emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rn)) orelse return .out_of_memory;
+                const m_lo = emitGetSlot(arena, out_func, b0, CpuSlots.vLo(d.rm)) orelse return .out_of_memory;
+                const m_hi = emitGetSlot(arena, out_func, b0, CpuSlots.vHi(d.rm)) orelse return .out_of_memory;
+                const src_bits: u7 = @as(u7, 8) << d.size; // 8, 16, 32
+                const dst_bits: u7 = src_bits * 2; // 16, 32, 64
+                const dst_lanes: usize = @as(usize, 128) / dst_bits; // 8, 4, 2
+                const lanes_per_half = dst_lanes / 2;
+                const src_mask: u64 = (@as(u64, 1) << @as(u6, @truncate(src_bits))) - 1;
+                const dst_mask: u64 = if (dst_bits == 64) ~@as(u64, 0) else ((@as(u64, 1) << @as(u6, @truncate(dst_bits))) - 1);
+                const smask_v = out_func.emitConstI64(arena, b0, @bitCast(src_mask)) orelse return .out_of_memory;
+                const dmask_v = out_func.emitConstI64(arena, b0, @bitCast(dst_mask)) orelse return .out_of_memory;
+                const zero_v = out_func.emitConstI64(arena, b0, 0) orelse return .out_of_memory;
+                const sx_v = out_func.emitConstI64(arena, b0, 64 - @as(i64, src_bits)) orelse return .out_of_memory;
+                const n_narrow = if (d.is_high) n_hi else n_lo;
+                const m_narrow = if (d.is_high) m_hi else m_lo;
+                var r_lo = zero_v;
+                var r_hi = zero_v;
+                for (0..dst_lanes) |lane| {
+                    var a_l: ValueId = undefined;
+                    if (d.is_wide) {
+                        const a_half = if (lane >= lanes_per_half) n_hi else n_lo;
+                        const a_sh = @as(i64, @intCast(lane % lanes_per_half)) * dst_bits;
+                        a_l = if (a_sh == 0) a_half else (out_func.emitBinary(arena, b0, .shr_u, .i64, a_half, out_func.emitConstI64(arena, b0, a_sh) orelse return .out_of_memory) orelse return .out_of_memory);
+                        if (dst_bits < 64) {
+                            a_l = out_func.emitBinary(arena, b0, .bit_and, .i64, a_l, dmask_v) orelse return .out_of_memory;
+                        }
+                    } else {
+                        const a_sh = @as(i64, @intCast(lane)) * src_bits;
+                        a_l = if (a_sh == 0) n_narrow else (out_func.emitBinary(arena, b0, .shr_u, .i64, n_narrow, out_func.emitConstI64(arena, b0, a_sh) orelse return .out_of_memory) orelse return .out_of_memory);
+                        a_l = out_func.emitBinary(arena, b0, .bit_and, .i64, a_l, smask_v) orelse return .out_of_memory;
+                        if (d.is_signed) {
+                            a_l = out_func.emitBinary(arena, b0, .shr_s, .i64, out_func.emitBinary(arena, b0, .shl, .i64, a_l, sx_v) orelse return .out_of_memory, sx_v) orelse return .out_of_memory;
+                        }
+                    }
+                    const b_sh = @as(i64, @intCast(lane)) * src_bits;
+                    var b_l = if (b_sh == 0) m_narrow else (out_func.emitBinary(arena, b0, .shr_u, .i64, m_narrow, out_func.emitConstI64(arena, b0, b_sh) orelse return .out_of_memory) orelse return .out_of_memory);
+                    b_l = out_func.emitBinary(arena, b0, .bit_and, .i64, b_l, smask_v) orelse return .out_of_memory;
+                    if (d.is_signed) {
+                        b_l = out_func.emitBinary(arena, b0, .shr_s, .i64, out_func.emitBinary(arena, b0, .shl, .i64, b_l, sx_v) orelse return .out_of_memory, sx_v) orelse return .out_of_memory;
+                    }
+                    var res_l = out_func.emitBinary(arena, b0, if (d.is_sub) .sub else .add, .i64, a_l, b_l) orelse return .out_of_memory;
+                    if (dst_bits < 64) {
+                        res_l = out_func.emitBinary(arena, b0, .bit_and, .i64, res_l, dmask_v) orelse return .out_of_memory;
+                    }
+                    const d_sh = @as(i64, @intCast(lane % lanes_per_half)) * dst_bits;
+                    const placed = if (d_sh == 0) res_l else (out_func.emitBinary(arena, b0, .shl, .i64, res_l, out_func.emitConstI64(arena, b0, d_sh) orelse return .out_of_memory) orelse return .out_of_memory);
+                    if (lane >= lanes_per_half) {
+                        r_hi = if (lane == lanes_per_half) placed else (out_func.emitBinary(arena, b0, .bit_or, .i64, r_hi, placed) orelse return .out_of_memory);
+                    } else {
+                        r_lo = if (lane == 0) placed else (out_func.emitBinary(arena, b0, .bit_or, .i64, r_lo, placed) orelse return .out_of_memory);
+                    }
+                }
+                if (!emitWriteV(arena, out_func, b0, d.rd, r_lo, r_hi)) return .out_of_memory;
             },
             .neon_scalar_fcvt => |d| {
                 const fty: types_mod.SrkType = if (d.is_f64) .f64 else .f32;
@@ -2043,7 +2225,13 @@ pub fn liftBasicBlock(
                     !emitSetSlot(arena, out_func, b0, CpuSlots.CF, sel_c) or
                     !emitSetSlot(arena, out_func, b0, CpuSlots.VF, sel_v)) return .out_of_memory;
             },
-            .unknown => return .unimplemented,
+            .unknown => |bad_w| {
+                if (diag) |dg| {
+                    dg.bad_pc = cur_pc;
+                    dg.bad_word = bad_w;
+                }
+                return .unimplemented;
+            },
         }
 
         cur_pc = next_pc;

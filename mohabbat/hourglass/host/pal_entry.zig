@@ -44,6 +44,7 @@ fn mountAwarePathOpen(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
         const path = path_ptr[0..len];
+        if (rg.env_adapter.user_mounts.openBuiltinMohabbat(&g.arena, ov, path)) return;
         if (rg.env_adapter.user_mounts.isSyntheticAncestor(path)) {
             rg.env_adapter.user_mounts.openSyntheticAncestor(&g.arena, ov, path);
             return;
@@ -61,6 +62,7 @@ fn mountAwarePathOpen(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize
 fn mountAwareRead(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
+        if (rg.env_adapter.user_mounts.readBuiltinFile(ov, h, false, 0, buf[0..len])) return;
         if (rg.inst.linear_mem != null) {
             if (rg.env_adapter.user_mounts.findOpenHandle(h)) |oh| {
                 if (rg.env_adapter.user_mounts.findByHandle(oh.mount_handle)) |m| {
@@ -93,6 +95,7 @@ fn mountAwarePathStat(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, len: usize
     const g = hg.context.globals();
     if (rootGuestPtr()) |rg| {
         const path = path_ptr[0..len];
+        if (hg.mount_user.UserMountTable.statBuiltinMohabbat(ov, path, out_ptr[0..out_len])) return;
         if (rg.env_adapter.user_mounts.isSyntheticAncestor(path)) {
             hg.mount_user.UserMountTable.statSyntheticAncestor(ov, out_ptr[0..out_len]);
             return;
@@ -396,7 +399,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
     }
 
     var iter: u32 = 0;
-    while (iter < 1024) : (iter += 1) {
+    while (iter < 4096) : (iter += 1) {
         guest.env_adapter.user_mounts.did_complete = false;
         guest.env_adapter.child_mgr.did_progress = false;
         guest.env_adapter.child_mgr.poll(&g.arena, &guest.child_abi);
@@ -429,7 +432,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         }
     }
     if (!guest.exited and !guest.env_adapter.exited and guest.entry_kind == .run and !guest.yield_armed) {
-        if ((iter == 1024 and (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress)) or guest.env_adapter.child_mgr.hasRunnableChildren()) {
+        if ((iter == 4096 and (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress)) or guest.env_adapter.child_mgr.hasRunnableChildren()) {
             guest.yield_ov = .{};
             guest.yield_armed = true;
             hg.context.abi().timer_set(&guest.yield_ov, 1);

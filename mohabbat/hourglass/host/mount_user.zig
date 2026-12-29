@@ -12,6 +12,42 @@ const linear_slab = @import("../mem/linear_slab.zig");
 const MOUNT_HANDLE_BASE: u64 = 0x4000_0000;
 const FID_HANDLE_BASE: u64 = 0x5000_0000;
 const SYNTH_DIR_BASE: u64 = 0x5800_0000;
+const BUILTIN_FILE_BASE: u64 = 0x5C00_0000;
+
+const BUILTIN_MOHABBAT_STUB = "\x00mohabbat-builtin-node\n";
+
+const BuiltinMohabbatKind = enum(u8) {
+    none = 0,
+    dir_mohabbat = 1,
+    dir_bin = 2,
+    file_node = 3,
+    file_npm = 4,
+    file_npx = 5,
+};
+
+fn pathEqlNormalized(path: []const u8, target: []const u8) bool {
+    if (path.len != target.len) return false;
+    for (0..path.len) |i| {
+        if (target[i] == '/') {
+            if (!isSep(path[i])) return false;
+        } else if (path[i] != target[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn classifyBuiltinMohabbat(path: []const u8) BuiltinMohabbatKind {
+    if (path.len == 0 or isWindowsDrivePath(path) or !isSep(path[0])) return .none;
+    var trimmed = path;
+    while (trimmed.len > 1 and isSep(trimmed[trimmed.len - 1])) trimmed = trimmed[0 .. trimmed.len - 1];
+    if (pathEqlNormalized(trimmed, "/.mohabbat")) return .dir_mohabbat;
+    if (pathEqlNormalized(trimmed, "/.mohabbat/bin")) return .dir_bin;
+    if (pathEqlNormalized(trimmed, "/.mohabbat/bin/node")) return .file_node;
+    if (pathEqlNormalized(trimmed, "/.mohabbat/bin/npm")) return .file_npm;
+    if (pathEqlNormalized(trimmed, "/.mohabbat/bin/npx")) return .file_npx;
+    return .none;
+}
 
 fn isSep(c: u8) bool {
     return c == '/' or c == '\\';
@@ -44,6 +80,11 @@ fn prefixMatches(path: []const u8, prefix: []const u8) bool {
 const SynthDir = struct {
     handle: u64 = 0,
     buf: []u8 = &.{},
+    off: usize = 0,
+};
+
+const BuiltinFile = struct {
+    handle: u64 = 0,
     off: usize = 0,
 };
 
@@ -147,9 +188,11 @@ pub const UserMountTable = struct {
     mounts: arena_mod.PalVec(*UserMount) = .{},
     open_handles: arena_mod.PalVec(OpenHandle) = .{},
     synth_dirs: arena_mod.PalVec(SynthDir) = .{},
+    builtin_files: arena_mod.PalVec(BuiltinFile) = .{},
     next_mount_handle: u64 = MOUNT_HANDLE_BASE + 1,
     next_fid_handle: u64 = FID_HANDLE_BASE + 1,
     next_synth_handle: u64 = SYNTH_DIR_BASE + 1,
+    next_builtin_handle: u64 = BUILTIN_FILE_BASE + 1,
     did_complete: bool = false,
 
     pub fn deinit(self: *UserMountTable, arena: *arena_mod.PalArena) void {
@@ -163,6 +206,7 @@ pub const UserMountTable = struct {
             if (sd.buf.len > 0) arena.freeSlice(sd.buf);
         }
         self.synth_dirs.deinit(arena);
+        self.builtin_files.deinit(arena);
     }
 
     pub fn mountOpen(
@@ -261,6 +305,90 @@ pub const UserMountTable = struct {
             }
         }
         return has_child;
+    }
+
+    pub fn statBuiltinMohabbat(ov: *pal_abi.Overlapped, path: []const u8, out_buf: []u8) bool {
+        const kind = classifyBuiltinMohabbat(path);
+        if (kind == .none) return false;
+        if (out_buf.len >= @sizeOf(pal_abi.AbiStat)) {
+            const is_dir = (kind == .dir_mohabbat or kind == .dir_bin);
+            var st: pal_abi.AbiStat = .{
+                .kind = if (is_dir) pal_abi.STAT_KIND_DIR else pal_abi.STAT_KIND_FILE,
+                .mode = if (is_dir) 0o040755 else 0o100755,
+                .nlink = if (is_dir) 2 else 1,
+                .size = if (is_dir) 0 else BUILTIN_MOHABBAT_STUB.len,
+                .blksize = 4096,
+            };
+            @memcpy(out_buf[0..@sizeOf(pal_abi.AbiStat)], std.mem.asBytes(&st));
+        }
+        completeOv(ov, 0, 0, 0);
+        return true;
+    }
+
+    pub fn openBuiltinMohabbat(
+        self: *UserMountTable,
+        arena: *arena_mod.PalArena,
+        ov: *pal_abi.Overlapped,
+        path: []const u8,
+    ) bool {
+        const kind = classifyBuiltinMohabbat(path);
+        if (kind == .none) return false;
+        switch (kind) {
+            .dir_mohabbat, .dir_bin => {
+                const raw: []const u8 = if (kind == .dir_mohabbat)
+                    &.{ pal_abi.STAT_KIND_DIR, 'b', 'i', 'n', 0 }
+                else
+                    &.{
+                        pal_abi.STAT_KIND_FILE, 'n', 'o', 'd', 'e', 0,
+                        pal_abi.STAT_KIND_FILE, 'n', 'p', 'm', 0,
+                        pal_abi.STAT_KIND_FILE, 'n', 'p', 'x', 0,
+                    };
+                const h = self.next_synth_handle;
+                self.next_synth_handle += 1;
+                const buf = arena.allocSlice(u8, raw.len) orelse {
+                    completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                    return true;
+                };
+                @memcpy(buf, raw);
+                if (!self.synth_dirs.append(arena, .{ .handle = h, .buf = buf, .off = 0 })) {
+                    arena.freeSlice(buf);
+                    completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                    return true;
+                }
+                completeOv(ov, 0, 0, h);
+                return true;
+            },
+            .file_node, .file_npm, .file_npx => {
+                const h = self.next_builtin_handle;
+                self.next_builtin_handle += 1;
+                if (!self.builtin_files.append(arena, .{ .handle = h, .off = 0 })) {
+                    completeOv(ov, pal_abi.ERROR_NOMEM, 0, 0);
+                    return true;
+                }
+                completeOv(ov, 0, 0, h);
+                return true;
+            },
+            .none => return false,
+        }
+    }
+
+    pub fn readBuiltinFile(self: *UserMountTable, ov: *pal_abi.Overlapped, handle: u64, is_positional: bool, pos_off: u64, out_buf: []u8) bool {
+        if (handle < BUILTIN_FILE_BASE) return false;
+        for (self.builtin_files.items) |*bf| {
+            if (bf.handle != handle) continue;
+            const off: usize = if (is_positional) @intCast(@min(pos_off, BUILTIN_MOHABBAT_STUB.len)) else bf.off;
+            if (off >= BUILTIN_MOHABBAT_STUB.len) {
+                completeOv(ov, 0, 0, 0);
+                return true;
+            }
+            const n = @min(BUILTIN_MOHABBAT_STUB.len - off, out_buf.len);
+            if (n > 0) @memcpy(out_buf[0..n], BUILTIN_MOHABBAT_STUB[off..][0..n]);
+            if (!is_positional) bf.off = off + n;
+            completeOv(ov, 0, 0, n);
+            return true;
+        }
+        completeOv(ov, pal_abi.ERROR_BADF, 0, 0);
+        return true;
     }
 
     pub fn statSyntheticAncestor(ov: *pal_abi.Overlapped, out_buf: []u8) void {
@@ -684,6 +812,17 @@ pub const UserMountTable = struct {
     }
 
     pub fn closeHandle(self: *UserMountTable, arena: *arena_mod.PalArena, slab: *linear_slab.LinearSlab, handle: u64) bool {
+        if (handle >= BUILTIN_FILE_BASE) {
+            for (self.builtin_files.items, 0..) |bf, i| {
+                if (bf.handle == handle) {
+                    const last = self.builtin_files.items.len - 1;
+                    self.builtin_files.items[i] = self.builtin_files.items[last];
+                    self.builtin_files.items.len = last;
+                    return true;
+                }
+            }
+            return true;
+        }
         if (handle >= SYNTH_DIR_BASE) {
             for (self.synth_dirs.items, 0..) |sd, i| {
                 if (sd.handle == handle) {

@@ -145,7 +145,7 @@ func TestHourglassZeroRelocationGate(t *testing.T) {
 		assertNoAbsoluteRelocs(t, preElfPath)
 	}
 
-	wasmPath := filepath.Join(prefix, "hourglass", "hourglass-wasm32.wasm")
+	wasmPath := filepath.Join(prefix, "hourglass", "ddlj.wasm")
 	wasmBytes, err := os.ReadFile(wasmPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", wasmPath, err)
@@ -153,7 +153,7 @@ func TestHourglassZeroRelocationGate(t *testing.T) {
 	if len(wasmBytes) < 8 || !bytes.Equal(wasmBytes[:8], []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}) {
 		t.Fatalf("%s is not a valid WebAssembly module", wasmPath)
 	}
-	t.Logf("hourglass-wasm32.wasm: verified valid wasm module (%d bytes)", len(wasmBytes))
+	t.Logf("ddlj.wasm: verified valid wasm module (%d bytes)", len(wasmBytes))
 
 	if nodePath, err := exec.LookPath("node"); err == nil {
 		script := `const fs=require('fs');(async()=>{
@@ -169,29 +169,41 @@ dv.setBigUint64(80,0x400000n,true);dv.setBigUint64(88,0x400000n,true);
 dv.setBigUint64(96,256n,true);dv.setBigUint64(104,256n,true);dv.setBigUint64(112,4096n,true);
 [0xD2800020,0x100000E1,0xD2800042,0xD2800808,0xD4000001,0xD2800540,0xD2800BC8,0xD4000001].forEach((w,i)=>dv.setUint32(0x80+i*4,w,true));
 elf[0xA0]=0x68;elf[0xA1]=0x69;
-let mem,readOff=0,stdout='',exitCode=-1;
-const done=(ov,err,ext)=>{const v=new DataView(mem.buffer);v.setUint32(ov+4,err,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ext),true);v.setUint32(ov,1,true);};
-const env=new Proxy({
-  get_args:(p,cap)=>{const s=Buffer.from('kwemu.wasm\0/bin/hi\0');if(p&&cap>=s.length)new Uint8Array(mem.buffer,p>>>0,s.length).set(s);return BigInt(s.length);},
-  get_env:()=>0n,
-  path_open:(ov)=>{readOff=0;done(ov>>>0,0,77);},
-  read:(ov,h,p,n)=>{if(h!==77n){done(ov>>>0,9,0);return;}const c=Math.min(elf.length-readOff,n>>>0);if(c>0){new Uint8Array(mem.buffer,p>>>0,c).set(elf.subarray(readOff,readOff+c));readOff+=c;}done(ov>>>0,0,c);},
-  write:(ov,h,p,n)=>{if(h===1n)stdout+=Buffer.from(new Uint8Array(mem.buffer,p>>>0,n>>>0)).toString('utf8');done(ov>>>0,0,n>>>0);},
-  handle_close:()=>{},
-  process_exit:(code)=>{exitCode=code;return 0;},
-  get_time:()=>0n,
-  get_random:()=>{},
-},{get:(t,k)=>k in t?t[k]:()=>0});
-const {instance:hg}=await WebAssembly.instantiate(bytes,{env});
-mem=hg.exports.memory;
+const makeEnv=(argsStr,onOut)=>{
+  let mem,readOff=0,exitCode=-1;
+  const done=(ov,err,ext)=>{const v=new DataView(mem.buffer);v.setUint32(ov+4,err,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ext),true);v.setUint32(ov,1,true);};
+  const env=new Proxy({
+    get_args:(p,cap)=>{const s=Buffer.from(argsStr);if(p&&cap>=s.length)new Uint8Array(mem.buffer,p>>>0,s.length).set(s);return BigInt(s.length);},
+    get_env:()=>0n,
+    get_cwd:()=>0n,
+    path_open:(ov)=>{readOff=0;done(ov>>>0,0,77);},
+    read:(ov,h,p,n)=>{if(h!==77n){done(ov>>>0,9,0);return;}const c=Math.min(elf.length-readOff,n>>>0);if(c>0){new Uint8Array(mem.buffer,p>>>0,c).set(elf.subarray(readOff,readOff+c));readOff+=c;}done(ov>>>0,0,c);},
+    write:(ov,h,p,n)=>{if(h===1n)onOut(Buffer.from(new Uint8Array(mem.buffer,p>>>0,n>>>0)).toString('utf8'));done(ov>>>0,0,n>>>0);},
+    handle_close:()=>{},
+    process_exit:(code)=>{exitCode=code;return 0;},
+    get_time:()=>1000000000n,
+    get_random:()=>{},
+  },{get:(t,k)=>k in t?t[k]:()=>0});
+  return {env,setMem:m=>{mem=m;},getExit:()=>exitCode};
+};
+// 1. ARM64 ELF64 + shared DDLJ WASM JIT (factorial, JS/TS sumTo, ARM64 loop)
+let armOut='';
+const h1=makeEnv('ddlj.wasm\0/bin/hi\0',s=>{armOut+=s;});
+const {instance:hg}=await WebAssembly.instantiate(bytes,{env:h1.env});
+const mem=hg.exports.memory; h1.setMem(mem);
 if(hg.exports.hourglass_wasm_selfcheck()!==1234)throw new Error('selfcheck');
 const n=hg.exports.hourglass_wasm_emit_factorial();if(n<=0)throw new Error('emit '+n);
 const b=new Uint8Array(mem.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,n).slice();
 if(!WebAssembly.validate(b))throw new Error('invalid');
 const {instance:d}=await WebAssembly.instantiate(b,{});
 if(d.exports.f(7)!==5040)throw new Error('f(7)');
+const jn=hg.exports.ddlj_wasm_emit_js();if(jn<=0)throw new Error('emit js '+jn);
+const jb=new Uint8Array(mem.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,jn).slice();
+if(!WebAssembly.validate(jb))throw new Error('invalid js wasm');
+const {instance:dj}=await WebAssembly.instantiate(jb,{});
+if(dj.exports.f(10)!==55)throw new Error('js sumTo(10)='+dj.exports.f(10));
 const rc=hg.exports.run();
-if(rc!==42||exitCode!==42||stdout!=='hi')throw new Error('arm64 wasm run failed: rc='+rc+' exit='+exitCode+' out='+JSON.stringify(stdout));
+if(rc!==42||h1.getExit()!==42||armOut!=='hi')throw new Error('arm64 wasm run failed: rc='+rc+' exit='+h1.getExit()+' out='+JSON.stringify(armOut));
 const an=hg.exports.hourglass_wasm_emit_arm64_loop();
 if(an<=0)throw new Error('arm64 jit emit '+an);
 const ab=new Uint8Array(mem.buffer,hg.exports.hourglass_wasm_emit_ptr()>>>0,an).slice();
@@ -202,17 +214,85 @@ const cp=hg.exports.hourglass_wasm_arm64_ctx_ptr()>>>0;
 const gdv=new DataView(mem.buffer);
 gdv.setBigUint64(gp+0,0n,true);
 gdv.setBigUint64(gp+8,1000000n,true);
-const jt0=Date.now();
 aj.exports.f(cp,0);
-const jdt=Date.now()-jt0;
 const sum=gdv.getBigUint64(gp+0,true);
 if(sum!==500000500000n)throw new Error('arm64 jit sum='+sum);
-console.log('ARM64_WASM_JIT_OK 1M_iters sum='+sum+' ms='+jdt+' wasm_bytes='+an);
+// 2. Node.js parity suite inside the EXACT SAME ddlj.wasm module!
+let nodeOut='';
+const nodeCode=[
+"const assert=require('node:assert');",
+"const fs=require('node:fs');",
+"const path=require('node:path');",
+"const util=require('node:util');",
+"const events=require('node:events');",
+"const crypto=require('node:crypto');",
+"const net=require('node:net');",
+"assert.throws(()=>fs.readFileSync('/definitely-missing-file'),{code:'ENOENT'});",
+"assert.throws(()=>require('/definitely-missing-mod.js'),{code:'MODULE_NOT_FOUND'});",
+"const b=Buffer.alloc(14);",
+"b.writeUInt32LE(0x12345678,0);b.writeInt16BE(-1234,4);b.writeDoubleBE(3.5,6);",
+"assert.strictEqual(b.readUInt32LE(0),0x12345678);",
+"assert.strictEqual(b.readInt16BE(4),-1234);",
+"assert.strictEqual(b.readDoubleBE(6),3.5);",
+"assert.strictEqual(Buffer.from('hello world').indexOf('world'),6);",
+"assert.strictEqual(Buffer.from('hello world').includes('hello'),true);",
+"const ee=new events.EventEmitter();",
+"assert.throws(()=>ee.emit('error',new Error('boom')));",
+"const ord=[];",
+"ee.on('x',()=>ord.push('second'));",
+"ee.prependListener('x',()=>ord.push('first'));",
+"ee.emit('x');",
+"assert.deepStrictEqual(ord,['first','second']);",
+"assert.deepStrictEqual(ee.eventNames(),['x']);",
+"assert.strictEqual(path.posix.relative('/a/b/c','/a/d/e'),'../../d/e');",
+"assert.strictEqual(path.win32.sep,'\\\\');",
+"assert.strictEqual(path.win32.join('C:','foo','bar'),'C:\\\\foo\\\\bar');",
+"assert.strictEqual(util.format('%s=%d %% %j','n',7,{a:1}),'n=7 % {\"a\":1}');",
+"assert.strictEqual(util.isDeepStrictEqual({a:1,b:[2,3]},{b:[2,3],a:1}),true);",
+"assert.strictEqual(util.inspect(Promise.resolve(42)),'Promise { 42 }');",
+"assert.strictEqual(crypto.createHash('sha256').update('abc').digest('hex').slice(0,8),'ba7816bf');",
+"assert.strictEqual(crypto.createHash('md5').update('abc').digest('hex'),'900150983cd24fb0d6963f7d28e17f72');",
+"assert.strictEqual(crypto.createHmac('sha256','key').update('msg').digest('hex').length,64);",
+"assert.strictEqual(crypto.pbkdf2Sync('pass','salt',10,16,'sha256').length,16);",
+"const key=crypto.randomBytes(32);const iv=crypto.randomBytes(12);",
+"const cip=crypto.createCipheriv('aes-256-gcm',key,iv);cip.setAAD(Buffer.from('aad'));",
+"const ct=Buffer.concat([cip.update('secret-msg'),cip.final()]);const tag=cip.getAuthTag();",
+"const dec=crypto.createDecipheriv('aes-256-gcm',key,iv);dec.setAAD(Buffer.from('aad'));dec.setAuthTag(tag);",
+"const pt=Buffer.concat([dec.update(ct),dec.final()]);",
+"assert.strictEqual(pt.toString(),'secret-msg');",
+"assert.strictEqual(crypto.timingSafeEqual(Buffer.from('ab'),Buffer.from('ab')),true);",
+"assert.strictEqual(crypto.randomUUID().length,36);",
+"assert.strictEqual(net.isIP('127.0.0.1'),4);assert.strictEqual(net.isIP('::1'),6);assert.strictEqual(net.isIP('bad'),0);",
+"const q=[];",
+"const unrefT=setTimeout(()=>{},60000);unrefT.unref();assert.strictEqual(unrefT.hasRef(),false);",
+"setImmediate(()=>{q.push('immediate');console.log('PARITY_OK:'+q.join(','));});",
+"Promise.resolve(1).then(()=>q.push('microtask'));",
+"process.nextTick(()=>q.push('nextTick'));",
+"q.push('sync');",
+].join('\n');
+const h2=makeEnv('ddlj.wasm\0node\0-e\0'+nodeCode+'\0',s=>{nodeOut+=s;});
+// Override path_open & path_stat on h2 to return ENOENT (44) for missing files!
+const origEnv2=h2.env;
+let mem2;
+const done2=(ov,err,ext)=>{const v=new DataView(mem2.buffer);v.setUint32(ov+4,err,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ext),true);v.setUint32(ov,1,true);};
+let nodeErr='';
+const env2=new Proxy({
+  path_open:(ov)=>done2(ov>>>0,44,0),
+  path_stat:(ov)=>done2(ov>>>0,44,0),
+  write:(ov,h,p,n)=>{const s=Buffer.from(new Uint8Array(mem2.buffer,p>>>0,n>>>0)).toString('utf8');if(h===1n)nodeOut+=s;else if(h===2n)nodeErr+=s;done2(ov>>>0,0,n>>>0);},
+  get_random:(p,n)=>{const a=new Uint8Array(mem2.buffer,p>>>0,n>>>0);for(let i=0;i<a.length;i++)a[i]=(i*37+13)&255;},
+  timer_set:()=>{},
+},{get:(t,k)=>k in t?t[k]:origEnv2[k]});
+const {instance:hg2}=await WebAssembly.instantiate(bytes,{env:env2});
+mem2=hg2.exports.memory; h2.setMem(mem2);
+const nrc=hg2.exports.run();
+if(nrc!==0||h2.getExit()!==0||nodeOut!=='PARITY_OK:sync,nextTick,microtask,immediate\n')throw new Error('node parity wasm run failed: rc='+nrc+' exit='+h2.getExit()+' out='+JSON.stringify(nodeOut)+' err='+JSON.stringify(nodeErr));
+console.log('DDLJ_UNIFIED_OK arm64=hi/42 js_jit=55 node='+nodeOut.trim());
 })().catch(e=>{console.error(e);process.exit(1);});`
 		ncmd := exec.Command(nodePath, "-e", script, wasmPath)
 		if out, err := ncmd.CombinedOutput(); err != nil {
-			t.Fatalf("node V8 hourglass-wasm32 verification failed: %v\n%s", err, string(out))
+			t.Fatalf("node V8 ddlj.wasm verification failed: %v\n%s", err, string(out))
 		}
-		t.Logf("hourglass-wasm32.wasm: V8 dynamic f(7)==5040, AArch64 ELF64 run() stdout='hi' exit=42, and AArch64->WASM JIT 1M loop verified")
+		t.Logf("ddlj.wasm: verified V8 dynamic f(7)==5040, TS->WASM JIT sumTo(10)==55, AArch64 ELF64 run() stdout='hi' exit=42, AArch64->WASM JIT 1M loop, and Node.js run() in one module")
 	}
 }
