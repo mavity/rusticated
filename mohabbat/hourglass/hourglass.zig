@@ -28,6 +28,7 @@ pub const codebuf = @import("backend/codebuf.zig");
 pub const aarch64 = @import("backend/aarch64.zig");
 pub const x86_64 = @import("backend/x86_64.zig");
 pub const wasm_emit = @import("backend/wasm_emit.zig");
+pub const srk_aot = @import("backend/srk_aot.zig");
 
 pub const jit_ssa_promote = @import("jit/ssa_promote.zig");
 pub const jit_rewrite = @import("jit/rewrite.zig");
@@ -86,6 +87,7 @@ test {
     _ = aarch64;
     _ = x86_64;
     _ = wasm_emit;
+    _ = srk_aot;
     _ = jit_ssa_promote;
     _ = jit_rewrite;
     _ = jit_cse;

@@ -497,6 +497,30 @@ pub fn emitDiv(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, s
         buf.emitU8(arena, modrm(0b11, ext_op, @truncate(src.low3())));
 }
 
+/// `lock xadd [base], src` (atomic fetch-and-add; `base != rsp/rbp/r12/r13`)
+pub fn emitLockXadd(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, base: Reg, src: Reg) bool {
+    if (!buf.emitU8(arena, 0xF0)) return false;
+    const r = rex(if (is_64) 1 else 0, src, base);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and
+        buf.emitU8(arena, 0xC1) and
+        buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
+}
+
+/// `lock cmpxchg [base], src` (atomic compare-and-exchange with `rax`/`eax`; `base != rsp/rbp/r12/r13`)
+pub fn emitLockCmpxchg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, base: Reg, src: Reg) bool {
+    if (!buf.emitU8(arena, 0xF0)) return false;
+    const r = rex(if (is_64) 1 else 0, src, base);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and
+        buf.emitU8(arena, 0xB1) and
+        buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
+}
+
 /// `ret`
 pub fn emitRet(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) bool {
     return buf.emitU8(arena, 0xC3);
@@ -523,5 +547,13 @@ test "AMD64 encoder emits exact x86_64 machine code bytes" {
         0x48, 0x01, 0xD0,
         0x4D, 0x8B, 0x57, 0x30,
         0xC3,
+    }, buf.bytes.items);
+
+    buf.bytes.clearRetainingCapacity();
+    try std.testing.expect(emitLockXadd(&buf, &arena, false, .rcx, .rdx));
+    try std.testing.expect(emitLockCmpxchg(&buf, &arena, true, .rcx, .rdx));
+    try std.testing.expectEqualSlices(u8, &.{
+        0xF0, 0x0F, 0xC1, 0x11,
+        0xF0, 0x48, 0x0F, 0xB1, 0x11,
     }, buf.bytes.items);
 }

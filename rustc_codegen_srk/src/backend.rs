@@ -171,7 +171,10 @@ impl CodegenBackend for SrkCodegenBackend {
                     let merged = if loaded.len() == 1 {
                         loaded[0].clone()
                     } else {
-                        crate::wire::merge_modules(&loaded)
+                        crate::wire::merge_modules(&loaded).unwrap_or_else(|e| {
+                            sess.dcx()
+                                .fatal(format!("failed to merge SRK rlib modules: {e:?}"));
+                        })
                     };
                     let encoded = crate::wire::encode(&merged).unwrap_or_else(|e| {
                         sess.dcx()
@@ -211,7 +214,10 @@ impl CodegenBackend for SrkCodegenBackend {
                     let merged = if all_modules.len() == 1 {
                         all_modules.remove(0)
                     } else {
-                        crate::wire::merge_modules(&all_modules)
+                        crate::wire::merge_modules(&all_modules).unwrap_or_else(|e| {
+                            sess.dcx()
+                                .fatal(format!("failed to merge SRK modules: {e:?}"));
+                        })
                     };
                     let stripped = crate::wire::dead_strip_unreachable(&merged);
                     let encoded = crate::wire::encode(&stripped).unwrap_or_else(|e| {

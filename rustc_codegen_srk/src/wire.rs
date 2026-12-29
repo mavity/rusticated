@@ -827,7 +827,7 @@ pub fn decode(bytes: &[u8]) -> Result<SrkModule, WireError> {
 /// Merges multiple `SrkModule`s into a single relocation-free module by
 /// concatenating data slabs, rebasing `func_table` indices, `func.id`s,
 /// `call_spans.target_id`s, and symbol targets.
-pub fn merge_modules(modules: &[SrkModule]) -> SrkModule {
+pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
     let mut merged = SrkModule::default();
     let mut max_align = 8u32;
 
@@ -840,13 +840,16 @@ pub fn merge_modules(modules: &[SrkModule]) -> SrkModule {
         if rem != 0 {
             merged.data_slab.resize(merged.data_slab.len() + (align_usize - rem), 0);
         }
-        let data_base = u32::try_from(merged.data_slab.len()).expect("merged data slab exceeds u32");
-        let fn_base = u32::try_from(merged.funcs.len()).expect("merged func count exceeds u32");
+        let data_base = u32::try_from(merged.data_slab.len()).map_err(|_| WireError::CountOverflow)?;
+        let fn_base = u32::try_from(merged.funcs.len()).map_err(|_| WireError::CountOverflow)?;
+        let fn_base_u16 = u16::try_from(fn_base).map_err(|_| WireError::CountOverflow)?;
 
         merged.data_slab.extend_from_slice(&m.data_slab);
 
         for &fn_idx in &m.func_table {
-            merged.func_table.push(fn_idx + fn_base);
+            merged.func_table.push(
+                fn_idx.checked_add(fn_base).ok_or(WireError::CountOverflow)?,
+            );
         }
 
         for imp in &m.host_imports {
@@ -857,9 +860,12 @@ pub fn merge_modules(modules: &[SrkModule]) -> SrkModule {
 
         for f in &m.funcs {
             let mut rebased = f.clone();
-            rebased.id += fn_base;
+            rebased.id = rebased.id.checked_add(fn_base).ok_or(WireError::CountOverflow)?;
             for sp in &mut rebased.call_spans {
-                sp.target_id = sp.target_id.saturating_add(fn_base as u16);
+                sp.target_id = sp
+                    .target_id
+                    .checked_add(fn_base_u16)
+                    .ok_or(WireError::CountOverflow)?;
             }
             merged.funcs.push(rebased);
         }
@@ -867,10 +873,10 @@ pub fn merge_modules(modules: &[SrkModule]) -> SrkModule {
         for sym in &m.symbols {
             let target_idx = match sym.kind {
                 SymbolKind::FnDef | SymbolKind::FnExport | SymbolKind::FnImport => {
-                    sym.target_idx + fn_base
+                    sym.target_idx.checked_add(fn_base).ok_or(WireError::CountOverflow)?
                 }
                 SymbolKind::DataDef | SymbolKind::DataExport | SymbolKind::DataImport => {
-                    sym.target_idx + data_base
+                    sym.target_idx.checked_add(data_base).ok_or(WireError::CountOverflow)?
                 }
             };
             merged.symbols.push(Symbol {
@@ -883,7 +889,7 @@ pub fn merge_modules(modules: &[SrkModule]) -> SrkModule {
     }
 
     merged.data_slab_align = max_align;
-    merged
+    Ok(merged)
 }
 
 /// Removes `FnDef` functions that are not reachable from any `FnExport` symbol
@@ -1099,7 +1105,7 @@ mod tests {
             name: "f_b".to_owned(),
         });
 
-        let merged = merge_modules(&[a, b]);
+        let merged = merge_modules(&[a, b]).expect("merge");
         assert_eq!(merged.funcs.len(), 2);
         assert_eq!(merged.func_table, vec![0, 1]);
         assert_eq!(merged.funcs[1].id, 1);

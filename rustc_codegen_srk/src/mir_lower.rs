@@ -30,7 +30,7 @@ fn ty_to_srk(ty: Ty<'_>) -> SrkType {
     }
 }
 
-fn attach_type_facts(func: &mut SrkFunc, val_id: u32, ty: Ty<'_>) {
+fn attach_type_facts(tcx: TyCtxt<'_>, func: &mut SrkFunc, val_id: u32, ty: Ty<'_>) {
     if val_id == 0 {
         return;
     }
@@ -57,9 +57,23 @@ fn attach_type_facts(func: &mut SrkFunc, val_id: u32, ty: Ty<'_>) {
             IntTy::I64 | IntTy::Isize | IntTy::I128 => {}
         },
         TyKind::Adt(def, _) => {
-            // Propagate non_null facts for `NonNull<T>` and `NonZero*` wrappers.
-            let dbg = format!("{:?}", def.did());
-            if dbg.contains("NonNull") || dbg.contains("NonZero") {
+            // Check scalar non-nullness without allocating a Debug string.
+            let name = tcx.item_name(def.did());
+            if matches!(
+                name.as_str(),
+                "NonNull"
+                    | "NonZero"
+                    | "NonZeroU8"
+                    | "NonZeroU16"
+                    | "NonZeroU32"
+                    | "NonZeroU64"
+                    | "NonZeroUsize"
+                    | "NonZeroI8"
+                    | "NonZeroI16"
+                    | "NonZeroI32"
+                    | "NonZeroI64"
+                    | "NonZeroIsize"
+            ) {
                 func.set_fact_flags(val_id, ValueFactFlags::NON_NULL);
             }
         }
@@ -373,7 +387,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         blk_idx,
                         SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, bits as u32),
                     );
-                    attach_type_facts(&mut self.func, v, ty);
+                        attach_type_facts(self.tcx, &mut self.func, v, ty);
                     v
                 }
                 SrkType::I64 | SrkType::RawPtr => {
@@ -383,7 +397,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         blk_idx,
                         SrkInst::new(Opcode::ConstI64, srk_ty, InstFlags(0), 0, 0, cidx),
                     );
-                    attach_type_facts(&mut self.func, v, ty);
+                        attach_type_facts(self.tcx, &mut self.func, v, ty);
                     v
                 }
                 SrkType::F32 => self.func.emit_inst(
@@ -535,7 +549,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 blk_idx,
                 SrkInst::new(Opcode::LocalGet, base_srk, InstFlags(0), 0, 0, local_idx),
             );
-            attach_type_facts(&mut self.func, v, base_ty);
+            attach_type_facts(self.tcx, &mut self.func, v, base_ty);
             return v;
         }
         if let Some((addr, const_off, elem_ty)) = self.resolve_deref_place_addr(blk_idx, place) {
@@ -544,14 +558,14 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 blk_idx,
                 SrkInst::new(lop, lty, InstFlags(InstFlags::CAN_FAULT), addr, 0, const_off),
             );
-            attach_type_facts(&mut self.func, v, elem_ty);
+            attach_type_facts(self.tcx, &mut self.func, v, elem_ty);
             return v;
         }
         let v = self.func.emit_inst(
             blk_idx,
             SrkInst::new(Opcode::LocalGet, base_srk, InstFlags(0), 0, 0, local_idx),
         );
-        attach_type_facts(&mut self.func, v, base_ty);
+        attach_type_facts(self.tcx, &mut self.func, v, base_ty);
         v
     }
 
@@ -632,7 +646,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         SrkInst::new(Opcode::Bitcast, out_ty, InstFlags(0), v, 0, 0),
                     );
                 }
-                attach_type_facts(&mut self.func, v, dest_ty);
+                attach_type_facts(self.tcx, &mut self.func, v, dest_ty);
                 v
             }
             Rvalue::UnaryOp(uop, op) => {
@@ -677,7 +691,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                     }
                     UnOp::PtrMetadata => src,
                 };
-                attach_type_facts(&mut self.func, v, dest_ty);
+                attach_type_facts(self.tcx, &mut self.func, v, dest_ty);
                 v
             }
             Rvalue::Cast(_, op, target_ty) => {
@@ -697,14 +711,14 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         blk_idx,
                         SrkInst::new(cast_op, dst_srk, InstFlags(0), src, 0, 0),
                     );
-                    attach_type_facts(&mut self.func, v, *target_ty);
+                    attach_type_facts(self.tcx, &mut self.func, v, *target_ty);
                     v
                 } else if matches!((src_srk, dst_srk), (SrkType::I64, SrkType::I32)) {
                     let v = self.func.emit_inst(
                         blk_idx,
                         SrkInst::new(Opcode::Trunc, dst_srk, InstFlags(0), src, 0, 0),
                     );
-                    attach_type_facts(&mut self.func, v, *target_ty);
+                    attach_type_facts(self.tcx, &mut self.func, v, *target_ty);
                     v
                 } else {
                     self.func.emit_inst(
@@ -744,15 +758,15 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             SrkInst::new(Opcode::Bitcast, SrkType::RawPtr, InstFlags(0), sum, 0, 0),
                         )
                     };
-                    attach_type_facts(&mut self.func, base, dest_ty);
+                    attach_type_facts(self.tcx, &mut self.func, base, dest_ty);
                     base
                 } else if let Some(&slot_off) = self.stack_slots.get(&place.local) {
                     let addr = self.emit_stack_slot_addr(blk_idx, slot_off);
-                    attach_type_facts(&mut self.func, addr, dest_ty);
+                    attach_type_facts(self.tcx, &mut self.func, addr, dest_ty);
                     addr
                 } else {
                     let base = self.locals.get(&place.local).copied().unwrap_or(0);
-                    attach_type_facts(&mut self.func, base, dest_ty);
+                    attach_type_facts(self.tcx, &mut self.func, base, dest_ty);
                     base
                 }
             }
@@ -821,7 +835,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             }
             self.func.blocks[0].param_count += 1;
             self.locals.insert(local, v);
-            attach_type_facts(&mut self.func, v, ty);
+            attach_type_facts(self.tcx, &mut self.func, v, ty);
             arg_vals.push((local, v));
         }
         for (local, v) in arg_vals {
@@ -887,11 +901,39 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             for stmt in &bb_data.statements {
                 match &stmt.kind {
                     StatementKind::SetDiscriminant { place, variant_index } => {
-                        let discr_val = variant_index.as_u32();
-                        let c = self.func.emit_inst(
-                            blk_idx,
-                            SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, discr_val),
-                        );
+                        let place_ty =
+                            self.monomorphize(place.ty(&self.body.local_decls, self.tcx).ty);
+                        let discr_u64: u64 = place_ty
+                            .discriminant_for_variant(self.tcx, *variant_index)
+                            .map(|d| d.val as u64)
+                            .unwrap_or(variant_index.as_u32() as u64);
+                        let c = if discr_u64 <= u32::MAX as u64 {
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::ConstI32,
+                                    SrkType::I32,
+                                    InstFlags(0),
+                                    0,
+                                    0,
+                                    discr_u64 as u32,
+                                ),
+                            )
+                        } else {
+                            let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                            self.func.const_u64.push(discr_u64);
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::ConstI64,
+                                    SrkType::I64,
+                                    InstFlags(0),
+                                    0,
+                                    0,
+                                    cidx,
+                                ),
+                            )
+                        };
                         if let Some((addr, const_off, elem_ty)) =
                             self.resolve_deref_place_addr(blk_idx, place)
                         {
@@ -1187,6 +1229,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 if ret_ty != SrkType::Void {
                     self.locals.insert(destination.local, ret_val);
                     attach_type_facts(
+                        self.tcx,
                         &mut self.func,
                         ret_val,
                         self.body.local_decls[destination.local].ty,

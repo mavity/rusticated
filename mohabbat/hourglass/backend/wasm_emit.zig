@@ -307,6 +307,7 @@ pub fn canEmitWasm(f: *const func_mod.SrkFunc, mode: EmitMode) bool {
             .br,
             .br_if,
             .br_table,
+            .call,
             .trap,
             .ret,
             => true,
@@ -1018,6 +1019,23 @@ pub fn emitWasmModule(
                             if (!body_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
                         }
                         if (!emitJumpToBlock(&body_buf, arena, lmap.pc_local, tbl.default_target, despatch_depth)) return .out_of_memory;
+                    }
+                },
+                .call => {
+                    if (opts.mode == .standalone and inst.aux < f.call_spans.items.len) {
+                        const span = f.call_spans.items[inst.aux];
+                        for (f.arg_pool.items[span.start .. span.start + span.count]) |av| {
+                            const aty = srkTypeToWasm(f.getInst(av).ty) orelse .i32;
+                            if (!emitGetVal(&body_buf, arena, f, &lmap, av, aty)) return .out_of_memory;
+                        }
+                        if (!body_buf.emitU8(arena, WasmOp.call) or !emitUleb32(&body_buf, arena, span.target_id)) return .out_of_memory;
+                        if (inst.ty != .void and dst_loc != 0xFFFF_FFFF) {
+                            if (!emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
+                        } else if (inst.ty != .void) {
+                            if (!body_buf.emitU8(arena, WasmOp.drop)) return .out_of_memory;
+                        }
+                    } else {
+                        return .jit_unsupported;
                     }
                 },
                 .trap => {

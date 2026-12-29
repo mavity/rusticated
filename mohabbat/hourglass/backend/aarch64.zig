@@ -326,6 +326,21 @@ pub inline fn encodeBr(rn: Reg) u32 {
     return 0xD61F_0000 | (@as(u32, @intFromEnum(rn)) << 5);
 }
 
+/// `ldaxr rt, [rn]` (acquire load-exclusive, 32-bit `sf=0` or 64-bit `sf=1`)
+pub inline fn encodeLdaxr(sf: u1, rt: Reg, rn: Reg) u32 {
+    return 0x885F_FC00 | (@as(u32, sf) << 30) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+/// `stlxr rs, rt, [rn]` (release store-exclusive; `rs=0` on success)
+pub inline fn encodeStlxr(sf: u1, rs: Reg, rt: Reg, rn: Reg) u32 {
+    return 0x8800_FC00 | (@as(u32, sf) << 30) | (@as(u32, @intFromEnum(rs)) << 16) | (@as(u32, @intFromEnum(rn)) << 5) | @as(u32, @intFromEnum(rt));
+}
+
+/// `dmb ish` (full inner-shareable memory barrier)
+pub inline fn encodeDmbIsh() u32 {
+    return 0xD503_3BBF;
+}
+
 pub inline fn encodeRet() u32 {
     return 0xD65F_03C0;
 }
