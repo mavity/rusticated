@@ -360,6 +360,45 @@ mod tests {
                 Some(0)
             );
             assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "ZXY");
+
+            // Expanded coreutils: sed, which, xargs, readlink
+            parent.set_stdin(b"foo bar foo\n".to_vec());
+            assert_eq!(
+                run_in_process(&parent, "sed", &[String::from("s/foo/baz/g")]).await,
+                Some(0)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&parent.take_stdout()),
+                "baz bar baz\n"
+            );
+
+            assert_eq!(
+                run_in_process(&parent, "which", &[String::from("ls")]).await,
+                Some(0)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&parent.take_stdout()),
+                "kabibi-builtin:ls\n"
+            );
+
+            parent.set_stdin(b"one two three".to_vec());
+            assert_eq!(
+                run_in_process(&parent, "xargs", &[String::from("-n"), String::from("2"), String::from("echo")]).await,
+                Some(0)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&parent.take_stdout()),
+                "one two\nthree\n"
+            );
+
+            assert_eq!(
+                run_in_process(&parent, "readlink", &[String::from("-f"), String::from("a/../b")]).await,
+                Some(0)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&parent.take_stdout()),
+                "/workspace/b\n"
+            );
         });
     }
 }

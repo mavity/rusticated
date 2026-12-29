@@ -182,6 +182,68 @@ impl ModelConfig {
         };
         format!("{}/{} ({}, {})", self.provider, self.model, self.endpoint, key_status)
     }
+
+    /// Returns `~/.kabibi/config.json` (or `None` if neither `HOME` nor `USERPROFILE` is set).
+    pub fn config_path() -> Option<String> {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        let trimmed = home.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(format!("{trimmed}/.kabibi/config.json"))
+    }
+
+    /// Serializes this `ModelConfig` as compact JSON.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"provider\":\"{}\",\"model\":\"{}\",\"endpoint\":\"{}\",\"api_key\":\"{}\"}}\n",
+            json_escape(&self.provider),
+            json_escape(&self.model),
+            json_escape(&self.endpoint),
+            json_escape(&self.api_key),
+        )
+    }
+
+    /// Parses a `ModelConfig` from JSON produced by [`ModelConfig::to_json`].
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let provider = extract_json_string_field(raw, "provider")?;
+        let model = extract_json_string_field(raw, "model")?;
+        let endpoint = extract_json_string_field(raw, "endpoint").unwrap_or_default();
+        let api_key = extract_json_string_field(raw, "api_key").unwrap_or_default();
+        Some(Self {
+            provider,
+            model,
+            endpoint,
+            api_key,
+        })
+    }
+
+    /// Loads persisted config from `~/.kabibi/config.json` asynchronously, falling back to defaults.
+    pub async fn load_from_disk() -> Self {
+        if let Some(path) = Self::config_path() {
+            if let Ok(raw) = std::fs::read_to_string(&path).await {
+                if let Some(cfg) = Self::from_json(&raw) {
+                    return cfg;
+                }
+            }
+        }
+        Self::default()
+    }
+
+    /// Persists this config to `~/.kabibi/config.json` asynchronously.
+    pub async fn save_to_disk(&self) -> Result<String, String> {
+        let path = Self::config_path()
+            .ok_or_else(|| String::from("HOME/USERPROFILE not set; cannot persist config"))?;
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            let _ = std::fs::create_dir(dir).await;
+        }
+        std::fs::write(&path, self.to_json().as_bytes())
+            .await
+            .map_err(|e| format!("write {path}: {e}"))?;
+        Ok(path)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -576,6 +638,72 @@ pub fn parse_tool_call(line: &str) -> Option<AiTool> {
     }
 }
 
+/// Extracts `TOOL: <directive>` lines emitted by an LLM response.
+pub fn extract_tool_directives(reply: &str) -> Vec<AiTool> {
+    let mut tools = Vec::new();
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("TOOL:")
+            .or_else(|| trimmed.strip_prefix("tool:"))
+        {
+            if let Some(t) = parse_tool_call(rest.trim()) {
+                tools.push(t);
+            }
+        }
+    }
+    tools
+}
+
+/// Runs an autonomous LLM -> tool-call -> LLM loop (up to 4 tool rounds) strictly asynchronously.
+pub async fn run_agent_turn(
+    cfg: &ModelConfig,
+    user_prompt: &str,
+    history: &mut Vec<(String, String)>,
+    cwd: &str,
+    jobs: &mut JobTable,
+) -> String {
+    history.push((String::from("user"), user_prompt.to_string()));
+    let mut transcript = String::new();
+    let mut prompt = format!(
+        "You are Kabibi AI in directory {cwd}. To invoke a tool, output a line starting with `TOOL: run <cmd>`, `TOOL: file_read <path>`, `TOOL: file_write <path> <content>`, `TOOL: run_read <id>`, or `TOOL: run_send <id> <input>`.\nUser: {user_prompt}"
+    );
+
+    for _round in 0..4 {
+        match stream_llm_reply(cfg, &prompt).await {
+            Ok(reply) => {
+                if !transcript.is_empty() {
+                    transcript.push('\n');
+                }
+                transcript.push_str(&reply);
+                history.push((String::from("assistant"), reply.clone()));
+                let tools = extract_tool_directives(&reply);
+                if tools.is_empty() {
+                    break;
+                }
+                let mut tool_results = String::new();
+                for tool in tools {
+                    let res = execute_tool(tool, cwd, jobs).await;
+                    transcript.push_str(&format!("\n[tool] {res}"));
+                    tool_results.push_str(&res);
+                    tool_results.push('\n');
+                }
+                prompt = format!(
+                    "Previous tool results:\n{tool_results}\nContinue answering the user concisely."
+                );
+            }
+            Err(e) => {
+                if !transcript.is_empty() {
+                    transcript.push('\n');
+                }
+                transcript.push_str(&format!("[ai error: {e}]"));
+                break;
+            }
+        }
+    }
+    transcript
+}
+
 /// Executes one of the 5 agent tools strictly asynchronously against `cwd` and `jobs`.
 pub async fn execute_tool(tool: AiTool, cwd: &str, jobs: &mut JobTable) -> String {
     match tool {
@@ -773,5 +901,33 @@ mod tests {
             .await;
             assert!(sd.contains("input queued"), "unexpected run_send: {sd}");
         });
+    }
+
+    #[test]
+    fn test_model_config_json_roundtrip_and_tool_extraction() {
+        let cfg = ModelConfig::parse_command("anthropic claude-3-7-sonnet https://api.anthropic.com/v1 sk-ant-123")
+            .expect("cfg");
+        let json = cfg.to_json();
+        let parsed = ModelConfig::from_json(&json).expect("roundtrip");
+        assert_eq!(parsed.provider, "anthropic");
+        assert_eq!(parsed.model, "claude-3-7-sonnet");
+        assert_eq!(parsed.endpoint, "https://api.anthropic.com/v1");
+        assert_eq!(parsed.api_key, "sk-ant-123");
+
+        let reply = "Let me check.\nTOOL: run echo hi\nTOOL: file_read Cargo.toml\nDone.";
+        let tools = extract_tool_directives(reply);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            tools[0],
+            AiTool::Run {
+                command: String::from("echo hi")
+            }
+        );
+        assert_eq!(
+            tools[1],
+            AiTool::FileRead {
+                path: String::from("Cargo.toml")
+            }
+        );
     }
 }

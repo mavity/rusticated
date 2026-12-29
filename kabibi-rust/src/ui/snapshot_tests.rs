@@ -454,4 +454,14 @@ fn test_in_process_pipeline_pager_wizard_and_git_color() {
     assert!(buf.height >= 14, "wizard must expand humble-stack height, got {}", buf.height);
     assert!(screen.contains("AI Model Setup (1/3)"), "wizard title missing:\n{screen}");
     assert!(screen.contains("OpenAI"), "wizard options missing:\n{screen}");
+
+    // Multiline RouteIncomplete continuation: Enter on unclosed quote appends newline instead of submitting
+    let mut sh = crate::ui::shell_widget::ShellWidget::new("/work", false, Some("፧"));
+    sh.input.set_value("echo \"unclosed");
+    sh.handle_event(&Event::Key(KeyEvent::special(KeyCode::Enter)));
+    assert!(
+        sh.pending_actions.is_empty(),
+        "unclosed quote should not submit line"
+    );
+    assert_eq!(sh.input.value(), "echo \"unclosed\n");
 }

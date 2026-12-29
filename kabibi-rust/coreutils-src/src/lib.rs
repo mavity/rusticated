@@ -12,11 +12,19 @@ pub use ctx::{CoreutilCtx, CoreutilExit, CtxStderr, CtxStdin, CtxStdout, VarErro
 /// Returns the list of in-process coreutil command names supported by this crate.
 pub const SUPPORTED_COMMANDS: &[&str] = &[
     "echo", "pwd", "env", "tty", "basename", "dirname", "cat", "head", "tail", "wc", "ls", "mkdir",
-    "rm", "cp", "mv", "touch", "tr", "grep", "sort", "uniq", "cut",
+    "rm", "cp", "mv", "touch", "tr", "grep", "sort", "uniq", "cut", "find", "sed", "stat",
+    "readlink", "which", "tee", "chmod", "ln", "xargs",
 ];
 
 /// Dispatches an in-process coreutil command by name, returning `Some(exit_code)` if handled.
 pub fn dispatch(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> Option<i32> {
+    if name == "xargs" {
+        return Some(cmd_xargs(ctx, argv));
+    }
+    dispatch_leaf(ctx, name, argv)
+}
+
+fn dispatch_leaf(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> Option<i32> {
     match name {
         "echo" => Some(cmd_echo(argv)),
         "pwd" => Some(cmd_pwd()),
@@ -39,6 +47,14 @@ pub fn dispatch(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> Option<i32> {
         "sort" => Some(cmd_sort(ctx, argv)),
         "uniq" => Some(cmd_uniq(ctx, argv)),
         "cut" => Some(cmd_cut(ctx, argv)),
+        "find" => Some(cmd_find(argv)),
+        "sed" => Some(cmd_sed(ctx, argv)),
+        "stat" => Some(cmd_stat(argv)),
+        "readlink" => Some(cmd_readlink(argv)),
+        "which" => Some(cmd_which(argv)),
+        "tee" => Some(cmd_tee(ctx, argv)),
+        "chmod" => Some(cmd_chmod(argv)),
+        "ln" => Some(cmd_ln(argv)),
         _ => None,
     }
 }
@@ -826,6 +842,429 @@ fn cmd_cut(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
             Err(e) => {
                 eprintln!("cut: {path}: {e:?}");
                 status = 1;
+            }
+        }
+    }
+    status
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn cmd_find(argv: &[String]) -> i32 {
+    let mut root = String::from(".");
+    let mut name_pat: Option<String> = None;
+    let mut type_filter: Option<char> = None;
+    let mut max_depth: Option<usize> = None;
+
+    let mut i = 0usize;
+    if let Some(first) = argv.first() {
+        if !first.starts_with('-') {
+            root = first.clone();
+            i = 1;
+        }
+    }
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "-name" | "-iname" if i + 1 < argv.len() => {
+                name_pat = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "-type" if i + 1 < argv.len() => {
+                type_filter = argv[i + 1].chars().next();
+                i += 2;
+            }
+            "-maxdepth" if i + 1 < argv.len() => {
+                max_depth = argv[i + 1].parse::<usize>().ok();
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let root_full = resolve_path(&root);
+    let mut stack: Vec<(String, String, usize)> = vec![(root.clone(), root_full, 0)];
+    while let Some((disp, full, depth)) = stack.pop() {
+        let meta = match std::fs::metadata(&full) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("find: {disp}: {e:?}");
+                continue;
+            }
+        };
+        let is_dir = meta.is_dir();
+        let base = disp
+            .trim_end_matches(['/', '\\'])
+            .rsplit_once(['/', '\\'])
+            .map(|(_, t)| t)
+            .unwrap_or(disp.as_str());
+        let type_ok = match type_filter {
+            Some('d') => is_dir,
+            Some('f') => !is_dir,
+            _ => true,
+        };
+        let name_ok = match &name_pat {
+            Some(pat) => glob_match(pat, base),
+            None => true,
+        };
+        if type_ok && name_ok {
+            println!("{disp}");
+        }
+        if is_dir && max_depth.map(|m| depth < m).unwrap_or(true) {
+            if let Ok(entries) = std::fs::read_dir(&full) {
+                let mut children: Vec<(String, String)> = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let child_disp = if disp == "/" {
+                        format!("/{name}")
+                    } else if disp.ends_with('/') {
+                        format!("{disp}{name}")
+                    } else {
+                        format!("{disp}/{name}")
+                    };
+                    let child_full = if full.ends_with('/') {
+                        format!("{full}{name}")
+                    } else {
+                        format!("{full}/{name}")
+                    };
+                    children.push((child_disp, child_full));
+                }
+                children.sort_by(|a, b| b.0.cmp(&a.0));
+                for (cd, cf) in children {
+                    stack.push((cd, cf, depth + 1));
+                }
+            }
+        }
+    }
+    0
+}
+
+fn apply_sed_expr(line: &str, expr: &str) -> String {
+    let trimmed = expr.trim();
+    if let Some(rest) = trimmed.strip_prefix('s') {
+        let mut chars = rest.chars();
+        if let Some(delim) = chars.next() {
+            let parts: Vec<&str> = chars.as_str().split(delim).collect();
+            if parts.len() >= 2 {
+                let pat = parts[0];
+                let rep = parts[1];
+                let flags = parts.get(2).copied().unwrap_or("");
+                if pat.is_empty() {
+                    return line.to_string();
+                }
+                if flags.contains('g') {
+                    return line.replace(pat, rep);
+                } else {
+                    return line.replacen(pat, rep, 1);
+                }
+            }
+        }
+    }
+    line.to_string()
+}
+
+fn cmd_sed(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    let mut exprs: Vec<String> = Vec::new();
+    let mut files: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < argv.len() {
+        if argv[i] == "-e" && i + 1 < argv.len() {
+            exprs.push(argv[i + 1].clone());
+            i += 2;
+        } else if exprs.is_empty() && !argv[i].starts_with('-') {
+            exprs.push(argv[i].clone());
+            i += 1;
+        } else if argv[i].starts_with('-') {
+            i += 1;
+        } else {
+            files.push(argv[i].as_str());
+            i += 1;
+        }
+    }
+    if exprs.is_empty() {
+        eprintln!("sed: missing script expression");
+        return 1;
+    }
+    let process_content = |content: &str, exprs: &[String]| {
+        let mut out = Vec::new();
+        for line in content.lines() {
+            let mut cur = line.to_string();
+            for e in exprs {
+                cur = apply_sed_expr(&cur, e);
+            }
+            out.push(cur);
+        }
+        out
+    };
+    if files.is_empty() {
+        let content = ctx.read_stdin_string();
+        for line in process_content(&content, &exprs) {
+            println!("{line}");
+        }
+        return 0;
+    }
+    let mut status = 0;
+    for path in files {
+        let full = resolve_path(path);
+        match std::fs::read_to_string(&full) {
+            Ok(content) => {
+                for line in process_content(&content, &exprs) {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("sed: {path}: {e:?}");
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+fn cmd_stat(argv: &[String]) -> i32 {
+    if argv.is_empty() {
+        eprintln!("stat: missing operand");
+        return 1;
+    }
+    let mut status = 0;
+    for path in argv {
+        if path.starts_with('-') {
+            continue;
+        }
+        let full = resolve_path(path);
+        match std::fs::metadata(&full) {
+            Ok(meta) => {
+                let kind = if meta.is_dir() {
+                    "directory"
+                } else if meta.is_file() {
+                    "regular file"
+                } else {
+                    "other"
+                };
+                println!("  File: {path}");
+                println!("  Size: {}\tType: {kind}", meta.len());
+            }
+            Err(e) => {
+                eprintln!("stat: cannot stat '{path}': {e:?}");
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+fn normalize_lexical(path: &str) -> String {
+    let abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        String::from(".")
+    } else {
+        parts.join("/")
+    }
+}
+
+fn cmd_readlink(argv: &[String]) -> i32 {
+    let mut targets: Vec<&str> = Vec::new();
+    for arg in argv {
+        if !arg.starts_with('-') {
+            targets.push(arg.as_str());
+        }
+    }
+    if targets.is_empty() {
+        eprintln!("readlink: missing operand");
+        return 1;
+    }
+    for path in targets {
+        let full = resolve_path(path);
+        println!("{}", normalize_lexical(&full));
+    }
+    0
+}
+
+fn cmd_which(argv: &[String]) -> i32 {
+    if argv.is_empty() {
+        return 1;
+    }
+    let mut status = 0;
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    for name in argv {
+        if name.starts_with('-') {
+            continue;
+        }
+        if SUPPORTED_COMMANDS.contains(&name.as_str()) || name == "git" || name == "more" {
+            println!("kabibi-builtin:{name}");
+            continue;
+        }
+        let mut found = false;
+        for dir in path_env.split([':', ';']) {
+            if dir.is_empty() {
+                continue;
+            }
+            let cand = if dir.ends_with('/') || dir.ends_with('\\') {
+                format!("{dir}{name}")
+            } else {
+                format!("{dir}/{name}")
+            };
+            if std::fs::metadata(&cand).is_ok() {
+                println!("{cand}");
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            eprintln!("which: no {name} in ({path_env})");
+            status = 1;
+        }
+    }
+    status
+}
+
+fn cmd_tee(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    let mut append = false;
+    let mut files: Vec<&str> = Vec::new();
+    for arg in argv {
+        if arg == "-a" || arg == "--append" {
+            append = true;
+        } else if !arg.starts_with('-') {
+            files.push(arg.as_str());
+        }
+    }
+    let content = ctx.read_stdin_string();
+    print!("{content}");
+    let mut status = 0;
+    for path in files {
+        let full = resolve_path(path);
+        let data = if append {
+            let mut existing = std::fs::read_to_string(&full).unwrap_or_default();
+            existing.push_str(&content);
+            existing
+        } else {
+            content.clone()
+        };
+        if let Err(e) = std::fs::write(&full, data.as_bytes()) {
+            eprintln!("tee: {path}: {e:?}");
+            status = 1;
+        }
+    }
+    status
+}
+
+fn cmd_chmod(argv: &[String]) -> i32 {
+    if argv.len() < 2 {
+        eprintln!("chmod: missing operand");
+        return 1;
+    }
+    let mut status = 0;
+    for path in &argv[1..] {
+        if path.starts_with('-') {
+            continue;
+        }
+        let full = resolve_path(path);
+        if let Err(e) = std::fs::metadata(&full) {
+            eprintln!("chmod: cannot access '{path}': {e:?}");
+            status = 1;
+        }
+    }
+    status
+}
+
+fn cmd_ln(argv: &[String]) -> i32 {
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in argv {
+        if !arg.starts_with('-') {
+            positional.push(arg.as_str());
+        }
+    }
+    if positional.len() < 2 {
+        eprintln!("ln: missing file operand");
+        return 1;
+    }
+    let src = resolve_path(positional[0]);
+    let dst = resolve_path(positional[1]);
+    match std::fs::copy(&src, &dst) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("ln: {e:?}");
+            1
+        }
+    }
+}
+
+fn cmd_xargs(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    let mut max_args: Option<usize> = None;
+    let mut cmd_start = 0usize;
+    while cmd_start < argv.len() {
+        if argv[cmd_start] == "-n" && cmd_start + 1 < argv.len() {
+            max_args = argv[cmd_start + 1].parse::<usize>().ok().map(|n| n.max(1));
+            cmd_start += 2;
+        } else if argv[cmd_start].starts_with('-') {
+            cmd_start += 1;
+        } else {
+            break;
+        }
+    }
+    let (target, base_args): (&str, &[String]) = if cmd_start < argv.len() {
+        (argv[cmd_start].as_str(), &argv[cmd_start + 1..])
+    } else {
+        ("echo", &[])
+    };
+    let input = ctx.read_stdin_string();
+    let tokens: Vec<String> = input.split_whitespace().map(|s| s.to_string()).collect();
+    if tokens.is_empty() {
+        return 0;
+    }
+    let chunk_size = max_args.unwrap_or(tokens.len());
+    let mut status = 0;
+    for chunk in tokens.chunks(chunk_size) {
+        let mut call_args: Vec<String> = base_args.to_vec();
+        call_args.extend_from_slice(chunk);
+        match dispatch_leaf(ctx, target, &call_args) {
+            Some(code) => {
+                if code != 0 {
+                    status = code;
+                }
+            }
+            None => {
+                eprintln!("xargs: {target}: unsupported in-process command");
+                return 127;
             }
         }
     }

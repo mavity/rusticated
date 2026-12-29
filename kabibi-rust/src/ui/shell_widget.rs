@@ -517,6 +517,15 @@ impl Widget for ShellWidget {
                 self.pending_actions.push(ShellAction::RequestCompletion);
                 return true;
             }
+            if ke.code == KeyCode::Enter && !ke.mods.ctrl && !ke.mods.alt {
+                let cur = self.input.value();
+                if classify_input(&cur, self.disable_ai) == InputRoute::Incomplete {
+                    let mut next = cur;
+                    next.push('\n');
+                    self.input.set_value(&next);
+                    return true;
+                }
+            }
         }
 
         let consumed = self.input.handle_event(ev);

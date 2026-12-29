@@ -361,9 +361,10 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let mut active_sentinel = String::new();
     let mut active_cmd_text = String::new();
     let mut interrupt_sent = false;
-    let mut ai_config = ai::ModelConfig::default();
+    let mut ai_config = ai::ModelConfig::load_from_disk().await;
     let mut wizard_provider = String::new();
     let mut wizard_model = String::new();
+    let mut pending_rebase_todo: Option<(String, String, String)> = None; // (cwd, onto, todo_path)
     let mut ai_history: Vec<(String, String)> = Vec::new();
     let mut completion_gen: u64 = 0;
 
@@ -573,9 +574,16 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             match ai::ModelConfig::parse_command(&cmd) {
                                 Ok(cfg) => {
                                     ai_config = cfg;
+                                    let saved_note = match ai_config.save_to_disk().await {
+                                        Ok(p) => format!(" (saved to {p})"),
+                                        Err(_) => String::new(),
+                                    };
                                     host.root.shell.append_output(
                                         bid,
-                                        &format!("Model configured: {}\n", ai_config.summary()),
+                                        &format!(
+                                            "Model configured: {}{saved_note}\n",
+                                            ai_config.summary()
+                                        ),
                                     );
                                     host.root.shell.finish_block(bid, 0);
                                 }
@@ -757,6 +765,36 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         was_standalone = ed.standalone;
                     }
                     host.root.editor = None;
+                    if let Some((rcwd, onto, todo_path)) = pending_rebase_todo.take() {
+                        let todo_text = std::fs::read_to_string(&todo_path)
+                            .await
+                            .unwrap_or_default();
+                        let args = vec![
+                            String::from("rebase"),
+                            String::from("-i"),
+                            String::from("--todo"),
+                            todo_text,
+                            onto,
+                        ];
+                        let res = git_builtin::run_git(&rcwd, &args).await;
+                        let bid = host.root.shell.push_block(
+                            BlockKind::Command,
+                            "git rebase -i",
+                            BlockStatus::Active,
+                        );
+                        if !res.stdout.is_empty() {
+                            host.root.shell.append_output(bid, &res.stdout);
+                        }
+                        if !res.stderr.is_empty() {
+                            host.root.shell.append_output(bid, &res.stderr);
+                        }
+                        host.root.shell.finish_block(bid, res.exit_code);
+                        let ld = host.root.panels.left.dir.clone();
+                        let rd = host.root.panels.right.dir.clone();
+                        refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                        refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                        host.root.on_shell_command_finished();
+                    }
                     if was_standalone {
                         should_quit = true;
                     }
@@ -926,7 +964,11 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         let reply = match ai::ModelConfig::parse_command(args) {
                             Ok(cfg) => {
                                 ai_config = cfg;
-                                format!("Model updated: {}", ai_config.summary())
+                                let saved_note = match ai_config.save_to_disk().await {
+                                    Ok(p) => format!(" (saved to {p})"),
+                                    Err(_) => String::new(),
+                                };
+                                format!("Model updated: {}{saved_note}", ai_config.summary())
                             }
                             Err(e) => e,
                         };
@@ -1026,6 +1068,32 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         continue;
                     }
 
+                    // Interactive `git rebase -i <onto>`: open todo script in Kabibi's built-in Editor.
+                    if let Some(rest) = line.strip_prefix("git rebase -i") {
+                        let onto = rest.trim();
+                        if !onto.is_empty() && !onto.contains("--todo") {
+                            let log_res = git_builtin::run_git(
+                                &cwd_now,
+                                &[String::from("log"), String::from("--oneline"), String::from("-n"), String::from("12")],
+                            )
+                            .await;
+                            let mut todo = format!(
+                                "# Interactive rebase onto {onto}\n# Commands: pick, reword, squash, fixup, drop\n"
+                            );
+                            for l in log_res.stdout.lines().rev() {
+                                if !l.trim().is_empty() {
+                                    todo.push_str(&format!("pick {l}\n"));
+                                }
+                            }
+                            let todo_path = file_ops::join_path(&cwd_now, ".git/KABIBI_REBASE_TODO");
+                            if std::fs::write(&todo_path, todo.as_bytes()).await.is_ok() {
+                                pending_rebase_todo = Some((cwd_now.clone(), onto.to_string(), todo_path.clone()));
+                                host.root.editor = Some(Editor::open(todo_path, false).await);
+                                continue;
+                            }
+                        }
+                    }
+
                     // 0+1. Unified in-process pipeline runner for coreutils, `git_builtin`, and `more` pager.
                     let env = build_coreutil_env(&cwd_now, width as usize, height as usize);
                     if let Some(outcome) = coreutil_ctx::try_run_in_process_pipeline(
@@ -1078,14 +1146,14 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             let reply = if let Some(tool) = ai::parse_tool_call(&line) {
                                 ai::execute_tool(tool, &cwd_now, &mut jobs).await
                             } else if ai_config.can_stream_live() {
-                                ai_history.push((String::from("user"), line.clone()));
-                                match ai::stream_llm_reply(&ai_config, &line).await {
-                                    Ok(text) => {
-                                        ai_history.push((String::from("assistant"), text.clone()));
-                                        text
-                                    }
-                                    Err(e) => format!("[ai error: {e}]"),
-                                }
+                                ai::run_agent_turn(
+                                    &ai_config,
+                                    &line,
+                                    &mut ai_history,
+                                    &cwd_now,
+                                    &mut jobs,
+                                )
+                                .await
                             } else {
                                 format!(
                                     "AI not configured ({}). Run /model <provider> <model> [endpoint] [api_key]",
