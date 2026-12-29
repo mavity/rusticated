@@ -48,7 +48,7 @@ pub const AtomTable = struct {
         return if (h == 0) 1 else h;
     }
 
-    fn ensureBuckets(self: *AtomTable) bool {
+    pub fn ensureBuckets(self: *AtomTable) bool {
         const want_min = (self.entries.items.len + 1) * 2;
         if (self.buckets.len >= want_min and self.buckets.len >= 64) return true;
 

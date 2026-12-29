@@ -2815,6 +2815,10 @@ test "ChildBashProc multi-tick async resumability inside if, for, functions, $()
         \\greet world
         \\R=$(/bin/hi)
         \\echo "sub=$R"
+        \\/bin/hi | tr a-z A-Z
+        \\echo ""
+        \\X=outer; (/bin/hi; X=inner); echo ":$X"
+        \\for w in $(/bin/hi); do echo "for=$w"; done
     ;
     var cfg_buf: arena_mod.PalVec(u8) = .{};
     defer cfg_buf.deinit(&arena);
@@ -2840,7 +2844,7 @@ test "ChildBashProc multi-tick async resumability inside if, for, functions, $()
     var read_ov: pal_abi.Overlapped = .{};
     try std.testing.expect(mgr.vio.read(&arena, &read_ov, spawn_ov.out_handle, &out_buf));
     try std.testing.expectEqualStrings(
-        "SLOWFILE\nhi:a\nhi:b\nhi:world\nsub=hi\n",
+        "SLOWFILE\nhi:a\nhi:b\nhi:world\nsub=hi\nHI\nhi:outer\nfor=hi\n",
         out_buf[0..@intCast(read_ov.result_ext)],
     );
 

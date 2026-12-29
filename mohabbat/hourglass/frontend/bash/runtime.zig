@@ -1389,10 +1389,16 @@ pub const BashSession = struct {
     const HOST_CASE_MATCH: u16 = 7;
     const HOST_LOOP_CTRL: u16 = 8; // returns 0=normal, 1=break, 2=continue, 3=exit/return
     const HOST_FINISH_SUBST: u16 = 9;
+    const HOST_SUBSHELL_PUSH: u16 = 10;
+    const HOST_SUBSHELL_POP: u16 = 11;
+    const HOST_PIPE_STAGE_BEGIN: u16 = 12; // capture stdout for non-final pipeline stage
+    const HOST_PIPE_STAGE_NEXT: u16 = 13;  // move captured stdout -> stage_stdin for next stage
+    const HOST_PIPE_STAGE_END: u16 = 14;   // clear stage_stdin & apply negation if arg0!=0
 
     const OwnedScript = struct {
         src: []u8,
         list: *parser_mod.List,
+        is_subst: bool = false,
     };
 
     const ForIter = struct {
@@ -1442,9 +1448,14 @@ pub const BashSession = struct {
     scripts: arena_mod.PalVec(OwnedScript) = .{},
     funcs: arena_mod.PalVec(*func_mod.SrkFunc) = .{},
     pipe_nodes: arena_mod.PalVec(*const parser_mod.Pipeline) = .{},
+    owned_stage_pipes: arena_mod.PalVec(*parser_mod.Pipeline) = .{},
     cmd_nodes: arena_mod.PalVec(*const parser_mod.Command) = .{},
     for_iters: arena_mod.PalVec(ForIter) = .{},
     fiber_roles: arena_mod.PalVec(FiberRole) = .{},
+    subshell_envs: arena_mod.PalVec(env_mod.ShellEnv) = .{},
+    pipe_stage_stdin: arena_mod.PalVec(u8) = .{},
+    pipe_stage_capture: arena_mod.PalVec(u8) = .{},
+    pipe_capturing: bool = false,
 
     active_fid: scheduler.FiberId = 0,
     root_fid: ?scheduler.FiberId = null,
@@ -1481,9 +1492,13 @@ pub const BashSession = struct {
         self.scripts.deinit(self.arena);
         self.funcs.deinit(self.arena);
         self.pipe_nodes.deinit(self.arena);
+        self.owned_stage_pipes.deinit(self.arena);
         self.cmd_nodes.deinit(self.arena);
         self.for_iters.deinit(self.arena);
         self.fiber_roles.deinit(self.arena);
+        self.subshell_envs.deinit(self.arena);
+        self.pipe_stage_stdin.deinit(self.arena);
+        self.pipe_stage_capture.deinit(self.arena);
         self.subst_cache.deinit(self.arena);
         self.vfs_read_cache.deinit(self.arena);
         self.vfs_stat_cache.deinit(self.arena);
@@ -1546,6 +1561,11 @@ pub const BashSession = struct {
             if (fr.subst_script) |ss| self.arena.freeSlice(ss);
         }
         self.fiber_roles.items.len = 0;
+        for (self.subshell_envs.items) |*se| se.deinit(self.arena);
+        self.subshell_envs.items.len = 0;
+        self.pipe_stage_stdin.items.len = 0;
+        self.pipe_stage_capture.items.len = 0;
+        self.pipe_capturing = false;
         self.sched.deinit(self.arena);
         self.sched = .{};
         for (self.funcs.items) |f| {
@@ -1559,6 +1579,11 @@ pub const BashSession = struct {
             self.arena.freeSlice(s.src);
         }
         self.scripts.items.len = 0;
+        for (self.owned_stage_pipes.items) |sp| {
+            sp.cmds.deinit(self.arena);
+            self.arena.destroy(sp);
+        }
+        self.owned_stage_pipes.items.len = 0;
         self.pipe_nodes.items.len = 0;
         self.cmd_nodes.items.len = 0;
         self.root_fid = null;
@@ -1585,7 +1610,7 @@ pub const BashSession = struct {
             return null;
         };
         lst_ptr.* = lst_val;
-        if (!self.scripts.append(self.arena, .{ .src = dup, .list = lst_ptr })) {
+        if (!self.scripts.append(self.arena, .{ .src = dup, .list = lst_ptr, .is_subst = is_subst })) {
             lst_ptr.deinit(self.arena);
             self.arena.destroy(lst_ptr);
             self.arena.freeSlice(dup);
@@ -1717,9 +1742,45 @@ pub const BashSession = struct {
         break_blk: ?op_mod.BlockId,
         cont_blk: ?op_mod.BlockId,
     ) ?op_mod.ValueId {
+        if (!is_bg and pipe.cmds.items.len > 1) {
+            // Multi-stage pipeline (`cmd0 | cmd1 | ... | cmdN`): lower every stage
+            // into stackless SRK blocks so external spawns, slow VFS, and `$(...)`
+            // inside ANY stage suspend and resume cleanly!
+            var last_st: op_mod.ValueId = f.emitConstI32(self.arena, cur_blk.*, 0) orelse return null;
+            for (pipe.cmds.items, 0..) |stage_cmd, sk| {
+                const is_last = (sk + 1 == pipe.cmds.items.len);
+                const cap_flag = f.emitConstI32(self.arena, cur_blk.*, if (is_last) 0 else 1) orelse return null;
+                _ = f.emitCallHost(self.arena, cur_blk.*, HOST_PIPE_STAGE_BEGIN, .i32, &.{cap_flag}) orelse return null;
+
+                // Lower single-command stage using a synthetic 1-cmd Pipeline or inline compound lowering.
+                const stage_pipe = self.arena.create(parser_mod.Pipeline) orelse return null;
+                stage_pipe.* = .{ .negated = false };
+                if (!stage_pipe.cmds.append(self.arena, stage_cmd)) {
+                    self.arena.destroy(stage_pipe);
+                    return null;
+                }
+                if (!self.owned_stage_pipes.append(self.arena, stage_pipe)) {
+                    stage_pipe.cmds.deinit(self.arena);
+                    self.arena.destroy(stage_pipe);
+                    return null;
+                }
+                last_st = self.lowerPipeline(f, cur_blk, stage_pipe, false, break_blk, cont_blk) orelse return null;
+                if (!is_last) {
+                    _ = f.emitCallHost(self.arena, cur_blk.*, HOST_PIPE_STAGE_NEXT, .i32, &.{}) orelse return null;
+                }
+            }
+            const neg_v = f.emitConstI32(self.arena, cur_blk.*, if (pipe.negated) 1 else 0) orelse return null;
+            return f.emitCallHost(self.arena, cur_blk.*, HOST_PIPE_STAGE_END, .i32, &.{ last_st, neg_v });
+        }
         if (!is_bg and !pipe.negated and pipe.cmds.items.len == 1) {
             const cmd = pipe.cmds.items[0];
             switch (cmd.kind) {
+                .subshell => {
+                    const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    _ = f.emitCallHost(self.arena, cur_blk.*, HOST_SUBSHELL_PUSH, .i32, &.{}) orelse return null;
+                    const sub_st = self.lowerList(f, cur_blk, body, break_blk, cont_blk) orelse return null;
+                    return f.emitCallHost(self.arena, cur_blk.*, HOST_SUBSHELL_POP, .i32, &.{sub_st});
+                },
                 .group => {
                     const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
                     return self.lowerList(f, cur_blk, body, break_blk, cont_blk);
@@ -1787,13 +1848,19 @@ pub const BashSession = struct {
                     const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
                     const cmd_idx: u32 = @intCast(self.cmd_nodes.items.len);
                     if (!self.cmd_nodes.append(self.arena, cmd)) return null;
-                    const cidx_v = f.emitConstI32(self.arena, cur_blk.*, @bitCast(cmd_idx)) orelse return null;
-                    const iter_id = f.emitCallHost(self.arena, cur_blk.*, HOST_FOR_INIT, .i32, &.{cidx_v}) orelse return null;
-
+                    const b_init = f.createBlock(self.arena) orelse return null;
                     const b_hdr = f.createBlock(self.arena) orelse return null;
                     const b_body = f.createBlock(self.arena) orelse return null;
                     const b_exit = f.createBlock(self.arena) orelse return null;
-                    _ = f.emitBr(self.arena, cur_blk.*, b_hdr) orelse return null;
+                    _ = f.emitBr(self.arena, cur_blk.*, b_init) orelse return null;
+
+                    f.beginBlock(b_init);
+                    _ = f.emitSafepointPoll(self.arena, b_init) orelse return null;
+                    const cidx_v = f.emitConstI32(self.arena, b_init, @bitCast(cmd_idx)) orelse return null;
+                    const iter_id = f.emitCallHost(self.arena, b_init, HOST_FOR_INIT, .i32, &.{cidx_v}) orelse return null;
+                    const retry_c = f.emitConstI32(self.arena, b_init, -1) orelse return null;
+                    const is_retry = f.emitBinary(self.arena, b_init, .icmp_eq, .i32, iter_id, retry_c) orelse return null;
+                    _ = f.emitBrIf(self.arena, b_init, is_retry, b_init, b_hdr) orelse return null;
 
                     f.beginBlock(b_hdr);
                     _ = f.emitSafepointPoll(self.arena, b_hdr) orelse return null;
@@ -1812,12 +1879,23 @@ pub const BashSession = struct {
                 .case_stmt => {
                     const cmd_idx: u32 = @intCast(self.cmd_nodes.items.len);
                     if (!self.cmd_nodes.append(self.arena, cmd)) return null;
-                    const cidx_v = f.emitConstI32(self.arena, cur_blk.*, @bitCast(cmd_idx)) orelse return null;
-                    const arm_idx = f.emitCallHost(self.arena, cur_blk.*, HOST_CASE_MATCH, .i32, &.{cidx_v}) orelse return null;
+                    const b_cm = f.createBlock(self.arena) orelse return null;
+                    const b_cm_ok = f.createBlock(self.arena) orelse return null;
+                    _ = f.emitBr(self.arena, cur_blk.*, b_cm) orelse return null;
+
+                    f.beginBlock(b_cm);
+                    _ = f.emitSafepointPoll(self.arena, b_cm) orelse return null;
+                    const cidx_v = f.emitConstI32(self.arena, b_cm, @bitCast(cmd_idx)) orelse return null;
+                    const arm_idx = f.emitCallHost(self.arena, b_cm, HOST_CASE_MATCH, .i32, &.{cidx_v}) orelse return null;
+                    const retry_c = f.emitConstI32(self.arena, b_cm, -2) orelse return null;
+                    const is_retry = f.emitBinary(self.arena, b_cm, .icmp_eq, .i32, arm_idx, retry_c) orelse return null;
+                    _ = f.emitBrIf(self.arena, b_cm, is_retry, b_cm, b_cm_ok) orelse return null;
+
                     const b_merge = f.createBlock(self.arena) orelse return null;
                     const merge_p = f.emitBlockParam(self.arena, b_merge, .i32) orelse return null;
 
-                    var chk_blk = cur_blk.*;
+                    var chk_blk = b_cm_ok;
+                    f.beginBlock(chk_blk);
                     for (cmd.case_arms.items, 0..) |*arm, ai| {
                         const ai_c = f.emitConstI32(self.arena, chk_blk, @intCast(ai)) orelse return null;
                         const is_m = f.emitBinary(self.arena, chk_blk, .icmp_eq, .i32, arm_idx, ai_c) orelse return null;
@@ -2152,9 +2230,62 @@ pub const BashSession = struct {
                 out_val.* = @as(u32, @bitCast(st));
                 return .completed;
             },
+            HOST_SUBSHELL_PUSH => {
+                if (self.rt.env.cloneForSubshell(self.arena)) |sub_env| {
+                    if (self.subshell_envs.append(self.arena, self.rt.env)) {
+                        self.rt.env = sub_env;
+                    } else {
+                        var se = sub_env;
+                        se.deinit(self.arena);
+                    }
+                }
+                out_val.* = 0;
+                return .completed;
+            },
+            HOST_SUBSHELL_POP => {
+                const sub_st: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                if (self.subshell_envs.items.len > 0) {
+                    self.rt.env.deinit(self.arena);
+                    self.rt.env = self.subshell_envs.items[self.subshell_envs.items.len - 1];
+                    self.subshell_envs.items.len -= 1;
+                }
+                self.rt.env.last_status = sub_st;
+                out_val.* = @as(u32, @bitCast(sub_st));
+                return .completed;
+            },
+            HOST_PIPE_STAGE_BEGIN => {
+                self.pipe_capturing = (args[0] != 0);
+                if (self.pipe_capturing) self.pipe_stage_capture.items.len = 0;
+                out_val.* = 0;
+                return .completed;
+            },
+            HOST_PIPE_STAGE_NEXT => {
+                self.pipe_stage_stdin.items.len = 0;
+                if (self.pipe_stage_capture.items.len > 0) {
+                    _ = self.pipe_stage_stdin.appendSlice(self.arena, self.pipe_stage_capture.items);
+                }
+                self.pipe_stage_capture.items.len = 0;
+                self.pipe_capturing = false;
+                out_val.* = 0;
+                return .completed;
+            },
+            HOST_PIPE_STAGE_END => {
+                const st: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                const negated = args[1] != 0;
+                self.pipe_stage_stdin.items.len = 0;
+                self.pipe_stage_capture.items.len = 0;
+                self.pipe_capturing = false;
+                const final_st: i32 = if (negated) (if (st == 0) 1 else 0) else st;
+                out_val.* = @as(u32, @bitCast(final_st));
+                return .completed;
+            },
             HOST_FOR_INIT => {
                 const cmd_idx: usize = @intCast(@as(u32, @truncate(args[0])));
                 const cmd = self.cmd_nodes.items[cmd_idx];
+                self.clearPendingTriggers();
+                const prev_sess = self.rt.session_ctx;
+                self.rt.session_ctx = self;
+                defer self.rt.session_ctx = prev_sess;
                 var it: ForIter = .{ .var_name = cmd.for_var, .active = true };
                 if (!cmd.for_has_in) {
                     for (self.rt.env.pos_args.items) |pa| {
@@ -2172,13 +2303,56 @@ pub const BashSession = struct {
                         .cmdsub_fn = BashRuntime.cmdSubCallback,
                     };
                     for (cmd.for_words.items) |w| {
-                        const ex = expand_mod.expandWord(&ectx, w) orelse return .trap;
-                        if (!it.items.append(self.arena, ex)) {
-                            self.arena.freeSlice(ex);
+                        const ex = expand_mod.expandWord(&ectx, w) orelse {
+                            if (self.need_subst_script != null) break;
+                            it.deinit(self.arena);
                             return .trap;
+                        };
+                        if (self.need_subst_script != null) {
+                            self.arena.freeSlice(ex);
+                            break;
+                        }
+                        // Word-split `$(...)` results on ASCII whitespace for `for x in $(cmd)`.
+                        if (std.mem.indexOf(u8, w, "$(") != null or std.mem.indexOfScalar(u8, w, '`') != null) {
+                            var ws_it = std.mem.tokenizeAny(u8, ex, " \t\n");
+                            while (ws_it.next()) |tok| {
+                                const td = env_mod.ShellEnv.dupBytes(self.arena, tok) orelse continue;
+                                if (!it.items.append(self.arena, td)) self.arena.freeSlice(td);
+                            }
+                            self.arena.freeSlice(ex);
+                        } else {
+                            if (!it.items.append(self.arena, ex)) {
+                                self.arena.freeSlice(ex);
+                                it.deinit(self.arena);
+                                return .trap;
+                            }
                         }
                     }
                 }
+                if (self.need_subst_script) |sub_src| {
+                    it.deinit(self.arena);
+                    const sub_f = self.parseAndCompile(sub_src, true) orelse {
+                        self.clearPendingTriggers();
+                        return .trap;
+                    };
+                    const sub_fid = self.sched.spawn(self.arena, sub_f, &.{}, self.makeInterpEnv(), 4096) orelse {
+                        self.clearPendingTriggers();
+                        return .trap;
+                    };
+                    while (self.fiber_roles.items.len <= sub_fid) {
+                        _ = self.fiber_roles.append(self.arena, .{});
+                    }
+                    const cap_buf = self.arena.create(arena_mod.PalVec(u8)) orelse return .trap;
+                    cap_buf.* = .{};
+                    self.fiber_roles.items[sub_fid] = .{
+                        .capture_buf = cap_buf,
+                        .subst_script = env_mod.ShellEnv.dupBytes(self.arena, sub_src),
+                    };
+                    self.clearPendingTriggers();
+                    self.sched.parkOnFiber(self.active_fid, sub_fid);
+                    return .suspend_fiber;
+                }
+                self.clearCmdCaches();
                 const slot: u32 = @intCast(self.for_iters.items.len);
                 if (!self.for_iters.append(self.arena, it)) {
                     it.deinit(self.arena);
@@ -2301,7 +2475,7 @@ pub const BashSession = struct {
                     }
                     status = 0;
                 } else {
-                    status = self.rt.execPipeline(pipe, &.{}, &out_buf, &err_buf);
+                    status = self.rt.execPipeline(pipe, self.pipe_stage_stdin.items, &out_buf, &err_buf);
                 }
 
                 if (self.need_subst_script) |sub_src| {
@@ -2409,6 +2583,13 @@ pub const BashSession = struct {
                 return;
             }
         }
+        if (self.pipe_capturing) {
+            if (out_bytes.len > 0) _ = self.pipe_stage_capture.appendSlice(self.arena, out_bytes);
+            if (err_bytes.len > 0) {
+                if (self.host.flush_output_fn) |ff| ff(self.host.ctx, &.{}, err_bytes);
+            }
+            return;
+        }
         if (out_bytes.len > 0 or err_bytes.len > 0) {
             if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
         }
@@ -2426,7 +2607,286 @@ pub const BashSession = struct {
                 }
             }
         }
+        if (self.pipe_capturing) {
+            if (out_bytes.len > 0) _ = self.pipe_stage_capture.appendSlice(self.arena, out_bytes);
+            if (err_bytes.len > 0) {
+                if (self.host.flush_output_fn) |ff| ff(self.host.ctx, &.{}, err_bytes);
+            }
+            return;
+        }
         if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
+    }
+
+    const BASH_FREEZE_MAGIC = [4]u8{ 'B', 'S', 'F', 'Z' };
+    const BASH_FREEZE_VERSION: u16 = 1;
+
+    fn encodeShellEnv(env: *const env_mod.ShellEnv, w: *frame_mod.SnapWriter) bool {
+        if (!w.writeBytes(env.cwd)) return false;
+        if (!w.writeBytes(env.arg0)) return false;
+        if (!w.writeI32(env.last_status)) return false;
+        if (!w.writeU8(if (env.errexit) 1 else 0)) return false;
+        if (!w.writeU8(if (env.nounset) 1 else 0)) return false;
+        if (!w.writeU8(if (env.exited) 1 else 0)) return false;
+        if (!w.writeI32(env.exit_code)) return false;
+        if (!w.writeU8(if (env.returning) 1 else 0)) return false;
+        if (!w.writeU32(@intCast(env.vars.items.len))) return false;
+        for (env.vars.items) |v| {
+            if (!w.writeBytes(v.name)) return false;
+            if (!w.writeBytes(v.val)) return false;
+            if (!w.writeU8(if (v.exported) 1 else 0)) return false;
+        }
+        if (!w.writeU32(@intCast(env.funcs.items.len))) return false;
+        for (env.funcs.items) |fn_e| {
+            if (!w.writeBytes(fn_e.name)) return false;
+            if (!w.writeBytes(fn_e.body)) return false;
+        }
+        if (!w.writeU32(@intCast(env.pos_args.items.len))) return false;
+        for (env.pos_args.items) |pa| {
+            if (!w.writeBytes(pa)) return false;
+        }
+        return true;
+    }
+
+    fn decodeShellEnv(arena: *arena_mod.PalArena, r: *frame_mod.SnapReader) ?env_mod.ShellEnv {
+        var env: env_mod.ShellEnv = .{};
+        errdefer env.deinit(arena);
+        env.cwd = env_mod.ShellEnv.dupBytes(arena, r.readBytes() orelse return null) orelse return null;
+        env.arg0 = env_mod.ShellEnv.dupBytes(arena, r.readBytes() orelse return null) orelse return null;
+        env.last_status = r.readI32() orelse return null;
+        env.errexit = (r.readU8() orelse return null) != 0;
+        env.nounset = (r.readU8() orelse return null) != 0;
+        env.exited = (r.readU8() orelse return null) != 0;
+        env.exit_code = r.readI32() orelse return null;
+        env.returning = (r.readU8() orelse return null) != 0;
+        const vcnt = r.readU32() orelse return null;
+        for (0..vcnt) |_| {
+            const nm = r.readBytes() orelse return null;
+            const vl = r.readBytes() orelse return null;
+            const ex = (r.readU8() orelse return null) != 0;
+            if (!env.setVar(arena, nm, vl, ex)) return null;
+        }
+        const fcnt = r.readU32() orelse return null;
+        for (0..fcnt) |_| {
+            const nm = r.readBytes() orelse return null;
+            const bd = r.readBytes() orelse return null;
+            if (!env.setFunc(arena, nm, bd)) return null;
+        }
+        const pcnt = r.readU32() orelse return null;
+        for (0..pcnt) |_| {
+            const pa = env_mod.ShellEnv.dupBytes(arena, r.readBytes() orelse return null) orelse return null;
+            if (!env.pos_args.append(arena, pa)) {
+                arena.freeSlice(pa);
+                return null;
+            }
+        }
+        return env;
+    }
+
+    fn encodeBashFuncScope(_: ?*anyopaque, ud: usize, w: *frame_mod.SnapWriter) bool {
+        const sc: *const BashFuncScope = @ptrFromInt(ud);
+        if (!w.writeU8(if (sc.is_func) 1 else 0)) return false;
+        if (!w.writeU8(if (sc.prev_returning) 1 else 0)) return false;
+        if (!w.writeU32(@intCast(sc.saved_pos.items.len))) return false;
+        for (sc.saved_pos.items) |pa| if (!w.writeBytes(pa)) return false;
+        return true;
+    }
+
+    fn decodeBashFuncScope(ctx: ?*anyopaque, r: *frame_mod.SnapReader) ?usize {
+        const arena: *arena_mod.PalArena = @ptrCast(@alignCast(ctx.?));
+        const is_fn = (r.readU8() orelse return null) != 0;
+        const prev_ret = (r.readU8() orelse return null) != 0;
+        const pcnt = r.readU32() orelse return null;
+        const sc = arena.create(BashFuncScope) orelse return null;
+        sc.* = .{ .is_func = is_fn, .prev_returning = prev_ret };
+        for (0..pcnt) |_| {
+            const pa = env_mod.ShellEnv.dupBytes(arena, r.readBytes() orelse return null) orelse return null;
+            if (!sc.saved_pos.append(arena, pa)) {
+                arena.freeSlice(pa);
+                return null;
+            }
+        }
+        return @intFromPtr(sc);
+    }
+
+    /// Freezes the entire `BashSession` and `BashRuntime.env` at a suspended
+    /// safepoint into a portable binary snapshot with zero raw host pointers.
+    pub fn freeze(self: *const BashSession, out: *arena_mod.PalVec(u8)) bool {
+        var w: frame_mod.SnapWriter = .{ .arena = self.arena, .buf = out };
+        if (!out.appendSlice(self.arena, &BASH_FREEZE_MAGIC)) return false;
+        if (!w.writeU16(BASH_FREEZE_VERSION)) return false;
+
+        // 1. ShellEnv + subshell_envs
+        if (!encodeShellEnv(&self.rt.env, &w)) return false;
+        if (!w.writeU32(@intCast(self.subshell_envs.items.len))) return false;
+        for (self.subshell_envs.items) |*se| {
+            if (!encodeShellEnv(se, &w)) return false;
+        }
+
+        // 2. Compiled script sources (re-parsed deterministically on thaw)
+        if (!w.writeU32(@intCast(self.scripts.items.len))) return false;
+        for (self.scripts.items) |sc| {
+            if (!w.writeBytes(sc.src)) return false;
+            if (!w.writeU8(if (sc.is_subst) 1 else 0)) return false;
+        }
+
+        // 3. ForIter slots
+        if (!w.writeU32(@intCast(self.for_iters.items.len))) return false;
+        for (self.for_iters.items) |it| {
+            if (!w.writeBytes(it.var_name)) return false;
+            if (!w.writeU32(@intCast(it.idx))) return false;
+            if (!w.writeU8(if (it.active) 1 else 0)) return false;
+            if (!w.writeU32(@intCast(it.items.items.len))) return false;
+            for (it.items.items) |v| if (!w.writeBytes(v)) return false;
+        }
+
+        // 4. Pipeline buffers + subst_cache + fiber_roles + session flags
+        if (!w.writeBytes(self.pipe_stage_stdin.items)) return false;
+        if (!w.writeBytes(self.pipe_stage_capture.items)) return false;
+        if (!w.writeU8(if (self.pipe_capturing) 1 else 0)) return false;
+
+        if (!w.writeU32(@intCast(self.subst_cache.items.len))) return false;
+        for (self.subst_cache.items) |e| {
+            if (!w.writeBytes(e.script)) return false;
+            if (!w.writeBytes(e.output)) return false;
+        }
+
+        if (!w.writeU32(@intCast(self.fiber_roles.items.len))) return false;
+        for (self.fiber_roles.items) |fr| {
+            if (!w.writeU8(if (fr.capture_buf != null) 1 else 0)) return false;
+            if (fr.capture_buf) |cb| if (!w.writeBytes(cb.items)) return false;
+            if (!w.writeU8(if (fr.subst_script != null) 1 else 0)) return false;
+            if (fr.subst_script) |ss| if (!w.writeBytes(ss)) return false;
+        }
+
+        if (!w.writeU32(self.active_fid)) return false;
+        if (!w.writeU8(if (self.root_fid != null) 1 else 0)) return false;
+        if (self.root_fid) |rf| if (!w.writeU32(rf)) return false;
+        if (!w.writeU8(if (self.parked_fid != null) 1 else 0)) return false;
+        if (self.parked_fid) |pf| if (!w.writeU32(pf)) return false;
+        if (!w.writeI32(self.last_exit_code)) return false;
+        if (!w.writeU8(if (self.active) 1 else 0)) return false;
+
+        // 5. FiberScheduler fibers
+        if (!w.writeU32(@intCast(self.sched.rr_cursor))) return false;
+        if (!w.writeU32(@intCast(self.sched.fibers.items.len))) return false;
+        for (self.sched.fibers.items) |*sf| {
+            if (!w.writeU32(sf.id)) return false;
+            if (!w.writeU8(if (sf.active) 1 else 0)) return false;
+            if (!w.writeU8(@intFromEnum(sf.wait_kind))) return false;
+            if (!w.writeU32(sf.wait_target_fiber)) return false;
+            if (!w.writeI64(sf.step_budget)) return false;
+            if (!w.writeU64(sf.exit_value)) return false;
+            if (!frame_mod.freezeFiber(&sf.fiber, &w, null, encodeBashFuncScope)) return false;
+        }
+        return true;
+    }
+
+    /// Restores a frozen `BashSession` and `rt.env` into a brand-new `PalArena`
+    /// and `BashRuntime`, ready to resume via `step()`.
+    pub fn thaw(
+        self: *BashSession,
+        data: []const u8,
+    ) bool {
+        if (data.len < 6 or !std.mem.eql(u8, data[0..4], &BASH_FREEZE_MAGIC)) return false;
+        var r: frame_mod.SnapReader = .{ .data = data, .pos = 4 };
+        const ver = r.readU16() orelse return false;
+        if (ver != BASH_FREEZE_VERSION) return false;
+
+        self.resetExecution();
+
+        // 1. ShellEnv + subshell_envs
+        const new_env = decodeShellEnv(self.arena, &r) orelse return false;
+        self.rt.env.deinit(self.arena);
+        self.rt.env = new_env;
+        const sub_cnt = r.readU32() orelse return false;
+        for (0..sub_cnt) |_| {
+            const se = decodeShellEnv(self.arena, &r) orelse return false;
+            if (!self.subshell_envs.append(self.arena, se)) return false;
+        }
+
+        // 2. Re-parse & re-compile scripts deterministically so all SRK funcs/node indices match 1:1
+        const sc_cnt = r.readU32() orelse return false;
+        for (0..sc_cnt) |_| {
+            const src = r.readBytes() orelse return false;
+            const is_sub = (r.readU8() orelse return false) != 0;
+            if (self.parseAndCompile(src, is_sub) == null) return false;
+        }
+
+        // 3. ForIter slots
+        const fi_cnt = r.readU32() orelse return false;
+        for (0..fi_cnt) |_| {
+            const vn_bytes = r.readBytes() orelse return false;
+            const vn = env_mod.ShellEnv.dupBytes(self.arena, vn_bytes) orelse return false;
+            const idx = r.readU32() orelse return false;
+            const act = (r.readU8() orelse return false) != 0;
+            const icnt = r.readU32() orelse return false;
+            var it: ForIter = .{ .var_name = vn, .idx = idx, .active = act };
+            for (0..icnt) |_| {
+                const iv = env_mod.ShellEnv.dupBytes(self.arena, r.readBytes() orelse return false) orelse return false;
+                if (!it.items.append(self.arena, iv)) return false;
+            }
+            if (!self.for_iters.append(self.arena, it)) return false;
+        }
+
+        // 4. Pipeline buffers + subst_cache + fiber_roles + session flags
+        if (!self.pipe_stage_stdin.appendSlice(self.arena, r.readBytes() orelse return false)) return false;
+        if (!self.pipe_stage_capture.appendSlice(self.arena, r.readBytes() orelse return false)) return false;
+        self.pipe_capturing = (r.readU8() orelse return false) != 0;
+
+        const sub_cache_n = r.readU32() orelse return false;
+        for (0..sub_cache_n) |_| {
+            const s_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, r.readBytes() orelse return false) orelse return false;
+            const o_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, r.readBytes() orelse return false) orelse return false;
+            if (!self.subst_cache.append(self.arena, .{ .script = s_dup, .output = o_dup })) return false;
+        }
+
+        const fr_n = r.readU32() orelse return false;
+        for (0..fr_n) |_| {
+            var role: FiberRole = .{};
+            if ((r.readU8() orelse return false) != 0) {
+                const cb = self.arena.create(arena_mod.PalVec(u8)) orelse return false;
+                cb.* = .{};
+                if (!cb.appendSlice(self.arena, r.readBytes() orelse return false)) return false;
+                role.capture_buf = cb;
+            }
+            if ((r.readU8() orelse return false) != 0) {
+                role.subst_script = env_mod.ShellEnv.dupBytes(self.arena, r.readBytes() orelse return false) orelse return false;
+            }
+            if (!self.fiber_roles.append(self.arena, role)) return false;
+        }
+
+        self.active_fid = r.readU32() orelse return false;
+        self.root_fid = if ((r.readU8() orelse return false) != 0) (r.readU32() orelse return false) else null;
+        self.parked_fid = if ((r.readU8() orelse return false) != 0) (r.readU32() orelse return false) else null;
+        self.last_exit_code = r.readI32() orelse return false;
+        self.active = (r.readU8() orelse return false) != 0;
+
+        // 5. FiberScheduler fibers
+        self.sched.rr_cursor = r.readU32() orelse return false;
+        const fib_n = r.readU32() orelse return false;
+        const const_funcs = self.arena.allocSlice(*const func_mod.SrkFunc, self.funcs.items.len) orelse return false;
+        defer self.arena.freeSlice(const_funcs);
+        for (self.funcs.items, 0..) |f, i| const_funcs[i] = f;
+        for (0..fib_n) |_| {
+            const id = r.readU32() orelse return false;
+            const act = (r.readU8() orelse return false) != 0;
+            const wk: scheduler.WaitKind = @enumFromInt(r.readU8() orelse return false);
+            const wt = r.readU32() orelse return false;
+            const bud = r.readI64() orelse return false;
+            const ev = r.readU64() orelse return false;
+            const fib = frame_mod.thawFiber(self.arena, &r, const_funcs, self.arena, decodeBashFuncScope) orelse return false;
+            if (!self.sched.fibers.append(self.arena, .{
+                .id = id,
+                .active = act,
+                .fiber = fib,
+                .env = self.makeInterpEnv(),
+                .wait_kind = wk,
+                .wait_target_fiber = wt,
+                .step_budget = bud,
+                .exit_value = ev,
+            })) return false;
+        }
+        return true;
     }
 };
 
@@ -2742,5 +3202,94 @@ test "BashRuntime elif, here-strings, for without in, printf, eval, command/type
     try std.testing.expectEqualStrings(
         "two\nhi-2\n[one][two]\nhex=ff dec=-7\neval-ok\nprintf\nfile-body\n",
         out.items,
+    );
+}
+
+test "BashSession freeze() and thaw() resumes suspended for-loop and function in a brand-new arena" {
+    const FreezeHost = struct {
+        out: *arena_mod.PalVec(u8),
+        arena: *arena_mod.PalArena,
+        ext_calls: u32 = 0,
+
+        fn onExec(ctx: ?*anyopaque, _: []const []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.ext_calls += 1;
+            return true;
+        }
+        fn onFlush(ctx: ?*anyopaque, out_bytes: []const u8, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (out_bytes.len > 0) _ = self.out.appendSlice(self.arena, out_bytes);
+        }
+    };
+
+    var snap_copy: [64 * 1024]u8 = undefined;
+    var snap_len: usize = 0;
+    var combined_out: [128]u8 = undefined;
+    var combined_len: usize = 0;
+
+    // 1. Start script, suspend on external `ext` inside function inside `for` loop, freeze & destroy!
+    {
+        var arena1 = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+        defer arena1.deinit();
+        var rt1 = BashRuntime.init(&arena1, "/work").?;
+        defer rt1.deinit();
+        var out1: arena_mod.PalVec(u8) = .{};
+        defer out1.deinit(&arena1);
+        var host1: FreezeHost = .{ .out = &out1, .arena = &arena1 };
+        var sess1 = BashSession.init(&arena1, &rt1, .{
+            .ctx = &host1,
+            .start_exec_fn = FreezeHost.onExec,
+            .flush_output_fn = FreezeHost.onFlush,
+        });
+        defer sess1.deinit();
+
+        const script =
+            \\step_fn() { echo "pre:$1"; /bin/ext; echo "post:$1=$?"; }
+            \\for k in A B; do step_fn "$k"; done
+        ;
+        try std.testing.expect(sess1.beginScript(script));
+        try std.testing.expectEqual(scheduler.SchedulerStatus.quiescent_parked, sess1.step(64));
+        try std.testing.expectEqual(@as(u32, 1), host1.ext_calls);
+        @memcpy(combined_out[0..out1.items.len], out1.items);
+        combined_len = out1.items.len;
+
+        var snap: arena_mod.PalVec(u8) = .{};
+        defer snap.deinit(&arena1);
+        try std.testing.expect(sess1.freeze(&snap));
+        try std.testing.expect(snap.items.len <= snap_copy.len);
+        @memcpy(snap_copy[0..snap.items.len], snap.items);
+        snap_len = snap.items.len;
+    }
+
+    // 2. Thaw into brand-new arena/runtime/session, resume ext(7), run to second ext(0), finish!
+    {
+        var arena2 = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+        defer arena2.deinit();
+        var rt2 = BashRuntime.init(&arena2, "/").?;
+        defer rt2.deinit();
+        var out2: arena_mod.PalVec(u8) = .{};
+        defer out2.deinit(&arena2);
+        var host2: FreezeHost = .{ .out = &out2, .arena = &arena2 };
+        var sess2 = BashSession.init(&arena2, &rt2, .{
+            .ctx = &host2,
+            .start_exec_fn = FreezeHost.onExec,
+            .flush_output_fn = FreezeHost.onFlush,
+        });
+        defer sess2.deinit();
+
+        try std.testing.expect(sess2.thaw(snap_copy[0..snap_len]));
+        sess2.resumeExternal(7);
+        try std.testing.expectEqual(scheduler.SchedulerStatus.quiescent_parked, sess2.step(64));
+        try std.testing.expectEqual(@as(u32, 1), host2.ext_calls);
+        sess2.resumeExternal(0);
+        try std.testing.expectEqual(scheduler.SchedulerStatus.all_done, sess2.step(64));
+
+        @memcpy(combined_out[combined_len .. combined_len + out2.items.len], out2.items);
+        combined_len += out2.items.len;
+    }
+
+    try std.testing.expectEqualStrings(
+        "pre:A\npost:A=7\npre:B\npost:B=0\n",
+        combined_out[0..combined_len],
     );
 }

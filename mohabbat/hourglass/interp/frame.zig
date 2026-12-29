@@ -321,6 +321,205 @@ pub const Fiber = struct {
     }
 };
 
+/// Minimal zero-relocation little-endian binary writer for `freeze()` snapshots.
+pub const SnapWriter = struct {
+    arena: *arena_mod.PalArena,
+    buf: *arena_mod.PalVec(u8),
+
+    pub fn writeU8(self: *SnapWriter, v: u8) bool {
+        return self.buf.append(self.arena, v);
+    }
+    pub fn writeU16(self: *SnapWriter, v: u16) bool {
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, v, .little);
+        return self.buf.appendSlice(self.arena, &b);
+    }
+    pub fn writeU32(self: *SnapWriter, v: u32) bool {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        return self.buf.appendSlice(self.arena, &b);
+    }
+    pub fn writeI32(self: *SnapWriter, v: i32) bool {
+        return self.writeU32(@bitCast(v));
+    }
+    pub fn writeU64(self: *SnapWriter, v: u64) bool {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, v, .little);
+        return self.buf.appendSlice(self.arena, &b);
+    }
+    pub fn writeI64(self: *SnapWriter, v: i64) bool {
+        return self.writeU64(@bitCast(v));
+    }
+    pub fn writeBytes(self: *SnapWriter, data: []const u8) bool {
+        if (!self.writeU32(@intCast(data.len))) return false;
+        if (data.len == 0) return true;
+        return self.buf.appendSlice(self.arena, data);
+    }
+};
+
+/// Minimal zero-relocation little-endian binary reader for `thaw()` snapshots.
+pub const SnapReader = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    pub fn readU8(self: *SnapReader) ?u8 {
+        if (self.pos + 1 > self.data.len) return null;
+        const v = self.data[self.pos];
+        self.pos += 1;
+        return v;
+    }
+    pub fn readU16(self: *SnapReader) ?u16 {
+        if (self.pos + 2 > self.data.len) return null;
+        const v = std.mem.readInt(u16, self.data[self.pos..][0..2], .little);
+        self.pos += 2;
+        return v;
+    }
+    pub fn readU32(self: *SnapReader) ?u32 {
+        if (self.pos + 4 > self.data.len) return null;
+        const v = std.mem.readInt(u32, self.data[self.pos..][0..4], .little);
+        self.pos += 4;
+        return v;
+    }
+    pub fn readI32(self: *SnapReader) ?i32 {
+        return @bitCast(self.readU32() orelse return null);
+    }
+    pub fn readU64(self: *SnapReader) ?u64 {
+        if (self.pos + 8 > self.data.len) return null;
+        const v = std.mem.readInt(u64, self.data[self.pos..][0..8], .little);
+        self.pos += 8;
+        return v;
+    }
+    pub fn readI64(self: *SnapReader) ?i64 {
+        return @bitCast(self.readU64() orelse return null);
+    }
+    pub fn readBytes(self: *SnapReader) ?[]const u8 {
+        const n = self.readU32() orelse return null;
+        if (self.pos + n > self.data.len) return null;
+        const s = self.data[self.pos .. self.pos + n];
+        self.pos += n;
+        return s;
+    }
+};
+
+pub const EncodeUserDataFn = *const fn (?*anyopaque, usize, *SnapWriter) bool;
+pub const DecodeUserDataFn = *const fn (?*anyopaque, *SnapReader) ?usize;
+
+/// Serializes an SRK `Fiber` and its entire heap frame stack (bottom-to-top)
+/// into a portable byte stream with zero raw host pointers.
+pub fn freezeFiber(
+    fiber: *const Fiber,
+    w: *SnapWriter,
+    ud_ctx: ?*anyopaque,
+    encode_ud: ?EncodeUserDataFn,
+) bool {
+    if (!w.writeU8(@intFromEnum(fiber.state))) return false;
+    if (!w.writeU32(@intFromEnum(fiber.last_error))) return false;
+    if (!w.writeU64(fiber.return_value)) return false;
+    if (!w.writeU32(fiber.suspend_reason)) return false;
+    if (!w.writeI64(fiber.budget_remaining)) return false;
+    if (!w.writeU32(fiber.call_depth)) return false;
+
+    if (fiber.call_depth == 0) return true;
+    const frames = w.arena.allocSlice(*const InterpFrame, fiber.call_depth) orelse return false;
+    defer w.arena.freeSlice(frames);
+    var cur = fiber.top_frame;
+    var idx: usize = fiber.call_depth;
+    while (cur) |fr| {
+        if (idx == 0) return false;
+        idx -= 1;
+        frames[idx] = fr;
+        cur = fr.prev;
+    }
+    if (idx != 0) return false;
+
+    for (frames) |fr| {
+        if (!w.writeU32(fr.func.id)) return false;
+        if (!w.writeU32(fr.block_idx)) return false;
+        if (!w.writeU32(fr.pc)) return false;
+        if (!w.writeU32(fr.return_slot)) return false;
+        if (!w.writeU8(if (fr.has_return_slot) 1 else 0)) return false;
+        if (!w.writeU32(@intCast(fr.slots.len))) return false;
+        for (fr.slots) |sv| if (!w.writeU64(sv)) return false;
+        if (!w.writeU32(@intCast(fr.locals.len))) return false;
+        for (fr.locals) |lv| if (!w.writeU64(lv)) return false;
+        if (!w.writeU32(@intCast(fr.v128_slots.len))) return false;
+        for (fr.v128_slots) |vv| {
+            if (!w.writeU64(vv[0])) return false;
+            if (!w.writeU64(vv[1])) return false;
+        }
+        if (encode_ud) |efn| {
+            if (!w.writeU8(if (fr.user_data != 0) 1 else 0)) return false;
+            if (fr.user_data != 0) {
+                if (!efn(ud_ctx, fr.user_data, w)) return false;
+            }
+        } else {
+            if (!w.writeU8(0)) return false;
+        }
+    }
+    return true;
+}
+
+/// Restores a frozen SRK `Fiber` and its activation frames against `funcs`.
+pub fn thawFiber(
+    arena: *arena_mod.PalArena,
+    r: *SnapReader,
+    funcs: []const *const func_mod.SrkFunc,
+    ud_ctx: ?*anyopaque,
+    decode_ud: ?DecodeUserDataFn,
+) ?Fiber {
+    const st_raw = r.readU8() orelse return null;
+    const err_raw = r.readU32() orelse return null;
+    const ret_val = r.readU64() orelse return null;
+    const susp_reason = r.readU32() orelse return null;
+    const budget = r.readI64() orelse return null;
+    const depth = r.readU32() orelse return null;
+
+    var fiber: Fiber = .{};
+    errdefer fiber.deinit(arena);
+
+    for (0..depth) |_| {
+        const fid = r.readU32() orelse return null;
+        if (fid >= funcs.len) return null;
+        const blk_idx = r.readU32() orelse return null;
+        const pc = r.readU32() orelse return null;
+        const ret_slot = r.readU32() orelse return null;
+        const has_ret = (r.readU8() orelse return null) != 0;
+
+        if (fiber.pushFrame(arena, funcs[fid], &.{}, ret_slot, has_ret) != .none) return null;
+        const fr = fiber.top_frame.?;
+        fr.block_idx = blk_idx;
+        fr.pc = pc;
+
+        const sl_n = r.readU32() orelse return null;
+        if (sl_n != fr.slots.len) return null;
+        for (0..sl_n) |i| fr.slots[i] = r.readU64() orelse return null;
+
+        const loc_n = r.readU32() orelse return null;
+        if (loc_n != fr.locals.len) return null;
+        for (0..loc_n) |i| fr.locals[i] = r.readU64() orelse return null;
+
+        const v128_n = r.readU32() orelse return null;
+        if (v128_n != fr.v128_slots.len) return null;
+        for (0..v128_n) |i| {
+            fr.v128_slots[i][0] = r.readU64() orelse return null;
+            fr.v128_slots[i][1] = r.readU64() orelse return null;
+        }
+
+        const has_ud = (r.readU8() orelse return null) != 0;
+        if (has_ud) {
+            const dfn = decode_ud orelse return null;
+            fr.user_data = dfn(ud_ctx, r) orelse return null;
+        }
+    }
+
+    fiber.state = @enumFromInt(st_raw);
+    fiber.last_error = @enumFromInt(err_raw);
+    fiber.return_value = ret_val;
+    fiber.suspend_reason = susp_reason;
+    fiber.budget_remaining = budget;
+    return fiber;
+}
+
 test "InterpFrame tracks precise GC-root bitmaps and Fiber unwinds cleanly" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
     defer arena.deinit();

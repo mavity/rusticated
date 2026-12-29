@@ -3706,7 +3706,7 @@ pub const NodeGuest = struct {
                     self.pending_io.failed = false;
                     self.rt.active_fiber = &self.fiber;
                     self.rt.active_env = &self.env;
-                    if (self.rt.suspended_async_id != null) {
+                    if (self.rt.hasSuspendedAsync()) {
                         self.rt.allow_stackless_push = true;
                         defer self.rt.allow_stackless_push = false;
                         self.rt.resumeSuspendedAsync(
@@ -3801,7 +3801,7 @@ pub const NodeGuest = struct {
             },
             .draining_timers => {
                 // 0. Poll any `async` function fiber suspended on `pending_io`!
-                if (self.rt.suspended_async_id != null and self.pending_io.kind != .none) {
+                if (self.rt.hasSuspendedAsync() and self.pending_io.kind != .none) {
                     if (!self.pollPendingIo()) return .suspended;
                     const failed = self.pending_io.failed;
                     const err_code = self.pending_io.last_errno;
@@ -4638,6 +4638,14 @@ test "NodeGuest multi-tick async resumability across nested JS calls, eval, time
         \\af().then((v) => console.log(v));
         \\console.log('map:' + ['/slow.txt', '/slow.txt'].map((p) => fs.readFileSync(p, 'utf8')).join('+'));
         \\new Set(['/slow.txt']).forEach((p) => console.log('set:' + fs.readFileSync(p, 'utf8')));
+        \\const sorted = [2, 1].sort((a, b) => { fs.readFileSync('/slow.txt', 'utf8'); return a - b; });
+        \\console.log('sort:' + sorted.join(','));
+        \\const holder = {};
+        \\Object.defineProperty(holder, 'val', { set(x) { this._v = x + ':' + fs.readFileSync('/slow.txt', 'utf8'); } });
+        \\holder.val = 'setprop';
+        \\console.log(holder._v);
+        \\async function af2() { return 'async2:' + fs.readFileSync('/slow.txt', 'utf8'); }
+        \\af2().then((v) => console.log(v));
     ;
 
     const argv = [_][]const u8{ "node", "-e", js_src };
@@ -4664,4 +4672,7 @@ test "NodeGuest multi-tick async resumability across nested JS calls, eval, time
     try std.testing.expect(std.mem.indexOf(u8, out, "async:SLOWOK\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "map:SLOWOK+SLOWOK\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "set:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "sort:1,2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "setprop:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "async2:SLOWOK\n") != null);
 }

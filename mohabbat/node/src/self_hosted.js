@@ -188,4 +188,35 @@
       else callback.call(thisArg, v, v, this);
     }
   };
+
+  Array.prototype.sort = function sort(comparefn) {
+    if (this == null) throw new TypeError('Array.prototype.sort called on null or undefined');
+    const o = Object(this);
+    const len = toLength(o.length);
+    const cmp = typeof comparefn === 'function' ? comparefn : null;
+    for (let i = 1; i < len; i++) {
+      const key = o[i];
+      let j = i - 1;
+      while (j >= 0) {
+        const cur = o[j];
+        const gt = cmp ? (Number(cmp(cur, key)) > 0) : (String(cur) > String(key));
+        if (!gt) break;
+        o[j + 1] = cur;
+        j--;
+      }
+      o[j + 1] = key;
+    }
+    return o;
+  };
+
+  const __nativeArrayFrom = Array.from;
+  Array.from = function from(items, mapFn, thisArg) {
+    const base = __nativeArrayFrom ? __nativeArrayFrom(items) : [];
+    if (typeof mapFn !== 'function') return base;
+    const out = new Array(base.length);
+    for (let i = 0; i < base.length; i++) {
+      out[i] = thisArg === undefined ? mapFn(base[i], i) : mapFn.call(thisArg, base[i], i);
+    }
+    return out;
+  };
 })();

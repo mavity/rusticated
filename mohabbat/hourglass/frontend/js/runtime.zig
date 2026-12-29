@@ -7,6 +7,7 @@ const arena_mod = @import("../../core/arena.zig");
 const errors = @import("../../core/errors.zig");
 const value_mod = @import("../../core/value.zig");
 const func_mod = @import("../../srk/func.zig");
+const wire_mod = @import("../../srk/wire.zig");
 const gc_heap_mod = @import("../../mem/gc_heap.zig");
 const frame_mod = @import("../../interp/frame.zig");
 const despatch = @import("../../interp/despatch.zig");
@@ -206,9 +207,13 @@ pub const JsRuntime = struct {
     gen_states: arena_mod.PalVec(*GenState) = .{},
     active_gen: ?*GenState = null,
     async_states: arena_mod.PalVec(*AsyncState) = .{},
-    suspended_async_id: ?i32 = null,
+    suspended_async_ids: arena_mod.PalVec(i32) = .{},
     allow_stackless_push: bool = false,
     rng_state: u64 = 0x9E37_79B9_7F4A_7C15,
+
+    pub fn hasSuspendedAsync(self: *const JsRuntime) bool {
+        return self.suspended_async_ids.items.len > 0;
+    }
 
     const JsCallScope = struct {
         prev_env: GcRef,
@@ -218,12 +223,15 @@ pub const JsRuntime = struct {
         new_instance: DynVal = DynVal.undefined_val,
         prev_derived_this: DynVal = DynVal.undefined_val,
         is_new: bool = false,
+        override_ret: ?DynVal = null,
     };
 
     pub fn onFramePop(ctx: ?*anyopaque, ud: usize, ret_val: *u64) void {
         const self: *JsRuntime = @ptrCast(@alignCast(ctx.?));
         const scope: *JsCallScope = @ptrFromInt(ud);
-        if (scope.is_new) {
+        if (scope.override_ret) |ov| {
+            ret_val.* = ov.bits;
+        } else if (scope.is_new) {
             const rv: DynVal = .{ .bits = ret_val.* };
             if (!rv.isNonNullGcRef()) {
                 ret_val.* = if (self.last_derived_this.isNonNullGcRef())
@@ -386,6 +394,7 @@ pub const JsRuntime = struct {
             self.arena.destroy(as);
         }
         self.async_states.deinit(self.arena);
+        self.suspended_async_ids.deinit(self.arena);
         for (self.gen_states.items) |gs| {
             gs.fiber.deinit(self.arena);
             self.arena.destroy(gs);
@@ -2487,9 +2496,16 @@ pub const JsRuntime = struct {
                 if (slots[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, DynVal.fromGcRef(err_cb));
             }
         } else if (st == .suspended) {
-            // Suspended on an async host PAL I/O op (`pending_io`): leave the
-            // async fiber parked so `NodeGuest.step()` resumes it on completion!
-            self.suspended_async_id = aid;
+            // Suspended on an async host PAL I/O op (`pending_io`): enqueue this
+            // async fiber so `NodeGuest.step()` resumes all parked async fibers in FIFO order.
+            var already = false;
+            for (self.suspended_async_ids.items) |existing| {
+                if (existing == aid) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) _ = self.suspended_async_ids.append(self.arena, aid);
         } else {
             as.done = true;
             const err_v = if (self.has_exception) self.last_exception else DynVal.undefined_val;
@@ -2500,8 +2516,11 @@ pub const JsRuntime = struct {
     }
 
     pub fn resumeSuspendedAsync(self: *JsRuntime, ok: bool, val: DynVal) void {
-        const aid = self.suspended_async_id orelse return;
-        self.suspended_async_id = null;
+        if (self.suspended_async_ids.items.len == 0) return;
+        const aid = self.suspended_async_ids.items[0];
+        const rem = self.suspended_async_ids.items.len - 1;
+        if (rem > 0) std.mem.copyForwards(i32, self.suspended_async_ids.items[0..rem], self.suspended_async_ids.items[1..]);
+        self.suspended_async_ids.items.len = rem;
         if (aid < 0 or @as(usize, @intCast(aid)) >= self.async_states.items.len) return;
         const as = self.async_states.items[@intCast(aid)];
         if (as.done) return;
@@ -2880,7 +2899,19 @@ pub const JsRuntime = struct {
                     const rej_fn = JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_SETTLE_REJECT, p_dv) orelse return .trap;
                     var dummy: DynVal = DynVal.undefined_val;
                     const cargs = [_]DynVal{ DynVal.fromGcRef(res_fn), DynVal.fromGcRef(rej_fn) };
-                    _ = self.invokeCallableSync(args[0], DynVal.undefined_val, &cargs, &dummy);
+                    const st = self.invokeCallable(args[0], DynVal.undefined_val, &cargs, &dummy);
+                    if (st == .pushed_frame) {
+                        if (self.active_fiber) |fiber| {
+                            if (fiber.top_frame) |tf| {
+                                if (tf.user_data != 0) {
+                                    const scope: *JsCallScope = @ptrFromInt(tf.user_data);
+                                    scope.override_ret = p_dv;
+                                }
+                            }
+                        }
+                        return .pushed_frame;
+                    }
+                    if (st == .suspend_fiber or st == .trap) return st;
                 }
                 out_val.* = p_dv;
                 return .completed;
@@ -4018,7 +4049,19 @@ pub const JsRuntime = struct {
                                 if (asl[1].isNonNullGcRef()) {
                                     var dummy: DynVal = DynVal.undefined_val;
                                     const sargs = [_]DynVal{dargs[2]};
-                                    _ = self.invokeCallableSync(asl[1], dargs[0], &sargs, &dummy);
+                                    const st = self.invokeCallable(asl[1], dargs[0], &sargs, &dummy);
+                                    if (st == .pushed_frame) {
+                                        if (self.active_fiber) |fiber| {
+                                            if (fiber.top_frame) |tf| {
+                                                if (tf.user_data != 0) {
+                                                    const scope: *JsCallScope = @ptrFromInt(tf.user_data);
+                                                    scope.override_ret = dargs[2];
+                                                }
+                                            }
+                                        }
+                                        return .pushed_frame;
+                                    }
+                                    if (st == .suspend_fiber or st == .trap) return st;
                                     out_val = dargs[2];
                                     return .completed;
                                 }
@@ -5011,6 +5054,313 @@ pub const JsRuntime = struct {
         self.drainMicrotasks();
         return .{ .ok = fiber.return_value };
     }
+
+    const JS_FREEZE_MAGIC = [4]u8{ 'J', 'S', 'F', 'Z' };
+    const JS_FREEZE_VERSION: u16 = 1;
+
+    fn encodeJsCallScope(_: ?*anyopaque, ud: usize, w: *frame_mod.SnapWriter) bool {
+        const sc: *const JsCallScope = @ptrFromInt(ud);
+        if (!w.writeU64(@bitCast(sc.prev_env))) return false;
+        if (!w.writeU64(sc.prev_callee.bits)) return false;
+        if (!w.writeU32(@intCast(sc.args_copy.len))) return false;
+        for (sc.args_copy) |a| if (!w.writeU64(a.bits)) return false;
+        if (!w.writeU64(sc.new_instance.bits)) return false;
+        if (!w.writeU64(sc.prev_derived_this.bits)) return false;
+        if (!w.writeU8(if (sc.is_new) 1 else 0)) return false;
+        if (!w.writeU8(if (sc.override_ret != null) 1 else 0)) return false;
+        if (sc.override_ret) |ov| if (!w.writeU64(ov.bits)) return false;
+        return true;
+    }
+
+    fn decodeJsCallScope(ctx: ?*anyopaque, r: *frame_mod.SnapReader) ?usize {
+        const arena: *arena_mod.PalArena = @ptrCast(@alignCast(ctx.?));
+        const prev_env: GcRef = @bitCast(r.readU64() orelse return null);
+        const prev_callee: DynVal = .{ .bits = r.readU64() orelse return null };
+        const argc = r.readU32() orelse return null;
+        var args_copy: []DynVal = &.{};
+        if (argc > 0) {
+            args_copy = arena.allocSlice(DynVal, argc) orelse return null;
+            for (0..argc) |i| args_copy[i] = .{ .bits = r.readU64() orelse return null };
+        }
+        const new_inst: DynVal = .{ .bits = r.readU64() orelse return null };
+        const prev_der: DynVal = .{ .bits = r.readU64() orelse return null };
+        const is_new = (r.readU8() orelse return null) != 0;
+        const has_ov = (r.readU8() orelse return null) != 0;
+        const ov: ?DynVal = if (has_ov) .{ .bits = r.readU64() orelse return null } else null;
+        const sc = arena.create(JsCallScope) orelse return null;
+        sc.* = .{
+            .prev_env = prev_env,
+            .prev_callee = prev_callee,
+            .prev_args = &.{},
+            .args_copy = args_copy,
+            .new_instance = new_inst,
+            .prev_derived_this = prev_der,
+            .is_new = is_new,
+            .override_ret = ov,
+        };
+        return @intFromPtr(sc);
+    }
+
+    /// Freezes the entire `JsRuntime` (GcHeap, AtomTable, ShapeTable, compiled
+    /// SRK functions, lexical state, microtasks, try_stack, and an optional
+    /// suspended `Fiber`) into a portable binary snapshot with zero raw pointers.
+    pub fn freeze(self: *const JsRuntime, fiber: ?*const frame_mod.Fiber, out: *arena_mod.PalVec(u8)) bool {
+        var w: frame_mod.SnapWriter = .{ .arena = self.arena, .buf = out };
+        if (!out.appendSlice(self.arena, &JS_FREEZE_MAGIC)) return false;
+        if (!w.writeU16(JS_FREEZE_VERSION)) return false;
+
+        // 1. GcHeap (high-water relocatable pool + ATB)
+        var hw_block: usize = 1;
+        var b: usize = self.heap.total_blocks;
+        while (b > 1) {
+            b -= 1;
+            const shift: u3 = @intCast((b & 3) * 2);
+            if (((self.heap.atb[b >> 2] >> shift) & 3) != 0) {
+                hw_block = b + 1;
+                break;
+            }
+        }
+        const hw_bytes = hw_block * gc_heap_mod.BLOCK_SIZE;
+        const hw_atb = (hw_block + 3) / 4;
+        if (!w.writeU64(self.heap.live_blocks)) return false;
+        if (!w.writeU32(self.heap.collections)) return false;
+        if (!w.writeBytes(self.heap.pool_base[0..hw_bytes])) return false;
+        if (!w.writeBytes(self.heap.atb[0..hw_atb])) return false;
+
+        // 2. AtomTable
+        if (!w.writeBytes(self.atoms.bytes.items)) return false;
+        if (!w.writeU32(@intCast(self.atoms.entries.items.len))) return false;
+        for (self.atoms.entries.items) |e| {
+            if (!w.writeU32(e.off)) return false;
+            if (!w.writeU32(e.len)) return false;
+            if (!w.writeU32(e.hash)) return false;
+        }
+
+        // 3. ShapeTable
+        if (!w.writeU32(@intCast(self.shapes.shapes.items.len))) return false;
+        for (self.shapes.shapes.items) |sn| {
+            if (!w.writeU32(sn.parent)) return false;
+            if (!w.writeU32(sn.atom.raw())) return false;
+            if (!w.writeU16(sn.slot)) return false;
+            if (!w.writeU16(sn.prop_count)) return false;
+            if (!w.writeU8(@bitCast(sn.flags))) return false;
+        }
+        if (!w.writeU32(@intCast(self.shapes.transitions.items.len))) return false;
+        for (self.shapes.transitions.items) |tr| {
+            if (!w.writeU32(tr.from)) return false;
+            if (!w.writeU32(tr.atom.raw())) return false;
+            if (!w.writeU32(tr.to)) return false;
+        }
+
+        // 4. Compiled SRK functions via `srk/wire.zig`
+        var mod: wire_mod.SrkModule = .{};
+        defer mod.funcs.deinit(self.arena);
+        for (self.funcs.items) |f| {
+            if (!mod.funcs.append(self.arena, f.*)) return false;
+        }
+        var wire_bytes: arena_mod.PalVec(u8) = .{};
+        defer wire_bytes.deinit(self.arena);
+        if (wire_mod.encode(&mod, self.arena, &wire_bytes) != .none) return false;
+        if (!w.writeBytes(wire_bytes.items)) return false;
+
+        // 5. Runtime roots & scalar state
+        const refs = [_]GcRef{
+            self.global_obj,
+            self.cur_env,
+            self.array_proto,
+            self.map_proto,
+            self.set_proto,
+            self.uint8_proto,
+            self.error_proto,
+            self.object_proto,
+            self.sym_iterator,
+            self.sym_async_iterator,
+            self.sym_to_primitive,
+            self.sym_to_string_tag,
+            self.awaiting_promise,
+        };
+        for (refs) |r| if (!w.writeU64(@bitCast(r))) return false;
+        if (!w.writeU64(self.cur_callee.bits)) return false;
+        if (!w.writeU64(self.last_derived_this.bits)) return false;
+        if (!w.writeU64(self.last_exception.bits)) return false;
+        if (!w.writeU8(if (self.has_exception) 1 else 0)) return false;
+        if (!w.writeI32(self.next_sym_id)) return false;
+        if (!w.writeU64(self.rng_state)) return false;
+
+        if (!w.writeU32(@intCast(self.sym_registry.items.len))) return false;
+        for (self.sym_registry.items) |sr| if (!w.writeU64(@bitCast(sr))) return false;
+
+        if (!w.writeU32(@intCast(self.try_stack.items.len))) return false;
+        for (self.try_stack.items) |th| {
+            if (!w.writeU32(th.frame_depth)) return false;
+            if (!w.writeU32(th.catch_blk_idx)) return false;
+            if (!w.writeU64(@bitCast(th.saved_env))) return false;
+        }
+
+        if (!w.writeU32(@intCast(self.microtasks.items.len))) return false;
+        for (self.microtasks.items) |mt| {
+            if (!w.writeU64(mt.cb.bits)) return false;
+            if (!w.writeU64(mt.arg.bits)) return false;
+        }
+
+        // 6. Active Fiber
+        if (!w.writeU8(if (fiber != null) 1 else 0)) return false;
+        if (fiber) |fb| {
+            if (!frame_mod.freezeFiber(fb, &w, null, encodeJsCallScope)) return false;
+        }
+        return true;
+    }
+
+    /// Restores a frozen `JsRuntime` and its suspended `Fiber` into a brand-new
+    /// `PalArena` and `GcHeap`, ready to resume execution from the exact safepoint.
+    pub fn thaw(
+        arena: *arena_mod.PalArena,
+        heap_backing: arena_mod.BackingVtable,
+        heap_bytes: usize,
+        data: []const u8,
+        out_fiber: *frame_mod.Fiber,
+    ) ?JsRuntime {
+        if (data.len < 6 or !std.mem.eql(u8, data[0..4], &JS_FREEZE_MAGIC)) return null;
+        var r: frame_mod.SnapReader = .{ .data = data, .pos = 4 };
+        const ver = r.readU16() orelse return null;
+        if (ver != JS_FREEZE_VERSION) return null;
+
+        // 1. GcHeap
+        const live_blocks = r.readU64() orelse return null;
+        const collections = r.readU32() orelse return null;
+        const pool_slice = r.readBytes() orelse return null;
+        const atb_slice = r.readBytes() orelse return null;
+        const need_pool = @max(heap_bytes, pool_slice.len);
+        var heap = gc_heap_mod.GcHeap.init(heap_backing, need_pool) orelse return null;
+        errdefer heap.deinit(arena);
+        if (pool_slice.len > heap.pool_bytes or atb_slice.len > heap.atb.len) return null;
+        @memcpy(heap.pool_base[0..pool_slice.len], pool_slice);
+        @memcpy(heap.atb[0..atb_slice.len], atb_slice);
+        heap.live_blocks = @intCast(live_blocks);
+        heap.collections = collections;
+
+        // 2. AtomTable
+        var atoms = atom_mod.AtomTable.init(arena);
+        errdefer atoms.deinit();
+        const abytes = r.readBytes() orelse return null;
+        if (!atoms.bytes.appendSlice(arena, abytes)) return null;
+        const acnt = r.readU32() orelse return null;
+        for (0..acnt) |_| {
+            const off = r.readU32() orelse return null;
+            const len = r.readU32() orelse return null;
+            const hash = r.readU32() orelse return null;
+            if (!atoms.entries.append(arena, .{ .off = off, .len = len, .hash = hash })) return null;
+        }
+        if (!atoms.ensureBuckets()) return null;
+
+        // 3. ShapeTable
+        var shapes: shape_mod.ShapeTable = .{ .arena = arena };
+        errdefer shapes.deinit();
+        const scnt = r.readU32() orelse return null;
+        for (0..scnt) |_| {
+            const parent = r.readU32() orelse return null;
+            const atom_raw = r.readU32() orelse return null;
+            const slot = r.readU16() orelse return null;
+            const pcnt = r.readU16() orelse return null;
+            const fl: shape_mod.PropFlags = @bitCast(r.readU8() orelse return null);
+            if (!shapes.shapes.append(arena, .{
+                .parent = parent,
+                .atom = @enumFromInt(atom_raw),
+                .slot = slot,
+                .prop_count = pcnt,
+                .flags = fl,
+            })) return null;
+        }
+        const tcnt = r.readU32() orelse return null;
+        for (0..tcnt) |_| {
+            const from = r.readU32() orelse return null;
+            const atom_raw = r.readU32() orelse return null;
+            const to = r.readU32() orelse return null;
+            if (!shapes.transitions.append(arena, .{ .from = from, .atom = @enumFromInt(atom_raw), .to = to })) return null;
+        }
+
+        // 4. Compiled SRK functions
+        const wire_bytes = r.readBytes() orelse return null;
+        var mod: wire_mod.SrkModule = .{};
+        if (wire_mod.decode(wire_bytes, arena, &mod) != .none) {
+            mod.deinit(arena);
+            return null;
+        }
+        var funcs: arena_mod.PalVec(*func_mod.SrkFunc) = .{};
+        for (mod.funcs.items) |fv| {
+            const fp = arena.create(func_mod.SrkFunc) orelse {
+                funcs.deinit(arena);
+                mod.deinit(arena);
+                return null;
+            };
+            fp.* = fv;
+            if (!funcs.append(arena, fp)) {
+                arena.destroy(fp);
+                funcs.deinit(arena);
+                mod.deinit(arena);
+                return null;
+            }
+        }
+        mod.funcs.items.len = 0;
+        mod.deinit(arena);
+
+        // 5. Runtime roots & scalar state
+        var rt: JsRuntime = .{
+            .arena = arena,
+            .heap = heap,
+            .atoms = atoms,
+            .shapes = shapes,
+            .funcs = funcs,
+        };
+        rt.global_obj = @bitCast(r.readU64() orelse return null);
+        rt.cur_env = @bitCast(r.readU64() orelse return null);
+        rt.array_proto = @bitCast(r.readU64() orelse return null);
+        rt.map_proto = @bitCast(r.readU64() orelse return null);
+        rt.set_proto = @bitCast(r.readU64() orelse return null);
+        rt.uint8_proto = @bitCast(r.readU64() orelse return null);
+        rt.error_proto = @bitCast(r.readU64() orelse return null);
+        rt.object_proto = @bitCast(r.readU64() orelse return null);
+        rt.sym_iterator = @bitCast(r.readU64() orelse return null);
+        rt.sym_async_iterator = @bitCast(r.readU64() orelse return null);
+        rt.sym_to_primitive = @bitCast(r.readU64() orelse return null);
+        rt.sym_to_string_tag = @bitCast(r.readU64() orelse return null);
+        rt.awaiting_promise = @bitCast(r.readU64() orelse return null);
+        rt.cur_callee = .{ .bits = r.readU64() orelse return null };
+        rt.last_derived_this = .{ .bits = r.readU64() orelse return null };
+        rt.last_exception = .{ .bits = r.readU64() orelse return null };
+        rt.has_exception = (r.readU8() orelse return null) != 0;
+        rt.next_sym_id = r.readI32() orelse return null;
+        rt.rng_state = r.readU64() orelse return null;
+
+        const sym_n = r.readU32() orelse return null;
+        for (0..sym_n) |_| {
+            if (!rt.sym_registry.append(arena, @bitCast(r.readU64() orelse return null))) return null;
+        }
+        const try_n = r.readU32() orelse return null;
+        for (0..try_n) |_| {
+            const fd = r.readU32() orelse return null;
+            const cb = r.readU32() orelse return null;
+            const se: GcRef = @bitCast(r.readU64() orelse return null);
+            if (!rt.try_stack.append(arena, .{ .frame_depth = fd, .catch_blk_idx = cb, .saved_env = se })) return null;
+        }
+        const mt_n = r.readU32() orelse return null;
+        for (0..mt_n) |_| {
+            const cb: DynVal = .{ .bits = r.readU64() orelse return null };
+            const arg: DynVal = .{ .bits = r.readU64() orelse return null };
+            if (!rt.microtasks.append(arena, .{ .cb = cb, .arg = arg })) return null;
+        }
+
+        // 6. Active Fiber
+        const has_fiber = (r.readU8() orelse return null) != 0;
+        out_fiber.* = .{};
+        if (has_fiber) {
+            const const_funcs = arena.allocSlice(*const func_mod.SrkFunc, rt.funcs.items.len) orelse return null;
+            defer arena.freeSlice(const_funcs);
+            for (rt.funcs.items, 0..) |f, i| const_funcs[i] = f;
+            out_fiber.* = frame_mod.thawFiber(arena, &r, const_funcs, arena, decodeJsCallScope) orelse return null;
+        }
+        return rt;
+    }
 };
 
 test "JsRuntime executes TypeScript function with Managed Heap objects, hidden classes, for-loop, and ternary" {
@@ -5199,4 +5549,103 @@ test "JsRuntime supports sync/async generators and for-await-of" {
     const lo = rt.getGlobal("lazyOut");
     const ls = JsString.bytes(&rt.heap, lo.asGcRef().?).?;
     try std.testing.expectEqualStrings("1,2,3,99,true,true,10,21,true,201", ls);
+}
+
+test "JsRuntime freeze() and thaw() resumes suspended nested JS call in a brand-new arena" {
+    var snap_copy: [128 * 1024]u8 = undefined;
+    var snap_len: usize = 0;
+
+    // 1. Run until a nested JS call suspends on native host op 200, then freeze() & destroy!
+    {
+        var arena1 = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+        defer arena1.deinit();
+
+        var rt1 = JsRuntime.init(&arena1, arena_mod.TestBacking.vtable(), 64 * 1024).?;
+        defer rt1.deinit();
+
+        const SuspendHost = struct {
+            fn onNative(_: ?*anyopaque, _: *JsRuntime, nid: u32, _: DynVal, _: []const DynVal, _: *DynVal) despatch.HostCallOutcome {
+                if (nid == 200) return .suspend_fiber;
+                return .completed;
+            }
+        };
+        rt1.native_fn = SuspendHost.onNative;
+        _ = rt1.setGlobal("__pause", rt1.makeNativeFn(200));
+
+        const src =
+            \\const state = { total: 10 };
+            \\function inner(a) {
+            \\  const bonus = __pause();
+            \\  state.total = state.total + a + bonus;
+            \\  return state.total;
+            \\}
+            \\function outer(x) { return inner(x * 2) + 1; }
+            \\outer(5);
+        ;
+        const base_id: u32 = @intCast(rt1.funcs.items.len);
+        var prog: parser_mod.JsProgram = .{};
+        var comp = parser_mod.ProgramCompiler.init(&arena1, &rt1.atoms, src, &prog, base_id);
+        defer comp.deinit();
+        try std.testing.expectEqual(errors.VmError.none, comp.compileProgram());
+        for (prog.funcs.items) |f| try std.testing.expect(rt1.funcs.append(&arena1, f));
+        prog.funcs.deinit(&arena1);
+
+        var env1: despatch.InterpEnv = .{
+            .arena = &arena1,
+            .gc_heap = &rt1.heap,
+            .ic_ctx = &rt1,
+            .ic_get_prop_fn = JsRuntime.icGetProp,
+            .ic_set_prop_fn = JsRuntime.icSetProp,
+            .host = .{ .ctx = &rt1, .call_fn = JsRuntime.handleHostCall },
+            .on_frame_pop_ctx = &rt1,
+            .on_frame_pop_fn = JsRuntime.onFramePop,
+        };
+        var fiber1: frame_mod.Fiber = .{};
+        defer fiber1.deinit(&arena1);
+        rt1.active_fiber = &fiber1;
+        rt1.active_env = &env1;
+        rt1.allow_stackless_push = true;
+        const this_arg = [_]u64{DynVal.fromGcRef(rt1.global_obj).bits};
+        try std.testing.expectEqual(errors.VmError.none, fiber1.pushFrame(&arena1, rt1.funcs.items[prog.entry_func], &this_arg, 0, false));
+
+        // Must suspend inside `inner` at call depth 3 (entry -> outer -> inner).
+        try std.testing.expectEqual(frame_mod.FiberState.suspended, despatch.runFiber(&env1, &fiber1));
+        try std.testing.expectEqual(@as(u32, 3), fiber1.call_depth);
+
+        var snap: arena_mod.PalVec(u8) = .{};
+        defer snap.deinit(&arena1);
+        try std.testing.expect(rt1.freeze(&fiber1, &snap));
+        try std.testing.expect(snap.items.len <= snap_copy.len);
+        @memcpy(snap_copy[0..snap.items.len], snap.items);
+        snap_len = snap.items.len;
+    }
+
+    // 2. Thaw into a brand-new PalArena + GcHeap, resume with bonus = 21 -> 10 + 10 + 21 + 1 = 42!
+    {
+        var arena2 = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+        defer arena2.deinit();
+
+        var fiber2: frame_mod.Fiber = .{};
+        defer fiber2.deinit(&arena2);
+        var rt2 = JsRuntime.thaw(&arena2, arena_mod.TestBacking.vtable(), 64 * 1024, snap_copy[0..snap_len], &fiber2).?;
+        defer rt2.deinit();
+
+        var env2: despatch.InterpEnv = .{
+            .arena = &arena2,
+            .gc_heap = &rt2.heap,
+            .ic_ctx = &rt2,
+            .ic_get_prop_fn = JsRuntime.icGetProp,
+            .ic_set_prop_fn = JsRuntime.icSetProp,
+            .host = .{ .ctx = &rt2, .call_fn = JsRuntime.handleHostCall },
+            .on_frame_pop_ctx = &rt2,
+            .on_frame_pop_fn = JsRuntime.onFramePop,
+        };
+        rt2.active_fiber = &fiber2;
+        rt2.active_env = &env2;
+        rt2.allow_stackless_push = true;
+        try std.testing.expectEqual(errors.VmError.none, fiber2.resumeWithHostResult(DynVal.fromInt32(21).bits));
+        try std.testing.expectEqual(frame_mod.FiberState.completed, despatch.runFiber(&env2, &fiber2));
+        const res: DynVal = .{ .bits = fiber2.return_value };
+        try std.testing.expectEqual(@as(i32, 42), res.asInt32().?);
+    }
 }
