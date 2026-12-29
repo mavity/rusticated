@@ -13,7 +13,7 @@ pub use ctx::{CoreutilCtx, CoreutilExit, CtxStderr, CtxStdin, CtxStdout, VarErro
 pub const SUPPORTED_COMMANDS: &[&str] = &[
     "echo", "pwd", "env", "tty", "basename", "dirname", "cat", "head", "tail", "wc", "ls", "mkdir",
     "rm", "cp", "mv", "touch", "tr", "grep", "sort", "uniq", "cut", "find", "sed", "stat",
-    "readlink", "which", "tee", "chmod", "ln", "xargs",
+    "which", "tee", "xargs",
 ];
 
 /// Dispatches an in-process coreutil command by name, returning `Some(exit_code)` if handled.
@@ -50,11 +50,8 @@ fn dispatch_leaf(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> Option<i32> 
         "find" => Some(cmd_find(argv)),
         "sed" => Some(cmd_sed(ctx, argv)),
         "stat" => Some(cmd_stat(argv)),
-        "readlink" => Some(cmd_readlink(argv)),
         "which" => Some(cmd_which(argv)),
         "tee" => Some(cmd_tee(ctx, argv)),
-        "chmod" => Some(cmd_chmod(argv)),
-        "ln" => Some(cmd_ln(argv)),
         _ => None,
     }
 }
@@ -1080,45 +1077,6 @@ fn cmd_stat(argv: &[String]) -> i32 {
     status
 }
 
-fn normalize_lexical(path: &str) -> String {
-    let abs = path.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if abs {
-        format!("/{}", parts.join("/"))
-    } else if parts.is_empty() {
-        String::from(".")
-    } else {
-        parts.join("/")
-    }
-}
-
-fn cmd_readlink(argv: &[String]) -> i32 {
-    let mut targets: Vec<&str> = Vec::new();
-    for arg in argv {
-        if !arg.starts_with('-') {
-            targets.push(arg.as_str());
-        }
-    }
-    if targets.is_empty() {
-        eprintln!("readlink: missing operand");
-        return 1;
-    }
-    for path in targets {
-        let full = resolve_path(path);
-        println!("{}", normalize_lexical(&full));
-    }
-    0
-}
-
 fn cmd_which(argv: &[String]) -> i32 {
     if argv.is_empty() {
         return 1;
@@ -1185,47 +1143,6 @@ fn cmd_tee(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
         }
     }
     status
-}
-
-fn cmd_chmod(argv: &[String]) -> i32 {
-    if argv.len() < 2 {
-        eprintln!("chmod: missing operand");
-        return 1;
-    }
-    let mut status = 0;
-    for path in &argv[1..] {
-        if path.starts_with('-') {
-            continue;
-        }
-        let full = resolve_path(path);
-        if let Err(e) = std::fs::metadata(&full) {
-            eprintln!("chmod: cannot access '{path}': {e:?}");
-            status = 1;
-        }
-    }
-    status
-}
-
-fn cmd_ln(argv: &[String]) -> i32 {
-    let mut positional: Vec<&str> = Vec::new();
-    for arg in argv {
-        if !arg.starts_with('-') {
-            positional.push(arg.as_str());
-        }
-    }
-    if positional.len() < 2 {
-        eprintln!("ln: missing file operand");
-        return 1;
-    }
-    let src = resolve_path(positional[0]);
-    let dst = resolve_path(positional[1]);
-    match std::fs::copy(&src, &dst) {
-        Ok(_) => 0,
-        Err(e) => {
-            eprintln!("ln: {e:?}");
-            1
-        }
-    }
 }
 
 fn cmd_xargs(ctx: &CoreutilCtx, argv: &[String]) -> i32 {

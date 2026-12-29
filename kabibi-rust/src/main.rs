@@ -405,15 +405,22 @@ impl ModelWizardDraft {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FileOpKind {
     Copy,
     Move,
     Delete,
 }
 
+struct FileOpStep {
+    src: String,
+    dst: String,
+    is_dir_cleanup: bool,
+}
+
 struct FileOpTask {
     kind: FileOpKind,
-    items: Vec<(String, String)>, // (src, dst) — dst unused for Delete
+    items: Vec<FileOpStep>,
     index: usize,
     skip_all: bool,
     overwrite_all: bool,
@@ -438,6 +445,115 @@ impl FileOpTask {
     }
 }
 
+async fn expand_copy_move_items(
+    sources: Vec<String>,
+    dest: &str,
+    remove_src_dirs: bool,
+) -> Vec<FileOpStep> {
+    let dest_is_dir = std::fs::metadata(dest)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let treat_as_dir = dest_is_dir || sources.len() > 1;
+    let mut steps = Vec::new();
+    let mut cleanup_dirs = Vec::new();
+
+    for root_src in sources {
+        let root_dst = if treat_as_dir {
+            let name = ui::filepane::dir_title_name(&root_src);
+            file_ops::join_path(dest, &name)
+        } else {
+            dest.to_string()
+        };
+        let mut stack = vec![(root_src, root_dst)];
+        while let Some((src, dst)) = stack.pop() {
+            let is_dir = std::fs::metadata(&src)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if is_dir {
+                let _ = create_dir_all_async(&dst).await;
+                if remove_src_dirs {
+                    cleanup_dirs.push(src.clone());
+                }
+                if let Ok(mut rd) = std::fs::read_dir(&src).await {
+                    let mut children = Vec::new();
+                    while let Some(Ok(ent)) = rd.next() {
+                        let name = ent.file_name().to_string();
+                        if name == "." || name == ".." {
+                            continue;
+                        }
+                        children.push((
+                            file_ops::join_path(&src, &name),
+                            file_ops::join_path(&dst, &name),
+                        ));
+                    }
+                    children.reverse();
+                    stack.extend(children);
+                }
+            } else {
+                steps.push(FileOpStep {
+                    src,
+                    dst,
+                    is_dir_cleanup: false,
+                });
+            }
+        }
+    }
+
+    for dir in cleanup_dirs.into_iter().rev() {
+        steps.push(FileOpStep {
+            src: dir,
+            dst: String::new(),
+            is_dir_cleanup: true,
+        });
+    }
+    steps
+}
+
+async fn expand_delete_items(targets: Vec<String>) -> Vec<FileOpStep> {
+    let mut steps = Vec::new();
+    let mut dirs_post = Vec::new();
+    for root in targets {
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            let is_dir = std::fs::metadata(&path)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if is_dir {
+                dirs_post.push(path.clone());
+                if let Ok(mut rd) = std::fs::read_dir(&path).await {
+                    let mut children = Vec::new();
+                    while let Some(Ok(ent)) = rd.next() {
+                        let name = ent.file_name().to_string();
+                        if name == "." || name == ".." {
+                            continue;
+                        }
+                        children.push(file_ops::join_path(&path, &name));
+                    }
+                    children.reverse();
+                    stack.extend(children);
+                }
+            } else {
+                steps.push(FileOpStep {
+                    src: path,
+                    dst: String::new(),
+                    is_dir_cleanup: false,
+                });
+            }
+        }
+    }
+    for dir in dirs_post.into_iter().rev() {
+        steps.push(FileOpStep {
+            src: dir,
+            dst: String::new(),
+            is_dir_cleanup: true,
+        });
+    }
+    steps
+}
+
 async fn step_file_op(
     host: &mut Host<AppWidget>,
     op_slot: &mut Option<FileOpTask>,
@@ -452,16 +568,26 @@ async fn step_file_op(
         if op.index >= op.items.len() {
             *op_slot = None;
             host.root.dialog = None;
+            gitcore::dir_status::invalidate_repo_status_cache();
             let ld = host.root.panels.left.dir.clone();
             let rd = host.root.panels.right.dir.clone();
             refresh_pane_and_git(&mut host.root, 0, &ld).await;
             refresh_pane_and_git(&mut host.root, 1, &rd).await;
             return;
         }
-        let (src, dst) = op.items[op.index].clone();
+        let step_item = &op.items[op.index];
+        let src = step_item.src.clone();
+        let dst = step_item.dst.clone();
+        let is_dir_cleanup = step_item.is_dir_cleanup;
         let title = op.title();
         let frac = op.fraction();
         host.root.dialog = Some(ui::dialog::ModalDialog::progress(title, &src, frac));
+
+        if is_dir_cleanup {
+            let _ = std::fs::remove_dir(&src).await;
+            op.index += 1;
+            continue;
+        }
 
         match op.kind {
             FileOpKind::Copy | FileOpKind::Move => {
@@ -476,15 +602,25 @@ async fn step_file_op(
                     }
                     return;
                 }
-                let res = match op.kind {
-                    FileOpKind::Copy => {
-                        file_ops::copy_entry_checked(&src, &dst, true).await.map(|_| ())
+                if let Some((parent, _)) = dst.rsplit_once('/') {
+                    if !parent.is_empty() {
+                        let _ = create_dir_all_async(parent).await;
                     }
-                    FileOpKind::Move => std::fs::rename(&src, &dst).await,
+                }
+                let res = match op.kind {
+                    FileOpKind::Copy => std::fs::copy(&src, &dst).await.map(|_| ()),
+                    FileOpKind::Move => match std::fs::rename(&src, &dst).await {
+                        Ok(()) => Ok(()),
+                        Err(_) => match std::fs::copy(&src, &dst).await {
+                            Ok(_) => std::fs::remove_file(&src).await,
+                            Err(e) => Err(e),
+                        },
+                    },
                     FileOpKind::Delete => Ok(()),
                 };
                 if let Err(e) = res {
                     *op_slot = None;
+                    gitcore::dir_status::invalidate_repo_status_cache();
                     host.root
                         .show_error("File Operation Failed", format!("{src} -> {dst}: {e}"));
                     let ld = host.root.panels.left.dir.clone();
@@ -495,8 +631,9 @@ async fn step_file_op(
                 }
             }
             FileOpKind::Delete => {
-                if let Err(e) = file_ops::delete_entry(&src).await {
+                if let Err(e) = std::fs::remove_file(&src).await {
                     *op_slot = None;
+                    gitcore::dir_status::invalidate_repo_status_cache();
                     host.root.show_error("Delete Failed", format!("{src}: {e}"));
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
@@ -524,12 +661,9 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
 
     let handle = HostHandle::new();
     let mut app_widget = AppWidget::new(&cwd, disable_ai, false, None);
+    let mut panels_loaded = false;
     if let Some(path) = initial_edit_path {
         app_widget.editor = Some(Editor::open(path, true).await);
-    } else {
-        refresh_pane_and_git(&mut app_widget, 0, &cwd).await;
-        let left_clone = app_widget.panels.left.items.clone();
-        app_widget.set_pane_entries(1, &cwd, left_clone);
     }
 
     let mut host = Host::new(app_widget, handle);
@@ -545,10 +679,13 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let mut pending_rebase_todo: Option<(String, String, String)> = None; // (cwd, onto, todo_path)
     let mut ai_history: Vec<(String, String)> = Vec::new();
     let mut completion_gen: u64 = 0;
+    let mut speculative_pending = false;
+    let mut last_shell_input = String::new();
     let mut spinner_tick: usize = 0;
     let mut active_file_op: Option<FileOpTask> = None;
 
-    // Emit startup terminal modes + initial humble-stack frame.
+    // Emit startup terminal modes + initial humble-stack frame immediately
+    // without blocking on full directory + git repository scans.
     let mut init_bytes = String::from(host.startup_sequence());
     init_bytes.push_str(&host.run_frame(width as usize, height as usize));
     write_all(&mut out, init_bytes.as_bytes()).await;
@@ -558,19 +695,24 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
         let mut needs_redraw = false;
 
         if let Some(block_id) = active_block_id {
-            // Active shell command running: race stdin, live resize, and raw streaming output.
+            // Active shell command running: race stdin, resize, 100ms spinner tick, and raw streaming output.
             let mut raw_chunk = String::new();
             let in_buf = Vec::with_capacity(256);
             let step = std::rt::select(
-                std::rt::select(input.read(in_buf), size_stream.next()),
+                std::rt::select(
+                    std::rt::select(input.read(in_buf), size_stream.next()),
+                    std::time::sleep(std::time::Duration::from_millis(100)),
+                ),
                 shell_session.poll_raw_chunk(&active_sentinel, &mut raw_chunk),
             )
             .await;
 
             match step {
-                std::rt::Either::Left(std::rt::Either::Left((Ok(0), _)))
-                | std::rt::Either::Left(std::rt::Either::Left((Err(_), _))) => break,
-                std::rt::Either::Left(std::rt::Either::Left((Ok(n), buf))) => {
+                std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Ok(0), _))))
+                | std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Err(_), _)))) => {
+                    break;
+                }
+                std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Ok(n), buf)))) => {
                     let raw_slice = &buf[..n];
                     let events = decode_events(raw_slice);
                     let mut intercepted = false;
@@ -591,10 +733,15 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         let _ = shell_session.send_input(raw_slice).await;
                     }
                 }
-                std::rt::Either::Left(std::rt::Either::Right((nw, nh))) => {
+                std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Right((nw, nh)))) => {
                     width = nw;
                     height = nh;
                     shell_session.set_terminal_size(width as usize, height as usize);
+                    needs_redraw = true;
+                }
+                std::rt::Either::Left(std::rt::Either::Right(())) => {
+                    spinner_tick = spinner_tick.wrapping_add(1);
+                    host.root.shell.set_spinner(block_id, spinner_tick, "running…");
                     needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Output) => {
@@ -616,6 +763,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.shell.running = false;
                     active_block_id = None;
                     active_sentinel.clear();
+                    gitcore::dir_status::invalidate_repo_status_cache();
                     if let Some(nc) = new_cwd {
                         host.root.shell.set_cwd(&nc);
                         let active_pane = host.root.panels.active_pane;
@@ -632,8 +780,77 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.shell.running = false;
                     active_block_id = None;
                     active_sentinel.clear();
+                    gitcore::dir_status::invalidate_repo_status_cache();
                     host.root.on_shell_command_finished();
                     needs_redraw = true;
+                }
+            }
+        } else if speculative_pending && !host.root.panels_visible {
+            // Idle with pending 1s speculative completion debounce.
+            let in_buf = Vec::with_capacity(256);
+            let res = std::rt::select(
+                std::rt::select(input.read(in_buf), size_stream.next()),
+                std::time::sleep(std::time::Duration::from_millis(1000)),
+            )
+            .await;
+
+            match res {
+                std::rt::Either::Left(std::rt::Either::Left((Ok(0), _)))
+                | std::rt::Either::Left(std::rt::Either::Left((Err(_), _))) => break,
+                std::rt::Either::Left(std::rt::Either::Left((Ok(n), buf))) => {
+                    for ev in decode_events(&buf[..n]) {
+                        if host.handle_event(&ev) {
+                            needs_redraw = true;
+                        }
+                    }
+                    let val = host.root.shell.input.value();
+                    if val != last_shell_input {
+                        last_shell_input = val.clone();
+                        if val.trim().is_empty() || host.root.panels_visible {
+                            host.root.shell.footer_hint.clear();
+                            speculative_pending = false;
+                        } else {
+                            completion_gen += 1;
+                            speculative_pending = true;
+                        }
+                    }
+                }
+                std::rt::Either::Left(std::rt::Either::Right((nw, nh))) => {
+                    width = nw;
+                    height = nh;
+                    shell_session.set_terminal_size(width as usize, height as usize);
+                    needs_redraw = true;
+                }
+                std::rt::Either::Right(()) => {
+                    speculative_pending = false;
+                    let val = host.root.shell.input.value();
+                    if !val.trim().is_empty()
+                        && !host.root.panels_visible
+                        && host.root.editor.is_none()
+                        && host.root.dialog.is_none()
+                        && host.root.wizard.is_none()
+                        && host.root.pager.is_none()
+                    {
+                        let cur_gen = completion_gen;
+                        let cur = host.root.shell.input.cursor_pos();
+                        let cwd_now = host.root.shell.cwd.clone();
+                        let res = complete::complete(&val, cur, &cwd_now, cur_gen).await;
+                        if cur_gen == completion_gen {
+                            if !res.candidates.is_empty() {
+                                let preview: Vec<&str> = res
+                                    .candidates
+                                    .iter()
+                                    .take(5)
+                                    .map(|s| s.as_str())
+                                    .collect();
+                                host.root.shell.footer_hint =
+                                    format!("  {}", preview.join("  "));
+                            } else {
+                                host.root.shell.footer_hint.clear();
+                            }
+                            needs_redraw = true;
+                        }
+                    }
                 }
             }
         } else {
@@ -644,45 +861,26 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
             match res {
                 std::rt::Either::Left((Ok(0), _)) | std::rt::Either::Left((Err(_), _)) => break,
                 std::rt::Either::Left((Ok(n), buf)) => {
-                    let mut typed_in_shell = false;
                     for ev in decode_events(&buf[..n]) {
-                        if matches!(ev, ui::Event::Key(_))
-                            && host.root.editor.is_none()
-                            && host.root.dialog.is_none()
-                            && host.root.wizard.is_none()
-                            && host.root.pager.is_none()
-                        {
-                            typed_in_shell = true;
-                        }
                         if host.handle_event(&ev) {
                             needs_redraw = true;
                         }
                     }
-                    if typed_in_shell {
-                        let val = host.root.shell.input.value();
-                        if val.trim().is_empty() {
+                    let val = host.root.shell.input.value();
+                    if val != last_shell_input {
+                        last_shell_input = val.clone();
+                        if val.trim().is_empty()
+                            || host.root.panels_visible
+                            || host.root.editor.is_some()
+                            || host.root.dialog.is_some()
+                            || host.root.wizard.is_some()
+                            || host.root.pager.is_some()
+                        {
                             host.root.shell.footer_hint.clear();
+                            speculative_pending = false;
                         } else {
                             completion_gen += 1;
-                            let cur_gen = completion_gen;
-                            let cur = host.root.shell.input.cursor_pos();
-                            let cwd_now = host.root.shell.cwd.clone();
-                            let res = complete::complete(&val, cur, &cwd_now, cur_gen).await;
-                            if cur_gen == completion_gen {
-                                if !res.candidates.is_empty() {
-                                    let preview: Vec<&str> = res
-                                        .candidates
-                                        .iter()
-                                        .take(5)
-                                        .map(|s| s.as_str())
-                                        .collect();
-                                    host.root.shell.footer_hint =
-                                        format!("  {}", preview.join("  "));
-                                } else {
-                                    host.root.shell.footer_hint.clear();
-                                }
-                                needs_redraw = true;
-                            }
+                            speculative_pending = true;
                         }
                     }
                 }
@@ -897,6 +1095,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     refresh_pane_and_git(&mut host.root, pane, &dir).await;
                 }
                 AppEffect::RefreshBothPanes => {
+                    gitcore::dir_status::invalidate_repo_status_cache();
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
                     refresh_pane_and_git(&mut host.root, 0, &ld).await;
@@ -906,7 +1105,8 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.editor = Some(Editor::open(path, false).await);
                 }
                 AppEffect::OpenGitNav { pane, dir } => {
-                    match ui::git_navigator::load_git_nav_state(&dir, 200).await {
+                    let nav_limit = (height as usize).saturating_mul(2).max(200);
+                    match ui::git_navigator::load_git_nav_state(&dir, nav_limit).await {
                         Ok(nav) => {
                             if pane == 0 {
                                 host.root.panels.left.enter_git_nav(nav);
@@ -1012,8 +1212,9 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             Ok(_) => {
                                 let repo_dir = ce.repo_dir.clone();
                                 let active_pane = host.root.panels.active_pane;
+                                let nav_limit = (height as usize).saturating_mul(2).max(200);
                                 if let Ok(nav) =
-                                    ui::git_navigator::load_git_nav_state(&repo_dir, 200).await
+                                    ui::git_navigator::load_git_nav_state(&repo_dir, nav_limit).await
                                 {
                                     if active_pane == 0 {
                                         host.root.panels.left.enter_git_nav(nav);
@@ -1031,6 +1232,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 AppEffect::SaveEditor => {
                     if let Some(ed) = host.root.editor.as_mut() {
                         ed.save().await;
+                        gitcore::dir_status::invalidate_repo_status_cache();
                     }
                 }
                 AppEffect::SaveAndCloseEditor => {
@@ -1107,6 +1309,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 }
                 AppEffect::CancelFileOp => {
                     active_file_op = None;
+                    gitcore::dir_status::invalidate_repo_status_cache();
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
                     refresh_pane_and_git(&mut host.root, 0, &ld).await;
@@ -1120,6 +1323,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             CollisionAction::Cancel => {
                                 active_file_op = None;
                                 host.root.dialog = None;
+                                gitcore::dir_status::invalidate_repo_status_cache();
                                 let ld = host.root.panels.left.dir.clone();
                                 let rd = host.root.panels.right.dir.clone();
                                 refresh_pane_and_git(&mut host.root, 0, &ld).await;
@@ -1134,16 +1338,22 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                                 op.index += 1;
                             }
                             CollisionAction::Overwrite => {
-                                let (src, dst) = op.items[op.index].clone();
+                                let src = op.items[op.index].src.clone();
+                                let dst = op.items[op.index].dst.clone();
                                 let res = match op.kind {
-                                    FileOpKind::Copy => file_ops::copy_entry_checked(&src, &dst, true)
-                                        .await
-                                        .map(|_| ()),
-                                    FileOpKind::Move => std::fs::rename(&src, &dst).await,
+                                    FileOpKind::Copy => std::fs::copy(&src, &dst).await.map(|_| ()),
+                                    FileOpKind::Move => match std::fs::rename(&src, &dst).await {
+                                        Ok(()) => Ok(()),
+                                        Err(_) => match std::fs::copy(&src, &dst).await {
+                                            Ok(_) => std::fs::remove_file(&src).await,
+                                            Err(e) => Err(e),
+                                        },
+                                    },
                                     FileOpKind::Delete => Ok(()),
                                 };
                                 if let Err(e) = res {
                                     active_file_op = None;
+                                    gitcore::dir_status::invalidate_repo_status_cache();
                                     host.root.show_error(
                                         "File Operation Failed",
                                         format!("{src} -> {dst}: {e}"),
@@ -1160,23 +1370,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     }
                 }
                 AppEffect::Copy { sources, dest } => {
-                    let dest_is_dir = std::fs::metadata(&dest)
-                        .await
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                    let treat_as_dir = dest_is_dir || sources.len() > 1;
-                    let items: Vec<(String, String)> = sources
-                        .into_iter()
-                        .map(|src| {
-                            let dst = if treat_as_dir {
-                                let name = ui::filepane::dir_title_name(&src);
-                                file_ops::join_path(&dest, &name)
-                            } else {
-                                dest.clone()
-                            };
-                            (src, dst)
-                        })
-                        .collect();
+                    let items = expand_copy_move_items(sources, &dest, false).await;
                     active_file_op = Some(FileOpTask {
                         kind: FileOpKind::Copy,
                         items,
@@ -1188,23 +1382,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     step_file_op(&mut host, &mut active_file_op).await;
                 }
                 AppEffect::Move { sources, dest } => {
-                    let dest_is_dir = std::fs::metadata(&dest)
-                        .await
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                    let treat_as_dir = dest_is_dir || sources.len() > 1;
-                    let items: Vec<(String, String)> = sources
-                        .into_iter()
-                        .map(|src| {
-                            let dst = if treat_as_dir {
-                                let name = ui::filepane::dir_title_name(&src);
-                                file_ops::join_path(&dest, &name)
-                            } else {
-                                dest.clone()
-                            };
-                            (src, dst)
-                        })
-                        .collect();
+                    let items = expand_copy_move_items(sources, &dest, true).await;
                     active_file_op = Some(FileOpTask {
                         kind: FileOpKind::Move,
                         items,
@@ -1216,8 +1394,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     step_file_op(&mut host, &mut active_file_op).await;
                 }
                 AppEffect::Delete { targets } => {
-                    let items: Vec<(String, String)> =
-                        targets.into_iter().map(|t| (t, String::new())).collect();
+                    let items = expand_delete_items(targets).await;
                     active_file_op = Some(FileOpTask {
                         kind: FileOpKind::Delete,
                         items,
@@ -1533,6 +1710,24 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
         }
 
         if host.drain_dispatches() {
+            needs_redraw = true;
+        }
+        // Lazily populate blue panels the first time the user opens them (`Ctrl+O` / `Esc`).
+        if !panels_loaded && host.root.panels_visible {
+            panels_loaded = true;
+            let cur_dir = host.root.shell.cwd.clone();
+            let entries = load_dir_entries(&cur_dir, host.root.show_hidden).await;
+            let clone = entries.clone();
+            host.root.set_pane_entries(0, &cur_dir, entries);
+            host.root.set_pane_entries(1, &cur_dir, clone);
+            // Paint directory entries immediately before running Git badge resolution.
+            let ansi = host.run_frame(width as usize, height as usize);
+            if !ansi.is_empty() {
+                write_all(&mut out, ansi.as_bytes()).await;
+            }
+            if let Some(info) = git::repo_badge_info(&cur_dir).await {
+                host.root.apply_git_badge(&cur_dir, &info);
+            }
             needs_redraw = true;
         }
         if needs_redraw && !should_quit {

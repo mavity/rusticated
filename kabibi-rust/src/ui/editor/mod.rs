@@ -476,6 +476,12 @@ impl Editor {
     }
 
     pub fn replace_all(&mut self, replacement: &str) {
+        let snap = EditorSnapshot {
+            lines: self.lines.clone(),
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            dirty: self.dirty,
+        };
         let count = replace_all_in_lines(
             &mut self.lines,
             &self.search_query,
@@ -483,6 +489,11 @@ impl Editor {
             self.search_opts,
         );
         if count > 0 {
+            if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(snap);
+            self.redo_stack.clear();
             self.dirty = true;
             self.sync_raw_bytes_from_lines();
             self.recompute_diff();
@@ -1100,12 +1111,18 @@ mod tests {
         ed.load_raw_bytes(b"foo bar foo\r\nsecond line\r\nthird foo\r\n".to_vec());
         assert_eq!(ed.line_ending, LineEnding::CrLf);
 
-        // Replace all `foo` -> `baz`
+        // Replace all `foo` -> `baz`, then verify Ctrl+Z undoes it and Ctrl+Y redoes it
         ed.search_query = String::from("foo");
         ed.replace_all("baz");
         assert_eq!(ed.lines[0], "baz bar baz");
         assert_eq!(ed.lines[2], "third baz");
         assert!(ed.dirty);
+        ed.handle_ui_event(&Event::Key(KeyEvent::ctrl('z')));
+        assert_eq!(ed.lines[0], "foo bar foo");
+        assert_eq!(ed.lines[2], "third foo");
+        ed.handle_ui_event(&Event::Key(KeyEvent::ctrl('y')));
+        assert_eq!(ed.lines[0], "baz bar baz");
+        assert_eq!(ed.lines[2], "third baz");
 
         // Go-To `2:4`
         ed.jump_to(parse_jump_target("2:4").unwrap());

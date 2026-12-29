@@ -686,33 +686,18 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
             Err(_) => (String::new(), String::new(), String::new()),
         };
 
-        // Diff commit tree vs first parent tree for added/updated/deleted lists
-        let cur_files = collect_tree_blobs(&odb, tree_id, "").await;
-        let parent_files = if let Some(pid) = first_parent {
+        // Diff commit tree vs first parent tree, pruning identical subtrees by OID
+        // so entering `.git` only reads trees that actually changed in each commit.
+        let parent_tree = if let Some(pid) = first_parent {
             let mut pbuf = Vec::new();
-            if let Ok(pc) = odb.find_commit(&pid, &mut pbuf).await {
-                collect_tree_blobs(&odb, pc.tree(), "").await
-            } else {
-                BTreeMap::new()
-            }
+            odb.find_commit(&pid, &mut pbuf).await.ok().map(|pc| pc.tree())
         } else {
-            BTreeMap::new()
+            None
         };
         let mut added = Vec::new();
         let mut updated = Vec::new();
         let mut deleted = Vec::new();
-        for (path, blob_id) in &cur_files {
-            match parent_files.get(path) {
-                None => added.push(path.clone()),
-                Some(old_id) if old_id != blob_id => updated.push(path.clone()),
-                _ => {}
-            }
-        }
-        for path in parent_files.keys() {
-            if !cur_files.contains_key(path) {
-                deleted.push(path.clone());
-            }
-        }
+        diff_trees(&odb, parent_tree, Some(tree_id), &mut added, &mut updated, &mut deleted).await;
 
         let lane = if parents.len() > 1 { 1 } else { 0 };
         let chips = ref_map.remove(&oid_hex).unwrap_or_default();
@@ -739,36 +724,93 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
     Ok(GitNavState::new(repo_dir.to_string(), commits))
 }
 
-async fn collect_tree_blobs(
+/// Diffs two Git trees iteratively, immediately skipping any subtree whose `ObjectId`
+/// matches between `old_tree` and `new_tree`. This avoids decompressing unchanged
+/// directories across commit history when entering `.git`.
+async fn diff_trees(
     odb: &gix_odb::Handle,
-    tree_id: gix_hash::ObjectId,
-    prefix: &str,
-) -> BTreeMap<String, gix_hash::ObjectId> {
-    let mut out = BTreeMap::new();
-    let mut stack = vec![(tree_id, prefix.to_string())];
-    let mut buf = Vec::new();
-    while let Some((tid, pref)) = stack.pop() {
-        let Ok(tree_iter) = odb.find_tree_iter(&tid, &mut buf).await else {
+    old_tree: Option<gix_hash::ObjectId>,
+    new_tree: Option<gix_hash::ObjectId>,
+    added: &mut Vec<String>,
+    updated: &mut Vec<String>,
+    deleted: &mut Vec<String>,
+) {
+    let mut stack: Vec<(Option<gix_hash::ObjectId>, Option<gix_hash::ObjectId>, String)> =
+        vec![(old_tree, new_tree, String::new())];
+    let mut obuf = Vec::new();
+    let mut nbuf = Vec::new();
+
+    while let Some((oid_old, oid_new, prefix)) = stack.pop() {
+        if oid_old == oid_new {
             continue;
-        };
-        let entries: Vec<_> = tree_iter
-            .filter_map(|e| e.ok())
-            .map(|e| (e.mode, String::from_utf8_lossy(e.filename).into_owned(), e.oid.to_owned()))
-            .collect();
-        for (mode, name, oid) in entries {
-            let full = if pref.is_empty() {
-                name
+        }
+        let mut old_map: BTreeMap<String, (bool, gix_hash::ObjectId)> = BTreeMap::new();
+        if let Some(tid) = oid_old {
+            if let Ok(iter) = odb.find_tree_iter(&tid, &mut obuf).await {
+                for ent in iter.flatten() {
+                    let name = String::from_utf8_lossy(ent.filename).into_owned();
+                    old_map.insert(name, (ent.mode.is_tree(), ent.oid.to_owned()));
+                }
+            }
+        }
+        let mut new_map: BTreeMap<String, (bool, gix_hash::ObjectId)> = BTreeMap::new();
+        if let Some(tid) = oid_new {
+            if let Ok(iter) = odb.find_tree_iter(&tid, &mut nbuf).await {
+                for ent in iter.flatten() {
+                    let name = String::from_utf8_lossy(ent.filename).into_owned();
+                    new_map.insert(name, (ent.mode.is_tree(), ent.oid.to_owned()));
+                }
+            }
+        }
+
+        for (name, (new_is_tree, new_oid)) in &new_map {
+            let full = if prefix.is_empty() {
+                name.clone()
             } else {
-                format!("{pref}/{name}")
+                format!("{prefix}/{name}")
             };
-            if mode.is_tree() {
-                stack.push((oid, full));
-            } else {
-                out.insert(full, oid);
+            match old_map.get(name) {
+                None => {
+                    if *new_is_tree {
+                        stack.push((None, Some(*new_oid), full));
+                    } else {
+                        added.push(full);
+                    }
+                }
+                Some((old_is_tree, old_oid)) => {
+                    if old_oid == new_oid && old_is_tree == new_is_tree {
+                        continue;
+                    }
+                    match (*old_is_tree, *new_is_tree) {
+                        (true, true) => stack.push((Some(*old_oid), Some(*new_oid), full)),
+                        (false, false) => updated.push(full),
+                        (true, false) => {
+                            stack.push((Some(*old_oid), None, full.clone()));
+                            added.push(full);
+                        }
+                        (false, true) => {
+                            deleted.push(full.clone());
+                            stack.push((None, Some(*new_oid), full));
+                        }
+                    }
+                }
+            }
+        }
+        for (name, (old_is_tree, old_oid)) in &old_map {
+            if !new_map.contains_key(name) {
+                let full = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if *old_is_tree {
+                    stack.push((Some(*old_oid), None, full));
+                } else {
+                    deleted.push(full);
+                }
             }
         }
     }
-    out
 }
 
 /// Loads virtual `PaneEntry` items for a commit's tree at `sub_path` (for `GitSnapshotMode`).

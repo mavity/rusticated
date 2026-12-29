@@ -390,15 +390,6 @@ mod tests {
                 String::from_utf8_lossy(&parent.take_stdout()),
                 "one two\nthree\n"
             );
-
-            assert_eq!(
-                run_in_process(&parent, "readlink", &[String::from("-f"), String::from("a/../b")]).await,
-                Some(0)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&parent.take_stdout()),
-                "/workspace/b\n"
-            );
         });
     }
 }

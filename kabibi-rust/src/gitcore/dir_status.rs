@@ -11,7 +11,43 @@ use crate::gitcore::ignore::IgnoreRules;
 use crate::gitcore::index::Index;
 use crate::gitcore::oid::Oid;
 use crate::gitcore::store::Repository;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+
+struct CachedRepoStatus {
+    workdir: String,
+    index_mtime_ns: i64,
+    index_size: u64,
+    cached_at: std::time::Instant,
+    branch: String,
+    added: usize,
+    modified: usize,
+    deleted: usize,
+    /// Full repo-relative file path -> `'A'` / `'M'` / `'R'`
+    all_changes: Vec<(String, char)>,
+}
+
+/// Maximum age of the cached repo-wide status before re-statting working-tree files.
+const REPO_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+thread_local! {
+    static REPO_STATUS_CACHE: RefCell<Option<CachedRepoStatus>> = const { RefCell::new(None) };
+}
+
+/// Invalidates the repo-wide status cache (called after mutating file ops, saves, or shell commands).
+pub fn invalidate_repo_status_cache() {
+    REPO_STATUS_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+fn scope_changes(all_changes: &[(String, char)], rel_dir: &str) -> Vec<(String, char)> {
+    let mut entry_changes: HashMap<String, char> = HashMap::new();
+    for (rel_path, kind) in all_changes {
+        mark_child_entry(&mut entry_changes, rel_dir, rel_path, *kind);
+    }
+    entry_changes.into_iter().collect()
+}
 
 /// Live repository badge info matching Go `kabibi/gitcore.RepoBadgeInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,12 +62,47 @@ pub struct RepoBadgeInfo {
 }
 
 /// Computes `RepoBadgeInfo` and per-entry change markers for `dir` strictly
-/// asynchronously using only in-process `.git` parsing.
+/// asynchronously using only in-process `.git` parsing, reusing a repo-scoped
+/// cache when navigating between directories in the same repository.
 pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
     let mut repo = Repository::discover(dir).await?;
     let branch = repo.head_branch_name().await;
+    let rel_dir = repo_relative_path(&repo.workdir, dir);
 
-    let index_bytes = std::fs::read(&join_path(&repo.git_dir, "index")).await.ok();
+    let index_path = join_path(&repo.git_dir, "index");
+    let (index_mtime_ns, index_size) = match std::fs::metadata(&index_path).await {
+        Ok(m) => (m.modified_ns(), m.len()),
+        Err(_) => (0, 0),
+    };
+
+    // Fast path: reuse cached repo-wide status when navigating subdirectories
+    // within the same repository within the short TTL and `.git/index` + branch are unchanged.
+    let cached_hit = REPO_STATUS_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let c = borrow.as_ref()?;
+        if c.workdir == repo.workdir
+            && c.branch == branch
+            && c.index_mtime_ns == index_mtime_ns
+            && c.index_size == index_size
+            && c.cached_at.elapsed() < REPO_STATUS_CACHE_TTL
+        {
+            Some(RepoBadgeInfo {
+                branch: c.branch.clone(),
+                added: c.added,
+                modified: c.modified,
+                deleted: c.deleted,
+                loaded: true,
+                entry_changes: scope_changes(&c.all_changes, &rel_dir),
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(info) = cached_hit {
+        return Some(info);
+    }
+
+    let index_bytes = std::fs::read(&index_path).await.ok();
     let index = index_bytes
         .as_deref()
         .and_then(Index::parse)
@@ -55,9 +126,7 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
     let mut added = 0usize;
     let mut modified = 0usize;
     let mut deleted = 0usize;
-    let mut entry_changes: HashMap<String, char> = HashMap::new();
-
-    let rel_dir = repo_relative_path(&repo.workdir, dir);
+    let mut all_changes: Vec<(String, char)> = Vec::new();
 
     let mut tracked_paths: HashSet<&str> = HashSet::new();
     for p in head_files.keys() {
@@ -107,7 +176,7 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
         };
 
         if let Some(ch) = kind {
-            mark_child_entry(&mut entry_changes, &rel_dir, rel_path, ch);
+            all_changes.push((rel_path.to_string(), ch));
         }
     }
 
@@ -146,12 +215,25 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
                 untracked_stack.push(child_rel);
             } else if !tracked_paths.contains(child_rel.as_str()) {
                 added += 1;
-                mark_child_entry(&mut entry_changes, &rel_dir, &child_rel, 'A');
+                all_changes.push((child_rel, 'A'));
             }
         }
     }
 
-    let changes_vec: Vec<(String, char)> = entry_changes.into_iter().collect();
+    let changes_vec = scope_changes(&all_changes, &rel_dir);
+    REPO_STATUS_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedRepoStatus {
+            workdir: repo.workdir,
+            index_mtime_ns,
+            index_size,
+            cached_at: std::time::Instant::now(),
+            branch: branch.clone(),
+            added,
+            modified,
+            deleted,
+            all_changes,
+        });
+    });
     Some(RepoBadgeInfo {
         branch,
         added,

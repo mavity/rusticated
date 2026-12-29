@@ -11,7 +11,6 @@
 //! host cannot later access the overlapped memory or associated buffer.
 
 use crate::abi::Overlapped;
-use crate::abi::FLAG_COMPLETED;
 use crate::abi::imports;
 use crate::boxed::Box;
 #[cfg(not(test))]
@@ -88,7 +87,7 @@ unsafe fn complete_overlapped_raw(ov: *mut Overlapped, error: u32, result_ext: u
         (*ov).continued = 0;
         (*ov).result_ext = result_ext;
         let flags_ptr = core::ptr::addr_of!((*ov).flags) as *const AtomicU32;
-        (*flags_ptr).store(FLAG_COMPLETED, Ordering::Release);
+        (*flags_ptr).store(Overlapped::FLAG_COMPLETED, Ordering::Release);
     }
 }
 
