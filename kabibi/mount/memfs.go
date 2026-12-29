@@ -460,7 +460,10 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 		m.mu.RUnlock()
 	}
 
-	if errno != 0 {
+	if errno != 0 || node == nil {
+		if errno == 0 {
+			errno = usermount.ErrNoEnt
+		}
 		if isWrite {
 			return 0, 0, usermount.ErrROFS
 		}
@@ -482,6 +485,9 @@ func (m *MemFS) Open(relPath string, flags uint32) (uint64, uint32, uint32) {
 		entries := make([]usermount.DirEntry, 0, len(names))
 		for _, name := range names {
 			ch := node.Children[name]
+			if ch == nil {
+				continue
+			}
 			var k uint32 = usermount.StatKindFile
 			switch ch.Kind {
 			case NodeDir:

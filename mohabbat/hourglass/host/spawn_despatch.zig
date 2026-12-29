@@ -1535,12 +1535,47 @@ pub const ChildProcManager = struct {
                 .linux => |c| {
                     if (!c.guest.exited) {
                         var slices: u32 = 0;
-                        while (!c.guest.exited and slices < 16) : (slices += 1) {
-                            const st = c.guest.step(4096);
+                        while (!c.guest.exited and slices < 32) : (slices += 1) {
+                            const st = c.guest.step(8192);
                             if (st == .exited or st == .yielded or st == .trapped) {
                                 self.did_progress = true;
                             }
                             if (st == .trapped) {
+                                var tbuf: [96]u8 = undefined;
+                                var tlen: usize = 0;
+                                const pfx = "[hourglass trap err=";
+                                @memcpy(tbuf[tlen .. tlen + pfx.len], pfx);
+                                tlen += pfx.len;
+                                const emsg = c.guest.last_error.message();
+                                const em_n = @min(emsg.len, 24);
+                                @memcpy(tbuf[tlen .. tlen + em_n], emsg[0..em_n]);
+                                tlen += em_n;
+                                const hex = "0123456789abcdef";
+                                const pc_pfx = " pc=0x";
+                                @memcpy(tbuf[tlen .. tlen + pc_pfx.len], pc_pfx);
+                                tlen += pc_pfx.len;
+                                const tpc = if (c.guest.last_trap_pc != 0) c.guest.last_trap_pc else c.guest.cpu[32];
+                                var sh: u6 = 60;
+                                while (true) {
+                                    tbuf[tlen] = hex[@as(usize, @intCast((tpc >> sh) & 0xF))];
+                                    tlen += 1;
+                                    if (sh == 0) break;
+                                    sh -= 4;
+                                }
+                                const w_pfx = " word=0x";
+                                @memcpy(tbuf[tlen .. tlen + w_pfx.len], w_pfx);
+                                tlen += w_pfx.len;
+                                var wsh: u5 = 28;
+                                while (true) {
+                                    tbuf[tlen] = hex[@as(usize, @intCast((c.guest.last_trap_word >> wsh) & 0xF))];
+                                    tlen += 1;
+                                    if (wsh == 0) break;
+                                    wsh -= 4;
+                                }
+                                tbuf[tlen] = ']';
+                                tbuf[tlen + 1] = '\n';
+                                tlen += 2;
+                                _ = c.guest.writeToFd(2, tbuf[0..tlen]);
                                 c.guest.exited = true;
                                 c.guest.exit_code = 139; // SIGSEGV
                                 break;

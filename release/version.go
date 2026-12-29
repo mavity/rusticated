@@ -104,7 +104,14 @@ func refreshVersionLockfiles(ws, newVer string) error {
 			cmd := exec.Command("cargo", "update", "--workspace", "--offline")
 			cmd.Dir = dir
 			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("cargo update --workspace --offline in %s: %w\n%s", dir, err, strings.TrimSpace(string(out)))
+				// Retry without --offline when the local crates.io index lacks a
+				// workspace dependency (e.g., fresh worktree or alternate CARGO_HOME).
+				onlineCmd := exec.Command("cargo", "update", "--workspace")
+				onlineCmd.Dir = dir
+				if onlineOut, onlineErr := onlineCmd.CombinedOutput(); onlineErr != nil {
+					return fmt.Errorf("cargo update --workspace in %s failed (offline: %v\n%s; online: %w\n%s)",
+						dir, err, strings.TrimSpace(string(out)), onlineErr, strings.TrimSpace(string(onlineOut)))
+				}
 			}
 		}
 	}

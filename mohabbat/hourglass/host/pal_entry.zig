@@ -399,7 +399,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
     }
 
     var iter: u32 = 0;
-    while (iter < 1024) : (iter += 1) {
+    while (iter < 4096) : (iter += 1) {
         guest.env_adapter.user_mounts.did_complete = false;
         guest.env_adapter.child_mgr.did_progress = false;
         guest.env_adapter.child_mgr.poll(&g.arena, &guest.child_abi);
@@ -432,7 +432,7 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
         }
     }
     if (!guest.exited and !guest.env_adapter.exited and guest.entry_kind == .run and !guest.yield_armed) {
-        if ((iter == 1024 and (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress)) or guest.env_adapter.child_mgr.hasRunnableChildren()) {
+        if ((iter == 4096 and (guest.env_adapter.user_mounts.did_complete or guest.env_adapter.child_mgr.did_progress)) or guest.env_adapter.child_mgr.hasRunnableChildren()) {
             guest.yield_ov = .{};
             guest.yield_armed = true;
             hg.context.abi().timer_set(&guest.yield_ov, 1);

@@ -387,6 +387,16 @@ pub const A64Insn = union(enum) {
         rn: u5,
         rd: u5,
     },
+    neon_3diff: struct {
+        is_high: bool, // Q bit: 0 = *L/*W (low half), 1 = *L2/*W2 (high half)
+        is_signed: bool, // U == 0
+        is_wide: bool, // true = ADDW/SUBW (Vn is already wide), false = ADDL/SUBL (both narrow)
+        is_sub: bool,
+        size: u2, // 0=8->16, 1=16->32, 2=32->64
+        rm: u5,
+        rn: u5,
+        rd: u5,
+    },
     neon_dup_elem: struct {
         is_128: bool,
         is_scalar: bool,
@@ -404,7 +414,7 @@ pub const A64Insn = union(enum) {
     neon_3same: struct {
         is_128: bool,
         size: u2,
-        kind: enum(u4) {
+        kind: enum(u5) {
             cmgt = 0,
             cmge = 1,
             cmhi = 2,
@@ -420,6 +430,8 @@ pub const A64Insn = union(enum) {
             umaxp = 12,
             uminp = 13,
             addp = 14,
+            sshl = 15,
+            ushl = 16,
         },
         rm: u5,
         rn: u5,
@@ -1437,6 +1449,25 @@ pub fn decode(word: u32) A64Insn {
         }
     }
 
+    // NEON 3-different widening add/sub: SADDL/SADDW/SSUBL/SSUBW/UADDL/UADDW/USUBL/USUBW (+ *2)
+    // 0 Q U 01110 size 1 Rm opcode:4 00 Rn Rd (size in 0..2, opcode in 0..3)
+    if ((word & 0x9F20_0C00) == 0x0E20_0000) {
+        const size: u2 = @truncate((word >> 22) & 3);
+        const opc: u4 = @truncate((word >> 12) & 0xF);
+        if (size <= 2 and opc <= 3) {
+            return .{ .neon_3diff = .{
+                .is_high = ((word >> 30) & 1) != 0,
+                .is_signed = ((word >> 29) & 1) == 0,
+                .is_wide = (opc == 1 or opc == 3),
+                .is_sub = (opc == 2 or opc == 3),
+                .size = size,
+                .rm = @truncate((word >> 16) & 0x1F),
+                .rn = @truncate((word >> 5) & 0x1F),
+                .rd = @truncate(word & 0x1F),
+            } };
+        }
+    }
+
     // NEON 3-same integer: CMGT/CMGE/CMHI/CMHS/CMTST/SMAX/SMIN/UMAX/UMIN/MUL/SMAXP/SMINP/UMAXP/UMINP/ADDP
     // 0 Q U 01110 size 1 Rm opcode 1 Rn Rd
     if ((word & 0x9F20_0400) == 0x0E20_0400) {
@@ -1445,6 +1476,7 @@ pub fn decode(word: u32) A64Insn {
         const kind_opt: ?@FieldType(@FieldType(A64Insn, "neon_3same"), "kind") = switch (opc) {
             0x06 => if (u_bit == 0) .cmgt else .cmhi,
             0x07 => if (u_bit == 0) .cmge else .cmhs,
+            0x08 => if (u_bit == 0) .sshl else .ushl,
             0x0C => if (u_bit == 0) .smax else .umax,
             0x0D => if (u_bit == 0) .smin else .umin,
             0x11 => if (u_bit == 0) .cmtst else null,

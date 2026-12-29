@@ -53,6 +53,7 @@ pub const SYS_read: u64 = 63;
 pub const SYS_write: u64 = 64;
 pub const SYS_readv: u64 = 65;
 pub const SYS_writev: u64 = 66;
+pub const SYS_pselect6: u64 = 72;
 pub const SYS_ppoll: u64 = 73;
 pub const SYS_lseek: u64 = 62;
 pub const SYS_readlinkat: u64 = 78;
@@ -204,6 +205,7 @@ const PendingIoKind = enum(u8) {
     mmap_read = 16,
     tty_read = 17,
     openat_stat = 18,
+    tty_poll = 19,
 };
 
 pub const PendingIo = struct {
@@ -520,6 +522,8 @@ pub const LinuxGuest = struct {
     exit_code: i32 = 0,
     thread_state: ThreadState = .runnable,
     last_error: errors.VmError = .none,
+    last_trap_pc: u64 = 0,
+    last_trap_word: u32 = 0,
     pending_io: PendingIo = .{},
     abi: ?*const pal_abi.PalAbiTable = null,
     write_ctx: ?*anyopaque = null,
@@ -1014,6 +1018,85 @@ pub const LinuxGuest = struct {
                     }
                 }
             },
+            .tty_poll => {
+                if (err != 0) {
+                    self.cpu[0] = palErrToLinux(err);
+                } else if (cont == 0) {
+                    // EOF on stdin: mark POLLIN/HUP or readfds bit 0 or epoll event ready
+                    if (self.pending_io.guest_len == 0) {
+                        var rev_b: [2]u8 = undefined;
+                        std.mem.writeInt(i16, &rev_b, 0x11, .little); // POLLIN | POLLHUP
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va + 6, &rev_b);
+                    } else if (self.pending_io.guest_len == 2) {
+                        var ev_b: [16]u8 = @splat(0);
+                        std.mem.writeInt(u32, ev_b[0..4], 0x11, .little);
+                        std.mem.writeInt(u64, ev_b[8..16], self.pending_io.mmap_va, .little);
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, &ev_b);
+                    } else if (self.pending_io.guest_buf_va != 0) {
+                        var mask_b: [8]u8 = @splat(0);
+                        mask_b[0] = 1;
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, &mask_b);
+                    }
+                    self.tty.pending_eof = true;
+                    self.cpu[0] = 1;
+                } else {
+                    const got: usize = @intCast(@min(cont, 256));
+                    if (self.tty.is_tty) {
+                        self.tty.processInput(self.pending_io.io_buf[0..got]);
+                        const echo = self.tty.takeEcho();
+                        if (echo.len > 0) {
+                            if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                        }
+                        if (self.tty.pending_sig != 0) {
+                            const sig = self.tty.pending_sig;
+                            self.tty.pending_sig = 0;
+                            _ = self.deliverSignal(sig);
+                            self.cpu[0] = @bitCast(@as(i64, -4)); // EINTR
+                        } else if (self.tty.ready_len > 0 or self.tty.pending_eof) {
+                            if (self.pending_io.guest_len == 0) {
+                                var rev_b: [2]u8 = undefined;
+                                std.mem.writeInt(i16, &rev_b, 1, .little); // POLLIN
+                                _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va + 6, &rev_b);
+                            } else if (self.pending_io.guest_len == 2) {
+                                var ev_b: [16]u8 = @splat(0);
+                                std.mem.writeInt(u32, ev_b[0..4], 1, .little);
+                                std.mem.writeInt(u64, ev_b[8..16], self.pending_io.mmap_va, .little);
+                                _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, &ev_b);
+                            } else if (self.pending_io.guest_buf_va != 0) {
+                                var mask_b: [8]u8 = @splat(0);
+                                mask_b[0] = 1;
+                                _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, &mask_b);
+                            }
+                            self.cpu[0] = 1;
+                        } else if (self.read_async_fn) |raf| {
+                            self.pending_io.ov = .{};
+                            if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..256])) {
+                                return self.pollPendingIo();
+                            }
+                            self.cpu[0] = 0;
+                        } else {
+                            self.cpu[0] = 0;
+                        }
+                    } else {
+                        for (self.pending_io.io_buf[0..got]) |b| self.tty.pushReady(b);
+                        if (self.pending_io.guest_len == 0) {
+                            var rev_b: [2]u8 = undefined;
+                            std.mem.writeInt(i16, &rev_b, 1, .little);
+                            _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va + 6, &rev_b);
+                        } else if (self.pending_io.guest_len == 2) {
+                            var ev_b: [16]u8 = @splat(0);
+                            std.mem.writeInt(u32, ev_b[0..4], 1, .little);
+                            std.mem.writeInt(u64, ev_b[8..16], self.pending_io.mmap_va, .little);
+                            _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, &ev_b);
+                        } else if (self.pending_io.guest_buf_va != 0) {
+                            var mask_b: [8]u8 = @splat(0);
+                            mask_b[0] = 1;
+                            _ = self.mmu.copyIn(&self.phys, &self.tlb, self.pending_io.guest_buf_va, &mask_b);
+                        }
+                        self.cpu[0] = 1;
+                    }
+                }
+            },
             .write => {
                 if (err != 0) {
                     self.cpu[0] = palErrToLinux(err);
@@ -1504,6 +1587,41 @@ pub const LinuxGuest = struct {
             },
             SYS_readv => {
                 const iov_cnt: usize = @intCast(@min(a2, 16));
+                if (a0 < self.fds.len and (self.fds[@intCast(a0)].kind == .pal_file or self.fds[@intCast(a0)].kind == .pal_socket)) {
+                    const a = self.abi orelse {
+                        self.cpu[0] = EBADF;
+                        return;
+                    };
+                    var first_base: u64 = 0;
+                    var first_len: usize = 0;
+                    for (0..iov_cnt) |vi| {
+                        var iov: [16]u8 = undefined;
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a1 + vi * 16, &iov) != .none) {
+                            self.cpu[0] = EFAULT;
+                            return;
+                        }
+                        const base = std.mem.readInt(u64, iov[0..8], .little);
+                        const vlen: usize = @intCast(@min(std.mem.readInt(u64, iov[8..16], .little), self.pending_io.io_buf.len));
+                        if (vlen > 0) {
+                            first_base = base;
+                            first_len = vlen;
+                            break;
+                        }
+                    }
+                    if (first_len == 0) {
+                        self.cpu[0] = 0;
+                        return;
+                    }
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .read;
+                    self.pending_io.fd_slot = @intCast(a0);
+                    self.pending_io.guest_buf_va = first_base;
+                    self.pending_io.guest_len = first_len;
+                    self.thread_state = .waiting_io;
+                    a.read(&self.pending_io.ov, self.fds[@intCast(a0)].host_fd, &self.pending_io.io_buf, first_len);
+                    _ = self.pollPendingIo();
+                    return;
+                }
                 if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .stdio and self.fds[@intCast(a0)].host_fd == 0 and (self.tty.is_tty or (self.fds[@intCast(a0)].flags & 0o4000) == 0)) {
                     if (self.read_async_fn) |raf| {
                         // Locate the first non-empty iovec to receive blocking TTY/pipe input.
@@ -1600,6 +1718,7 @@ pub const LinuxGuest = struct {
                         const base: i64 = switch (a2) {
                             0 => 0,
                             1 => @intCast(entry.offset),
+                            2 => @intCast(entry.stat_size),
                             else => {
                                 self.cpu[0] = EINVAL;
                                 return;
@@ -1888,8 +2007,21 @@ pub const LinuxGuest = struct {
                             self.cpu[0] = EFAULT;
                             return;
                         }
-                        if (self.abi) |a| {
-                            a.tty_set_mode(self.fds[@intCast(a0)].host_fd, if (self.tty.isCanonical()) 0 else 1);
+                        if (self.fds[@intCast(a0)].kind == .pal_file) {
+                            if (self.abi) |a| {
+                                a.tty_set_mode(self.fds[@intCast(a0)].host_fd, if (self.tty.isCanonical()) 0 else 1);
+                            }
+                        }
+                        self.cpu[0] = 0;
+                    },
+                    0x540B => { // TCFLSH (TCIFLUSH=0, TCOFLUSH=1, TCIOFLUSH=2)
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
+                        if (a2 == 0 or a2 == 2) {
+                            self.tty.edit_len = 0;
+                            self.tty.ready_len = 0;
                         }
                         self.cpu[0] = 0;
                     },
@@ -1916,8 +2048,12 @@ pub const LinuxGuest = struct {
                         self.cpu[0] = 0;
                     },
                     0x5413 => { // TIOCGWINSZ
-                        if (self.abi) |a| {
-                            if (is_tty) {
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
+                        if (self.fds[@intCast(a0)].kind == .pal_file) {
+                            if (self.abi) |a| {
                                 const sz = a.tty_get_size(self.fds[@intCast(a0)].host_fd);
                                 const rows: u16 = @truncate(sz & 0xFFFF);
                                 const cols: u16 = @truncate((sz >> 16) & 0xFFFF);
@@ -1931,6 +2067,10 @@ pub const LinuxGuest = struct {
                         self.cpu[0] = if (self.mmu.copyIn(&self.phys, &self.tlb, a2, &ws) == .none) 0 else EFAULT;
                     },
                     0x5414 => { // TIOCSWINSZ
+                        if (!is_tty) {
+                            self.cpu[0] = ENOTTY;
+                            return;
+                        }
                         var ws: [8]u8 = undefined;
                         if (self.mmu.copyOut(&self.phys, &self.tlb, a2, &ws) != .none) {
                             self.cpu[0] = EFAULT;
@@ -2534,10 +2674,139 @@ pub const LinuxGuest = struct {
                     self.cpu[0] = ENOENT;
                 }
             },
+            SYS_pselect6 => {
+                // a0=nfds, a1=readfds, a2=writefds, a3=exceptfds, a4=timeout_ts
+                const nfds: usize = @intCast(@min(a0, 64));
+                var rmask: u64 = 0;
+                var wmask: u64 = 0;
+                if (a1 != 0) {
+                    var b: [8]u8 = @splat(0);
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a1, &b) != .none) {
+                        self.cpu[0] = EFAULT;
+                        return;
+                    }
+                    rmask = std.mem.readInt(u64, &b, .little);
+                }
+                if (a2 != 0) {
+                    var b: [8]u8 = @splat(0);
+                    if (self.mmu.copyOut(&self.phys, &self.tlb, a2, &b) != .none) {
+                        self.cpu[0] = EFAULT;
+                        return;
+                    }
+                    wmask = std.mem.readInt(u64, &b, .little);
+                }
+                var out_r: u64 = 0;
+                var out_w: u64 = 0;
+                var ready: u64 = 0;
+                var wait_stdin = false;
+                for (0..nfds) |fd_i| {
+                    const bit: u64 = @as(u64, 1) << @as(u6, @intCast(fd_i));
+                    if (fd_i >= self.fds.len) continue;
+                    const e = self.fds[fd_i];
+                    if ((rmask & bit) != 0) {
+                        if (e.kind == .stdio and e.host_fd == 0) {
+                            if (self.tty.ready_len == 0 and !self.tty.pending_eof) {
+                                if (self.read_fn) |rf| {
+                                    var raw: [256]u8 = undefined;
+                                    const got = rf(self.read_ctx, 0, &raw);
+                                    if (got > 0) {
+                                        if (self.tty.is_tty) {
+                                            self.tty.processInput(raw[0..@intCast(got)]);
+                                            const echo = self.tty.takeEcho();
+                                            if (echo.len > 0) {
+                                                if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                                            }
+                                        } else {
+                                            for (raw[0..@intCast(got)]) |ch| self.tty.pushReady(ch);
+                                        }
+                                    } else if (got == 0) {
+                                        self.tty.pending_eof = true;
+                                    }
+                                }
+                            }
+                            if (self.tty.ready_len > 0 or self.tty.pending_eof) {
+                                out_r |= bit;
+                                ready += 1;
+                            } else {
+                                wait_stdin = true;
+                            }
+                        } else if (e.kind == .pipe_read) {
+                            const p = &self.pipes[e.pipe_idx];
+                            if (p.len > 0 or p.writers == 0) {
+                                out_r |= bit;
+                                ready += 1;
+                            }
+                        } else if (e.kind != .closed) {
+                            out_r |= bit;
+                            ready += 1;
+                        }
+                    }
+                    if ((wmask & bit) != 0 and e.kind != .closed) {
+                        out_w |= bit;
+                        ready += 1;
+                    }
+                }
+                if (ready == 0 and wait_stdin) {
+                    var has_timeout = false;
+                    var is_zero_timeout = false;
+                    if (a4 != 0) {
+                        var ts: [16]u8 = @splat(0);
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a4, &ts) == .none) {
+                            has_timeout = true;
+                            const sec = std.mem.readInt(i64, ts[0..8], .little);
+                            const nsec = std.mem.readInt(i64, ts[8..16], .little);
+                            is_zero_timeout = (sec == 0 and nsec == 0);
+                        }
+                    }
+                    if (!has_timeout or !is_zero_timeout) {
+                        if (self.read_async_fn) |raf| {
+                            if (a1 != 0) {
+                                var zb: [8]u8 = @splat(0);
+                                _ = self.mmu.copyIn(&self.phys, &self.tlb, a1, &zb);
+                            }
+                            if (a2 != 0) {
+                                var zb: [8]u8 = @splat(0);
+                                _ = self.mmu.copyIn(&self.phys, &self.tlb, a2, &zb);
+                            }
+                            if (a3 != 0) {
+                                var zb: [8]u8 = @splat(0);
+                                _ = self.mmu.copyIn(&self.phys, &self.tlb, a3, &zb);
+                            }
+                            self.pending_io.ov = .{};
+                            self.pending_io.kind = .tty_poll;
+                            self.pending_io.guest_buf_va = a1;
+                            self.pending_io.guest_len = 1; // 1 => pselect6 readfds
+                            self.thread_state = .waiting_io;
+                            if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..256])) {
+                                _ = self.pollPendingIo();
+                                return;
+                            }
+                            self.pending_io.kind = .none;
+                            self.thread_state = .runnable;
+                        }
+                    }
+                }
+                if (a1 != 0) {
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, out_r, .little);
+                    _ = self.mmu.copyIn(&self.phys, &self.tlb, a1, &b);
+                }
+                if (a2 != 0) {
+                    var b: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &b, out_w, .little);
+                    _ = self.mmu.copyIn(&self.phys, &self.tlb, a2, &b);
+                }
+                if (a3 != 0) {
+                    var zb: [8]u8 = @splat(0);
+                    _ = self.mmu.copyIn(&self.phys, &self.tlb, a3, &zb);
+                }
+                self.cpu[0] = ready;
+            },
             SYS_ppoll => {
                 // a0=fds, a1=nfds, a2=timeout_ts
                 const nfds: usize = @intCast(@min(a1, 64));
                 var ready: usize = 0;
+                var wait_stdin_pfd_va: u64 = 0;
                 for (0..nfds) |i| {
                     var pfd: [8]u8 = undefined;
                     if (self.mmu.copyOut(&self.phys, &self.tlb, a0 + i * 8, &pfd) != .none) {
@@ -2549,7 +2818,35 @@ pub const LinuxGuest = struct {
                     var rev: i16 = 0;
                     if (fd_i >= 0 and @as(usize, @intCast(fd_i)) < self.fds.len) {
                         const e = self.fds[@intCast(fd_i)];
-                        if (e.kind == .pipe_read) {
+                        if (e.kind == .stdio and e.host_fd == 0) {
+                            if ((ev & 1) != 0) {
+                                if (self.tty.ready_len == 0 and !self.tty.pending_eof) {
+                                    if (self.read_fn) |rf| {
+                                        var raw: [256]u8 = undefined;
+                                        const got = rf(self.read_ctx, 0, &raw);
+                                        if (got > 0) {
+                                            if (self.tty.is_tty) {
+                                                self.tty.processInput(raw[0..@intCast(got)]);
+                                                const echo = self.tty.takeEcho();
+                                                if (echo.len > 0) {
+                                                    if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                                                }
+                                            } else {
+                                                for (raw[0..@intCast(got)]) |ch| self.tty.pushReady(ch);
+                                            }
+                                        } else if (got == 0) {
+                                            self.tty.pending_eof = true;
+                                        }
+                                    }
+                                }
+                                if (self.tty.ready_len > 0 or self.tty.pending_eof) {
+                                    rev |= 1;
+                                } else if (wait_stdin_pfd_va == 0) {
+                                    wait_stdin_pfd_va = a0 + i * 8;
+                                }
+                            }
+                            if ((ev & 4) != 0) rev |= 4;
+                        } else if (e.kind == .pipe_read) {
                             const p = &self.pipes[e.pipe_idx];
                             if (p.len > 0) rev |= (ev & 1); // POLLIN
                             if (p.writers == 0) rev |= 0x10; // POLLHUP
@@ -2563,6 +2860,32 @@ pub const LinuxGuest = struct {
                     if (rev != 0) ready += 1;
                     std.mem.writeInt(i16, pfd[6..8], rev, .little);
                     _ = self.mmu.copyIn(&self.phys, &self.tlb, a0 + i * 8, &pfd);
+                }
+                if (ready == 0 and wait_stdin_pfd_va != 0) {
+                    var is_zero_timeout = false;
+                    if (a2 != 0) {
+                        var ts: [16]u8 = @splat(0);
+                        if (self.mmu.copyOut(&self.phys, &self.tlb, a2, &ts) == .none) {
+                            const sec = std.mem.readInt(i64, ts[0..8], .little);
+                            const nsec = std.mem.readInt(i64, ts[8..16], .little);
+                            is_zero_timeout = (sec == 0 and nsec == 0);
+                        }
+                    }
+                    if (!is_zero_timeout) {
+                        if (self.read_async_fn) |raf| {
+                            self.pending_io.ov = .{};
+                            self.pending_io.kind = .tty_poll;
+                            self.pending_io.guest_buf_va = wait_stdin_pfd_va;
+                            self.pending_io.guest_len = 0; // 0 => ppoll pfd
+                            self.thread_state = .waiting_io;
+                            if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..256])) {
+                                _ = self.pollPendingIo();
+                                return;
+                            }
+                            self.pending_io.kind = .none;
+                            self.thread_state = .runnable;
+                        }
+                    }
                 }
                 self.cpu[0] = ready;
             },
@@ -2585,13 +2908,13 @@ pub const LinuxGuest = struct {
                     self.cpu[0] = 0;
                     return;
                 }
-                var ev_b: [12]u8 = @splat(0);
+                var ev_b: [16]u8 = @splat(0);
                 if (a3 != 0 and self.mmu.copyOut(&self.phys, &self.tlb, a3, &ev_b) != .none) {
                     self.cpu[0] = EFAULT;
                     return;
                 }
                 const events = std.mem.readInt(u32, ev_b[0..4], .little);
-                const data = std.mem.readInt(u64, ev_b[4..12], .little);
+                const data = std.mem.readInt(u64, ev_b[8..16], .little);
                 for (&self.epoll_fds) |*ef| {
                     if (ef.used and ef.fd == tfd) {
                         ef.events = events;
@@ -2610,15 +2933,47 @@ pub const LinuxGuest = struct {
                 self.cpu[0] = ENOMEM;
             },
             SYS_epoll_pwait => {
-                // a0=epfd, a1=events_out, a2=maxevents
+                // a0=epfd, a1=events_out, a2=maxevents, a3=timeout_ms
                 const max_ev: usize = @intCast(@min(a2, 16));
+                const timeout_ms: i32 = @bitCast(@as(u32, @truncate(a3)));
                 var n_ready: usize = 0;
+                var wait_stdin = false;
+                var wait_stdin_data: u64 = 0;
                 for (self.epoll_fds) |ef| {
                     if (!ef.used or n_ready >= max_ev) continue;
                     if (ef.fd >= self.fds.len or self.fds[ef.fd].kind == .closed) continue;
                     const e = self.fds[ef.fd];
                     var rev: u32 = 0;
-                    if (e.kind == .pipe_read) {
+                    if (e.kind == .stdio and e.host_fd == 0) {
+                        if ((ef.events & 1) != 0) {
+                            if (self.tty.ready_len == 0 and !self.tty.pending_eof) {
+                                if (self.read_fn) |rf| {
+                                    var raw: [256]u8 = undefined;
+                                    const got = rf(self.read_ctx, 0, &raw);
+                                    if (got > 0) {
+                                        if (self.tty.is_tty) {
+                                            self.tty.processInput(raw[0..@intCast(got)]);
+                                            const echo = self.tty.takeEcho();
+                                            if (echo.len > 0) {
+                                                if (self.write_fn) |wf| _ = wf(self.write_ctx, 1, echo);
+                                            }
+                                        } else {
+                                            for (raw[0..@intCast(got)]) |ch| self.tty.pushReady(ch);
+                                        }
+                                    } else if (got == 0) {
+                                        self.tty.pending_eof = true;
+                                    }
+                                }
+                            }
+                            if (self.tty.ready_len > 0 or self.tty.pending_eof) {
+                                rev |= 1;
+                            } else {
+                                wait_stdin = true;
+                                wait_stdin_data = ef.data;
+                            }
+                        }
+                        if ((ef.events & 4) != 0) rev |= 4;
+                    } else if (e.kind == .pipe_read) {
                         const p = &self.pipes[e.pipe_idx];
                         if (p.len > 0) rev |= (ef.events & 1);
                         if (p.writers == 0) rev |= 0x10;
@@ -2626,11 +2981,27 @@ pub const LinuxGuest = struct {
                         rev = ef.events & 5;
                     }
                     if (rev != 0) {
-                        var ev_b: [12]u8 = undefined;
+                        var ev_b: [16]u8 = @splat(0);
                         std.mem.writeInt(u32, ev_b[0..4], rev, .little);
-                        std.mem.writeInt(u64, ev_b[4..12], ef.data, .little);
-                        _ = self.mmu.copyIn(&self.phys, &self.tlb, a1 + n_ready * 12, &ev_b);
+                        std.mem.writeInt(u64, ev_b[8..16], ef.data, .little);
+                        _ = self.mmu.copyIn(&self.phys, &self.tlb, a1 + n_ready * 16, &ev_b);
                         n_ready += 1;
+                    }
+                }
+                if (n_ready == 0 and wait_stdin and timeout_ms != 0 and max_ev > 0) {
+                    if (self.read_async_fn) |raf| {
+                        self.pending_io.ov = .{};
+                        self.pending_io.kind = .tty_poll;
+                        self.pending_io.guest_buf_va = a1;
+                        self.pending_io.guest_len = 2; // 2 => epoll_pwait event
+                        self.pending_io.mmap_va = wait_stdin_data;
+                        self.thread_state = .waiting_io;
+                        if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..256])) {
+                            _ = self.pollPendingIo();
+                            return;
+                        }
+                        self.pending_io.kind = .none;
+                        self.thread_state = .runnable;
                     }
                 }
                 self.cpu[0] = n_ready;
@@ -2904,10 +3275,11 @@ pub const LinuxGuest = struct {
 
     fn getOrLiftBlock(self: *LinuxGuest, pc: u64) ?*const func_mod.SrkFunc {
         const mask: usize = self.block_l1.len - 1;
-        const base_slot: usize = @intCast((pc >> 2) & mask);
-        // 8-way linear probe in O(1) open-addressed block table.
+        const hash: u64 = (pc >> 2) *% 0x9E37_79B9_7F4A_7C15;
+        const base_slot: usize = @intCast((hash >> 48) & mask);
+        // 16-way linear probe in O(1) open-addressed block table.
         var p: usize = 0;
-        while (p < 8) : (p += 1) {
+        while (p < 16) : (p += 1) {
             const slot = (base_slot + p) & mask;
             const cached = self.block_l1[slot];
             if (cached == 0) break;
@@ -2916,17 +3288,22 @@ pub const LinuxGuest = struct {
                 return &self.blocks.items[idx].func;
             }
         }
-        // Fallback scan in case all 8 probe slots are occupied.
-        for (self.blocks.items, 0..) |*b, idx| {
-            if (b.pc == pc) {
-                self.block_l1[base_slot] = @intCast(idx + 1);
-                return &b.func;
+        // Fallback scan only if all 16 probe slots were occupied.
+        if (p == 16) {
+            for (self.blocks.items, 0..) |*b, idx| {
+                if (b.pc == pc) {
+                    self.block_l1[base_slot] = @intCast(idx + 1);
+                    return &b.func;
+                }
             }
         }
         var f: func_mod.SrkFunc = .{};
-        const err = arm64_tr.liftBasicBlock(self.arena, &self.mmu, &self.phys, &self.tlb, pc, &f);
+        var diag: arm64_tr.LiftDiag = .{};
+        const err = arm64_tr.liftBasicBlockDiag(self.arena, &self.mmu, &self.phys, &self.tlb, pc, &f, &diag);
         if (err != .none) {
             self.last_error = err;
+            self.last_trap_pc = diag.bad_pc;
+            self.last_trap_word = diag.bad_word;
             f.deinit(self.arena);
             return null;
         }
@@ -2937,7 +3314,7 @@ pub const LinuxGuest = struct {
         }
         var stored = false;
         p = 0;
-        while (p < 8) : (p += 1) {
+        while (p < 16) : (p += 1) {
             const slot = (base_slot + p) & mask;
             if (self.block_l1[slot] == 0) {
                 self.block_l1[slot] = @intCast(new_idx + 1);
