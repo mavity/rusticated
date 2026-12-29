@@ -219,4 +219,45 @@
     }
     return out;
   };
+
+  globalThis.__mohabbatStringReplaceFn = function (str, search, fn, isAll) {
+    const s = String(str);
+    if (search instanceof RegExp) {
+      const globalRe = isAll || (search.flags && search.flags.indexOf('g') >= 0);
+      const re = new RegExp(search.source, search.flags || '');
+      re.lastIndex = 0;
+      let out = '';
+      let last = 0;
+      while (true) {
+        const m = re.exec(s);
+        if (!m) break;
+        out += s.slice(last, m.index);
+        const args = [];
+        for (let k = 0; k < m.length; k++) args.push(m[k]);
+        args.push(m.index, s);
+        out += String(fn.apply(undefined, args));
+        last = m.index + m[0].length;
+        if (!globalRe) break;
+        if (m[0].length === 0) {
+          re.lastIndex = last + 1;
+          if (re.lastIndex > s.length) break;
+        }
+      }
+      out += s.slice(last);
+      return out;
+    }
+    const needle = String(search);
+    if (needle.length === 0) return String(fn('', 0, s)) + s;
+    let out = '';
+    let pos = 0;
+    while (pos <= s.length) {
+      const idx = s.indexOf(needle, pos);
+      if (idx < 0) break;
+      out += s.slice(pos, idx) + String(fn(needle, idx, s));
+      pos = idx + needle.length;
+      if (!isAll) break;
+    }
+    out += s.slice(pos);
+    return out;
+  };
 })();

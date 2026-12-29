@@ -2515,12 +2515,26 @@ pub const JsRuntime = struct {
         }
     }
 
-    pub fn resumeSuspendedAsync(self: *JsRuntime, ok: bool, val: DynVal) void {
-        if (self.suspended_async_ids.items.len == 0) return;
-        const aid = self.suspended_async_ids.items[0];
-        const rem = self.suspended_async_ids.items.len - 1;
-        if (rem > 0) std.mem.copyForwards(i32, self.suspended_async_ids.items[0..rem], self.suspended_async_ids.items[1..]);
-        self.suspended_async_ids.items.len = rem;
+    pub fn activeAsyncId(self: *const JsRuntime) ?i32 {
+        const af = self.active_fiber orelse return null;
+        for (self.async_states.items, 0..) |as, idx| {
+            if (&as.fiber == af) return @intCast(idx);
+        }
+        return null;
+    }
+
+    pub fn resumeAsyncById(self: *JsRuntime, aid: i32, ok: bool, val: DynVal) void {
+        // Remove `aid` from `suspended_async_ids` if present.
+        var wi: usize = 0;
+        while (wi < self.suspended_async_ids.items.len) {
+            if (self.suspended_async_ids.items[wi] == aid) {
+                const rem = self.suspended_async_ids.items.len - 1;
+                if (wi < rem) std.mem.copyForwards(i32, self.suspended_async_ids.items[wi..rem], self.suspended_async_ids.items[wi + 1 ..]);
+                self.suspended_async_ids.items.len = rem;
+            } else {
+                wi += 1;
+            }
+        }
         if (aid < 0 or @as(usize, @intCast(aid)) >= self.async_states.items.len) return;
         const as = self.async_states.items[@intCast(aid)];
         if (as.done) return;
@@ -2547,6 +2561,12 @@ pub const JsRuntime = struct {
                 self.settlePromiseAndQueue(as.result_promise, false, val);
             }
         }
+    }
+
+    pub fn resumeSuspendedAsync(self: *JsRuntime, ok: bool, val: DynVal) void {
+        if (self.suspended_async_ids.items.len == 0) return;
+        const aid = self.suspended_async_ids.items[0];
+        self.resumeAsyncById(aid, ok, val);
     }
 
     fn callNative(
@@ -4186,6 +4206,19 @@ pub const JsRuntime = struct {
                         if (proto_fn.isNonNullGcRef()) {
                             return self.invokeCallable(proto_fn, recv, dargs[2..argc], &out_val);
                         }
+                    } else if (JsString.isString(&self.heap, rref) and (std.mem.eql(u8, pname, "replace") or std.mem.eql(u8, pname, "replaceAll"))) {
+                        const margs = dargs[2..argc];
+                        if (margs.len >= 2) {
+                            if (margs[1].asGcRef()) |fnr| {
+                                if (JsClosure.isClosure(&self.heap, fnr)) {
+                                    const helper = self.getGlobal("__mohabbatStringReplaceFn");
+                                    if (helper.isNonNullGcRef()) {
+                                        const hargs = [_]DynVal{ recv, margs[0], margs[1], DynVal.fromBool(std.mem.eql(u8, pname, "replaceAll")) };
+                                        return self.invokeCallable(helper, DynVal.undefined_val, &hargs, &out_val);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (self.callBuiltinMethod(recv, pname, dargs[2..argc], &out_val)) {
@@ -5208,6 +5241,37 @@ pub const JsRuntime = struct {
         if (fiber) |fb| {
             if (!frame_mod.freezeFiber(fb, &w, null, encodeJsCallScope)) return false;
         }
+
+        // 7. AsyncState & GenState side-fibers + suspended_async_ids
+        if (!w.writeU32(@intCast(self.async_states.items.len))) return false;
+        for (self.async_states.items) |as| {
+            if (!w.writeU64(@bitCast(as.env_ref))) return false;
+            if (!w.writeU64(as.callee_val.bits)) return false;
+            if (!w.writeU64(@bitCast(as.result_promise))) return false;
+            if (!w.writeU8(if (as.done) 1 else 0)) return false;
+            if (!w.writeU32(@intCast(as.init_argc))) return false;
+            for (0..as.init_argc) |ai| if (!w.writeU64(as.init_args[ai].bits)) return false;
+            if (!as.done) {
+                if (!frame_mod.freezeFiber(&as.fiber, &w, null, encodeJsCallScope)) return false;
+            }
+        }
+        if (!w.writeU32(@intCast(self.suspended_async_ids.items.len))) return false;
+        for (self.suspended_async_ids.items) |aid| if (!w.writeI32(aid)) return false;
+
+        if (!w.writeU32(@intCast(self.gen_states.items.len))) return false;
+        for (self.gen_states.items) |gs| {
+            if (!w.writeU64(@bitCast(gs.env_ref))) return false;
+            if (!w.writeU64(gs.callee_val.bits)) return false;
+            if (!w.writeU8(if (gs.is_async) 1 else 0)) return false;
+            if (!w.writeU8(if (gs.started) 1 else 0)) return false;
+            if (!w.writeU8(if (gs.done) 1 else 0)) return false;
+            if (!w.writeU64(gs.yielded_val.bits)) return false;
+            if (!w.writeU8(if (gs.did_yield) 1 else 0)) return false;
+            if (!w.writeU32(gs.func_id)) return false;
+            if (!gs.done and gs.started) {
+                if (!frame_mod.freezeFiber(&gs.fiber, &w, null, encodeJsCallScope)) return false;
+            }
+        }
         return true;
     }
 
@@ -5353,11 +5417,49 @@ pub const JsRuntime = struct {
         // 6. Active Fiber
         const has_fiber = (r.readU8() orelse return null) != 0;
         out_fiber.* = .{};
+        const const_funcs = arena.allocSlice(*const func_mod.SrkFunc, rt.funcs.items.len) orelse return null;
+        defer arena.freeSlice(const_funcs);
+        for (rt.funcs.items, 0..) |f, i| const_funcs[i] = f;
         if (has_fiber) {
-            const const_funcs = arena.allocSlice(*const func_mod.SrkFunc, rt.funcs.items.len) orelse return null;
-            defer arena.freeSlice(const_funcs);
-            for (rt.funcs.items, 0..) |f, i| const_funcs[i] = f;
             out_fiber.* = frame_mod.thawFiber(arena, &r, const_funcs, arena, decodeJsCallScope) orelse return null;
+        }
+
+        // 7. AsyncState & GenState side-fibers + suspended_async_ids
+        const as_n = r.readU32() orelse return null;
+        for (0..as_n) |_| {
+            const as = arena.create(AsyncState) orelse return null;
+            as.* = .{};
+            as.env_ref = @bitCast(r.readU64() orelse return null);
+            as.callee_val = .{ .bits = r.readU64() orelse return null };
+            as.result_promise = @bitCast(r.readU64() orelse return null);
+            as.done = (r.readU8() orelse return null) != 0;
+            as.init_argc = @min(r.readU32() orelse return null, as.init_args.len);
+            for (0..as.init_argc) |ai| as.init_args[ai] = .{ .bits = r.readU64() orelse return null };
+            if (!as.done) {
+                as.fiber = frame_mod.thawFiber(arena, &r, const_funcs, arena, decodeJsCallScope) orelse return null;
+            }
+            if (!rt.async_states.append(arena, as)) return null;
+        }
+        const sa_n = r.readU32() orelse return null;
+        for (0..sa_n) |_| {
+            if (!rt.suspended_async_ids.append(arena, r.readI32() orelse return null)) return null;
+        }
+        const gs_n = r.readU32() orelse return null;
+        for (0..gs_n) |_| {
+            const gs = arena.create(GenState) orelse return null;
+            gs.* = .{};
+            gs.env_ref = @bitCast(r.readU64() orelse return null);
+            gs.callee_val = .{ .bits = r.readU64() orelse return null };
+            gs.is_async = (r.readU8() orelse return null) != 0;
+            gs.started = (r.readU8() orelse return null) != 0;
+            gs.done = (r.readU8() orelse return null) != 0;
+            gs.yielded_val = .{ .bits = r.readU64() orelse return null };
+            gs.did_yield = (r.readU8() orelse return null) != 0;
+            gs.func_id = r.readU32() orelse return null;
+            if (!gs.done and gs.started) {
+                gs.fiber = frame_mod.thawFiber(arena, &r, const_funcs, arena, decodeJsCallScope) orelse return null;
+            }
+            if (!rt.gen_states.append(arena, gs)) return null;
         }
         return rt;
     }

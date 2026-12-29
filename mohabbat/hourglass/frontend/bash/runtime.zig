@@ -59,6 +59,17 @@ pub const BashAsyncHost = struct {
     /// Starts an external command asynchronously. Returns `true` if started
     /// (fiber will suspend until `session.resumeExternal(exit_code)`).
     start_exec_fn: ?*const fn (ctx: ?*anyopaque, argv: []const []const u8, stdin_bytes: []const u8) bool = null,
+    /// Generic Overlapped-backed Bash builtin (e.g. backed by a Rust `async fn`).
+    /// Returns `true` if `argv[0]` matched; if `ov.flags & FLAG_COMPLETED == 0`,
+    /// `BashSession` parks directly via `FiberScheduler.parkOnOverlapped`.
+    start_overlapped_builtin_fn: ?*const fn (
+        ctx: ?*anyopaque,
+        argv: []const []const u8,
+        stdin_bytes: []const u8,
+        ov: *pal_abi.Overlapped,
+        out_buf: [*]u8,
+        out_cap: usize,
+    ) bool = null,
     /// Async PAL VFS read (`<`, `cat <file>`, `source`).
     start_read_fn: ?*const fn (ctx: ?*anyopaque, path: []const u8, out_buf: *arena_mod.PalVec(u8), ok_out: *bool) AsyncOpResult = null,
     /// Async PAL VFS write (`>`, `>>`, `2>`, `2>>`).
@@ -1441,6 +1452,11 @@ pub const BashSession = struct {
         subst_script: ?[]u8 = null,
     };
 
+    const OvBuiltinSlot = struct {
+        ov: pal_abi.Overlapped = .{},
+        out_buf: [8192]u8 = undefined,
+    };
+
     arena: *arena_mod.PalArena,
     rt: *BashRuntime,
     host: BashAsyncHost = .{},
@@ -1475,6 +1491,8 @@ pub const BashSession = struct {
     need_vfs_wait: bool = false,
     pending_vfs_path: []u8 = &.{},
     need_ext_wait: bool = false,
+    need_ov_builtin_wait: bool = false,
+    ov_builtin_slot: ?*OvBuiltinSlot = null,
     pending_func_src: ?[]u8 = null,
     pending_func_args: arena_mod.PalVec([]u8) = .{},
     pending_eval_src: ?[]u8 = null,
@@ -1542,11 +1560,16 @@ pub const BashSession = struct {
         }
         self.need_vfs_wait = false;
         self.need_ext_wait = false;
+        self.need_ov_builtin_wait = false;
     }
 
     pub fn resetExecution(self: *BashSession) void {
         self.clearPendingTriggers();
         self.clearCmdCaches();
+        if (self.ov_builtin_slot) |sl| {
+            self.arena.destroy(sl);
+            self.ov_builtin_slot = null;
+        }
         if (self.pending_vfs_path.len > 0) {
             self.arena.freeSlice(self.pending_vfs_path);
             self.pending_vfs_path = &.{};
@@ -1887,7 +1910,7 @@ pub const BashSession = struct {
                     _ = f.emitSafepointPoll(self.arena, b_cm) orelse return null;
                     const cidx_v = f.emitConstI32(self.arena, b_cm, @bitCast(cmd_idx)) orelse return null;
                     const arm_idx = f.emitCallHost(self.arena, b_cm, HOST_CASE_MATCH, .i32, &.{cidx_v}) orelse return null;
-                    const retry_c = f.emitConstI32(self.arena, b_cm, -2) orelse return null;
+                    const retry_c = f.emitConstI32(self.arena, b_cm, -1) orelse return null;
                     const is_retry = f.emitBinary(self.arena, b_cm, .icmp_eq, .i32, arm_idx, retry_c) orelse return null;
                     _ = f.emitBrIf(self.arena, b_cm, is_retry, b_cm, b_cm_ok) orelse return null;
 
@@ -2102,15 +2125,51 @@ pub const BashSession = struct {
         return true;
     }
 
+    fn ovBuiltinRetryExtract(_: *const pal_abi.Overlapped) u64 {
+        return RETRY_SENTINEL;
+    }
+
     fn onSessionExecExternal(
         ctx: ?*anyopaque,
         argv: []const []const u8,
         stdin_bytes: []const u8,
-        _: *arena_mod.PalVec(u8),
+        stdout_buf: *arena_mod.PalVec(u8),
         _: *arena_mod.PalVec(u8),
     ) i32 {
         const self: *BashSession = @ptrCast(@alignCast(ctx.?));
-        if (self.need_subst_script != null or self.need_vfs_wait) return 0;
+        if (self.need_subst_script != null or self.need_vfs_wait or self.need_ov_builtin_wait) return 0;
+
+        // Harvest a completed generic Overlapped builtin on retry!
+        if (self.ov_builtin_slot) |sl| {
+            if ((@atomicLoad(u32, &sl.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+                const n: usize = @intCast(@min(sl.ov.result_ext, sl.out_buf.len));
+                if (n > 0) _ = stdout_buf.appendSlice(self.arena, sl.out_buf[0..n]);
+                const rc: i32 = @intCast(sl.ov.@"error");
+                self.arena.destroy(sl);
+                self.ov_builtin_slot = null;
+                return rc;
+            }
+        }
+
+        // Check generic Overlapped-backed builtin (e.g. Rust `async fn`) first.
+        if (self.host.start_overlapped_builtin_fn) |obfn| {
+            const sl = self.arena.create(OvBuiltinSlot) orelse return 1;
+            sl.* = .{};
+            if (obfn(self.host.ctx, argv, stdin_bytes, &sl.ov, &sl.out_buf, sl.out_buf.len)) {
+                if ((@atomicLoad(u32, &sl.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+                    const n: usize = @intCast(@min(sl.ov.result_ext, sl.out_buf.len));
+                    if (n > 0) _ = stdout_buf.appendSlice(self.arena, sl.out_buf[0..n]);
+                    const rc: i32 = @intCast(sl.ov.@"error");
+                    self.arena.destroy(sl);
+                    return rc;
+                }
+                self.ov_builtin_slot = sl;
+                self.need_ov_builtin_wait = true;
+                return 0;
+            }
+            self.arena.destroy(sl);
+        }
+
         if (self.host.start_exec_fn) |ef| {
             if (ef(self.host.ctx, argv, stdin_bytes)) {
                 self.need_ext_wait = true;
@@ -2383,14 +2442,43 @@ pub const BashSession = struct {
             HOST_CASE_MATCH => {
                 const cmd_idx: usize = @intCast(@as(u32, @truncate(args[0])));
                 const cmd = self.cmd_nodes.items[cmd_idx];
+                self.clearPendingTriggers();
+                const prev_sess = self.rt.session_ctx;
+                self.rt.session_ctx = self;
+                defer self.rt.session_ctx = prev_sess;
                 var ectx: expand_mod.ExpandCtx = .{
                     .arena = self.arena,
                     .env = &self.rt.env,
                     .cmdsub_ctx = self.rt,
                     .cmdsub_fn = BashRuntime.cmdSubCallback,
                 };
-                const subj = expand_mod.expandWord(&ectx, cmd.case_word) orelse return .trap;
+                const subj = expand_mod.expandWord(&ectx, cmd.case_word) orelse {
+                    if (self.need_subst_script) |sub_src| {
+                        const sub_f = self.parseAndCompile(sub_src, true) orelse {
+                            self.clearPendingTriggers();
+                            return .trap;
+                        };
+                        const sub_fid = self.sched.spawn(self.arena, sub_f, &.{}, self.makeInterpEnv(), 4096) orelse {
+                            self.clearPendingTriggers();
+                            return .trap;
+                        };
+                        while (self.fiber_roles.items.len <= sub_fid) {
+                            _ = self.fiber_roles.append(self.arena, .{});
+                        }
+                        const cap_buf = self.arena.create(arena_mod.PalVec(u8)) orelse return .trap;
+                        cap_buf.* = .{};
+                        self.fiber_roles.items[sub_fid] = .{
+                            .capture_buf = cap_buf,
+                            .subst_script = env_mod.ShellEnv.dupBytes(self.arena, sub_src),
+                        };
+                        self.clearPendingTriggers();
+                        self.sched.parkOnFiber(self.active_fid, sub_fid);
+                        return .suspend_fiber;
+                    }
+                    return .trap;
+                };
                 defer self.arena.freeSlice(subj);
+                self.clearCmdCaches();
                 for (cmd.case_arms.items, 0..) |*arm, ai| {
                     for (arm.patterns.items) |pat_raw| {
                         const pat = expand_mod.expandWord(&ectx, pat_raw) orelse return .trap;
@@ -2401,7 +2489,7 @@ pub const BashSession = struct {
                         }
                     }
                 }
-                out_val.* = RETRY_SENTINEL;
+                out_val.* = 0xFFFF_FFFE; // -2: no arm matched
                 return .completed;
             },
             HOST_FINISH_SUBST => {
@@ -2500,6 +2588,14 @@ pub const BashSession = struct {
                     };
                     self.clearPendingTriggers();
                     self.sched.parkOnFiber(self.active_fid, sub_fid);
+                    return .suspend_fiber;
+                }
+
+                if (self.need_ov_builtin_wait) {
+                    if (self.ov_builtin_slot) |sl| {
+                        self.sched.parkOnOverlapped(self.active_fid, &sl.ov, ovBuiltinRetryExtract);
+                    }
+                    self.need_ov_builtin_wait = false;
                     return .suspend_fiber;
                 }
 
@@ -3292,4 +3388,81 @@ test "BashSession freeze() and thaw() resumes suspended for-loop and function in
         "pre:A\npost:A=7\npre:B\npost:B=0\n",
         combined_out[0..combined_len],
     );
+}
+
+test "BashSession generic Overlapped builtin suspends via parkOnOverlapped in pipeline, $(), and case $()" {
+    const OvBashHost = struct {
+        out: *arena_mod.PalVec(u8),
+        arena: *arena_mod.PalArena,
+        pending_ov: ?*pal_abi.Overlapped = null,
+        pending_buf: ?[*]u8 = null,
+        pending_payload: []const u8 = &.{},
+
+        fn onOvBuiltin(
+            ctx: ?*anyopaque,
+            argv: []const []const u8,
+            _: []const u8,
+            ov: *pal_abi.Overlapped,
+            out_buf: [*]u8,
+            _: usize,
+        ) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (argv.len == 0 or !std.mem.eql(u8, argv[0], "rust_op")) return false;
+            self.pending_ov = ov;
+            self.pending_buf = out_buf;
+            self.pending_payload = if (argv.len >= 2) argv[1] else "ok";
+            return true;
+        }
+
+        fn completePending(self: *@This()) void {
+            if (self.pending_ov) |ov| {
+                const n = self.pending_payload.len;
+                if (n > 0) @memcpy(self.pending_buf.?[0..n], self.pending_payload);
+                ov.@"error" = 0;
+                ov.result_ext = n;
+                @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+                self.pending_ov = null;
+                self.pending_buf = null;
+            }
+        }
+
+        fn onFlush(ctx: ?*anyopaque, out_bytes: []const u8, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (out_bytes.len > 0) _ = self.out.appendSlice(self.arena, out_bytes);
+        }
+    };
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+    var rt = BashRuntime.init(&arena, "/").?;
+    defer rt.deinit();
+    var out: arena_mod.PalVec(u8) = .{};
+    defer out.deinit(&arena);
+    var host: OvBashHost = .{ .out = &out, .arena = &arena };
+    var sess = BashSession.init(&arena, &rt, .{
+        .ctx = &host,
+        .start_overlapped_builtin_fn = OvBashHost.onOvBuiltin,
+        .flush_output_fn = OvBashHost.onFlush,
+    });
+    defer sess.deinit();
+
+    const script =
+        \\rust_op hello | tr a-z A-Z
+        \\echo ""
+        \\V=$(rust_op world)
+        \\echo "v=$V"
+        \\case $(rust_op matchme) in
+        \\  match*) echo "case-ok" ;;
+        \\  *) echo "case-bad" ;;
+        \\esac
+    ;
+    try std.testing.expect(sess.beginScript(script));
+    var ticks: u32 = 0;
+    while (sess.hasActiveWork() and ticks < 32) : (ticks += 1) {
+        const st = sess.step(64);
+        if (st == .quiescent_parked) host.completePending();
+    }
+    try std.testing.expect(!sess.hasActiveWork());
+    try std.testing.expectEqual(@as(i32, 0), sess.last_exit_code);
+    try std.testing.expectEqualStrings("HELLO\nv=world\ncase-ok\n", out.items);
 }

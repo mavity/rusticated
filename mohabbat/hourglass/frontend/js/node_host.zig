@@ -55,6 +55,45 @@ pub const StepStatus = enum(u8) {
     trapped = 3,
 };
 
+pub const OverlappedResultKind = enum(u8) {
+    utf8_string = 0,
+    bytes = 1,
+    i32_val = 2,
+    bool_val = 3,
+    void_val = 4,
+};
+
+/// Generic Overlapped-backed builtin callback (e.g. backed by a Rust `async fn`
+/// via `rusticated_rust::rt::wasm::spawn_overlapped*`). If the callee completes
+/// immediately it stamps `FLAG_COMPLETED` on `ov`; otherwise `NodeGuest` parks
+/// the calling fiber (or settles a `JsPromise`) automatically when `FLAG_COMPLETED`
+/// is later set — with zero custom per-builtin state machines.
+pub const OverlappedBuiltinFn = *const fn (
+    ctx: ?*anyopaque,
+    rt: *js_runtime.JsRuntime,
+    op_id: u32,
+    args: []const DynVal,
+    ov: *pal_abi.Overlapped,
+    out_buf: [*]u8,
+    out_cap: usize,
+    out_kind: *OverlappedResultKind,
+) void;
+
+const OverlappedBuiltinEntry = struct {
+    op_id: u32,
+    ctx: ?*anyopaque = null,
+    call_fn: OverlappedBuiltinFn,
+    is_async: bool = false,
+};
+
+const OverlappedWait = struct {
+    ov: pal_abi.Overlapped = .{},
+    out_buf: [8192]u8 = undefined,
+    result_kind: OverlappedResultKind = .utf8_string,
+    promise_ref: GcRef = GcRef.null_ref,
+    async_state_id: ?i32 = null,
+};
+
 const PendingTimer = struct {
     id: u32,
     callback: DynVal,
@@ -548,6 +587,10 @@ pub const NodeGuest = struct {
     repl_hist_idx: usize = 0,
     repl_draft: arena_mod.PalVec(u8) = .{},
 
+    // Generic Overlapped-backed builtins (per-fiber waits, zero custom state machines)
+    ov_builtins: arena_mod.PalVec(OverlappedBuiltinEntry) = .{},
+    ov_waits: arena_mod.PalVec(*OverlappedWait) = .{},
+
     // Pending async script-file read
     script_ov: pal_abi.Overlapped = .{},
     script_fh: u64 = 0,
@@ -683,6 +726,122 @@ pub const NodeGuest = struct {
     const NID_TLS_WRITE: u32 = 223;
     const NID_TLS_CLOSE: u32 = 224;
     const NID_TLS_ACCEPT: u32 = 225;
+    const NID_OVERLAPPED_BASE: u32 = 300;
+
+    /// Registers a generic Overlapped-backed builtin (e.g. a Rust `Future`) as a
+    /// synchronous-looking JS global function that suspends/resumes transparently.
+    pub fn registerOverlappedSync(
+        self: *NodeGuest,
+        global_name: []const u8,
+        op_id: u32,
+        ctx: ?*anyopaque,
+        call_fn: OverlappedBuiltinFn,
+    ) bool {
+        const nid = NID_OVERLAPPED_BASE + @as(u32, @intCast(self.ov_builtins.items.len));
+        if (!self.ov_builtins.append(self.arena, .{
+            .op_id = op_id,
+            .ctx = ctx,
+            .call_fn = call_fn,
+            .is_async = false,
+        })) return false;
+        return self.rt.setGlobal(global_name, self.rt.makeNativeFn(nid));
+    }
+
+    /// Registers a generic Overlapped-backed builtin as a Promise-returning JS global.
+    pub fn registerOverlappedAsync(
+        self: *NodeGuest,
+        global_name: []const u8,
+        op_id: u32,
+        ctx: ?*anyopaque,
+        call_fn: OverlappedBuiltinFn,
+    ) bool {
+        const nid = NID_OVERLAPPED_BASE + @as(u32, @intCast(self.ov_builtins.items.len));
+        if (!self.ov_builtins.append(self.arena, .{
+            .op_id = op_id,
+            .ctx = ctx,
+            .call_fn = call_fn,
+            .is_async = true,
+        })) return false;
+        return self.rt.setGlobal(global_name, self.rt.makeNativeFn(nid));
+    }
+
+    fn decodeOverlappedResult(self: *NodeGuest, w: *const OverlappedWait) DynVal {
+        return switch (w.result_kind) {
+            .utf8_string => blk: {
+                const n: usize = @intCast(@min(w.ov.result_ext, w.out_buf.len));
+                break :blk self.rt.makeString(w.out_buf[0..n]);
+            },
+            .bytes => blk: {
+                const n: usize = @intCast(@min(w.ov.result_ext, w.out_buf.len));
+                break :blk self.makeUint8Array(w.out_buf[0..n]);
+            },
+            .i32_val => DynVal.fromInt32(@bitCast(@as(u32, @truncate(w.ov.result_ext)))),
+            .bool_val => DynVal.fromBool(w.ov.result_ext != 0),
+            .void_val => DynVal.undefined_val,
+        };
+    }
+
+    fn hasMainFiberOvWait(self: *const NodeGuest) bool {
+        for (self.ov_waits.items) |w| {
+            if (w.promise_ref.isNull() and w.async_state_id == null) return true;
+        }
+        return false;
+    }
+
+    fn pollOverlappedWaits(self: *NodeGuest) bool {
+        var any = false;
+        var i: usize = 0;
+        while (i < self.ov_waits.items.len) {
+            const w = self.ov_waits.items[i];
+            if ((@atomicLoad(u32, &w.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) {
+                i += 1;
+                continue;
+            }
+            any = true;
+            // Remove `w` before resuming (resuming may append new `ov_waits`!).
+            const last = self.ov_waits.items.len - 1;
+            self.ov_waits.items[i] = self.ov_waits.items[last];
+            self.ov_waits.items.len = last;
+
+            const failed = (w.ov.@"error" != 0);
+            const val = if (failed)
+                self.makeSystemError(w.ov.@"error", "overlapped", "")
+            else
+                self.decodeOverlappedResult(w);
+            const pref = w.promise_ref;
+            const aid_opt = w.async_state_id;
+            self.arena.destroy(w);
+
+            if (!pref.isNull()) {
+                self.settlePromise(pref, !failed, val);
+            } else if (aid_opt) |aid| {
+                self.ensureEnvReady();
+                self.rt.active_fiber = &self.fiber;
+                self.rt.active_env = &self.env;
+                self.rt.allow_stackless_push = true;
+                self.rt.resumeAsyncById(aid, !failed, val);
+                self.rt.allow_stackless_push = false;
+            } else {
+                self.rt.active_fiber = &self.fiber;
+                self.rt.active_env = &self.env;
+                if (failed) {
+                    if (self.rt.throwException(val) == .trap) {
+                        var ebuf: arena_mod.PalVec(u8) = .{};
+                        defer ebuf.deinit(self.arena);
+                        self.rt.formatValue(self.rt.last_exception, &ebuf);
+                        _ = ebuf.append(self.arena, '\n');
+                        self.writeStream(true, ebuf.items);
+                        self.finishExit(1);
+                        return true;
+                    }
+                    self.fiber.state = .ready;
+                } else {
+                    _ = self.fiber.resumeWithHostResult(val.bits);
+                }
+            }
+        }
+        return any;
+    }
 
     pub fn init(
         arena: *arena_mod.PalArena,
@@ -723,6 +882,9 @@ pub const NodeGuest = struct {
             self.arena.destroy(op);
         }
         self.async_ops.deinit(self.arena);
+        for (self.ov_waits.items) |w| self.arena.destroy(w);
+        self.ov_waits.deinit(self.arena);
+        self.ov_builtins.deinit(self.arena);
         for (&self.tls_conns) |*slot| {
             if (slot.*) |tc| {
                 tc.deinit(self.arena);
@@ -2439,6 +2601,54 @@ pub const NodeGuest = struct {
             return .completed;
         }
 
+        // Generic Overlapped-backed builtins (`nid >= NID_OVERLAPPED_BASE`):
+        // zero per-builtin state machines — suspend & resume automatically on `FLAG_COMPLETED`!
+        if (nid >= NID_OVERLAPPED_BASE) {
+            const idx = nid - NID_OVERLAPPED_BASE;
+            if (idx >= self.ov_builtins.items.len) return .trap;
+            const entry = self.ov_builtins.items[idx];
+            const w = self.arena.create(OverlappedWait) orelse return .trap;
+            w.* = .{};
+            entry.call_fn(entry.ctx, rt, entry.op_id, args, &w.ov, &w.out_buf, w.out_buf.len, &w.result_kind);
+
+            if (entry.is_async) {
+                const pref = JsPromise.alloc(&rt.heap) orelse {
+                    self.arena.destroy(w);
+                    return .trap;
+                };
+                if ((@atomicLoad(u32, &w.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+                    const failed = (w.ov.@"error" != 0);
+                    const val = if (failed) self.makeSystemError(w.ov.@"error", "overlapped", "") else self.decodeOverlappedResult(w);
+                    self.arena.destroy(w);
+                    self.settlePromise(pref, !failed, val);
+                } else {
+                    w.promise_ref = pref;
+                    if (!self.ov_waits.append(self.arena, w)) {
+                        self.arena.destroy(w);
+                        return .trap;
+                    }
+                }
+                out_val.* = DynVal.fromGcRef(pref);
+                return .completed;
+            }
+
+            if ((@atomicLoad(u32, &w.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+                const failed = (w.ov.@"error" != 0);
+                const val = if (failed) self.makeSystemError(w.ov.@"error", "overlapped", "") else self.decodeOverlappedResult(w);
+                self.arena.destroy(w);
+                if (failed) return rt.throwException(val);
+                out_val.* = val;
+                return .completed;
+            }
+
+            w.async_state_id = rt.activeAsyncId();
+            if (!self.ov_waits.append(self.arena, w)) {
+                self.arena.destroy(w);
+                return .trap;
+            }
+            return .suspend_fiber;
+        }
+
         // If another fiber (e.g. an `async` function) already owns the in-flight
         // `pending_io` slot, rewind `pc` by 1 and park this fiber until `pending_io`
         // completes and frees the slot!
@@ -3613,8 +3823,10 @@ pub const NodeGuest = struct {
     pub fn step(self: *NodeGuest, _: u32) StepStatus {
         if (self.exited or self.phase == .exited) return .exited;
 
-        // Always poll pending async Promise operations so `await` and `.then` settle promptly.
+        // Always poll pending async Promise operations and generic Overlapped waits.
         _ = self.pollAsyncOps();
+        _ = self.pollOverlappedWaits();
+        if (self.exited) return .exited;
 
         switch (self.phase) {
             .opening_script => {
@@ -3696,6 +3908,7 @@ pub const NodeGuest = struct {
                 return if (self.exited) .exited else .yielded;
             },
             .running => {
+                if (self.hasMainFiberOvWait()) return .suspended;
                 if (self.pending_io.kind != .none) {
                     if (!self.pollPendingIo()) return .suspended;
                     const failed = self.pending_io.failed;
@@ -3860,7 +4073,7 @@ pub const NodeGuest = struct {
                     return .yielded;
                 }
                 // 4. Drain ready setTimeout/setInterval timers; only ref'd timers keep the loop alive!
-                var any_refed_pending = self.async_ops.items.len > 0;
+                var any_refed_pending = self.async_ops.items.len > 0 or self.ov_waits.items.len > 0;
                 var i: usize = 0;
                 while (i < self.timers.items.len) {
                     const t = self.timers.items[i];
@@ -4675,4 +4888,92 @@ test "NodeGuest multi-tick async resumability across nested JS calls, eval, time
     try std.testing.expect(std.mem.indexOf(u8, out, "sort:1,2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "setprop:SLOWOK\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "async2:SLOWOK\n") != null);
+
+    // 2. Generic Overlapped builtin bridge (sync & async) + String.prototype.replace fn replacer:
+    // ZERO custom PendingIoKind state machines; concurrent async fibers suspend independently!
+    const GenericOvHost = struct {
+        const Item = struct {
+            ov: *pal_abi.Overlapped,
+            out_buf: [*]u8,
+            out_cap: usize,
+            tag: [16]u8 = @splat(0),
+            tag_len: usize = 0,
+        };
+        items: [16]Item = undefined,
+        len: usize = 0,
+
+        fn onCall(
+            ctx: ?*anyopaque,
+            rt: *js_runtime.JsRuntime,
+            _: u32,
+            args: []const DynVal,
+            ov: *pal_abi.Overlapped,
+            out_buf: [*]u8,
+            out_cap: usize,
+            out_kind: *OverlappedResultKind,
+        ) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            out_kind.* = .utf8_string;
+            var tb: arena_mod.PalVec(u8) = .{};
+            defer tb.deinit(rt.arena);
+            if (args.len >= 1) rt.formatValue(args[0], &tb);
+            if (self.len < self.items.len) {
+                var it: Item = .{ .ov = ov, .out_buf = out_buf, .out_cap = out_cap };
+                const cp = @min(tb.items.len, it.tag.len);
+                if (cp > 0) @memcpy(it.tag[0..cp], tb.items[0..cp]);
+                it.tag_len = cp;
+                self.items[self.len] = it;
+                self.len += 1;
+            }
+        }
+
+        fn completeAll(self: *@This()) void {
+            var i: usize = 0;
+            while (i < self.len) : (i += 1) {
+                const it = self.items[i];
+                const pfx = "OV:";
+                var n: usize = 0;
+                @memcpy(it.out_buf[0..pfx.len], pfx);
+                n += pfx.len;
+                @memcpy(it.out_buf[n .. n + it.tag_len], it.tag[0..it.tag_len]);
+                n += it.tag_len;
+                it.ov.@"error" = 0;
+                it.ov.result_ext = n;
+                @atomicStore(u32, &it.ov.flags, pal_abi.FLAG_COMPLETED, .release);
+            }
+            self.len = 0;
+        }
+    };
+
+    SlowPal.out_len = 0;
+    SlowPal.err_len = 0;
+    const guest_ov = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 4 * 1024 * 1024).?;
+    defer guest_ov.deinit();
+    var ov_host: GenericOvHost = .{};
+    try std.testing.expect(guest_ov.registerOverlappedSync("__rustSync", 1, &ov_host, GenericOvHost.onCall));
+    try std.testing.expect(guest_ov.registerOverlappedAsync("__rustAsync", 2, &ov_host, GenericOvHost.onCall));
+
+    const ov_js =
+        \\console.log('sync=' + __rustSync('one'));
+        \\console.log('rep=' + 'a-foo-b'.replace(/foo/g, () => __rustSync('rep')));
+        \\async function ca() { return 'ca=' + __rustSync('A'); }
+        \\async function cb() { return 'cb=' + __rustSync('B'); }
+        \\ca().then((v) => console.log(v));
+        \\cb().then((v) => console.log(v));
+        \\__rustAsync('P').then((v) => console.log('prom=' + v));
+    ;
+    const ov_argv = [_][]const u8{ "node", "-e", ov_js };
+    guest_ov.start(&ov_argv, &.{});
+    var ov_steps: u32 = 0;
+    while (!guest_ov.exited and ov_steps < 500) : (ov_steps += 1) {
+        const st = guest_ov.step(10000);
+        if (st == .suspended) ov_host.completeAll();
+    }
+    try std.testing.expectEqual(@as(i32, 0), guest_ov.exit_code);
+    const ov_out = SlowPal.out_buf[0..SlowPal.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, ov_out, "sync=OV:one\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ov_out, "rep=a-OV:rep-b\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ov_out, "ca=OV:A\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ov_out, "cb=OV:B\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ov_out, "prom=OV:P\n") != null);
 }

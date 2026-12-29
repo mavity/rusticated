@@ -11,6 +11,7 @@
 //! host cannot later access the overlapped memory or associated buffer.
 
 use crate::abi::Overlapped;
+use crate::abi::FLAG_COMPLETED;
 use crate::abi::imports;
 use crate::boxed::Box;
 #[cfg(not(test))]
@@ -19,10 +20,77 @@ use crate::cell::{RefCell, UnsafeCell};
 use crate::future::Future;
 use crate::pin::Pin;
 use crate::rc::Rc;
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::task::{Context, Poll, Waker};
 use crate::vec::Vec;
 
 type MainFuture = Pin<Box<dyn Future<Output = ()>>>;
+
+enum OverlappedTaskKind {
+    Scalar(Pin<Box<dyn Future<Output = Result<u64, u32>>>>),
+    Bytes {
+        future: Pin<Box<dyn Future<Output = Result<Vec<u8>, u32>>>>,
+        out_ptr: *mut u8,
+        out_cap: usize,
+    },
+}
+
+struct OverlappedTask {
+    ov: *mut Overlapped,
+    kind: OverlappedTaskKind,
+}
+
+impl OverlappedTask {
+    fn poll_once(&mut self, cx: &mut Context<'_>) -> bool {
+        match &mut self.kind {
+            OverlappedTaskKind::Scalar(fut) => match fut.as_mut().poll(cx) {
+                Poll::Pending => false,
+                Poll::Ready(Ok(val)) => {
+                    unsafe { complete_overlapped_raw(self.ov, 0, val) };
+                    true
+                }
+                Poll::Ready(Err(err)) => {
+                    unsafe { complete_overlapped_raw(self.ov, err, 0) };
+                    true
+                }
+            },
+            OverlappedTaskKind::Bytes {
+                future,
+                out_ptr,
+                out_cap,
+            } => match future.as_mut().poll(cx) {
+                Poll::Pending => false,
+                Poll::Ready(Ok(bytes)) => {
+                    let n = core::cmp::min(bytes.len(), *out_cap);
+                    if n > 0 && !out_ptr.is_null() {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(bytes.as_ptr(), *out_ptr, n);
+                        }
+                    }
+                    unsafe { complete_overlapped_raw(self.ov, 0, n as u64) };
+                    true
+                }
+                Poll::Ready(Err(err)) => {
+                    unsafe { complete_overlapped_raw(self.ov, err, 0) };
+                    true
+                }
+            },
+        }
+    }
+}
+
+unsafe fn complete_overlapped_raw(ov: *mut Overlapped, error: u32, result_ext: u64) {
+    if ov.is_null() {
+        return;
+    }
+    unsafe {
+        (*ov).error = error;
+        (*ov).continued = 0;
+        (*ov).result_ext = result_ext;
+        let flags_ptr = core::ptr::addr_of!((*ov).flags) as *const AtomicU32;
+        (*flags_ptr).store(FLAG_COMPLETED, Ordering::Release);
+    }
+}
 
 /// Standard overlapped header followed by up to 5 `u64` extended payload fields.
 ///
@@ -142,6 +210,11 @@ struct MainFutureStorage(UnsafeCell<Option<RefCell<Option<MainFuture>>>>);
 
 unsafe impl Sync for MainFutureStorage {}
 
+#[repr(align(8))]
+struct TaskQueueStorage(UnsafeCell<Option<RefCell<Vec<OverlappedTask>>>>);
+
+unsafe impl Sync for TaskQueueStorage {}
+
 #[cfg(not(test))]
 #[repr(align(8))]
 struct InitializedStorage(UnsafeCell<OnceCell<()>>);
@@ -152,6 +225,7 @@ unsafe impl Sync for InitializedStorage {}
 static COMPLETION_REGISTRY_STORAGE: CompletionRegistryStorage =
     CompletionRegistryStorage(UnsafeCell::new(None));
 static MAIN_FUTURE_STORAGE: MainFutureStorage = MainFutureStorage(UnsafeCell::new(None));
+static TASK_QUEUE_STORAGE: TaskQueueStorage = TaskQueueStorage(UnsafeCell::new(None));
 #[cfg(not(test))]
 static INITIALIZED_STORAGE: InitializedStorage =
     InitializedStorage(UnsafeCell::new(OnceCell::new()));
@@ -173,6 +247,66 @@ fn main_future() -> &'static RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>> 
             *storage = Some(RefCell::new(None));
         }
         storage.as_ref().unwrap_unchecked()
+    }
+}
+
+fn task_queue() -> &'static RefCell<Vec<OverlappedTask>> {
+    unsafe {
+        let storage = &mut *TASK_QUEUE_STORAGE.0.get();
+        if storage.is_none() {
+            *storage = Some(RefCell::new(Vec::new()));
+        }
+        storage.as_ref().unwrap_unchecked()
+    }
+}
+
+/// Spawn any Rust `Future<Output = Result<u64, u32>>` bound to a caller-owned
+/// `Overlapped`. Polls once immediately; if `Poll::Pending`, queues the task
+/// so subsequent [`tick()`] / [`poll_step()`] calls advance it and stamp
+/// `FLAG_COMPLETED` + `result_ext`/`error` upon `Poll::Ready`.
+///
+/// # Safety
+/// `ov` must remain valid and pinned until `FLAG_COMPLETED` is observed.
+pub unsafe fn spawn_overlapped<F>(ov: *mut Overlapped, future: F)
+where
+    F: Future<Output = Result<u64, u32>> + 'static,
+{
+    let mut task = OverlappedTask {
+        ov,
+        kind: OverlappedTaskKind::Scalar(Box::pin(future)),
+    };
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    if !task.poll_once(&mut cx) {
+        task_queue().borrow_mut().push(task);
+    }
+}
+
+/// Spawn any Rust `Future<Output = Result<Vec<u8>, u32>>` bound to a
+/// caller-owned `Overlapped` and output byte buffer `(out_ptr, out_cap)`.
+///
+/// # Safety
+/// `ov` and `out_ptr[0..out_cap]` must remain valid until `FLAG_COMPLETED` is observed.
+pub unsafe fn spawn_overlapped_bytes<F>(
+    ov: *mut Overlapped,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    future: F,
+) where
+    F: Future<Output = Result<Vec<u8>, u32>> + 'static,
+{
+    let mut task = OverlappedTask {
+        ov,
+        kind: OverlappedTaskKind::Bytes {
+            future: Box::pin(future),
+            out_ptr,
+            out_cap,
+        },
+    };
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    if !task.poll_once(&mut cx) {
+        task_queue().borrow_mut().push(task);
     }
 }
 
@@ -227,6 +361,22 @@ fn tick() -> bool {
         // }
     }
 
+    // Poll all Overlapped-backed spawned tasks (e.g. JS/Bash builtins backed by Rust `async fn`s).
+    {
+        let mut tasks = core::mem::take(&mut *task_queue().borrow_mut());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut remaining = Vec::new();
+        for mut t in tasks.drain(..) {
+            if !t.poll_once(&mut cx) {
+                remaining.push(t);
+            }
+        }
+        if !remaining.is_empty() {
+            task_queue().borrow_mut().extend(remaining);
+        }
+    }
+
     let mut borrow = main_future().borrow_mut();
     let done = if let Some(fut) = borrow.as_mut() {
         let waker = noop_waker();
@@ -239,7 +389,7 @@ fn tick() -> bool {
     if done {
         *borrow = None;
     }
-    done
+    done && task_queue().borrow().is_empty()
 }
 
 fn noop_waker() -> Waker {

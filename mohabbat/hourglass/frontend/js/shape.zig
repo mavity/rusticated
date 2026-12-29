@@ -594,12 +594,14 @@ pub const JsRegExp = struct {
     }
 
     pub inline fn patternBytes(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?[]const u8 {
+        if (!isRegExp(heap, ref)) return null;
         const slots = JsObject.slotSlice(heap, ref) orelse return null;
         const pr = slots[0].asGcRef() orelse return null;
         return JsString.bytes(heap, pr);
     }
 
     pub inline fn flagsBytes(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?[]const u8 {
+        if (!isRegExp(heap, ref)) return null;
         const slots = JsObject.slotSlice(heap, ref) orelse return null;
         const fr = slots[1].asGcRef() orelse return null;
         return JsString.bytes(heap, fr);
