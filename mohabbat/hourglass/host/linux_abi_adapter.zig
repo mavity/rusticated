@@ -1504,6 +1504,56 @@ pub const LinuxGuest = struct {
             },
             SYS_readv => {
                 const iov_cnt: usize = @intCast(@min(a2, 16));
+                if (a0 < self.fds.len and self.fds[@intCast(a0)].kind == .stdio and self.fds[@intCast(a0)].host_fd == 0 and (self.tty.is_tty or (self.fds[@intCast(a0)].flags & 0o4000) == 0)) {
+                    if (self.read_async_fn) |raf| {
+                        // Locate the first non-empty iovec to receive blocking TTY/pipe input.
+                        var first_base: u64 = 0;
+                        var first_len: usize = 0;
+                        for (0..iov_cnt) |vi| {
+                            var iov: [16]u8 = undefined;
+                            if (self.mmu.copyOut(&self.phys, &self.tlb, a1 + vi * 16, &iov) != .none) {
+                                self.cpu[0] = EFAULT;
+                                return;
+                            }
+                            const base = std.mem.readInt(u64, iov[0..8], .little);
+                            const vlen: usize = @intCast(@min(std.mem.readInt(u64, iov[8..16], .little), self.pending_io.io_buf.len));
+                            if (vlen > 0) {
+                                first_base = base;
+                                first_len = vlen;
+                                break;
+                            }
+                        }
+                        if (first_len == 0) {
+                            self.cpu[0] = 0;
+                            return;
+                        }
+                        if (self.tty.is_tty) {
+                            var tmp: [4096]u8 = undefined;
+                            const cap: usize = @min(first_len, tmp.len);
+                            if (self.tty.drainReady(tmp[0..cap])) |n| {
+                                if (n > 0 and self.mmu.copyIn(&self.phys, &self.tlb, first_base, tmp[0..n]) != .none) {
+                                    self.cpu[0] = EFAULT;
+                                    return;
+                                }
+                                self.cpu[0] = n;
+                                return;
+                            }
+                        }
+                        const read_cap: usize = if (self.tty.is_tty) 256 else first_len;
+                        self.pending_io.ov = .{};
+                        self.pending_io.kind = .tty_read;
+                        self.pending_io.fd_slot = @intCast(a0);
+                        self.pending_io.guest_buf_va = first_base;
+                        self.pending_io.guest_len = first_len;
+                        self.thread_state = .waiting_io;
+                        if (raf(self.read_ctx, &self.pending_io.ov, self.pending_io.io_buf[0..read_cap])) {
+                            _ = self.pollPendingIo();
+                            return;
+                        }
+                        self.pending_io.kind = .none;
+                        self.thread_state = .runnable;
+                    }
+                }
                 var total: usize = 0;
                 var tmp: [1024]u8 = undefined;
                 for (0..iov_cnt) |vi| {

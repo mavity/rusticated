@@ -306,6 +306,218 @@ const ESM_BOOTSTRAP_JS =
     \\      return srv;
     \\    };
     \\  }
+    \\  // Rich Node.js util.inspect-style pretty-printer with ANSI colors & TTY helpers
+    \\  const __isIdent = (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k);
+    \\  const __escStr = (s) => {
+    \\    let out = "'";
+    \\    for (let i = 0; i < s.length; i++) {
+    \\      const ch = s[i];
+    \\      const code = s.charCodeAt(i);
+    \\      if (ch === "'") out += "\\'";
+    \\      else if (ch === "\\") out += "\\\\";
+    \\      else if (ch === "\n") out += "\\n";
+    \\      else if (ch === "\r") out += "\\r";
+    \\      else if (ch === "\t") out += "\\t";
+    \\      else if (code < 0x20 || code === 0x7f) out += "\\x" + (code < 16 ? "0" : "") + code.toString(16);
+    \\      else out += ch;
+    \\    }
+    \\    return out + "'";
+    \\  };
+    \\  const __stripAnsi = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, '');
+    \\  const __inspect = function inspect(val, opts) {
+    \\    opts = opts || {};
+    \\    const colors = !!opts.colors;
+    \\    const maxDepth = opts.depth === undefined ? 2 : opts.depth;
+    \\    const breakLen = opts.breakLength || 60;
+    \\    const stylize = (s, style) => {
+    \\      if (!colors) return s;
+    \\      if (style === 'special') return '\x1b[36m' + s + '\x1b[39m';
+    \\      if (style === 'number' || style === 'boolean' || style === 'bigint') return '\x1b[33m' + s + '\x1b[39m';
+    \\      if (style === 'undefined') return '\x1b[90m' + s + '\x1b[39m';
+    \\      if (style === 'null') return '\x1b[1m' + s + '\x1b[22m';
+    \\      if (style === 'string' || style === 'symbol') return '\x1b[32m' + s + '\x1b[39m';
+    \\      if (style === 'date') return '\x1b[35m' + s + '\x1b[39m';
+    \\      if (style === 'regexp') return '\x1b[31m' + s + '\x1b[39m';
+    \\      return s;
+    \\    };
+    \\    const seen = [];
+    \\    const fmt = (v, depth, indent) => {
+    \\      if (v === undefined) return stylize('undefined', 'undefined');
+    \\      if (v === null) return stylize('null', 'null');
+    \\      const t = typeof v;
+    \\      if (t === 'boolean') return stylize(v ? 'true' : 'false', 'boolean');
+    \\      if (t === 'number') return stylize(Object.is(v, -0) ? '-0' : String(v), 'number');
+    \\      if (t === 'bigint') return stylize(String(v) + 'n', 'bigint');
+    \\      if (t === 'string') return stylize(__escStr(v), 'string');
+    \\      if (t === 'symbol') return stylize(String(v), 'symbol');
+    \\      if (t === 'function') {
+    \\        const nm = v.name ? ': ' + v.name : ' (anonymous)';
+    \\        return stylize('[Function' + nm + ']', 'special');
+    \\      }
+    \\      if (v instanceof Date) {
+    \\        const iso = isNaN(v.getTime()) ? 'Invalid Date' : v.toISOString();
+    \\        return stylize(iso, 'date');
+    \\      }
+    \\      if (v instanceof RegExp) return stylize(String(v), 'regexp');
+    \\      if (v instanceof Error) {
+    \\        return v.stack ? String(v.stack) : (v.name || 'Error') + ': ' + (v.message || '');
+    \\      }
+    \\      if (typeof Promise !== 'undefined' && v instanceof Promise) {
+    \\        const ps = __rusticated.process.inspectPromiseState(v);
+    \\        if (ps) {
+    \\          if (ps.state === 'pending') return 'Promise { ' + stylize('<pending>', 'special') + ' }';
+    \\          if (ps.state === 'rejected') return 'Promise { ' + stylize('<rejected>', 'special') + ' ' + fmt(ps.value, depth + 1, indent) + ' }';
+    \\          return 'Promise { ' + fmt(ps.value, depth + 1, indent) + ' }';
+    \\        }
+    \\      }
+    \\      if (typeof Buffer !== 'undefined' && Buffer.isBuffer && Buffer.isBuffer(v)) {
+    \\        const maxB = Math.min(v.length, 50);
+    \\        const hex = [];
+    \\        for (let i = 0; i < maxB; i++) {
+    \\          const b = v[i] & 0xff;
+    \\          hex.push((b < 16 ? '0' : '') + b.toString(16));
+    \\        }
+    \\        const more = v.length > maxB ? ' ... ' + (v.length - maxB) + ' more bytes' : '';
+    \\        return '<Buffer' + (hex.length ? ' ' + hex.join(' ') : '') + more + '>';
+    \\      }
+    \\      const seenIdx = seen.indexOf(v);
+    \\      if (seenIdx >= 0) return stylize('[Circular *' + (seenIdx + 1) + ']', 'special');
+    \\      if (depth > maxDepth) {
+    \\        return stylize(Array.isArray(v) ? '[Array]' : '[Object]', 'special');
+    \\      }
+    \\      seen.push(v);
+    \\      try {
+    \\        const nextIndent = indent + '  ';
+    \\        if (v instanceof Map) {
+    \\          if (v.size === 0) return 'Map(0) {}';
+    \\          const parts = [];
+    \\          v.forEach((mv, mk) => parts.push(fmt(mk, depth + 1, nextIndent) + ' => ' + fmt(mv, depth + 1, nextIndent)));
+    \\          const one = 'Map(' + v.size + ') { ' + parts.join(', ') + ' }';
+    \\          if (__stripAnsi(one).length <= breakLen && one.indexOf('\n') < 0) return one;
+    \\          return 'Map(' + v.size + ') {\n' + nextIndent + parts.join(',\n' + nextIndent) + '\n' + indent + '}';
+    \\        }
+    \\        if (v instanceof Set) {
+    \\          if (v.size === 0) return 'Set(0) {}';
+    \\          const parts = [];
+    \\          v.forEach((sv) => parts.push(fmt(sv, depth + 1, nextIndent)));
+    \\          const one = 'Set(' + v.size + ') { ' + parts.join(', ') + ' }';
+    \\          if (__stripAnsi(one).length <= breakLen && one.indexOf('\n') < 0) return one;
+    \\          return 'Set(' + v.size + ') {\n' + nextIndent + parts.join(',\n' + nextIndent) + '\n' + indent + '}';
+    \\        }
+    \\        if (Array.isArray(v)) {
+    \\          if (v.length === 0) return '[]';
+    \\          const lim = Math.min(v.length, 100);
+    \\          const parts = [];
+    \\          for (let i = 0; i < lim; i++) parts.push(fmt(v[i], depth + 1, nextIndent));
+    \\          if (v.length > lim) parts.push('... ' + (v.length - lim) + ' more items');
+    \\          const one = '[ ' + parts.join(', ') + ' ]';
+    \\          if (__stripAnsi(one).length <= breakLen && one.indexOf('\n') < 0) return one;
+    \\          return '[\n' + nextIndent + parts.join(',\n' + nextIndent) + '\n' + indent + ']';
+    \\        }
+    \\        const keys = Object.keys(v);
+    \\        const ctor = (v.constructor && v.constructor.name && v.constructor.name !== 'Object') ? v.constructor.name + ' ' : '';
+    \\        if (keys.length === 0) return ctor + '{}';
+    \\        const parts = [];
+    \\        for (let i = 0; i < keys.length; i++) {
+    \\          const k = keys[i];
+    \\          const kStr = __isIdent(k) ? k : stylize(__escStr(k), 'string');
+    \\          parts.push(kStr + ': ' + fmt(v[k], depth + 1, nextIndent));
+    \\        }
+    \\        const one = ctor + '{ ' + parts.join(', ') + ' }';
+    \\        if (__stripAnsi(one).length <= breakLen && one.indexOf('\n') < 0) return one;
+    \\        return ctor + '{\n' + nextIndent + parts.join(',\n' + nextIndent) + '\n' + indent + '}';
+    \\      } finally {
+    \\        seen.pop();
+    \\      }
+    \\    };
+    \\    return fmt(val, 0, '');
+    \\  };
+    \\  globalThis.__mohabbatInspect = __inspect;
+    \\  globalThis.__mohabbatReplFormat = (val, colors) => __inspect(val, { colors: !!colors, depth: 2 });
+    \\  globalThis.__mohabbatReplComplete = (line) => {
+    \\    const m = String(line || '').match(/([A-Za-z_$][A-Za-z0-9_$.]*)$/);
+    \\    if (!m) return '';
+    \\    const expr = m[1];
+    \\    const dot = expr.lastIndexOf('.');
+    \\    let target = globalThis;
+    \\    let head = '';
+    \\    let pref = expr;
+    \\    if (dot >= 0) {
+    \\      const objExpr = expr.slice(0, dot);
+    \\      head = objExpr + '.';
+    \\      pref = expr.slice(dot + 1);
+    \\      const parts = objExpr.split('.');
+    \\      for (let i = 0; i < parts.length; i++) {
+    \\        if (target == null) return '';
+    \\        target = target[parts[i]];
+    \\      }
+    \\      if (target == null) return '';
+    \\    }
+    \\    const names = new Set();
+    \\    let cur = target;
+    \\    let hops = 0;
+    \\    while (cur != null && hops < 4) {
+    \\      try {
+    \\        const ks = Object.getOwnPropertyNames(cur);
+    \\        for (let i = 0; i < ks.length; i++) names.add(ks[i]);
+    \\      } catch (_) {}
+    \\      try { cur = Object.getPrototypeOf(cur); } catch (_) { break; }
+    \\      hops++;
+    \\    }
+    \\    const hits = [];
+    \\    names.forEach((n) => {
+    \\      if (n.startsWith(pref) && !n.startsWith('__mohabbat')) hits.push(head + n);
+    \\    });
+    \\    hits.sort();
+    \\    return expr + '\n' + hits.slice(0, 64).join('\n');
+    \\  };
+    \\  try {
+    \\    const utilMod = require('node:util');
+    \\    if (utilMod) {
+    \\      const prevCustom = utilMod.inspect && utilMod.inspect.custom;
+    \\      utilMod.inspect = __inspect;
+    \\      if (prevCustom) utilMod.inspect.custom = prevCustom;
+    \\    }
+    \\  } catch (_) {}
+    \\  // Wire rich TTY metadata on process.stdin/stdout/stderr and pretty console.log/dir
+    \\  try {
+    \\    const isTty0 = !!__rusticated.process.isTTY(0);
+    \\    const isTty1 = !!__rusticated.process.isTTY(1);
+    \\    const sz = __rusticated.process.ttySize(1) || [80, 24];
+    \\    if (typeof process !== 'undefined') {
+    \\      if (process.stdin) {
+    \\        process.stdin.isTTY = isTty0;
+    \\        if (!process.stdin.setRawMode) process.stdin.setRawMode = (m) => { __rusticated.process.ttySetRawMode(0, !!m); process.stdin.isRaw = !!m; return process.stdin; };
+    \\      }
+    \\      for (const st of [process.stdout, process.stderr]) {
+    \\        if (!st) continue;
+    \\        st.isTTY = isTty1;
+    \\        st.columns = sz[0] || 80;
+    \\        st.rows = sz[1] || 24;
+    \\        st.getWindowSize = () => __rusticated.process.ttySize(1) || [80, 24];
+    \\        st.getColorDepth = () => (st.isTTY ? 8 : 1);
+    \\        st.hasColors = (count) => (st.isTTY ? (count === undefined || count <= 256) : false);
+    \\      }
+    \\    }
+    \\    if (typeof console !== 'undefined') {
+    \\      const fmtArgs = (args) => {
+    \\        const out = [];
+    \\        const c = !!(typeof process !== 'undefined' && process.stdout && process.stdout.isTTY);
+    \\        for (let i = 0; i < args.length; i++) {
+    \\          const a = args[i];
+    \\          out.push(typeof a === 'string' ? a : __inspect(a, { colors: c, depth: 2 }));
+    \\        }
+    \\        return out.join(' ');
+    \\      };
+    \\      console.log = (...args) => __rusticated.process.stdoutWrite(fmtArgs(args) + '\n');
+    \\      console.info = console.log;
+    \\      console.dir = (obj, opts) => {
+    \\        const c = !!(typeof process !== 'undefined' && process.stdout && process.stdout.isTTY);
+    \\        const o = Object.assign({ colors: c, depth: 2 }, opts || {});
+    \\        __rusticated.process.stdoutWrite(__inspect(obj, o) + '\n');
+    \\      };
+    \\    }
+    \\  } catch (_) {}
     \\})();
 ;
 
@@ -324,7 +536,15 @@ pub const NodeGuest = struct {
     stdin_ctx: ?*anyopaque = null,
     stdin_read_fn: ?*const fn (?*anyopaque, *pal_abi.Overlapped, []u8) bool = null,
     stdin_is_tty: ?bool = null,
+    tty_cols: u32 = 80,
+    tty_rows: u32 = 24,
     repl_line: arena_mod.PalVec(u8) = .{},
+    repl_cursor: usize = 0,
+    repl_esc_state: u8 = 0, // 0=normal, 1=ESC, 2=CSI, 3=SS3
+    repl_csi_param: u32 = 0,
+    repl_history: arena_mod.PalVec([]u8) = .{},
+    repl_hist_idx: usize = 0,
+    repl_draft: arena_mod.PalVec(u8) = .{},
 
     // Pending async script-file read
     script_ov: pal_abi.Overlapped = .{},
@@ -516,6 +736,9 @@ pub const NodeGuest = struct {
         self.script_path.deinit(self.arena);
         self.script_src.deinit(self.arena);
         self.repl_line.deinit(self.arena);
+        self.repl_draft.deinit(self.arena);
+        for (self.repl_history.items) |h| self.arena.freeSlice(h);
+        self.repl_history.deinit(self.arena);
         self.fiber.deinit(self.arena);
         self.rt.deinit();
         self.arena.destroy(self);
@@ -538,18 +761,188 @@ pub const NodeGuest = struct {
         self.abi.read(ov, 0, buf.ptr, buf.len);
     }
 
+    fn pushReplHistory(self: *NodeGuest, line: []const u8) void {
+        if (line.len == 0) return;
+        if (self.repl_history.items.len > 0) {
+            const last = self.repl_history.items[self.repl_history.items.len - 1];
+            if (std.mem.eql(u8, last, line)) {
+                self.repl_hist_idx = self.repl_history.items.len;
+                return;
+            }
+        }
+        const copy = self.arena.allocSlice(u8, line.len) orelse return;
+        @memcpy(copy, line);
+        if (!self.repl_history.append(self.arena, copy)) {
+            self.arena.freeSlice(copy);
+            return;
+        }
+        self.repl_hist_idx = self.repl_history.items.len;
+    }
+
+    fn redrawReplLine(self: *NodeGuest) void {
+        if (!self.isStdinTty()) return;
+        self.writeStream(false, "\r> ");
+        if (self.repl_line.items.len > 0) {
+            self.writeStream(false, self.repl_line.items);
+        }
+        self.writeStream(false, "\x1b[K");
+        if (self.repl_cursor < self.repl_line.items.len) {
+            var back = self.repl_line.items.len - self.repl_cursor;
+            var seq: [24]u8 = undefined;
+            var digits: [20]u8 = undefined;
+            var dn: usize = 0;
+            while (back > 0 and dn < digits.len) : (back /= 10) {
+                digits[dn] = '0' + @as(u8, @intCast(back % 10));
+                dn += 1;
+            }
+            seq[0] = 0x1b;
+            seq[1] = '[';
+            var si: usize = 2;
+            while (dn > 0) {
+                dn -= 1;
+                seq[si] = digits[dn];
+                si += 1;
+            }
+            seq[si] = 'D';
+            si += 1;
+            self.writeStream(false, seq[0..si]);
+        }
+    }
+
+    fn setReplLine(self: *NodeGuest, src: []const u8) void {
+        self.repl_line.clearRetainingCapacity();
+        _ = self.repl_line.appendSlice(self.arena, src);
+        self.repl_cursor = self.repl_line.items.len;
+        self.redrawReplLine();
+    }
+
+    fn handleReplUp(self: *NodeGuest) void {
+        if (self.repl_history.items.len == 0 or self.repl_hist_idx == 0) return;
+        if (self.repl_hist_idx == self.repl_history.items.len) {
+            self.repl_draft.clearRetainingCapacity();
+            _ = self.repl_draft.appendSlice(self.arena, self.repl_line.items);
+        }
+        self.repl_hist_idx -= 1;
+        self.setReplLine(self.repl_history.items[self.repl_hist_idx]);
+    }
+
+    fn handleReplDown(self: *NodeGuest) void {
+        if (self.repl_hist_idx >= self.repl_history.items.len) return;
+        self.repl_hist_idx += 1;
+        if (self.repl_hist_idx == self.repl_history.items.len) {
+            self.setReplLine(self.repl_draft.items);
+        } else {
+            self.setReplLine(self.repl_history.items[self.repl_hist_idx]);
+        }
+    }
+
+    fn handleReplTab(self: *NodeGuest) void {
+        const prefix = self.repl_line.items[0..self.repl_cursor];
+        if (prefix.len == 0) return;
+        _ = self.rt.setGlobal("__mohabbatReplPrefix", self.rt.makeString(prefix));
+        const r = self.rt.evalScript("__mohabbatReplComplete(__mohabbatReplPrefix)");
+        if (r.isErr()) {
+            self.rt.has_exception = false;
+            return;
+        }
+        var out_buf: arena_mod.PalVec(u8) = .{};
+        defer out_buf.deinit(self.arena);
+        self.rt.formatValue(.{ .bits = r.ok }, &out_buf);
+        const s = out_buf.items;
+        const nl = std.mem.indexOfScalar(u8, s, '\n') orelse return;
+        const token = s[0..nl];
+        const rest = s[nl + 1 ..];
+        if (rest.len == 0 or token.len > self.repl_cursor) return;
+
+        // Collect candidates and compute longest common prefix.
+        var first: []const u8 = &.{};
+        var lcp: []const u8 = &.{};
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, rest, '\n');
+        while (it.next()) |cand| {
+            if (cand.len == 0) continue;
+            if (count == 0) {
+                first = cand;
+                lcp = cand;
+            } else {
+                var k: usize = 0;
+                const lim = @min(lcp.len, cand.len);
+                while (k < lim and lcp[k] == cand[k]) : (k += 1) {}
+                lcp = lcp[0..k];
+            }
+            count += 1;
+        }
+        if (count == 0) return;
+        if (lcp.len > token.len) {
+            const insert = lcp[token.len..];
+            const tail_len = self.repl_line.items.len - self.repl_cursor;
+            const old_len = self.repl_line.items.len;
+            _ = self.repl_line.appendSlice(self.arena, insert);
+            if (tail_len > 0) {
+                // Shift tail right
+                var j: usize = tail_len;
+                while (j > 0) {
+                    j -= 1;
+                    self.repl_line.items[self.repl_cursor + insert.len + j] = self.repl_line.items[self.repl_cursor + j];
+                }
+            }
+            @memcpy(self.repl_line.items[self.repl_cursor .. self.repl_cursor + insert.len], insert);
+            _ = old_len;
+            self.repl_cursor += insert.len;
+            self.redrawReplLine();
+        } else if (count > 1) {
+            self.writeStream(false, "\r\n");
+            var it2 = std.mem.splitScalar(u8, rest, '\n');
+            var printed: usize = 0;
+            while (it2.next()) |cand| {
+                if (cand.len == 0) continue;
+                if (printed > 0) self.writeStream(false, "  ");
+                self.writeStream(false, cand);
+                printed += 1;
+                if (printed >= 16) break;
+            }
+            self.writeStream(false, "\r\n");
+            self.redrawReplLine();
+        }
+    }
+
     fn evalReplLine(self: *NodeGuest, raw_line: []const u8) bool {
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len == 0) return false;
+        self.pushReplHistory(line);
         if (std.mem.eql(u8, line, ".exit")) {
             self.finishExit(0);
             return true;
         }
         if (std.mem.eql(u8, line, ".help")) {
-            self.writeStream(false, ".exit  Exit the REPL\r\n.help  Print this help message\r\n");
+            self.writeStream(false, ".clear    Clear the terminal screen\r\n.exit     Exit the REPL\r\n.help     Print this help message\r\n.history  Show command history\r\n");
             return false;
         }
-        const ev = self.rt.evalScript(line);
+        if (std.mem.eql(u8, line, ".clear")) {
+            if (self.isStdinTty()) self.writeStream(false, "\x1b[2J\x1b[H");
+            return false;
+        }
+        if (std.mem.eql(u8, line, ".history")) {
+            for (self.repl_history.items) |h| {
+                self.writeStream(false, h);
+                self.writeStream(false, "\r\n");
+            }
+            return false;
+        }
+        // Like Node.js REPL, evaluate bare `{ ... }` object literals as `({ ... })`.
+        var wrapped: arena_mod.PalVec(u8) = .{};
+        defer wrapped.deinit(self.arena);
+        const eval_src: []const u8 = if (line.len >= 2 and line[0] == '{' and line[line.len - 1] == '}') blk: {
+            _ = wrapped.append(self.arena, '(');
+            _ = wrapped.appendSlice(self.arena, line);
+            _ = wrapped.append(self.arena, ')');
+            break :blk wrapped.items;
+        } else line;
+        var ev = self.rt.evalScript(eval_src);
+        if (ev.isErr() and eval_src.ptr != line.ptr) {
+            self.rt.has_exception = false;
+            ev = self.rt.evalScript(line);
+        }
         if (ev.isErr()) {
             if (self.rt.has_exception) {
                 var eb: arena_mod.PalVec(u8) = .{};
@@ -564,11 +957,29 @@ pub const NodeGuest = struct {
         } else {
             const dv: DynVal = .{ .bits = ev.ok };
             _ = self.rt.setGlobal("_", dv);
+            const fr = self.rt.evalScript(if (self.isStdinTty()) "__mohabbatReplFormat(_, true)" else "__mohabbatReplFormat(_, false)");
             var ob: arena_mod.PalVec(u8) = .{};
             defer ob.deinit(self.arena);
-            self.rt.formatValue(dv, &ob);
-            _ = ob.appendSlice(self.arena, "\r\n");
-            self.writeStream(false, ob.items);
+            if (!fr.isErr()) {
+                self.rt.formatValue(.{ .bits = fr.ok }, &ob);
+            } else {
+                self.rt.has_exception = false;
+                self.rt.formatValue(dv, &ob);
+            }
+            // Normalize bare \n to \r\n for raw PTY terminals.
+            if (self.isStdinTty()) {
+                var crlf: arena_mod.PalVec(u8) = .{};
+                defer crlf.deinit(self.arena);
+                for (ob.items) |ch| {
+                    if (ch == '\n') _ = crlf.append(self.arena, '\r');
+                    _ = crlf.append(self.arena, ch);
+                }
+                _ = crlf.appendSlice(self.arena, "\r\n");
+                self.writeStream(false, crlf.items);
+            } else {
+                _ = ob.append(self.arena, '\n');
+                self.writeStream(false, ob.items);
+            }
         }
         return self.exited;
     }
@@ -2531,14 +2942,26 @@ pub const NodeGuest = struct {
             },
             NID_PROC_IS_TTY => {
                 const fd: u32 = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
+                if (fd <= 2) {
+                    if (self.stdin_is_tty) |v| {
+                        out_val.* = DynVal.fromBool(v);
+                        return .completed;
+                    }
+                }
                 out_val.* = DynVal.fromBool(self.abi.fd_isatty(fd) != 0);
                 return .completed;
             },
             NID_PROC_TTY_SIZE => {
                 const fd: u64 = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 1;
-                const packed_sz = self.abi.tty_get_size(fd);
-                const cols: i32 = @intCast((packed_sz >> 16) & 0xFFFF);
-                const rows: i32 = @intCast(packed_sz & 0xFFFF);
+                var cols: i32 = @intCast(self.tty_cols);
+                var rows: i32 = @intCast(self.tty_rows);
+                if (self.stdin_is_tty == null) {
+                    const packed_sz = self.abi.tty_get_size(fd);
+                    const pcols: i32 = @intCast((packed_sz >> 16) & 0xFFFF);
+                    const prows: i32 = @intCast(packed_sz & 0xFFFF);
+                    if (pcols > 0) cols = pcols;
+                    if (prows > 0) rows = prows;
+                }
                 const arr = JsArray.alloc(&rt.heap, 2) orelse return .trap;
                 _ = JsArray.push(&rt.heap, self.arena, arr, DynVal.fromInt32(if (cols > 0) cols else 80));
                 _ = JsArray.push(&rt.heap, self.arena, arr, DynVal.fromInt32(if (rows > 0) rows else 24));
@@ -2546,9 +2969,11 @@ pub const NodeGuest = struct {
                 return .completed;
             },
             NID_PROC_TTY_RAW => {
-                const fd: u64 = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                const raw: u32 = if (args.len >= 2 and rt.isTruthy(args[1])) 1 else 0;
-                self.abi.tty_set_mode(fd, raw);
+                if (self.stdin_is_tty == null) {
+                    const fd: u64 = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
+                    const raw: u32 = if (args.len >= 2 and rt.isTruthy(args[1])) 1 else 0;
+                    self.abi.tty_set_mode(fd, raw);
+                }
                 out_val.* = DynVal.undefined_val;
                 return .completed;
             },
@@ -3322,34 +3747,200 @@ pub const NodeGuest = struct {
                 var ci: usize = 0;
                 while (ci < n) : (ci += 1) {
                     const b = self.script_chunk[ci];
-                    if (b == 0x04) {
-                        // Ctrl+D: exit on empty line
+                    // ANSI escape sequence state machine (CSI \x1b[...] and SS3 \x1bO...)
+                    if (self.repl_esc_state == 1) {
+                        if (b == '[') {
+                            self.repl_esc_state = 2;
+                            self.repl_csi_param = 0;
+                        } else if (b == 'O') {
+                            self.repl_esc_state = 3;
+                        } else {
+                            self.repl_esc_state = 0;
+                        }
+                        continue;
+                    } else if (self.repl_esc_state == 2) {
+                        if (b >= '0' and b <= '9') {
+                            self.repl_csi_param = self.repl_csi_param *| 10 +| (b - '0');
+                            continue;
+                        }
+                        if (b == ';' or b == '?') continue;
+                        const param = self.repl_csi_param;
+                        self.repl_esc_state = 0;
+                        self.repl_csi_param = 0;
+                        switch (b) {
+                            'A' => self.handleReplUp(),
+                            'B' => self.handleReplDown(),
+                            'C' => {
+                                if (self.repl_cursor < self.repl_line.items.len) {
+                                    self.repl_cursor += 1;
+                                    self.redrawReplLine();
+                                }
+                            },
+                            'D' => {
+                                if (self.repl_cursor > 0) {
+                                    self.repl_cursor -= 1;
+                                    self.redrawReplLine();
+                                }
+                            },
+                            'H' => {
+                                self.repl_cursor = 0;
+                                self.redrawReplLine();
+                            },
+                            'F' => {
+                                self.repl_cursor = self.repl_line.items.len;
+                                self.redrawReplLine();
+                            },
+                            '~' => {
+                                if (param == 1 or param == 7) {
+                                    self.repl_cursor = 0;
+                                    self.redrawReplLine();
+                                } else if (param == 4 or param == 8) {
+                                    self.repl_cursor = self.repl_line.items.len;
+                                    self.redrawReplLine();
+                                } else if (param == 3) {
+                                    // Delete key
+                                    if (self.repl_cursor < self.repl_line.items.len) {
+                                        var k = self.repl_cursor;
+                                        while (k + 1 < self.repl_line.items.len) : (k += 1) {
+                                            self.repl_line.items[k] = self.repl_line.items[k + 1];
+                                        }
+                                        self.repl_line.items.len -= 1;
+                                        self.redrawReplLine();
+                                    }
+                                }
+                            },
+                            else => {},
+                        }
+                        continue;
+                    } else if (self.repl_esc_state == 3) {
+                        self.repl_esc_state = 0;
+                        switch (b) {
+                            'A' => self.handleReplUp(),
+                            'B' => self.handleReplDown(),
+                            'C' => {
+                                if (self.repl_cursor < self.repl_line.items.len) {
+                                    self.repl_cursor += 1;
+                                    self.redrawReplLine();
+                                }
+                            },
+                            'D' => {
+                                if (self.repl_cursor > 0) {
+                                    self.repl_cursor -= 1;
+                                    self.redrawReplLine();
+                                }
+                            },
+                            'H' => {
+                                self.repl_cursor = 0;
+                                self.redrawReplLine();
+                            },
+                            'F' => {
+                                self.repl_cursor = self.repl_line.items.len;
+                                self.redrawReplLine();
+                            },
+                            else => {},
+                        }
+                        continue;
+                    }
+
+                    if (b == 0x1b) {
+                        self.repl_esc_state = 1;
+                        continue;
+                    } else if (b == 0x04) {
+                        // Ctrl+D: exit on empty line, delete char under cursor otherwise
                         if (self.repl_line.items.len == 0) {
                             if (is_tty) self.writeStream(false, "\r\n");
                             self.finishExit(0);
                             return .exited;
+                        } else if (self.repl_cursor < self.repl_line.items.len) {
+                            var k = self.repl_cursor;
+                            while (k + 1 < self.repl_line.items.len) : (k += 1) {
+                                self.repl_line.items[k] = self.repl_line.items[k + 1];
+                            }
+                            self.repl_line.items.len -= 1;
+                            self.redrawReplLine();
                         }
                     } else if (b == 0x03) {
                         // Ctrl+C: cancel current line
                         self.repl_line.clearRetainingCapacity();
+                        self.repl_cursor = 0;
+                        self.repl_hist_idx = self.repl_history.items.len;
                         self.writeStream(false, "^C\r\n> ");
+                    } else if (b == 0x01) {
+                        // Ctrl+A: Home
+                        self.repl_cursor = 0;
+                        self.redrawReplLine();
+                    } else if (b == 0x05) {
+                        // Ctrl+E: End
+                        self.repl_cursor = self.repl_line.items.len;
+                        self.redrawReplLine();
+                    } else if (b == 0x0b) {
+                        // Ctrl+K: kill to end of line
+                        self.repl_line.items.len = self.repl_cursor;
+                        self.redrawReplLine();
+                    } else if (b == 0x15) {
+                        // Ctrl+U: kill before cursor
+                        if (self.repl_cursor > 0) {
+                            const rem = self.repl_line.items.len - self.repl_cursor;
+                            for (0..rem) |k| self.repl_line.items[k] = self.repl_line.items[self.repl_cursor + k];
+                            self.repl_line.items.len = rem;
+                            self.repl_cursor = 0;
+                            self.redrawReplLine();
+                        }
+                    } else if (b == 0x17) {
+                        // Ctrl+W: delete word before cursor
+                        if (self.repl_cursor > 0) {
+                            var p = self.repl_cursor;
+                            while (p > 0 and self.repl_line.items[p - 1] == ' ') p -= 1;
+                            while (p > 0 and self.repl_line.items[p - 1] != ' ') p -= 1;
+                            const rem = self.repl_line.items.len - self.repl_cursor;
+                            for (0..rem) |k| self.repl_line.items[p + k] = self.repl_line.items[self.repl_cursor + k];
+                            self.repl_line.items.len = p + rem;
+                            self.repl_cursor = p;
+                            self.redrawReplLine();
+                        }
+                    } else if (b == 0x0c) {
+                        // Ctrl+L: clear screen
+                        if (is_tty) self.writeStream(false, "\x1b[2J\x1b[H");
+                        self.redrawReplLine();
+                    } else if (b == 0x09) {
+                        // Tab completion
+                        if (is_tty) self.handleReplTab();
                     } else if (b == 0x7f or b == 0x08) {
-                        if (self.repl_line.items.len > 0) {
+                        if (self.repl_cursor > 0) {
+                            var k = self.repl_cursor - 1;
+                            while (k + 1 < self.repl_line.items.len) : (k += 1) {
+                                self.repl_line.items[k] = self.repl_line.items[k + 1];
+                            }
                             self.repl_line.items.len -= 1;
-                            if (is_tty) self.writeStream(false, "\x08 \x08");
+                            self.repl_cursor -= 1;
+                            self.redrawReplLine();
                         }
                     } else if (b == '\r' or b == '\n') {
                         if (b == '\r' and ci + 1 < n and self.script_chunk[ci + 1] == '\n') ci += 1;
                         if (is_tty) self.writeStream(false, "\r\n");
                         const should_exit = self.evalReplLine(self.repl_line.items);
                         self.repl_line.clearRetainingCapacity();
+                        self.repl_cursor = 0;
+                        self.repl_hist_idx = self.repl_history.items.len;
                         if (should_exit) return .exited;
                         self.writeStream(false, "> ");
-                    } else if (b >= 0x20 or b == '\t') {
-                        _ = self.repl_line.append(self.arena, b);
-                        if (is_tty) {
-                            const ch = [1]u8{b};
-                            self.writeStream(false, &ch);
+                    } else if (b >= 0x20) {
+                        if (self.repl_cursor == self.repl_line.items.len) {
+                            _ = self.repl_line.append(self.arena, b);
+                            self.repl_cursor += 1;
+                            if (is_tty) {
+                                const ch = [1]u8{b};
+                                self.writeStream(false, &ch);
+                            }
+                        } else {
+                            _ = self.repl_line.append(self.arena, 0);
+                            var k = self.repl_line.items.len - 1;
+                            while (k > self.repl_cursor) : (k -= 1) {
+                                self.repl_line.items[k] = self.repl_line.items[k - 1];
+                            }
+                            self.repl_line.items[self.repl_cursor] = b;
+                            self.repl_cursor += 1;
+                            self.redrawReplLine();
                         }
                     }
                 }

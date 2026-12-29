@@ -930,6 +930,8 @@ pub const ChildProcManager = struct {
             pty_h_parent = pty_master;
             out_h_parent = pty_master;
             guest.stdin_is_tty = true;
+            guest.tty_cols = parsed.stdio[0].pty_cols;
+            guest.tty_rows = parsed.stdio[0].pty_rows;
             guest.stdin_ctx = child;
             guest.stdin_read_fn = ChildJsProc.onJsStdinRead;
         } else {
