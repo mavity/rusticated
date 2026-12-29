@@ -193,19 +193,40 @@
     if (this == null) throw new TypeError('Array.prototype.sort called on null or undefined');
     const o = Object(this);
     const len = toLength(o.length);
+    if (len <= 1) return o;
     const cmp = typeof comparefn === 'function' ? comparefn : null;
-    for (let i = 1; i < len; i++) {
-      const key = o[i];
-      let j = i - 1;
-      while (j >= 0) {
-        const cur = o[j];
-        const gt = cmp ? (Number(cmp(cur, key)) > 0) : (String(cur) > String(key));
-        if (!gt) break;
-        o[j + 1] = cur;
-        j--;
-      }
-      o[j + 1] = key;
+    const defined = [];
+    let undefCount = 0;
+    for (let i = 0; i < len; i++) {
+      const v = o[i];
+      if (v === undefined) undefCount++;
+      else defined.push(v);
     }
+    function lt(a, b) {
+      if (cmp) return Number(cmp(a, b)) > 0;
+      const sa = String(a);
+      const sb = String(b);
+      return sa > sb;
+    }
+    function mergeSort(arr) {
+      const n = arr.length;
+      if (n <= 1) return arr;
+      const mid = n >> 1;
+      const left = mergeSort(arr.slice(0, mid));
+      const right = mergeSort(arr.slice(mid));
+      const res = new Array(n);
+      let i = 0, j = 0, k = 0;
+      while (i < left.length && j < right.length) {
+        if (lt(left[i], right[j])) res[k++] = right[j++];
+        else res[k++] = left[i++];
+      }
+      while (i < left.length) res[k++] = left[i++];
+      while (j < right.length) res[k++] = right[j++];
+      return res;
+    }
+    const sorted = mergeSort(defined);
+    for (let i = 0; i < sorted.length; i++) o[i] = sorted[i];
+    for (let i = 0; i < undefCount; i++) o[sorted.length + i] = undefined;
     return o;
   };
 
@@ -266,6 +287,69 @@
         attach(i, list[i]);
       }
     });
+  };
+
+  Promise.race = function race(items) {
+    return new Promise((resolve, reject) => {
+      const list = Array.from(items || []);
+      for (let i = 0; i < list.length; i++) {
+        Promise.resolve(list[i]).then(resolve, reject);
+      }
+    });
+  };
+
+  Promise.allSettled = function allSettled(items) {
+    return new Promise((resolve) => {
+      const list = Array.from(items || []);
+      const total = list.length;
+      if (total === 0) { resolve([]); return; }
+      const results = new Array(total);
+      let remaining = total;
+      function attach(idx, item) {
+        Promise.resolve(item).then(
+          (value) => {
+            results[idx] = { status: 'fulfilled', value };
+            if (--remaining === 0) resolve(results);
+          },
+          (reason) => {
+            results[idx] = { status: 'rejected', reason };
+            if (--remaining === 0) resolve(results);
+          }
+        );
+      }
+      for (let i = 0; i < total; i++) attach(i, list[i]);
+    });
+  };
+
+  Promise.any = function any(items) {
+    return new Promise((resolve, reject) => {
+      const list = Array.from(items || []);
+      const total = list.length;
+      if (total === 0) {
+        reject(new AggregateError([], 'All promises were rejected'));
+        return;
+      }
+      const errors = new Array(total);
+      let remaining = total;
+      function attach(idx, item) {
+        Promise.resolve(item).then(
+          resolve,
+          (err) => {
+            errors[idx] = err;
+            if (--remaining === 0) {
+              reject(new AggregateError(errors, 'All promises were rejected'));
+            }
+          }
+        );
+      }
+      for (let i = 0; i < total; i++) attach(i, list[i]);
+    });
+  };
+
+  Promise.withResolvers = function withResolvers() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
   };
 
   globalThis.__mohabbatStringReplaceFn = function (str, search, fn, isAll) {

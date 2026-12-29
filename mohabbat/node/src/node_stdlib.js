@@ -1869,7 +1869,13 @@
             break;
           }
         }
-      }, (e) => { if (!this._closed) this.emit('error', e); });
+      }, (e) => {
+      if (!this._closed) {
+        this._closed = true;
+        this.emit('error', e);
+        this.emit('close');
+      }
+    });
     }
     close() {
       if (this._closed) return;
@@ -4763,7 +4769,7 @@
     ppid: 0,
     exitCode: undefined,
     version: 'v22.0.0-mohabbat',
-    versions: { node: '22.0.0-mohabbat', boa: '0.21.1', mohabbat: '0.9.37' },
+    versions: { node: '22.0.0-mohabbat', mohabbat: '0.10.0' },
     release: { name: 'node' },
     cwd: () => R.process.cwd(),
     chdir: (d) => R.process.chdir(d),

@@ -963,7 +963,7 @@
     const pkgPath = path.join(INIT_CWD, 'package.json');
     if (await exists(pkgPath)) {
       const existing = await readJsonSafe(pkgPath);
-      process.stdout.write(`Wrote to ${pkgPath}:\n\n${JSON.stringify(existing, null, 2)}\n`);
+      process.stdout.write(`Using existing ${pkgPath}:\n\n${JSON.stringify(existing, null, 2)}\n`);
       return 0;
     }
     const name = path.basename(INIT_CWD).toLowerCase().replace(/[^a-z0-9._-]+/g, '-') || 'app';

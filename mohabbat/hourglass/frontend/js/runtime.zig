@@ -89,9 +89,17 @@ fn freestandingFmod(a: f64, b: f64) f64 {
 fn freestandingPow(base: f64, exp: f64) f64 {
     if (exp == 0.0) return 1.0;
     if (std.math.isNan(base) or std.math.isNan(exp)) return std.math.nan(f64);
-    // Fast exact path for integer exponents (covers nearly all JS `**` uses).
+    if (base == 1.0 and !std.math.isInf(exp)) return 1.0;
+    if (base == -1.0 and std.math.isInf(exp)) return std.math.nan(f64);
     const tr = freestandingTrunc(exp);
-    if (tr == exp and tr >= -1024.0 and tr <= 1024.0) {
+    const exp_is_int = (tr == exp);
+    if (std.math.isInf(exp)) {
+        const ab = @abs(base);
+        if (ab == 1.0) return std.math.nan(f64);
+        if (exp > 0.0) return if (ab > 1.0) std.math.inf(f64) else 0.0;
+        return if (ab > 1.0) 0.0 else std.math.inf(f64);
+    }
+    if (exp_is_int and tr >= -1024.0 and tr <= 1024.0) {
         var e: i64 = @intFromFloat(tr);
         var b = base;
         if (e < 0) {
@@ -106,7 +114,273 @@ fn freestandingPow(base: f64, exp: f64) f64 {
         }
         return acc;
     }
-    return std.math.nan(f64);
+    if (base == 0.0) return if (exp > 0.0) 0.0 else std.math.inf(f64);
+    if (base < 0.0) {
+        if (!exp_is_int) return std.math.nan(f64);
+        const odd = (freestandingFmod(@abs(tr), 2.0) == 1.0);
+        const mag = @exp(exp * @log(-base));
+        return if (odd) -mag else mag;
+    }
+    return @exp(exp * @log(base));
+}
+
+fn daysFromCivil(y_in: i64, m_in: i64, d_in: i64) i64 {
+    const y = y_in - @as(i64, if (m_in <= 2) 1 else 0);
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400; // [0, 399]
+    const mp: i64 = if (m_in > 2) m_in - 3 else m_in + 9; // [0, 11]
+    const doy = @divFloor(153 * mp + 2, 5) + d_in - 1; // [0, 365]
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy; // [0, 146096]
+    return era * 146097 + doe - 719468;
+}
+
+const CivilDate = struct {
+    year: i64,
+    month: i64, // 1..12
+    day: i64,   // 1..31
+    weekday: i64, // 0=Sun..6=Sat
+};
+
+fn civilFromDays(z_in: i64) CivilDate {
+    const z = z_in + 719468;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097; // [0, 146096]
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m = if (mp < 10) mp + 3 else mp - 9;
+    const year = y + @as(i64, if (m <= 2) 1 else 0);
+    const wd = @mod(z_in + 4, 7);
+    return .{ .year = year, .month = m, .day = d, .weekday = wd };
+}
+
+const DateParts = struct {
+    year: i64,
+    month: i64,
+    day: i64,
+    weekday: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    ms: i64,
+};
+
+fn decomposeMsUtc(ms_f: f64) ?DateParts {
+    if (std.math.isNan(ms_f) or std.math.isInf(ms_f)) return null;
+    if (@abs(ms_f) > 8.64e15) return null;
+    const total_ms: i64 = @intFromFloat(freestandingTrunc(ms_f));
+    const days = @divFloor(total_ms, 86_400_000);
+    const rem_ms = total_ms - days * 86_400_000;
+    const cd = civilFromDays(days);
+    const hour = @divFloor(rem_ms, 3_600_000);
+    const rem1 = rem_ms - hour * 3_600_000;
+    const minute = @divFloor(rem1, 60_000);
+    const rem2 = rem1 - minute * 60_000;
+    const second = @divFloor(rem2, 1_000);
+    const ms = rem2 - second * 1_000;
+    return .{
+        .year = cd.year,
+        .month = cd.month,
+        .day = cd.day,
+        .weekday = cd.weekday,
+        .hour = hour,
+        .minute = minute,
+        .second = second,
+        .ms = ms,
+    };
+}
+
+fn writePadDec(buf: []u8, pos: *usize, val: i64, width: usize) void {
+    var v: u64 = if (val < 0) @intCast(-val) else @intCast(val);
+    var tmp: [20]u8 = undefined;
+    var n: usize = 0;
+    while (n < width or v > 0) : (v /= 10) {
+        tmp[n] = @as(u8, @intCast(v % 10)) + '0';
+        n += 1;
+        if (n >= tmp.len) break;
+    }
+    while (n > 0 and pos.* < buf.len) {
+        n -= 1;
+        buf[pos.*] = tmp[n];
+        pos.* += 1;
+    }
+}
+
+fn formatIsoDate(ms_f: f64, buf: []u8) ?[]const u8 {
+    const p = decomposeMsUtc(ms_f) orelse return null;
+    var pos: usize = 0;
+    if (p.year < 0 or p.year > 9999) {
+        buf[pos] = if (p.year < 0) '-' else '+';
+        pos += 1;
+        writePadDec(buf, &pos, p.year, 6);
+    } else {
+        writePadDec(buf, &pos, p.year, 4);
+    }
+    buf[pos] = '-'; pos += 1;
+    writePadDec(buf, &pos, p.month, 2);
+    buf[pos] = '-'; pos += 1;
+    writePadDec(buf, &pos, p.day, 2);
+    buf[pos] = 'T'; pos += 1;
+    writePadDec(buf, &pos, p.hour, 2);
+    buf[pos] = ':'; pos += 1;
+    writePadDec(buf, &pos, p.minute, 2);
+    buf[pos] = ':'; pos += 1;
+    writePadDec(buf, &pos, p.second, 2);
+    buf[pos] = '.'; pos += 1;
+    writePadDec(buf, &pos, p.ms, 3);
+    buf[pos] = 'Z'; pos += 1;
+    return buf[0..pos];
+}
+
+fn parseDecPrefix(s: []const u8, pos: *usize, max_digits: usize) ?i64 {
+    var val: i64 = 0;
+    var count: usize = 0;
+    while (pos.* < s.len and count < max_digits and s[pos.*] >= '0' and s[pos.*] <= '9') {
+        val = val * 10 + (s[pos.*] - '0');
+        pos.* += 1;
+        count += 1;
+    }
+    if (count == 0) return null;
+    return val;
+}
+
+fn parseIsoDate(raw: []const u8) f64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return std.math.nan(f64);
+    var pos: usize = 0;
+    var neg_year = false;
+    if (s[pos] == '-' or s[pos] == '+') {
+        neg_year = (s[pos] == '-');
+        pos += 1;
+    }
+    const year_mag = parseDecPrefix(s, &pos, 6) orelse return std.math.nan(f64);
+    const year = if (neg_year) -year_mag else year_mag;
+    var month: i64 = 1;
+    var day: i64 = 1;
+    var hour: i64 = 0;
+    var minute: i64 = 0;
+    var second: i64 = 0;
+    var ms: i64 = 0;
+    var tz_offset_min: i64 = 0;
+    if (pos < s.len and s[pos] == '-') {
+        pos += 1;
+        month = parseDecPrefix(s, &pos, 2) orelse return std.math.nan(f64);
+        if (pos < s.len and s[pos] == '-') {
+            pos += 1;
+            day = parseDecPrefix(s, &pos, 2) orelse return std.math.nan(f64);
+        }
+    }
+    if (pos < s.len and (s[pos] == 'T' or s[pos] == 't' or s[pos] == ' ')) {
+        pos += 1;
+        hour = parseDecPrefix(s, &pos, 2) orelse return std.math.nan(f64);
+        if (pos < s.len and s[pos] == ':') {
+            pos += 1;
+            minute = parseDecPrefix(s, &pos, 2) orelse return std.math.nan(f64);
+            if (pos < s.len and s[pos] == ':') {
+                pos += 1;
+                second = parseDecPrefix(s, &pos, 2) orelse return std.math.nan(f64);
+                if (pos < s.len and s[pos] == '.') {
+                    pos += 1;
+                    var scale: i64 = 100;
+                    while (pos < s.len and s[pos] >= '0' and s[pos] <= '9') {
+                        if (scale > 0) {
+                            ms += (s[pos] - '0') * scale;
+                            scale = @divTrunc(scale, 10);
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (pos < s.len) {
+        if (s[pos] == 'Z' or s[pos] == 'z') {
+            pos += 1;
+        } else if (s[pos] == '+' or s[pos] == '-') {
+            const sign: i64 = if (s[pos] == '-') -1 else 1;
+            pos += 1;
+            const tzh = parseDecPrefix(s, &pos, 2) orelse 0;
+            var tzm: i64 = 0;
+            if (pos < s.len and s[pos] == ':') {
+                pos += 1;
+                tzm = parseDecPrefix(s, &pos, 2) orelse 0;
+            }
+            tz_offset_min = sign * (tzh * 60 + tzm);
+        }
+    }
+    if (month < 1 or month > 12 or day < 1 or day > 31) return std.math.nan(f64);
+    const total_days = daysFromCivil(year, month, day);
+    const total_ms = total_days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + ms - tz_offset_min * 60_000;
+    return @floatFromInt(total_ms);
+}
+
+fn parseIntPrefix(raw: []const u8, radix_in: i32) f64 {
+    var s = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (s.len == 0) return std.math.nan(f64);
+    var neg = false;
+    if (s[0] == '-') {
+        neg = true;
+        s = s[1..];
+    } else if (s[0] == '+') {
+        s = s[1..];
+    }
+    var radix: i32 = radix_in;
+    var strip_hex = true;
+    if (radix != 0) {
+        if (radix < 2 or radix > 36) return std.math.nan(f64);
+        if (radix != 16) strip_hex = false;
+    } else {
+        radix = 10;
+    }
+    if (strip_hex and s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
+        s = s[2..];
+        radix = 16;
+    }
+    const base_u: u8 = @intCast(radix);
+    var acc: f64 = 0.0;
+    var digits: usize = 0;
+    for (s) |ch| {
+        const d: u8 = if (ch >= '0' and ch <= '9')
+            ch - '0'
+        else if (ch >= 'a' and ch <= 'z')
+            ch - 'a' + 10
+        else if (ch >= 'A' and ch <= 'Z')
+            ch - 'A' + 10
+        else
+            break;
+        if (d >= base_u) break;
+        acc = acc * @as(f64, @floatFromInt(base_u)) + @as(f64, @floatFromInt(d));
+        digits += 1;
+    }
+    if (digits == 0) return std.math.nan(f64);
+    return if (neg) -acc else acc;
+}
+
+fn parseFloatPrefix(raw: []const u8) f64 {
+    const s = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (s.len == 0) return std.math.nan(f64);
+    if (std.mem.startsWith(u8, s, "Infinity") or std.mem.startsWith(u8, s, "+Infinity")) return std.math.inf(f64);
+    if (std.mem.startsWith(u8, s, "-Infinity")) return -std.math.inf(f64);
+    var end: usize = 0;
+    if (s[end] == '-' or s[end] == '+') end += 1;
+    var saw_digit = false;
+    while (end < s.len and s[end] >= '0' and s[end] <= '9') : (end += 1) saw_digit = true;
+    if (end < s.len and s[end] == '.') {
+        end += 1;
+        while (end < s.len and s[end] >= '0' and s[end] <= '9') : (end += 1) saw_digit = true;
+    }
+    if (!saw_digit) return std.math.nan(f64);
+    if (end < s.len and (s[end] == 'e' or s[end] == 'E')) {
+        const exp_start = end;
+        end += 1;
+        if (end < s.len and (s[end] == '+' or s[end] == '-')) end += 1;
+        var saw_exp = false;
+        while (end < s.len and s[end] >= '0' and s[end] <= '9') : (end += 1) saw_exp = true;
+        if (!saw_exp) end = exp_start;
+    }
+    return lex_mod.parseFloatFreestanding(s[0..end]) orelse std.math.nan(f64);
 }
 
 fn formatI64Freestanding(v: i64, buf: []u8) []const u8 {
@@ -136,12 +410,50 @@ fn formatI64Freestanding(v: i64, buf: []u8) []const u8 {
 }
 
 fn formatF64Freestanding(fv: f64, buf: []u8) []const u8 {
+    if (fv == 0.0) {
+        buf[0] = '0';
+        return buf[0..1];
+    }
     var x = fv;
     var o: usize = 0;
     if (x < 0.0) {
         buf[o] = '-';
         o += 1;
         x = -x;
+    }
+    // Use scientific notation for very large (>= 1e21) or very small (< 1e-6) magnitudes.
+    if (x >= 1e21 or x < 1e-6) {
+        var exp10: i32 = 0;
+        while (x >= 10.0) : (exp10 += 1) x /= 10.0;
+        while (x < 1.0) : (exp10 -= 1) x *= 10.0;
+        const lead: u8 = @intFromFloat(@min(9.0, freestandingFloor(x + 1e-15)));
+        buf[o] = lead + '0';
+        o += 1;
+        var frac = x - @as(f64, @floatFromInt(lead));
+        if (frac > 1e-14) {
+            buf[o] = '.';
+            o += 1;
+            var d: usize = 0;
+            var last_nz = o;
+            while (d < 15 and o + 8 < buf.len) : (d += 1) {
+                frac *= 10.0;
+                const digit: u8 = @intFromFloat(@min(9.0, @max(0.0, freestandingFloor(frac + 1e-15))));
+                frac -= @floatFromInt(digit);
+                buf[o] = digit + '0';
+                o += 1;
+                if (digit != 0) last_nz = o;
+            }
+            o = last_nz;
+        }
+        buf[o] = 'e';
+        o += 1;
+        if (exp10 >= 0) {
+            buf[o] = '+';
+            o += 1;
+        }
+        const es = formatI64Freestanding(exp10, buf[o..]);
+        o += es.len;
+        return buf[0..o];
     }
     const int_part_f = freestandingTrunc(x);
     if (int_part_f <= 9007199254740991.0) {
@@ -154,9 +466,9 @@ fn formatF64Freestanding(fv: f64, buf: []u8) []const u8 {
             o += 1;
             var d: usize = 0;
             var last_nz = o;
-            while (d < 9 and o < buf.len) : (d += 1) {
+            while (d < 12 and o < buf.len) : (d += 1) {
                 frac *= 10.0;
-                const digit: u8 = @intFromFloat(freestandingTrunc(frac));
+                const digit: u8 = @intFromFloat(@min(9.0, @max(0.0, freestandingFloor(frac + 1e-15))));
                 frac -= @floatFromInt(digit);
                 buf[o] = digit + '0';
                 o += 1;
@@ -166,8 +478,23 @@ fn formatF64Freestanding(fv: f64, buf: []u8) []const u8 {
         }
         return buf[0..o];
     }
-    buf[o] = '0';
-    return buf[0 .. o + 1];
+    // Exact integer digits for 2^53 <= int_part_f < 1e21.
+    var tmp: [32]u8 = undefined;
+    var n: usize = 0;
+    var q = int_part_f;
+    while (q >= 1.0 and n < tmp.len) {
+        const rem_f = freestandingFmod(q, 10.0);
+        const dig: u8 = @intFromFloat(@min(9.0, @max(0.0, freestandingRound(rem_f))));
+        tmp[n] = dig + '0';
+        n += 1;
+        q = freestandingFloor(q / 10.0);
+    }
+    while (n > 0 and o < buf.len) {
+        n -= 1;
+        buf[o] = tmp[n];
+        o += 1;
+    }
+    return buf[0..o];
 }
 
 pub const JsRuntime = struct {
@@ -194,6 +521,8 @@ pub const JsRuntime = struct {
     uint8_proto: GcRef = GcRef.null_ref,
     error_proto: GcRef = GcRef.null_ref,
     object_proto: GcRef = GcRef.null_ref,
+    promise_proto: GcRef = GcRef.null_ref,
+    date_proto: GcRef = GcRef.null_ref,
     cur_call_args: []const DynVal = &.{},
     cur_callee: DynVal = DynVal.undefined_val,
     last_derived_this: DynVal = DynVal.undefined_val,
@@ -210,6 +539,13 @@ pub const JsRuntime = struct {
     suspended_async_ids: arena_mod.PalVec(i32) = .{},
     allow_stackless_push: bool = false,
     rng_state: u64 = 0x9E37_79B9_7F4A_7C15,
+    now_ms_ctx: ?*anyopaque = null,
+    now_ms_fn: ?*const fn (?*anyopaque) f64 = null,
+
+    fn currentTimeMs(self: *const JsRuntime) f64 {
+        if (self.now_ms_fn) |f| return f(self.now_ms_ctx);
+        return 0.0;
+    }
 
     pub fn hasSuspendedAsync(self: *const JsRuntime) bool {
         return self.suspended_async_ids.items.len > 0;
@@ -363,6 +699,15 @@ pub const JsRuntime = struct {
     const NATIVE_GEN_THROW: u32 = 87;
     const NATIVE_ASYNC_RESUME_OK: u32 = 88;
     const NATIVE_ASYNC_RESUME_ERR: u32 = 89;
+    const NATIVE_PROMISE_REACT: u32 = 90;
+    const NATIVE_URI_ERROR_CTOR: u32 = 91;
+    const NATIVE_EVAL_ERROR_CTOR: u32 = 92;
+    const NATIVE_AGGREGATE_ERROR_CTOR: u32 = 93;
+    const NATIVE_DATE_PARSE: u32 = 94;
+    const NATIVE_DATE_UTC: u32 = 95;
+    const NATIVE_ENCODE_URI: u32 = 96;
+    const NATIVE_DECODE_URI: u32 = 97;
+    const NATIVE_MATH_EXT: u32 = 98;
 
     pub fn init(arena: *arena_mod.PalArena, heap_backing: arena_mod.BackingVtable, heap_bytes: usize) ?JsRuntime {
         var heap = gc_heap_mod.GcHeap.init(heap_backing, heap_bytes) orelse return null;
@@ -467,8 +812,8 @@ pub const JsRuntime = struct {
         _ = self.setGlobal("eval", self.makeNativeFn(NATIVE_EVAL));
         _ = self.setGlobal("encodeURIComponent", self.makeNativeFn(NATIVE_ENCODE_URI_COMP));
         _ = self.setGlobal("decodeURIComponent", self.makeNativeFn(NATIVE_DECODE_URI_COMP));
-        _ = self.setGlobal("encodeURI", self.makeNativeFn(NATIVE_ENCODE_URI_COMP));
-        _ = self.setGlobal("decodeURI", self.makeNativeFn(NATIVE_DECODE_URI_COMP));
+        _ = self.setGlobal("encodeURI", self.makeNativeFn(NATIVE_ENCODE_URI));
+        _ = self.setGlobal("decodeURI", self.makeNativeFn(NATIVE_DECODE_URI));
         _ = self.setGlobal("queueMicrotask", self.makeNativeFn(NATIVE_QUEUE_MICROTASK));
 
         // Shared prototypes
@@ -576,6 +921,15 @@ pub const JsRuntime = struct {
         if (self.makeCtorFn(NATIVE_REF_ERROR_CTOR, JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)))) |e| {
             _ = self.setGlobal("ReferenceError", DynVal.fromGcRef(e.fn_ref));
         }
+        if (self.makeCtorFn(NATIVE_URI_ERROR_CTOR, JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)))) |e| {
+            _ = self.setGlobal("URIError", DynVal.fromGcRef(e.fn_ref));
+        }
+        if (self.makeCtorFn(NATIVE_EVAL_ERROR_CTOR, JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)))) |e| {
+            _ = self.setGlobal("EvalError", DynVal.fromGcRef(e.fn_ref));
+        }
+        if (self.makeCtorFn(NATIVE_AGGREGATE_ERROR_CTOR, JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)))) |e| {
+            _ = self.setGlobal("AggregateError", DynVal.fromGcRef(e.fn_ref));
+        }
 
         // Map, Set, RegExp, Date
         if (self.makeCtorFn(NATIVE_MAP_CTOR, self.map_proto)) |m| {
@@ -587,8 +941,11 @@ pub const JsRuntime = struct {
         if (self.makeCtorFn(NATIVE_REGEXP_CTOR, JsObject.alloc(&self.heap, 4))) |r| {
             _ = self.setGlobal("RegExp", DynVal.fromGcRef(r.fn_ref));
         }
-        if (self.makeCtorFn(NATIVE_DATE_CTOR, JsObject.alloc(&self.heap, 4))) |d| {
+        self.date_proto = JsObject.allocWithProto(&self.heap, 16, DynVal.fromGcRef(self.object_proto)) orelse GcRef.null_ref;
+        if (self.makeCtorFn(NATIVE_DATE_CTOR, self.date_proto)) |d| {
             _ = self.setPropStr(d.props, "now", self.makeNativeFn(NATIVE_DATE_NOW));
+            _ = self.setPropStr(d.props, "parse", self.makeNativeFn(NATIVE_DATE_PARSE));
+            _ = self.setPropStr(d.props, "UTC", self.makeNativeFn(NATIVE_DATE_UTC));
             _ = self.setGlobal("Date", DynVal.fromGcRef(d.fn_ref));
         }
 
@@ -613,7 +970,8 @@ pub const JsRuntime = struct {
         }
 
         // Promise
-        if (self.makeCtorFn(NATIVE_PROMISE_CTOR, JsObject.alloc(&self.heap, 4))) |p| {
+        self.promise_proto = JsObject.allocWithProto(&self.heap, 8, DynVal.fromGcRef(self.object_proto)) orelse GcRef.null_ref;
+        if (self.makeCtorFn(NATIVE_PROMISE_CTOR, self.promise_proto)) |p| {
             _ = self.setPropStr(p.props, "resolve", self.makeNativeFn(NATIVE_PROMISE_RESOLVE));
             _ = self.setPropStr(p.props, "reject", self.makeNativeFn(NATIVE_PROMISE_REJECT));
             _ = self.setPropStr(p.props, "all", self.makeNativeFn(NATIVE_PROMISE_ALL));
@@ -635,8 +993,15 @@ pub const JsRuntime = struct {
             _ = self.setGlobal("JSON", DynVal.fromGcRef(json_ns));
         }
 
-        if (JsObject.alloc(&self.heap, 16)) |math_ns| {
+        if (JsObject.alloc(&self.heap, 28)) |math_ns| {
             _ = self.setPropStr(math_ns, "PI", DynVal.fromFloat(std.math.pi));
+            _ = self.setPropStr(math_ns, "E", DynVal.fromFloat(std.math.e));
+            _ = self.setPropStr(math_ns, "LN2", DynVal.fromFloat(std.math.ln2));
+            _ = self.setPropStr(math_ns, "LN10", DynVal.fromFloat(std.math.ln10));
+            _ = self.setPropStr(math_ns, "LOG2E", DynVal.fromFloat(std.math.log2e));
+            _ = self.setPropStr(math_ns, "LOG10E", DynVal.fromFloat(std.math.log10e));
+            _ = self.setPropStr(math_ns, "SQRT1_2", DynVal.fromFloat(std.math.sqrt1_2));
+            _ = self.setPropStr(math_ns, "SQRT2", DynVal.fromFloat(std.math.sqrt2));
             _ = self.setPropStr(math_ns, "floor", self.makeNativeFn(NATIVE_MATH_FLOOR));
             _ = self.setPropStr(math_ns, "ceil", self.makeNativeFn(NATIVE_MATH_CEIL));
             _ = self.setPropStr(math_ns, "round", self.makeNativeFn(NATIVE_MATH_ROUND));
@@ -648,6 +1013,31 @@ pub const JsRuntime = struct {
             _ = self.setPropStr(math_ns, "trunc", self.makeNativeFn(NATIVE_MATH_TRUNC));
             _ = self.setPropStr(math_ns, "random", self.makeNativeFn(NATIVE_MATH_RANDOM));
             _ = self.setPropStr(math_ns, "sign", self.makeNativeFn(NATIVE_MATH_SIGN));
+            const ext_names = [_]struct { name: []const u8, id: i32 }{
+                .{ .name = "sin", .id = 1 },
+                .{ .name = "cos", .id = 2 },
+                .{ .name = "tan", .id = 3 },
+                .{ .name = "asin", .id = 4 },
+                .{ .name = "acos", .id = 5 },
+                .{ .name = "atan", .id = 6 },
+                .{ .name = "atan2", .id = 7 },
+                .{ .name = "exp", .id = 8 },
+                .{ .name = "expm1", .id = 9 },
+                .{ .name = "log", .id = 10 },
+                .{ .name = "log1p", .id = 11 },
+                .{ .name = "log2", .id = 12 },
+                .{ .name = "log10", .id = 13 },
+                .{ .name = "cbrt", .id = 14 },
+                .{ .name = "hypot", .id = 15 },
+                .{ .name = "imul", .id = 16 },
+                .{ .name = "clz32", .id = 17 },
+                .{ .name = "fround", .id = 18 },
+            };
+            for (ext_names) |en| {
+                if (JsNativeFn.alloc(&self.heap, NATIVE_MATH_EXT, DynVal.fromInt32(en.id))) |fnr| {
+                    _ = self.setPropStr(math_ns, en.name, DynVal.fromGcRef(fnr));
+                }
+            }
             _ = self.setGlobal("Math", DynVal.fromGcRef(math_ns));
         }
 
@@ -802,7 +1192,33 @@ pub const JsRuntime = struct {
         }
     }
 
-    fn stringifyJson(self: *const JsRuntime, v: DynVal, out: *arena_mod.PalVec(u8), depth: u32) void {
+    fn writeJsonEscaped(self: *const JsRuntime, s: []const u8, out: *arena_mod.PalVec(u8)) void {
+        const hex = "0123456789abcdef";
+        _ = out.append(self.arena, '"');
+        for (s) |ch| {
+            switch (ch) {
+                '"' => _ = out.appendSlice(self.arena, "\\\""),
+                '\\' => _ = out.appendSlice(self.arena, "\\\\"),
+                '\n' => _ = out.appendSlice(self.arena, "\\n"),
+                '\r' => _ = out.appendSlice(self.arena, "\\r"),
+                '\t' => _ = out.appendSlice(self.arena, "\\t"),
+                0x08 => _ = out.appendSlice(self.arena, "\\b"),
+                0x0c => _ = out.appendSlice(self.arena, "\\f"),
+                else => {
+                    if (ch < 0x20) {
+                        _ = out.appendSlice(self.arena, "\\u00");
+                        _ = out.append(self.arena, hex[ch >> 4]);
+                        _ = out.append(self.arena, hex[ch & 0xF]);
+                    } else {
+                        _ = out.append(self.arena, ch);
+                    }
+                },
+            }
+        }
+        _ = out.append(self.arena, '"');
+    }
+
+    pub fn stringifyJson(self: *const JsRuntime, v: DynVal, out: *arena_mod.PalVec(u8), depth: u32) void {
         if (depth > 32) {
             _ = out.appendSlice(self.arena, "null");
             return;
@@ -820,23 +1236,17 @@ pub const JsRuntime = struct {
             return;
         }
         if (v.asInt32() != null or v.asFloat() != null) {
-            self.formatValue(v, out);
+            const fv = self.toNumber(v);
+            if (std.math.isNan(fv) or std.math.isInf(fv)) {
+                _ = out.appendSlice(self.arena, "null");
+            } else {
+                self.formatValue(v, out);
+            }
             return;
         }
         if (v.asGcRef()) |ref| {
             if (JsString.bytes(&self.heap, ref)) |s| {
-                _ = out.append(self.arena, '"');
-                for (s) |ch| {
-                    switch (ch) {
-                        '"' => _ = out.appendSlice(self.arena, "\\\""),
-                        '\\' => _ = out.appendSlice(self.arena, "\\\\"),
-                        '\n' => _ = out.appendSlice(self.arena, "\\n"),
-                        '\r' => _ = out.appendSlice(self.arena, "\\r"),
-                        '\t' => _ = out.appendSlice(self.arena, "\\t"),
-                        else => _ = out.append(self.arena, ch),
-                    }
-                }
-                _ = out.append(self.arena, '"');
+                self.writeJsonEscaped(s, out);
                 return;
             }
             if (JsArray.isArray(&self.heap, ref)) {
@@ -850,6 +1260,18 @@ pub const JsRuntime = struct {
                 return;
             }
             if (JsObject.isObject(&self.heap, ref)) {
+                // Handle Date instances via `_ms` -> ISO string automatically.
+                if (self.atoms.lookup("_ms")) |msa| {
+                    if (JsObject.getOwnProp(&self.heap, &self.shapes, ref, msa)) |mv| {
+                        var ibuf: [64]u8 = undefined;
+                        if (formatIsoDate(self.toNumber(mv), &ibuf)) |iso| {
+                            self.writeJsonEscaped(iso, out);
+                        } else {
+                            _ = out.appendSlice(self.arena, "null");
+                        }
+                        return;
+                    }
+                }
                 const hdr = self.heap.headerPtr(ref) orelse return;
                 var keys: arena_mod.PalVec(atom_mod.Atom) = .{};
                 defer keys.deinit(self.arena);
@@ -859,12 +1281,15 @@ pub const JsRuntime = struct {
                 for (keys.items) |k| {
                     const pv = JsObject.getOwnProp(&self.heap, &self.shapes, ref, k) orelse continue;
                     if (pv.bits == DynVal.undefined_val.bits) continue;
+                    if (pv.asGcRef()) |pvr| {
+                        if (JsClosure.isClosure(&self.heap, pvr) or JsNativeFn.isNativeFn(&self.heap, pvr) or JsSymbol.isSymbol(&self.heap, pvr)) continue;
+                    }
                     const ks = self.atoms.slice(k) orelse continue;
+                    if (std.mem.startsWith(u8, ks, "@@sym:")) continue;
                     if (!first) _ = out.append(self.arena, ',');
                     first = false;
-                    _ = out.append(self.arena, '"');
-                    _ = out.appendSlice(self.arena, ks);
-                    _ = out.appendSlice(self.arena, "\":");
+                    self.writeJsonEscaped(ks, out);
+                    _ = out.append(self.arena, ':');
                     self.stringifyJson(pv, out, depth + 1);
                 }
                 _ = out.append(self.arena, '}');
@@ -872,6 +1297,15 @@ pub const JsRuntime = struct {
             }
         }
         _ = out.appendSlice(self.arena, "null");
+    }
+
+    pub fn sameValueZero(self: *const JsRuntime, a: DynVal, b: DynVal) bool {
+        if (a.asFloat()) |fa| {
+            if (b.asFloat()) |fb| {
+                if (std.math.isNan(fa) and std.math.isNan(fb)) return true;
+            }
+        }
+        return self.strictEquals(a, b);
     }
 
     pub fn strictEquals(self: *const JsRuntime, a: DynVal, b: DynVal) bool {
@@ -949,9 +1383,43 @@ pub const JsRuntime = struct {
                 return true;
             }
             if (std.mem.eql(u8, prop_name, "toFixed")) {
+                const digits_i: i32 = if (args.len >= 1 and args[0].bits != DynVal.undefined_val.bits) @intFromFloat(self.toNumber(args[0])) else 0;
+                const digits: usize = @intCast(@max(0, @min(20, digits_i)));
+                const v = self.toNumber(recv);
                 var sb: arena_mod.PalVec(u8) = .{};
                 defer sb.deinit(self.arena);
-                self.formatValue(recv, &sb);
+                if (std.math.isNan(v) or std.math.isInf(v) or @abs(v) >= 1e21) {
+                    self.formatValue(recv, &sb);
+                } else {
+                    var x = v;
+                    if (x < 0.0) {
+                        _ = sb.append(self.arena, '-');
+                        x = -x;
+                    }
+                    const ip_f = freestandingFloor(x);
+                    var frac = x - ip_f;
+                    const scale = freestandingPow(10.0, @floatFromInt(digits));
+                    const rounded_frac = freestandingFloor(frac * scale + 0.5);
+                    var ip_val = ip_f;
+                    var rf_val = rounded_frac;
+                    if (rf_val >= scale) {
+                        ip_val += 1.0;
+                        rf_val -= scale;
+                    }
+                    var ibuf: [32]u8 = undefined;
+                    _ = sb.appendSlice(self.arena, formatF64Freestanding(ip_val, &ibuf));
+                    if (digits > 0) {
+                        _ = sb.append(self.arena, '.');
+                        var fbuf: [32]u8 = undefined;
+                        var rem_i: u64 = @intFromFloat(rf_val);
+                        var k: usize = digits;
+                        while (k > 0) : (k -= 1) {
+                            fbuf[k - 1] = @as(u8, @intCast(rem_i % 10)) + '0';
+                            rem_i /= 10;
+                        }
+                        _ = sb.appendSlice(self.arena, fbuf[0..digits]);
+                    }
+                }
                 out_val.* = self.makeString(sb.items);
                 return true;
             }
@@ -1736,33 +2204,115 @@ pub const JsRuntime = struct {
             }
         }
 
+        // Date methods (instances carry `_ms` on `date_proto`)
+        if (JsObject.isObject(&self.heap, ref)) {
+            const ms_v = JsObject.getOwnProp(&self.heap, &self.shapes, ref, self.atoms.lookup("_ms") orelse .none);
+            if (ms_v) |mv| {
+                const ms = self.toNumber(mv);
+                if (std.mem.eql(u8, prop_name, "getTime") or std.mem.eql(u8, prop_name, "valueOf")) {
+                    out_val.* = fromNumber(ms);
+                    return true;
+                }
+                if (std.mem.eql(u8, prop_name, "setTime")) {
+                    const nv = if (args.len >= 1) self.toNumber(args[0]) else std.math.nan(f64);
+                    _ = self.setPropStr(ref, "_ms", fromNumber(nv));
+                    out_val.* = fromNumber(nv);
+                    return true;
+                }
+                if (std.mem.eql(u8, prop_name, "getTimezoneOffset")) {
+                    out_val.* = DynVal.fromInt32(0);
+                    return true;
+                }
+                if (std.mem.eql(u8, prop_name, "toISOString") or std.mem.eql(u8, prop_name, "toJSON")) {
+                    var ibuf: [64]u8 = undefined;
+                    if (formatIsoDate(ms, &ibuf)) |iso| {
+                        out_val.* = self.makeString(iso);
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "toJSON")) {
+                        out_val.* = DynVal.null_val;
+                        return true;
+                    }
+                    out_val.* = self.makeString("Invalid Date");
+                    return true;
+                }
+                if (std.mem.eql(u8, prop_name, "toUTCString") or std.mem.eql(u8, prop_name, "toString")) {
+                    var ibuf: [64]u8 = undefined;
+                    if (formatIsoDate(ms, &ibuf)) |iso| {
+                        out_val.* = self.makeString(iso);
+                    } else {
+                        out_val.* = self.makeString("Invalid Date");
+                    }
+                    return true;
+                }
+                if (decomposeMsUtc(ms)) |dp| {
+                    if (std.mem.eql(u8, prop_name, "getUTCFullYear") or std.mem.eql(u8, prop_name, "getFullYear")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.year));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCMonth") or std.mem.eql(u8, prop_name, "getMonth")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.month - 1));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCDate") or std.mem.eql(u8, prop_name, "getDate")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.day));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCDay") or std.mem.eql(u8, prop_name, "getDay")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.weekday));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCHours") or std.mem.eql(u8, prop_name, "getHours")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.hour));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCMinutes") or std.mem.eql(u8, prop_name, "getMinutes")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.minute));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCSeconds") or std.mem.eql(u8, prop_name, "getSeconds")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.second));
+                        return true;
+                    }
+                    if (std.mem.eql(u8, prop_name, "getUTCMilliseconds") or std.mem.eql(u8, prop_name, "getMilliseconds")) {
+                        out_val.* = DynVal.fromInt32(@intCast(dp.ms));
+                        return true;
+                    }
+                }
+            }
+        }
+
         // Promise methods
         if (JsPromise.isPromise(&self.heap, ref)) {
-            if (std.mem.eql(u8, prop_name, "then") or std.mem.eql(u8, prop_name, "catch")) {
+            if (std.mem.eql(u8, prop_name, "then") or std.mem.eql(u8, prop_name, "catch") or std.mem.eql(u8, prop_name, "finally")) {
                 const is_catch = std.mem.eql(u8, prop_name, "catch");
-                const on_f = if (!is_catch and args.len >= 1) args[0] else DynVal.undefined_val;
-                const on_r = if (is_catch and args.len >= 1) args[0] else if (!is_catch and args.len >= 2) args[1] else DynVal.undefined_val;
+                const is_finally = std.mem.eql(u8, prop_name, "finally");
+                const on_f = if (is_catch) DynVal.undefined_val else if (args.len >= 1) args[0] else DynVal.undefined_val;
+                const on_r = if (is_catch or is_finally) (if (args.len >= 1) args[0] else DynVal.undefined_val) else if (args.len >= 2) args[1] else DynVal.undefined_val;
                 const next_p = JsPromise.alloc(&self.heap) orelse return false;
+                const f_info = JsArray.alloc(&self.heap, 4) orelse return false;
+                _ = JsArray.push(&self.heap, self.arena, f_info, DynVal.fromGcRef(next_p));
+                _ = JsArray.push(&self.heap, self.arena, f_info, on_f);
+                _ = JsArray.push(&self.heap, self.arena, f_info, DynVal.true_val);
+                _ = JsArray.push(&self.heap, self.arena, f_info, DynVal.fromBool(is_finally));
+                const f_react = JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(f_info)) orelse return false;
+                const r_info = JsArray.alloc(&self.heap, 4) orelse return false;
+                _ = JsArray.push(&self.heap, self.arena, r_info, DynVal.fromGcRef(next_p));
+                _ = JsArray.push(&self.heap, self.arena, r_info, on_r);
+                _ = JsArray.push(&self.heap, self.arena, r_info, DynVal.false_val);
+                _ = JsArray.push(&self.heap, self.arena, r_info, DynVal.fromBool(is_finally));
+                const r_react = JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(r_info)) orelse return false;
+
                 const st = JsPromise.state(&self.heap, ref);
                 const val = JsPromise.value(&self.heap, ref);
                 if (st == JsPromise.STATE_FULFILLED) {
-                    if (on_f.isNonNullGcRef()) {
-                        _ = self.microtasks.append(self.arena, .{ .cb = on_f, .arg = val });
-                    }
-                    _ = JsPromise.settle(&self.heap, self.arena, next_p, JsPromise.STATE_FULFILLED, val);
+                    _ = self.microtasks.append(self.arena, .{ .cb = DynVal.fromGcRef(f_react), .arg = val });
                 } else if (st == JsPromise.STATE_REJECTED) {
-                    if (on_r.isNonNullGcRef()) {
-                        _ = self.microtasks.append(self.arena, .{ .cb = on_r, .arg = val });
-                    }
-                    _ = JsPromise.settle(&self.heap, self.arena, next_p, JsPromise.STATE_REJECTED, val);
+                    _ = self.microtasks.append(self.arena, .{ .cb = DynVal.fromGcRef(r_react), .arg = val });
                 } else {
                     if (JsObject.slotSlice(&self.heap, ref)) |slots| {
-                        if (on_f.isNonNullGcRef()) {
-                            if (slots[2].asGcRef()) |fa| _ = JsArray.push(&self.heap, self.arena, fa, on_f);
-                        }
-                        if (on_r.isNonNullGcRef()) {
-                            if (slots[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, on_r);
-                        }
+                        if (slots[2].asGcRef()) |fa| _ = JsArray.push(&self.heap, self.arena, fa, DynVal.fromGcRef(f_react));
+                        if (slots[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, DynVal.fromGcRef(r_react));
                     }
                 }
                 out_val.* = DynVal.fromGcRef(next_p);
@@ -2387,7 +2937,7 @@ pub const JsRuntime = struct {
 
     pub fn drainMicrotasks(self: *JsRuntime) void {
         var guard: u32 = 0;
-        while (self.microtasks.items.len > 0 and guard < 1024) : (guard += 1) {
+        while (self.microtasks.items.len > 0 and guard < 65536) : (guard += 1) {
             const mt = self.microtasks.items[0];
             // Shift queue left (FIFO microtask order)
             const rem = self.microtasks.items.len - 1;
@@ -2669,19 +3219,188 @@ pub const JsRuntime = struct {
                 return .completed;
             },
             NATIVE_JSON_PARSE => {
-                if (args.len < 1) return .trap;
+                if (args.len < 1) {
+                    const err_o = JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)) orelse return .trap;
+                    _ = self.setPropStr(err_o, "name", self.makeString("SyntaxError"));
+                    _ = self.setPropStr(err_o, "message", self.makeString("Unexpected end of JSON input"));
+                    return self.throwException(DynVal.fromGcRef(err_o));
+                }
                 var sbuf: arena_mod.PalVec(u8) = .{};
                 defer sbuf.deinit(self.arena);
                 self.formatValue(args[0], &sbuf);
-                // JSON is a strict subset of JS expression syntax: compile `(<json>)` via SRK!
-                var wrapped: arena_mod.PalVec(u8) = .{};
-                defer wrapped.deinit(self.arena);
-                _ = wrapped.append(self.arena, '(');
-                _ = wrapped.appendSlice(self.arena, sbuf.items);
-                _ = wrapped.append(self.arena, ')');
-                const ev = self.evalScript(wrapped.items);
-                if (ev.isErr()) return .trap;
-                out_val.* = .{ .bits = ev.ok };
+                const StrictJsonParser = struct {
+                    rt: *JsRuntime,
+                    src: []const u8,
+                    pos: usize = 0,
+
+                    fn skipWs(p: *@This()) void {
+                        while (p.pos < p.src.len) {
+                            switch (p.src[p.pos]) {
+                                ' ', '\t', '\r', '\n' => p.pos += 1,
+                                else => break,
+                            }
+                        }
+                    }
+
+                    fn parseString(p: *@This()) ?[]u8 {
+                        if (p.pos >= p.src.len or p.src[p.pos] != '"') return null;
+                        p.pos += 1;
+                        var out: arena_mod.PalVec(u8) = .{};
+                        while (p.pos < p.src.len) {
+                            const c = p.src[p.pos];
+                            p.pos += 1;
+                            if (c == '"') return out.items;
+                            if (c < 0x20) {
+                                out.deinit(p.rt.arena);
+                                return null;
+                            }
+                            if (c == '\\') {
+                                if (p.pos >= p.src.len) {
+                                    out.deinit(p.rt.arena);
+                                    return null;
+                                }
+                                const e = p.src[p.pos];
+                                p.pos += 1;
+                                switch (e) {
+                                    '"', '\\', '/' => _ = out.append(p.rt.arena, e),
+                                    'b' => _ = out.append(p.rt.arena, 0x08),
+                                    'f' => _ = out.append(p.rt.arena, 0x0c),
+                                    'n' => _ = out.append(p.rt.arena, '\n'),
+                                    'r' => _ = out.append(p.rt.arena, '\r'),
+                                    't' => _ = out.append(p.rt.arena, '\t'),
+                                    'u' => {
+                                        if (p.pos + 4 > p.src.len) {
+                                            out.deinit(p.rt.arena);
+                                            return null;
+                                        }
+                                        const cp = std.fmt.parseInt(u21, p.src[p.pos .. p.pos + 4], 16) catch {
+                                            out.deinit(p.rt.arena);
+                                            return null;
+                                        };
+                                        p.pos += 4;
+                                        var ubuf: [4]u8 = undefined;
+                                        const ul = std.unicode.utf8Encode(cp, &ubuf) catch 0;
+                                        if (ul > 0) _ = out.appendSlice(p.rt.arena, ubuf[0..ul]);
+                                    },
+                                    else => {
+                                        out.deinit(p.rt.arena);
+                                        return null;
+                                    },
+                                }
+                            } else {
+                                _ = out.append(p.rt.arena, c);
+                            }
+                        }
+                        out.deinit(p.rt.arena);
+                        return null;
+                    }
+
+                    fn parseValue(p: *@This(), depth: u32) ?DynVal {
+                        if (depth > 128) return null;
+                        p.skipWs();
+                        if (p.pos >= p.src.len) return null;
+                        const ch = p.src[p.pos];
+                        if (ch == '{') {
+                            p.pos += 1;
+                            const obj = JsObject.allocWithProto(&p.rt.heap, 8, DynVal.fromGcRef(p.rt.object_proto)) orelse return null;
+                            p.skipWs();
+                            if (p.pos < p.src.len and p.src[p.pos] == '}') {
+                                p.pos += 1;
+                                return DynVal.fromGcRef(obj);
+                            }
+                            while (true) {
+                                p.skipWs();
+                                const key = p.parseString() orelse return null;
+                                defer p.rt.arena.freeSlice(key);
+                                p.skipWs();
+                                if (p.pos >= p.src.len or p.src[p.pos] != ':') return null;
+                                p.pos += 1;
+                                const val = p.parseValue(depth + 1) orelse return null;
+                                _ = p.rt.setPropStr(obj, key, val);
+                                p.skipWs();
+                                if (p.pos >= p.src.len) return null;
+                                if (p.src[p.pos] == '}') {
+                                    p.pos += 1;
+                                    return DynVal.fromGcRef(obj);
+                                }
+                                if (p.src[p.pos] != ',') return null;
+                                p.pos += 1;
+                            }
+                        }
+                        if (ch == '[') {
+                            p.pos += 1;
+                            const arr = JsArray.alloc(&p.rt.heap, 4) orelse return null;
+                            p.skipWs();
+                            if (p.pos < p.src.len and p.src[p.pos] == ']') {
+                                p.pos += 1;
+                                return DynVal.fromGcRef(arr);
+                            }
+                            while (true) {
+                                const val = p.parseValue(depth + 1) orelse return null;
+                                _ = JsArray.push(&p.rt.heap, p.rt.arena, arr, val);
+                                p.skipWs();
+                                if (p.pos >= p.src.len) return null;
+                                if (p.src[p.pos] == ']') {
+                                    p.pos += 1;
+                                    return DynVal.fromGcRef(arr);
+                                }
+                                if (p.src[p.pos] != ',') return null;
+                                p.pos += 1;
+                            }
+                        }
+                        if (ch == '"') {
+                            const s = p.parseString() orelse return null;
+                            defer p.rt.arena.freeSlice(s);
+                            return p.rt.makeString(s);
+                        }
+                        if (std.mem.startsWith(u8, p.src[p.pos..], "true")) {
+                            p.pos += 4;
+                            return DynVal.true_val;
+                        }
+                        if (std.mem.startsWith(u8, p.src[p.pos..], "false")) {
+                            p.pos += 5;
+                            return DynVal.false_val;
+                        }
+                        if (std.mem.startsWith(u8, p.src[p.pos..], "null")) {
+                            p.pos += 4;
+                            return DynVal.null_val;
+                        }
+                        if (ch == '-' or (ch >= '0' and ch <= '9')) {
+                            const start = p.pos;
+                            if (p.src[p.pos] == '-') p.pos += 1;
+                            if (p.pos >= p.src.len or p.src[p.pos] < '0' or p.src[p.pos] > '9') return null;
+                            if (p.src[p.pos] == '0') {
+                                p.pos += 1;
+                            } else {
+                                while (p.pos < p.src.len and p.src[p.pos] >= '0' and p.src[p.pos] <= '9') : (p.pos += 1) {}
+                            }
+                            if (p.pos < p.src.len and p.src[p.pos] == '.') {
+                                p.pos += 1;
+                                if (p.pos >= p.src.len or p.src[p.pos] < '0' or p.src[p.pos] > '9') return null;
+                                while (p.pos < p.src.len and p.src[p.pos] >= '0' and p.src[p.pos] <= '9') : (p.pos += 1) {}
+                            }
+                            if (p.pos < p.src.len and (p.src[p.pos] == 'e' or p.src[p.pos] == 'E')) {
+                                p.pos += 1;
+                                if (p.pos < p.src.len and (p.src[p.pos] == '+' or p.src[p.pos] == '-')) p.pos += 1;
+                                if (p.pos >= p.src.len or p.src[p.pos] < '0' or p.src[p.pos] > '9') return null;
+                                while (p.pos < p.src.len and p.src[p.pos] >= '0' and p.src[p.pos] <= '9') : (p.pos += 1) {}
+                            }
+                            const n = lex_mod.parseFloatFreestanding(p.src[start..p.pos]) orelse return null;
+                            return fromNumber(n);
+                        }
+                        return null;
+                    }
+                };
+                var jp: StrictJsonParser = .{ .rt = self, .src = sbuf.items };
+                const parsed_opt = jp.parseValue(0);
+                jp.skipWs();
+                if (parsed_opt == null or jp.pos != jp.src.len) {
+                    const err_o = JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)) orelse return .trap;
+                    _ = self.setPropStr(err_o, "name", self.makeString("SyntaxError"));
+                    _ = self.setPropStr(err_o, "message", self.makeString("Unexpected token in JSON"));
+                    return self.throwException(DynVal.fromGcRef(err_o));
+                }
+                out_val.* = parsed_opt.?;
                 return .completed;
             },
             NATIVE_MATH_FLOOR => {
@@ -2727,13 +3446,11 @@ pub const JsRuntime = struct {
                 var sbuf: arena_mod.PalVec(u8) = .{};
                 defer sbuf.deinit(self.arena);
                 if (args.len >= 1) self.formatValue(args[0], &sbuf);
-                const tr = std.mem.trim(u8, sbuf.items, " \t\r\n");
-                const radix: u8 = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) @intCast(@max(2, @min(36, @as(i32, @intFromFloat(self.toNumber(args[1])))))) else 10;
-                const parsed = std.fmt.parseInt(i64, tr, radix) catch {
-                    out_val.* = DynVal.fromFloat(std.math.nan(f64));
-                    return .completed;
-                };
-                out_val.* = fromNumber(@floatFromInt(parsed));
+                const radix_i: i32 = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits)
+                    @intFromFloat(freestandingTrunc(self.toNumber(args[1])))
+                else
+                    0;
+                out_val.* = fromNumber(parseIntPrefix(sbuf.items, radix_i));
                 return .completed;
             },
             NATIVE_STRING_CTOR => {
@@ -2767,20 +3484,29 @@ pub const JsRuntime = struct {
                 out_val.* = DynVal.fromBool(b);
                 return .completed;
             },
-            NATIVE_ERROR_CTOR, NATIVE_TYPE_ERROR_CTOR, NATIVE_RANGE_ERROR_CTOR, NATIVE_SYNTAX_ERROR_CTOR, NATIVE_REF_ERROR_CTOR => {
+            NATIVE_ERROR_CTOR, NATIVE_TYPE_ERROR_CTOR, NATIVE_RANGE_ERROR_CTOR, NATIVE_SYNTAX_ERROR_CTOR, NATIVE_REF_ERROR_CTOR, NATIVE_URI_ERROR_CTOR, NATIVE_EVAL_ERROR_CTOR, NATIVE_AGGREGATE_ERROR_CTOR => {
                 const ename: []const u8 = switch (nid) {
                     NATIVE_TYPE_ERROR_CTOR => "TypeError",
                     NATIVE_RANGE_ERROR_CTOR => "RangeError",
                     NATIVE_SYNTAX_ERROR_CTOR => "SyntaxError",
                     NATIVE_REF_ERROR_CTOR => "ReferenceError",
+                    NATIVE_URI_ERROR_CTOR => "URIError",
+                    NATIVE_EVAL_ERROR_CTOR => "EvalError",
+                    NATIVE_AGGREGATE_ERROR_CTOR => "AggregateError",
                     else => "Error",
                 };
+                const is_agg = (nid == NATIVE_AGGREGATE_ERROR_CTOR);
+                const msg_arg_idx: usize = if (is_agg) 1 else 0;
                 const obj = JsObject.allocWithProto(&self.heap, 6, DynVal.fromGcRef(self.error_proto)) orelse return .trap;
                 _ = self.setPropStr(obj, "name", self.makeString(ename));
+                if (is_agg) {
+                    const errs_arr = if (args.len >= 1 and args[0].isNonNullGcRef()) args[0] else DynVal.fromGcRef(JsArray.alloc(&self.heap, 2) orelse return .trap);
+                    _ = self.setPropStr(obj, "errors", errs_arr);
+                }
                 var mbuf: arena_mod.PalVec(u8) = .{};
                 defer mbuf.deinit(self.arena);
-                if (args.len >= 1 and args[0].bits != DynVal.undefined_val.bits) {
-                    self.formatValue(args[0], &mbuf);
+                if (args.len > msg_arg_idx and args[msg_arg_idx].bits != DynVal.undefined_val.bits) {
+                    self.formatValue(args[msg_arg_idx], &mbuf);
                 }
                 _ = self.setPropStr(obj, "message", self.makeString(mbuf.items));
                 var stbuf: arena_mod.PalVec(u8) = .{};
@@ -2789,6 +3515,20 @@ pub const JsRuntime = struct {
                 if (mbuf.items.len > 0) {
                     _ = stbuf.appendSlice(self.arena, ": ");
                     _ = stbuf.appendSlice(self.arena, mbuf.items);
+                }
+                if (self.active_fiber) |fiber| {
+                    var cur = fiber.top_frame;
+                    var depth: u32 = 0;
+                    while (cur != null and depth < 16) : (depth += 1) {
+                        const fr = cur.?;
+                        _ = stbuf.appendSlice(self.arena, "\n    at fn#");
+                        var nbuf: [24]u8 = undefined;
+                        _ = stbuf.appendSlice(self.arena, formatI64Freestanding(fr.func.id, &nbuf));
+                        _ = stbuf.appendSlice(self.arena, " (pc=");
+                        _ = stbuf.appendSlice(self.arena, formatI64Freestanding(fr.pc, &nbuf));
+                        _ = stbuf.append(self.arena, ')');
+                        cur = fr.parent;
+                    }
                 }
                 _ = self.setPropStr(obj, "stack", self.makeString(stbuf.items));
                 out_val.* = DynVal.fromGcRef(obj);
@@ -2944,6 +3684,71 @@ pub const JsRuntime = struct {
                 out_val.* = DynVal.fromGcRef(p_ref);
                 return .completed;
             },
+            NATIVE_PROMISE_REACT => {
+                const info = this_val.asGcRef() orelse return .completed;
+                const next_p = JsArray.getElem(&self.heap, info, 0).asGcRef() orelse return .completed;
+                const cb = JsArray.getElem(&self.heap, info, 1);
+                const is_fulfill = self.isTruthy(JsArray.getElem(&self.heap, info, 2));
+                const is_finally = self.isTruthy(JsArray.getElem(&self.heap, info, 3));
+                const val = if (args.len >= 1) args[0] else DynVal.undefined_val;
+                if (!cb.isNonNullGcRef()) {
+                    self.settlePromiseAndQueue(next_p, is_fulfill, val);
+                    out_val.* = DynVal.undefined_val;
+                    return .completed;
+                }
+                const prev_exc = self.has_exception;
+                const prev_exc_val = self.last_exception;
+                self.has_exception = false;
+                var cb_out: DynVal = DynVal.undefined_val;
+                const call_args = if (is_finally) &[_]DynVal{} else &[_]DynVal{val};
+                const st = self.invokeCallableSync(cb, DynVal.undefined_val, call_args, &cb_out);
+                const threw = (st == .trap or self.has_exception);
+                const thrown_val = self.last_exception;
+                self.has_exception = prev_exc;
+                self.last_exception = prev_exc_val;
+                if (threw) {
+                    self.settlePromiseAndQueue(next_p, false, thrown_val);
+                } else if (is_finally) {
+                    self.settlePromiseAndQueue(next_p, is_fulfill, val);
+                } else if (cb_out.asGcRef()) |cr| {
+                    if (JsPromise.isPromise(&self.heap, cr)) {
+                        const cst = JsPromise.state(&self.heap, cr);
+                        if (cst == JsPromise.STATE_FULFILLED) {
+                            self.settlePromiseAndQueue(next_p, true, JsPromise.value(&self.heap, cr));
+                        } else if (cst == JsPromise.STATE_REJECTED) {
+                            self.settlePromiseAndQueue(next_p, false, JsPromise.value(&self.heap, cr));
+                        } else {
+                            // Forward settlement of inner pending promise `cr` -> `next_p`.
+                            const f_i = JsArray.alloc(&self.heap, 4) orelse return .completed;
+                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.fromGcRef(next_p));
+                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.undefined_val);
+                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.true_val);
+                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.false_val);
+                            const r_i = JsArray.alloc(&self.heap, 4) orelse return .completed;
+                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.fromGcRef(next_p));
+                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.undefined_val);
+                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.false_val);
+                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.false_val);
+                            if (JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(f_i))) |fr| {
+                                if (JsObject.slotSlice(&self.heap, cr)) |sl| {
+                                    if (sl[2].asGcRef()) |fa| _ = JsArray.push(&self.heap, self.arena, fa, DynVal.fromGcRef(fr));
+                                }
+                            }
+                            if (JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(r_i))) |rr| {
+                                if (JsObject.slotSlice(&self.heap, cr)) |sl| {
+                                    if (sl[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, DynVal.fromGcRef(rr));
+                                }
+                            }
+                        }
+                    } else {
+                        self.settlePromiseAndQueue(next_p, true, cb_out);
+                    }
+                } else {
+                    self.settlePromiseAndQueue(next_p, true, cb_out);
+                }
+                out_val.* = DynVal.undefined_val;
+                return .completed;
+            },
             NATIVE_PROMISE_SETTLE_FULFILL, NATIVE_PROMISE_SETTLE_REJECT => {
                 if (this_val.asGcRef()) |p_ref| {
                     const v = if (args.len >= 1) args[0] else DynVal.undefined_val;
@@ -3079,13 +3884,19 @@ pub const JsRuntime = struct {
                 return .completed;
             },
             NATIVE_IS_NAN => {
-                const x = if (args.len >= 1) self.toNumber(args[0]) else std.math.nan(f64);
+                if (args.len < 1) {
+                    out_val.* = DynVal.true_val;
+                    return .completed;
+                }
+                const x = self.toNumber(args[0]);
                 out_val.* = DynVal.fromBool(std.math.isNan(x));
                 return .completed;
             },
             NATIVE_PARSE_FLOAT => {
-                const x = if (args.len >= 1) self.toNumber(args[0]) else std.math.nan(f64);
-                out_val.* = fromNumber(x);
+                var sbuf: arena_mod.PalVec(u8) = .{};
+                defer sbuf.deinit(self.arena);
+                if (args.len >= 1) self.formatValue(args[0], &sbuf);
+                out_val.* = fromNumber(parseFloatPrefix(sbuf.items));
                 return .completed;
             },
             NATIVE_BUFFER_BYTE_LENGTH => {
@@ -3359,6 +4170,24 @@ pub const JsRuntime = struct {
                                 const one = [_]u8{ch};
                                 _ = JsArray.push(&self.heap, self.arena, arr, self.makeString(&one));
                             }
+                        } else if (JsMap.keysArr(&self.heap, sr)) |ka| {
+                            if (JsMap.valsArr(&self.heap, sr)) |va| {
+                                const len = JsArray.length(&self.heap, ka);
+                                for (0..len) |i| {
+                                    const pair = JsArray.alloc(&self.heap, 2) orelse return .trap;
+                                    _ = JsArray.push(&self.heap, self.arena, pair, JsArray.getElem(&self.heap, ka, @intCast(i)));
+                                    _ = JsArray.push(&self.heap, self.arena, pair, JsArray.getElem(&self.heap, va, @intCast(i)));
+                                    _ = JsArray.push(&self.heap, self.arena, arr, DynVal.fromGcRef(pair));
+                                }
+                            }
+                        } else if (JsObject.isObject(&self.heap, sr)) {
+                            const lv = self.getPropStr(sr, "length");
+                            const len_i: i32 = if (lv.bits != DynVal.undefined_val.bits) @intFromFloat(@max(0.0, freestandingTrunc(self.toNumber(lv)))) else 0;
+                            const len: u32 = @intCast(@min(len_i, 1_000_000));
+                            for (0..len) |i| {
+                                var ibuf: [16]u8 = undefined;
+                                _ = JsArray.push(&self.heap, self.arena, arr, self.getPropStr(sr, formatI64Freestanding(@intCast(i), &ibuf)));
+                            }
                         }
                     }
                 }
@@ -3399,12 +4228,16 @@ pub const JsRuntime = struct {
                     out_val.* = DynVal.false_val;
                     return .completed;
                 }
+                if (nid == NATIVE_NUMBER_IS_FINITE and args[0].asInt32() == null and args[0].asFloat() == null) {
+                    out_val.* = DynVal.false_val;
+                    return .completed;
+                }
                 const x = self.toNumber(args[0]);
                 out_val.* = DynVal.fromBool(!std.math.isNan(x) and !std.math.isInf(x));
                 return .completed;
             },
             NATIVE_NUMBER_IS_INTEGER => {
-                if (args.len < 1) {
+                if (args.len < 1 or (args[0].asInt32() == null and args[0].asFloat() == null)) {
                     out_val.* = DynVal.false_val;
                     return .completed;
                 }
@@ -3498,14 +4331,156 @@ pub const JsRuntime = struct {
                 return .completed;
             },
             NATIVE_DATE_CTOR => {
-                const obj = JsObject.alloc(&self.heap, 4) orelse return .trap;
-                const ms: f64 = if (args.len >= 1) self.toNumber(args[0]) else 1700000000000.0;
+                const obj = JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.date_proto)) orelse return .trap;
+                var ms: f64 = undefined;
+                if (args.len == 0) {
+                    ms = self.currentTimeMs();
+                } else if (args.len == 1) {
+                    if (args[0].asGcRef()) |sr| {
+                        if (JsString.bytes(&self.heap, sr)) |s| {
+                            ms = parseIsoDate(s);
+                        } else {
+                            ms = self.toNumber(args[0]);
+                        }
+                    } else {
+                        ms = self.toNumber(args[0]);
+                    }
+                } else {
+                    const y_raw: i64 = @intFromFloat(freestandingTrunc(self.toNumber(args[0])));
+                    const y: i64 = if (y_raw >= 0 and y_raw <= 99) 1900 + y_raw else y_raw;
+                    const mo: i64 = @intFromFloat(freestandingTrunc(self.toNumber(args[1])));
+                    const d: i64 = if (args.len >= 3) @intFromFloat(freestandingTrunc(self.toNumber(args[2]))) else 1;
+                    const h: i64 = if (args.len >= 4) @intFromFloat(freestandingTrunc(self.toNumber(args[3]))) else 0;
+                    const mi: i64 = if (args.len >= 5) @intFromFloat(freestandingTrunc(self.toNumber(args[4]))) else 0;
+                    const sc: i64 = if (args.len >= 6) @intFromFloat(freestandingTrunc(self.toNumber(args[5]))) else 0;
+                    const ml: i64 = if (args.len >= 7) @intFromFloat(freestandingTrunc(self.toNumber(args[6]))) else 0;
+                    ms = @floatFromInt(daysFromCivil(y, mo + 1, d) * 86_400_000 + h * 3_600_000 + mi * 60_000 + sc * 1_000 + ml);
+                }
                 _ = self.setPropStr(obj, "_ms", fromNumber(ms));
                 out_val.* = DynVal.fromGcRef(obj);
                 return .completed;
             },
             NATIVE_DATE_NOW => {
-                out_val.* = DynVal.fromFloat(1700000000000.0);
+                out_val.* = fromNumber(self.currentTimeMs());
+                return .completed;
+            },
+            NATIVE_DATE_PARSE => {
+                if (args.len < 1) {
+                    out_val.* = DynVal.fromFloat(std.math.nan(f64));
+                    return .completed;
+                }
+                var sbuf: arena_mod.PalVec(u8) = .{};
+                defer sbuf.deinit(self.arena);
+                self.formatValue(args[0], &sbuf);
+                out_val.* = fromNumber(parseIsoDate(sbuf.items));
+                return .completed;
+            },
+            NATIVE_DATE_UTC => {
+                if (args.len == 0) {
+                    out_val.* = DynVal.fromFloat(std.math.nan(f64));
+                    return .completed;
+                }
+                const y_raw: i64 = @intFromFloat(freestandingTrunc(self.toNumber(args[0])));
+                const y: i64 = if (y_raw >= 0 and y_raw <= 99) 1900 + y_raw else y_raw;
+                const mo: i64 = if (args.len >= 2) @intFromFloat(freestandingTrunc(self.toNumber(args[1]))) else 0;
+                const d: i64 = if (args.len >= 3) @intFromFloat(freestandingTrunc(self.toNumber(args[2]))) else 1;
+                const h: i64 = if (args.len >= 4) @intFromFloat(freestandingTrunc(self.toNumber(args[3]))) else 0;
+                const mi: i64 = if (args.len >= 5) @intFromFloat(freestandingTrunc(self.toNumber(args[4]))) else 0;
+                const sc: i64 = if (args.len >= 6) @intFromFloat(freestandingTrunc(self.toNumber(args[5]))) else 0;
+                const ml: i64 = if (args.len >= 7) @intFromFloat(freestandingTrunc(self.toNumber(args[6]))) else 0;
+                const ms: f64 = @floatFromInt(daysFromCivil(y, mo + 1, d) * 86_400_000 + h * 3_600_000 + mi * 60_000 + sc * 1_000 + ml);
+                out_val.* = fromNumber(ms);
+                return .completed;
+            },
+            NATIVE_ENCODE_URI => {
+                var sbuf: arena_mod.PalVec(u8) = .{};
+                defer sbuf.deinit(self.arena);
+                if (args.len >= 1) self.formatValue(args[0], &sbuf);
+                var out_s: arena_mod.PalVec(u8) = .{};
+                defer out_s.deinit(self.arena);
+                const hex = "0123456789ABCDEF";
+                for (sbuf.items) |ch| {
+                    const safe = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or
+                        std.mem.indexOfScalar(u8, "-_.!~*'();,/?:@&=+$#", ch) != null;
+                    if (safe) {
+                        _ = out_s.append(self.arena, ch);
+                    } else {
+                        _ = out_s.append(self.arena, '%');
+                        _ = out_s.append(self.arena, hex[ch >> 4]);
+                        _ = out_s.append(self.arena, hex[ch & 0xF]);
+                    }
+                }
+                out_val.* = self.makeString(out_s.items);
+                return .completed;
+            },
+            NATIVE_DECODE_URI => {
+                var sbuf: arena_mod.PalVec(u8) = .{};
+                defer sbuf.deinit(self.arena);
+                if (args.len >= 1) self.formatValue(args[0], &sbuf);
+                var out_s: arena_mod.PalVec(u8) = .{};
+                defer out_s.deinit(self.arena);
+                var i: usize = 0;
+                while (i < sbuf.items.len) {
+                    if (sbuf.items[i] == '%' and i + 2 < sbuf.items.len) {
+                        const h1 = std.fmt.charToDigit(sbuf.items[i + 1], 16) catch 255;
+                        const h2 = std.fmt.charToDigit(sbuf.items[i + 2], 16) catch 255;
+                        if (h1 < 16 and h2 < 16) {
+                            const b: u8 = (h1 << 4) | h2;
+                            if (std.mem.indexOfScalar(u8, ";,/?:@&=+$#", b) != null) {
+                                _ = out_s.appendSlice(self.arena, sbuf.items[i .. i + 3]);
+                            } else {
+                                _ = out_s.append(self.arena, b);
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    _ = out_s.append(self.arena, sbuf.items[i]);
+                    i += 1;
+                }
+                out_val.* = self.makeString(out_s.items);
+                return .completed;
+            },
+            NATIVE_MATH_EXT => {
+                const id = this_val.asInt32() orelse 0;
+                const x = if (args.len >= 1) self.toNumber(args[0]) else std.math.nan(f64);
+                const y = if (args.len >= 2) self.toNumber(args[1]) else std.math.nan(f64);
+                const res: f64 = switch (id) {
+                    1 => @sin(x),
+                    2 => @cos(x),
+                    3 => @tan(x),
+                    4 => std.math.asin(x),
+                    5 => std.math.acos(x),
+                    6 => std.math.atan(x),
+                    7 => std.math.atan2(x, y),
+                    8 => @exp(x),
+                    9 => std.math.expm1(x),
+                    10 => @log(x),
+                    11 => std.math.log1p(x),
+                    12 => @log2(x),
+                    13 => @log10(x),
+                    14 => std.math.cbrt(x),
+                    15 => blk_h: {
+                        var sum: f64 = 0.0;
+                        for (args) |ha| {
+                            const hv = self.toNumber(ha);
+                            sum += hv * hv;
+                        }
+                        break :blk_h @sqrt(sum);
+                    },
+                    16 => blk_i: {
+                        const a: i32 = @intFromFloat(freestandingTrunc(x));
+                        const b: i32 = @intFromFloat(freestandingTrunc(y));
+                        break :blk_i @floatFromInt(a *% b);
+                    },
+                    17 => blk_c: {
+                        const u: u32 = @bitCast(@as(i32, @intFromFloat(freestandingTrunc(x))));
+                        break :blk_c @floatFromInt(@clz(u));
+                    },
+                    18 => @as(f64, @floatCast(@as(f32, @floatCast(x)))),
+                    else => std.math.nan(f64),
+                };
+                out_val.* = fromNumber(res);
                 return .completed;
             },
             NATIVE_PROMISE_ALL => {
@@ -4357,28 +5332,53 @@ pub const JsRuntime = struct {
             },
             .cmp_strict_eq => out_val = DynVal.fromBool(self.strictEquals(dargs[0], dargs[1])),
             .cmp_strict_ne => out_val = DynVal.fromBool(!self.strictEquals(dargs[0], dargs[1])),
-            .cmp_eq => {
-                if ((dargs[0].bits == DynVal.null_val.bits or dargs[0].bits == DynVal.undefined_val.bits) and
-                    (dargs[1].bits == DynVal.null_val.bits or dargs[1].bits == DynVal.undefined_val.bits))
-                {
-                    out_val = DynVal.true_val;
-                } else {
-                    out_val = DynVal.fromBool(self.strictEquals(dargs[0], dargs[1]));
-                }
+            .cmp_eq, .cmp_ne => {
+                const eq = blk_eq: {
+                    const a = dargs[0];
+                    const b = dargs[1];
+                    if (self.strictEquals(a, b)) break :blk_eq true;
+                    const a_nullish = (a.bits == DynVal.null_val.bits or a.bits == DynVal.undefined_val.bits);
+                    const b_nullish = (b.bits == DynVal.null_val.bits or b.bits == DynVal.undefined_val.bits);
+                    if (a_nullish and b_nullish) break :blk_eq true;
+                    if (a_nullish or b_nullish) break :blk_eq false;
+                    const a_num = (a.asInt32() != null or a.asFloat() != null);
+                    const b_num = (b.asInt32() != null or b.asFloat() != null);
+                    const a_bool = (a.asBool() != null);
+                    const b_bool = (b.asBool() != null);
+                    const a_str = if (a.asGcRef()) |r| JsString.isString(&self.heap, r) else false;
+                    const b_str = if (b.asGcRef()) |r| JsString.isString(&self.heap, r) else false;
+                    if (a_bool or b_bool) break :blk_eq (self.toNumber(a) == self.toNumber(b));
+                    if ((a_num and b_str) or (a_str and b_num)) break :blk_eq (self.toNumber(a) == self.toNumber(b));
+                    break :blk_eq false;
+                };
+                out_val = DynVal.fromBool(if (op == .cmp_eq) eq else !eq);
             },
-            .cmp_ne => {
-                if ((dargs[0].bits == DynVal.null_val.bits or dargs[0].bits == DynVal.undefined_val.bits) and
-                    (dargs[1].bits == DynVal.null_val.bits or dargs[1].bits == DynVal.undefined_val.bits))
-                {
-                    out_val = DynVal.false_val;
-                } else {
-                    out_val = DynVal.fromBool(!self.strictEquals(dargs[0], dargs[1]));
-                }
+            .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                const res = blk_cmp: {
+                    const as = if (dargs[0].asGcRef()) |r| JsString.bytes(&self.heap, r) else null;
+                    const bs = if (dargs[1].asGcRef()) |r| JsString.bytes(&self.heap, r) else null;
+                    if (as != null and bs != null) {
+                        const ord = std.mem.order(u8, as.?, bs.?);
+                        break :blk_cmp switch (op) {
+                            .cmp_lt => ord == .lt,
+                            .cmp_le => ord != .gt,
+                            .cmp_gt => ord == .gt,
+                            .cmp_ge => ord != .lt,
+                            else => false,
+                        };
+                    }
+                    const an = self.toNumber(dargs[0]);
+                    const bn = self.toNumber(dargs[1]);
+                    break :blk_cmp switch (op) {
+                        .cmp_lt => an < bn,
+                        .cmp_le => an <= bn,
+                        .cmp_gt => an > bn,
+                        .cmp_ge => an >= bn,
+                        else => false,
+                    };
+                };
+                out_val = DynVal.fromBool(res);
             },
-            .cmp_lt => out_val = DynVal.fromBool(self.toNumber(dargs[0]) < self.toNumber(dargs[1])),
-            .cmp_le => out_val = DynVal.fromBool(self.toNumber(dargs[0]) <= self.toNumber(dargs[1])),
-            .cmp_gt => out_val = DynVal.fromBool(self.toNumber(dargs[0]) > self.toNumber(dargs[1])),
-            .cmp_ge => out_val = DynVal.fromBool(self.toNumber(dargs[0]) >= self.toNumber(dargs[1])),
             .op_in => {
                 const found = if (dargs[1].asGcRef()) |ref| blk: {
                     if (JsArray.isArray(&self.heap, ref)) {
@@ -5206,6 +6206,8 @@ pub const JsRuntime = struct {
             self.uint8_proto,
             self.error_proto,
             self.object_proto,
+            self.promise_proto,
+            self.date_proto,
             self.sym_iterator,
             self.sym_async_iterator,
             self.sym_to_primitive,
@@ -5384,6 +6386,8 @@ pub const JsRuntime = struct {
         rt.uint8_proto = @bitCast(r.readU64() orelse return null);
         rt.error_proto = @bitCast(r.readU64() orelse return null);
         rt.object_proto = @bitCast(r.readU64() orelse return null);
+        rt.promise_proto = @bitCast(r.readU64() orelse return null);
+        rt.date_proto = @bitCast(r.readU64() orelse return null);
         rt.sym_iterator = @bitCast(r.readU64() orelse return null);
         rt.sym_async_iterator = @bitCast(r.readU64() orelse return null);
         rt.sym_to_primitive = @bitCast(r.readU64() orelse return null);

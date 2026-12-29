@@ -917,6 +917,11 @@ pub const NodeGuest = struct {
         return any;
     }
 
+    fn handleNowMs(ctx: ?*anyopaque) f64 {
+        const self: *NodeGuest = @ptrCast(@alignCast(ctx.?));
+        return @floatFromInt(self.abi.get_time() / 1_000_000);
+    }
+
     pub fn init(
         arena: *arena_mod.PalArena,
         abi: *const pal_abi.PalAbiTable,
@@ -937,6 +942,12 @@ pub const NodeGuest = struct {
         self.rt.native_fn = handleNativeCall;
         self.rt.output_ctx = self;
         self.rt.output_fn = handleOutput;
+        self.rt.now_ms_ctx = self;
+        self.rt.now_ms_fn = handleNowMs;
+        var seed_bytes: [8]u8 = @splat(0);
+        abi.get_random(&seed_bytes, seed_bytes.len);
+        const seed = std.mem.readInt(u64, &seed_bytes, .little);
+        if (seed != 0) self.rt.rng_state = seed;
         return self;
     }
 
@@ -2941,8 +2952,12 @@ pub const NodeGuest = struct {
                 self.pending_io.kind = .mkdir_op;
                 self.abi.path_mkdir(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, mode);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "mkdir", self.pending_io.path_buf.items));
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
@@ -2953,12 +2968,19 @@ pub const NodeGuest = struct {
                 self.pending_io.path_buf.clearRetainingCapacity();
                 rt.formatValue(args[0], &self.pending_io.path_buf);
                 const fl: u32 = if (nid == NID_FS_RMDIR_SYNC) pal_abi.PATH_REMOVE_FLAG_DIR else if (nid == NID_FS_RM_SYNC and args.len >= 2 and rt.isTruthy(args[1])) pal_abi.PATH_REMOVE_FLAG_DIR else 0;
+                const force = (nid == NID_FS_RM_SYNC and args.len >= 3 and rt.isTruthy(args[2]));
                 self.pending_io.ov = .{};
                 self.pending_io.kind = if (nid == NID_FS_RMDIR_SYNC) .rmdir_op else .unlink_op;
                 self.abi.path_remove(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, fl);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed and !(force and err_code == pal_abi.ERROR_NOENT)) {
+                        return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, if (nid == NID_FS_RMDIR_SYNC) "rmdir" else "unlink", self.pending_io.path_buf.items));
+                    }
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
@@ -2974,8 +2996,12 @@ pub const NodeGuest = struct {
                 self.pending_io.kind = .rename_op;
                 self.abi.path_rename(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, self.pending_io.path2_buf.items.ptr, self.pending_io.path2_buf.items.len);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "rename", self.pending_io.path_buf.items));
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
@@ -3087,9 +3113,13 @@ pub const NodeGuest = struct {
                 self.pending_io.kind = .write_fd_op;
                 self.abi.write(&self.pending_io.ov, self.fds[fd], self.pending_io.data_buf.items.ptr, self.pending_io.data_buf.items.len);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     const res = self.pending_io.result_val;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "write", ""));
                     out_val.* = res;
                     return .completed;
                 }
@@ -3098,9 +3128,7 @@ pub const NodeGuest = struct {
             NID_FS_FSTAT_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "fstat", ""));
-                var empty_st: pal_abi.AbiStat = .{ .kind = 1, .mode = 0o100644 };
-                out_val.* = self.makeStatObj(&empty_st);
-                return .completed;
+                return rt.throwException(self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, "fstat", ""));
             },
             NID_FS_FTRUNCATE_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
@@ -3110,8 +3138,12 @@ pub const NodeGuest = struct {
                 self.pending_io.kind = .ftruncate_fd_op;
                 self.abi.handle_truncate(&self.pending_io.ov, self.fds[fd], sz);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "ftruncate", ""));
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
@@ -3131,8 +3163,12 @@ pub const NodeGuest = struct {
                 self.pending_io.kind = .mkdir_op;
                 self.abi.path_mkdir(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, 0o700);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "mkdtemp", self.pending_io.path_buf.items));
                     out_val.* = rt.makeString(self.pending_io.path_buf.items);
                     return .completed;
                 }
@@ -3168,8 +3204,12 @@ pub const NodeGuest = struct {
                 const fl: u32 = if (nid == NID_FS_SYMLINK_SYNC) 1 else 0;
                 self.abi.path_link(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, self.pending_io.path2_buf.items.ptr, self.pending_io.path2_buf.items.len, fl);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, if (nid == NID_FS_SYMLINK_SYNC) "symlink" else "link", self.pending_io.path_buf.items));
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
@@ -3184,8 +3224,12 @@ pub const NodeGuest = struct {
                 self.pending_io.kind = .chmod_op;
                 self.abi.path_chmod(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, mode);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "chmod", self.pending_io.path_buf.items));
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
@@ -3197,20 +3241,28 @@ pub const NodeGuest = struct {
                 rt.formatValue(args[0], &self.pending_io.path_buf);
                 const a_ms = rt.toNumber(args[1]);
                 const m_ms = rt.toNumber(args[2]);
+                const a_sec: i64 = @intFromFloat(@floor(a_ms / 1000.0));
+                const a_nsec: u32 = @intFromFloat(@max(0.0, (a_ms - @as(f64, @floatFromInt(a_sec)) * 1000.0) * 1_000_000.0));
+                const m_sec: i64 = @intFromFloat(@floor(m_ms / 1000.0));
+                const m_nsec: u32 = @intFromFloat(@max(0.0, (m_ms - @as(f64, @floatFromInt(m_sec)) * 1000.0) * 1_000_000.0));
                 self.pending_io.ov = .{};
                 self.pending_io.kind = .utimes_op;
-                self.abi.path_set_times(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, @intFromFloat(a_ms / 1000.0), 0, @intFromFloat(m_ms / 1000.0), 0, 0);
+                self.abi.path_set_times(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, a_sec, a_nsec, m_sec, m_nsec, 0);
                 if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
                     self.pending_io.kind = .none;
                     self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "utimes", self.pending_io.path_buf.items));
                     out_val.* = DynVal.undefined_val;
                     return .completed;
                 }
                 return .suspend_fiber;
             },
             NID_FS_COPY_FILE_SYNC, NID_FS_TRUNCATE_SYNC => {
-                out_val.* = DynVal.undefined_val;
-                return .completed;
+                const sc: []const u8 = if (nid == NID_FS_COPY_FILE_SYNC) "copyFile" else "truncate";
+                return rt.throwException(self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, sc, ""));
             },
 
             // === ASYNC PROMISE FS ===
@@ -3352,12 +3404,8 @@ pub const NodeGuest = struct {
             NID_FS_FSTAT => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const p = JsPromise.alloc(&rt.heap) orelse return .trap;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) {
-                    _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(pal_abi.ERROR_BADF, "fstat", ""));
-                } else {
-                    var empty_st: pal_abi.AbiStat = .{ .kind = 1, .mode = 0o100644 };
-                    _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_FULFILLED, self.makeStatObj(&empty_st));
-                }
+                const err_code: u32 = if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) pal_abi.ERROR_BADF else pal_abi.ERROR_UNSUPPORTED;
+                _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(err_code, "fstat", ""));
                 out_val.* = DynVal.fromGcRef(p);
                 return .completed;
             },
@@ -3374,19 +3422,37 @@ pub const NodeGuest = struct {
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
-            NID_FS_COPY_FILE, NID_FS_TRUNCATE, NID_FS_UTIMES, NID_FS_WATCH_OPEN, NID_FS_WATCH_NEXT => {
+            NID_FS_UTIMES => {
+                const op = self.allocAsyncOp(.fs_void) orelse return .trap;
+                if (args.len >= 1) rt.formatValue(args[0], &op.path_buf);
+                const a_ms = if (args.len >= 2) rt.toNumber(args[1]) else 0.0;
+                const m_ms = if (args.len >= 3) rt.toNumber(args[2]) else 0.0;
+                const a_sec: i64 = @intFromFloat(@floor(a_ms / 1000.0));
+                const a_nsec: u32 = @intFromFloat(@max(0.0, (a_ms - @as(f64, @floatFromInt(a_sec)) * 1000.0) * 1_000_000.0));
+                const m_sec: i64 = @intFromFloat(@floor(m_ms / 1000.0));
+                const m_nsec: u32 = @intFromFloat(@max(0.0, (m_ms - @as(f64, @floatFromInt(m_sec)) * 1000.0) * 1_000_000.0));
+                self.abi.path_set_times(&op.ov, op.path_buf.items.ptr, op.path_buf.items.len, a_sec, a_nsec, m_sec, m_nsec, 0);
+                out_val.* = DynVal.fromGcRef(op.promise_ref);
+                return .completed;
+            },
+            NID_FS_COPY_FILE, NID_FS_TRUNCATE, NID_FS_WATCH_OPEN, NID_FS_WATCH_NEXT => {
                 const p = JsPromise.alloc(&rt.heap) orelse return .trap;
-                const v = if (nid == NID_FS_WATCH_OPEN) DynVal.fromInt32(0) else if (nid == NID_FS_WATCH_NEXT) DynVal.fromGcRef(JsArray.alloc(&rt.heap, 1) orelse return .trap) else DynVal.undefined_val;
-                _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_FULFILLED, v);
+                const sc: []const u8 = switch (nid) {
+                    NID_FS_COPY_FILE => "copyFile",
+                    NID_FS_TRUNCATE => "truncate",
+                    else => "watch",
+                };
+                _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, sc, ""));
                 out_val.* = DynVal.fromGcRef(p);
                 return .completed;
             },
 
             // === PROCESS ===
             NID_PROC_CWD => {
-                var buf: [512]u8 = undefined;
-                const n = self.abi.get_cwd(&buf, buf.len);
-                const len: usize = if (n > 0 and n <= buf.len) @intCast(n) else 0;
+                var buf: [4096]u8 = undefined;
+                const raw = self.abi.get_cwd(&buf, buf.len);
+                const n: usize = @intCast(@as(u64, @bitCast(raw)) & 0xFFFF_FFFF);
+                const len: usize = if (n > 0 and n <= buf.len) n else 0;
                 out_val.* = if (len > 0) rt.makeString(buf[0..len]) else rt.makeString("/");
                 return .completed;
             },
