@@ -28,6 +28,7 @@ pub const RedirKind = enum(u8) {
     err_to_out = 5, // 2>&1
     heredoc = 6, // <<EOF (expand vars)
     heredoc_literal = 7, // <<'EOF' (no expansion)
+    herestring = 8, // <<<word (expand word + '\n')
 };
 
 pub const Redir = struct {
@@ -86,6 +87,7 @@ pub const Command = struct {
     else_body: ?*List = null,
     for_var: []const u8 = &.{},
     for_words: arena_mod.PalVec([]const u8) = .{},
+    for_has_in: bool = true,
     is_until: bool = false,
     func_name: []const u8 = &.{},
     func_body_src: []const u8 = &.{},
@@ -574,7 +576,11 @@ pub const Parser = struct {
     }
 
     fn parseIf(self: *Parser) ?*Command {
-        _ = self.advance(); // 'if'
+        return self.parseIfClause(true);
+    }
+
+    fn parseIfClause(self: *Parser, consume_fi: bool) ?*Command {
+        _ = self.advance(); // 'if' or 'elif'
         const cond_list = self.parseList() orelse return null;
         if (!self.isWord("then")) {
             if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
@@ -589,7 +595,30 @@ pub const Parser = struct {
             return null;
         };
         var else_ptr: ?*List = null;
-        if (self.isWord("else")) {
+        if (self.isWord("elif")) {
+            const elif_cmd = self.parseIfClause(false) orelse {
+                var tc = cond_list;
+                tc.deinit(self.arena);
+                var tt = then_list;
+                tt.deinit(self.arena);
+                return null;
+            };
+            var el_list: List = .{};
+            var el_pipe: Pipeline = .{};
+            if (!el_pipe.cmds.append(self.arena, elif_cmd) or !el_list.entries.append(self.arena, .{ .pipeline = el_pipe, .op = .seq })) {
+                elif_cmd.deinit(self.arena);
+                self.arena.destroy(elif_cmd);
+                el_pipe.deinit(self.arena);
+                el_list.deinit(self.arena);
+                var tc = cond_list;
+                tc.deinit(self.arena);
+                var tt = then_list;
+                tt.deinit(self.arena);
+                return null;
+            }
+            else_ptr = self.arena.create(List) orelse return null;
+            else_ptr.?.* = el_list;
+        } else if (self.isWord("else")) {
             _ = self.advance();
             const el = self.parseList() orelse {
                 var tc = cond_list;
@@ -601,19 +630,21 @@ pub const Parser = struct {
             else_ptr = self.arena.create(List) orelse return null;
             else_ptr.?.* = el;
         }
-        if (!self.isWord("fi")) {
-            if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
-            var tc = cond_list;
-            tc.deinit(self.arena);
-            var tt = then_list;
-            tt.deinit(self.arena);
-            if (else_ptr) |ep| {
-                ep.deinit(self.arena);
-                self.arena.destroy(ep);
+        if (consume_fi) {
+            if (!self.isWord("fi")) {
+                if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+                var tc = cond_list;
+                tc.deinit(self.arena);
+                var tt = then_list;
+                tt.deinit(self.arena);
+                if (else_ptr) |ep| {
+                    ep.deinit(self.arena);
+                    self.arena.destroy(ep);
+                }
+                return null;
             }
-            return null;
+            _ = self.advance(); // 'fi'
         }
-        _ = self.advance(); // 'fi'
 
         const cmd = self.arena.create(Command) orelse return null;
         const cond_ptr = self.arena.create(List) orelse return null;
@@ -667,7 +698,9 @@ pub const Parser = struct {
         const var_name = self.advance().text;
         self.skipNewlines();
         var words: arena_mod.PalVec([]const u8) = .{};
+        var has_in = false;
         if (self.isWord("in")) {
+            has_in = true;
             _ = self.advance();
             while (self.cur.kind == .word) {
                 if (!words.append(self.arena, self.advance().text)) {
@@ -703,7 +736,7 @@ pub const Parser = struct {
         const cmd = self.arena.create(Command) orelse return null;
         const body_ptr = self.arena.create(List) orelse return null;
         body_ptr.* = body_list;
-        cmd.* = .{ .kind = .for_stmt, .for_var = var_name, .for_words = words, .body = body_ptr };
+        cmd.* = .{ .kind = .for_stmt, .for_var = var_name, .for_words = words, .for_has_in = has_in, .body = body_ptr };
         return cmd;
     }
 
@@ -734,13 +767,14 @@ pub const Parser = struct {
                         return null;
                     }
                 },
-                .redir_out, .redir_append, .redir_in, .redir_err, .redir_err_append => {
+                .redir_out, .redir_append, .redir_in, .redir_err, .redir_err_append, .redir_herestring => {
                     const rk: RedirKind = switch (self.cur.kind) {
                         .redir_out => .out_trunc,
                         .redir_append => .out_append,
                         .redir_in => .in_file,
                         .redir_err => .err_trunc,
                         .redir_err_append => .err_append,
+                        .redir_herestring => .herestring,
                         else => unreachable,
                     };
                     _ = self.advance();

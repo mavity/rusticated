@@ -287,12 +287,33 @@ const {instance:hg2}=await WebAssembly.instantiate(bytes,{env:env2});
 mem2=hg2.exports.memory; h2.setMem(mem2);
 const nrc=hg2.exports.run();
 if(nrc!==0||h2.getExit()!==0||nodeOut!=='PARITY_OK:sync,nextTick,microtask,immediate\n')throw new Error('node parity wasm run failed: rc='+nrc+' exit='+h2.getExit()+' out='+JSON.stringify(nodeOut)+' err='+JSON.stringify(nodeErr));
-console.log('DDLJ_UNIFIED_OK arm64=hi/42 js_jit=55 node='+nodeOut.trim());
+// 5. Verify resumable Bash (sh -c) inside ddlj.wasm with multi-tick async VFS
+let bashOut='';
+const h3=makeEnv('ddlj.wasm\0/bin/sh\0-c\0if [ -f /hello.txt ]; then cat /hello.txt; fi\0',s=>{bashOut+=s;});
+let mem3;
+const done3=(ov,err,ext)=>{const v=new DataView(mem3.buffer);v.setUint32(ov+4,err,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ext),true);v.setUint32(ov,1,true);};
+const deferred3=[];
+let bashReadOff=0;
+const helloBytes=Buffer.from('WASM_BASH_OK\n');
+const origEnv3=h3.env;
+const env3=new Proxy({
+  path_stat:(ov,p,n,fl,outp,outl)=>{const nm=Buffer.from(new Uint8Array(mem3.buffer,p>>>0,n>>>0)).toString('utf8');deferred3.push(()=>{if(nm==='/hello.txt'){const v=new DataView(mem3.buffer);v.setUint32(outp>>>0,1,true);v.setBigUint64((outp>>>0)+16,BigInt(helloBytes.length),true);done3(ov>>>0,0,0);}else done3(ov>>>0,44,0);});},
+  path_open:(ov,p,n)=>{const nm=Buffer.from(new Uint8Array(mem3.buffer,p>>>0,n>>>0)).toString('utf8');deferred3.push(()=>{if(nm==='/hello.txt'){bashReadOff=0;done3(ov>>>0,0,77);}else done3(ov>>>0,44,0);});},
+  read:(ov,h,p,n)=>{deferred3.push(()=>{if(h===77n){const rem=helloBytes.length-bashReadOff;const k=Math.min(rem,n>>>0);if(k>0){new Uint8Array(mem3.buffer,p>>>0,k).set(helloBytes.subarray(bashReadOff,bashReadOff+k));bashReadOff+=k;}done3(ov>>>0,0,k);}else done3(ov>>>0,8,0);});},
+  handle_close:()=>{},
+  write:(ov,h,p,n)=>{const s=Buffer.from(new Uint8Array(mem3.buffer,p>>>0,n>>>0)).toString('utf8');if(h===1n)bashOut+=s;done3(ov>>>0,0,n>>>0);},
+},{get:(t,k)=>k in t?t[k]:origEnv3[k]});
+const {instance:hg3}=await WebAssembly.instantiate(bytes,{env:env3});
+mem3=hg3.exports.memory; h3.setMem(mem3);
+let brc=-1, bt=0;
+while(brc===-1&&bt<32){brc=hg3.exports.run();if(brc===-1&&deferred3.length>0)deferred3.shift()();bt++;}
+if(brc!==0||bashOut!=='WASM_BASH_OK\n')throw new Error('bash wasm run failed: rc='+brc+' out='+JSON.stringify(bashOut));
+console.log('DDLJ_UNIFIED_OK arm64=hi/42 js_jit=55 node='+nodeOut.trim()+' bash='+bashOut.trim());
 })().catch(e=>{console.error(e);process.exit(1);});`
 		ncmd := exec.Command(nodePath, "-e", script, wasmPath)
 		if out, err := ncmd.CombinedOutput(); err != nil {
 			t.Fatalf("node V8 ddlj.wasm verification failed: %v\n%s", err, string(out))
 		}
-		t.Logf("ddlj.wasm: verified V8 dynamic f(7)==5040, TS->WASM JIT sumTo(10)==55, AArch64 ELF64 run() stdout='hi' exit=42, AArch64->WASM JIT 1M loop, and Node.js run() in one module")
+		t.Logf("ddlj.wasm: verified V8 dynamic f(7)==5040, TS->WASM JIT sumTo(10)==55, AArch64 ELF64 run() stdout='hi' exit=42, AArch64->WASM JIT 1M loop, Node.js run(), and resumable Bash run() in one module")
 	}
 }

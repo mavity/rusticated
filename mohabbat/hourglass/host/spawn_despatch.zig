@@ -8,6 +8,7 @@ const arena_mod = @import("../core/arena.zig");
 const virtual_io = @import("virtual_io.zig");
 const linux_abi = @import("linux_abi_adapter.zig");
 const elf_loader = @import("../frontend/arm64/elf_loader.zig");
+const bash_env = @import("../frontend/bash/env_state.zig");
 const bash_parser = @import("../frontend/bash/parser.zig");
 const bash_runtime = @import("../frontend/bash/runtime.zig");
 const js_node = @import("../frontend/js/node_host.zig");
@@ -210,7 +211,7 @@ const AsyncSpawnProbe = struct {
     cfg_copy: []u8 = &.{},
     prog_len: usize = 0,
     file_handle: u64 = 0,
-    hdr: [20]u8 = @splat(0),
+    hdr: [128]u8 = @splat(0),
     chunk: [16384]u8 = undefined,
     elf_buf: arena_mod.PalVec(u8) = .{},
     interp_path: [256]u8 = @splat(0),
@@ -276,13 +277,54 @@ const ExternalSubproc = struct {
     }
 };
 
+const BashVfsOpKind = enum(u8) {
+    none = 0,
+    read_open = 1,
+    read_chunk = 2,
+    write_open = 3,
+    write_chunk = 4,
+    stat_op = 5,
+};
+
+const BashPendingVfs = struct {
+    kind: BashVfsOpKind = .none,
+    ov: pal_abi.Overlapped = .{},
+    file_h: u64 = 0,
+    data_buf: arena_mod.PalVec(u8) = .{},
+    write_off: usize = 0,
+    chunk: [4096]u8 = undefined,
+    stat_out: pal_abi.AbiStat = .{},
+
+    fn deinit(self: *BashPendingVfs, arena: *arena_mod.PalArena) void {
+        self.data_buf.deinit(arena);
+    }
+
+    fn reset(self: *BashPendingVfs) void {
+        self.kind = .none;
+        self.ov = .{};
+        self.file_h = 0;
+        self.data_buf.items.len = 0;
+        self.write_off = 0;
+        self.stat_out = .{};
+    }
+};
+
 const ChildBashProc = struct {
     rt: bash_runtime.BashRuntime,
+    session: bash_runtime.BashSession = undefined,
+    session_inited: bool = false,
+    vfs_op: BashPendingVfs = .{},
     vio: *virtual_io.VirtualIoTable,
     arena: *arena_mod.PalArena,
+    abi: *const pal_abi.PalAbiTable,
     in_read_h: u64 = 0,
     out_write_h: u64 = 0,
     err_write_h: u64 = 0,
+    out_pal_h: u64 = 0,
+    err_pal_h: u64 = 0,
+    out_null: bool = false,
+    err_null: bool = false,
+    pending_writes: arena_mod.PalVec(*PendingPalWrite) = .{},
     interactive: bool = false,
     input_eof: bool = false,
     pending_input: arena_mod.PalVec(u8) = .{},
@@ -298,6 +340,18 @@ const ChildBashProc = struct {
     wait_ov: ?*pal_abi.Overlapped = null,
     finished_notified: bool = false,
 
+    fn initSession(self: *ChildBashProc) void {
+        self.session = bash_runtime.BashSession.init(self.arena, &self.rt, .{
+            .ctx = self,
+            .start_exec_fn = onSessionStartExec,
+            .start_read_fn = onSessionStartRead,
+            .start_write_fn = onSessionStartWrite,
+            .start_stat_fn = onSessionStartStat,
+            .flush_output_fn = onSessionFlushOutput,
+        });
+        self.session_inited = true;
+    }
+
     fn clearPendingExt(self: *ChildBashProc, arena: *arena_mod.PalArena) void {
         for (self.pending_ext_argv.items) |a| arena.freeSlice(a);
         self.pending_ext_argv.items.len = 0;
@@ -306,66 +360,246 @@ const ChildBashProc = struct {
     }
 
     fn deinit(self: *ChildBashProc, arena: *arena_mod.PalArena) void {
+        if (self.session_inited) self.session.deinit();
+        if (self.vfs_op.file_h != 0) self.abi.handle_close(self.vfs_op.file_h);
+        self.vfs_op.deinit(arena);
         self.clearPendingExt(arena);
         self.pending_ext_argv.deinit(arena);
         self.pending_ext_stdin.deinit(arena);
+        for (self.pending_writes.items) |pw| {
+            arena.freeSlice(pw.buf);
+            arena.destroy(pw);
+        }
+        self.pending_writes.deinit(arena);
         self.ext.deinit(arena);
         self.pending_input.deinit(arena);
         self.rt.deinit();
     }
 
-    fn onExternalRequest(
-        ctx: ?*anyopaque,
-        argv: []const []const u8,
-        stdin_bytes: []const u8,
-        _: *arena_mod.PalVec(u8),
-        _: *arena_mod.PalVec(u8),
-    ) i32 {
+    fn submitPalWrite(self: *ChildBashProc, h: u64, data: []const u8) void {
+        const pw = self.arena.create(PendingPalWrite) orelse return;
+        const copy = self.arena.allocSlice(u8, data.len) orelse {
+            self.arena.destroy(pw);
+            return;
+        };
+        @memcpy(copy, data);
+        pw.* = .{ .buf = copy };
+        if (!self.pending_writes.append(self.arena, pw)) {
+            self.arena.freeSlice(copy);
+            self.arena.destroy(pw);
+            return;
+        }
+        self.abi.write(&pw.ov, h, copy.ptr, copy.len);
+    }
+
+    fn drainCompletedWrites(self: *ChildBashProc) void {
+        var i: usize = 0;
+        while (i < self.pending_writes.items.len) {
+            const pw = self.pending_writes.items[i];
+            if ((@atomicLoad(u32, &pw.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+                self.arena.freeSlice(pw.buf);
+                self.arena.destroy(pw);
+                const last = self.pending_writes.items.len - 1;
+                self.pending_writes.items[i] = self.pending_writes.items[last];
+                self.pending_writes.items.len = last;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn onSessionStartExec(ctx: ?*anyopaque, argv: []const []const u8, stdin_bytes: []const u8) bool {
         const self: *ChildBashProc = @ptrCast(@alignCast(ctx.?));
         self.clearPendingExt(self.arena);
         for (argv) |arg| {
-            const dup = self.arena.allocSlice(u8, arg.len) orelse return 127;
+            const dup = self.arena.allocSlice(u8, arg.len) orelse return false;
             @memcpy(dup, arg);
             if (!self.pending_ext_argv.append(self.arena, dup)) {
                 self.arena.freeSlice(dup);
-                return 127;
+                return false;
             }
         }
         _ = self.pending_ext_stdin.appendSlice(self.arena, stdin_bytes);
         self.has_pending_ext = true;
-        return 0;
+        return true;
+    }
+
+    fn onSessionFlushOutput(ctx: ?*anyopaque, out_bytes: []const u8, err_bytes: []const u8) void {
+        const self: *ChildBashProc = @ptrCast(@alignCast(ctx.?));
+        self.flushOutputs(out_bytes, err_bytes);
+    }
+
+    fn onSessionStartRead(
+        ctx: ?*anyopaque,
+        path: []const u8,
+        out_buf: *arena_mod.PalVec(u8),
+        ok_out: *bool,
+    ) bash_runtime.AsyncOpResult {
+        const self: *ChildBashProc = @ptrCast(@alignCast(ctx.?));
+        self.vfs_op.reset();
+        self.vfs_op.kind = .read_open;
+        self.abi.path_open(&self.vfs_op.ov, path.ptr, path.len, 0);
+        if (!self.pumpVfsOpSync(out_buf, ok_out, null)) return .pending;
+        return .completed;
+    }
+
+    fn onSessionStartWrite(
+        ctx: ?*anyopaque,
+        path: []const u8,
+        data: []const u8,
+        append: bool,
+        ok_out: *bool,
+    ) bash_runtime.AsyncOpResult {
+        const self: *ChildBashProc = @ptrCast(@alignCast(ctx.?));
+        self.vfs_op.reset();
+        if (data.len > 0) _ = self.vfs_op.data_buf.appendSlice(self.arena, data);
+        const flags: u32 = 1 | pal_abi.OPEN_FLAG_CREATE | (if (append) pal_abi.OPEN_FLAG_APPEND else pal_abi.OPEN_FLAG_TRUNC);
+        self.vfs_op.kind = .write_open;
+        self.abi.path_open(&self.vfs_op.ov, path.ptr, path.len, flags);
+        if (!self.pumpVfsOpSync(null, ok_out, null)) return .pending;
+        return .completed;
+    }
+
+    fn onSessionStartStat(
+        ctx: ?*anyopaque,
+        path: []const u8,
+        out_stat: *bash_runtime.StatFileResult,
+    ) bash_runtime.AsyncOpResult {
+        const self: *ChildBashProc = @ptrCast(@alignCast(ctx.?));
+        self.vfs_op.reset();
+        self.vfs_op.kind = .stat_op;
+        self.abi.path_stat(&self.vfs_op.ov, path.ptr, path.len, 0, @ptrCast(&self.vfs_op.stat_out), @sizeOf(pal_abi.AbiStat));
+        var dummy_ok: bool = false;
+        if (!self.pumpVfsOpSync(null, &dummy_ok, out_stat)) return .pending;
+        return .completed;
+    }
+
+    /// Advances `self.vfs_op` while `ov` completes synchronously. Returns `true`
+    /// if the entire VFS op finished immediately, or `false` if an `Overlapped`
+    /// is still pending (caller parks the fiber and `pollVfsOp` resumes it).
+    fn pumpVfsOpSync(
+        self: *ChildBashProc,
+        sync_read_out: ?*arena_mod.PalVec(u8),
+        ok_out: ?*bool,
+        stat_out: ?*bash_runtime.StatFileResult,
+    ) bool {
+        while (self.vfs_op.kind != .none) {
+            if ((@atomicLoad(u32, &self.vfs_op.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) {
+                return false;
+            }
+            switch (self.vfs_op.kind) {
+                .none => return true,
+                .read_open => {
+                    if (self.vfs_op.ov.@"error" != 0) {
+                        self.vfs_op.reset();
+                        if (ok_out) |p| p.* = false else self.session.resumeVfsRead(false, &.{});
+                        return true;
+                    }
+                    self.vfs_op.file_h = self.vfs_op.ov.result_ext;
+                    self.vfs_op.ov = .{};
+                    self.vfs_op.kind = .read_chunk;
+                    self.abi.read(&self.vfs_op.ov, self.vfs_op.file_h, &self.vfs_op.chunk, self.vfs_op.chunk.len);
+                },
+                .read_chunk => {
+                    if (self.vfs_op.ov.@"error" != 0) {
+                        self.abi.handle_close(self.vfs_op.file_h);
+                        self.vfs_op.reset();
+                        if (ok_out) |p| p.* = false else self.session.resumeVfsRead(false, &.{});
+                        return true;
+                    }
+                    const n: usize = @intCast(@min(self.vfs_op.ov.result_ext, self.vfs_op.chunk.len));
+                    if (n == 0) {
+                        self.abi.handle_close(self.vfs_op.file_h);
+                        if (sync_read_out) |dst| {
+                            if (self.vfs_op.data_buf.items.len > 0) _ = dst.appendSlice(self.arena, self.vfs_op.data_buf.items);
+                            if (ok_out) |p| p.* = true;
+                        } else {
+                            self.session.resumeVfsRead(true, self.vfs_op.data_buf.items);
+                        }
+                        self.vfs_op.reset();
+                        return true;
+                    }
+                    _ = self.vfs_op.data_buf.appendSlice(self.arena, self.vfs_op.chunk[0..n]);
+                    self.vfs_op.ov = .{};
+                    self.abi.read(&self.vfs_op.ov, self.vfs_op.file_h, &self.vfs_op.chunk, self.vfs_op.chunk.len);
+                },
+                .write_open => {
+                    if (self.vfs_op.ov.@"error" != 0) {
+                        self.vfs_op.reset();
+                        if (ok_out) |p| p.* = false else self.session.resumeVfsWrite(false);
+                        return true;
+                    }
+                    self.vfs_op.file_h = self.vfs_op.ov.result_ext;
+                    if (self.vfs_op.data_buf.items.len == 0) {
+                        self.abi.handle_close(self.vfs_op.file_h);
+                        self.vfs_op.reset();
+                        if (ok_out) |p| p.* = true else self.session.resumeVfsWrite(true);
+                        return true;
+                    }
+                    self.vfs_op.ov = .{};
+                    self.vfs_op.kind = .write_chunk;
+                    self.abi.write(&self.vfs_op.ov, self.vfs_op.file_h, self.vfs_op.data_buf.items.ptr, self.vfs_op.data_buf.items.len);
+                },
+                .write_chunk => {
+                    if (self.vfs_op.ov.@"error" != 0) {
+                        self.abi.handle_close(self.vfs_op.file_h);
+                        self.vfs_op.reset();
+                        if (ok_out) |p| p.* = false else self.session.resumeVfsWrite(false);
+                        return true;
+                    }
+                    const n: usize = @intCast(self.vfs_op.ov.result_ext);
+                    self.vfs_op.write_off += n;
+                    if (n > 0 and self.vfs_op.write_off < self.vfs_op.data_buf.items.len) {
+                        const rem = self.vfs_op.data_buf.items[self.vfs_op.write_off..];
+                        self.vfs_op.ov = .{};
+                        self.abi.write(&self.vfs_op.ov, self.vfs_op.file_h, rem.ptr, rem.len);
+                    } else {
+                        self.abi.handle_close(self.vfs_op.file_h);
+                        self.vfs_op.reset();
+                        if (ok_out) |p| p.* = true else self.session.resumeVfsWrite(true);
+                        return true;
+                    }
+                },
+                .stat_op => {
+                    var res: bash_runtime.StatFileResult = .{};
+                    if (self.vfs_op.ov.@"error" == 0) {
+                        res = .{
+                            .exists = true,
+                            .is_dir = (self.vfs_op.stat_out.kind == pal_abi.STAT_KIND_DIR),
+                            .size = self.vfs_op.stat_out.size,
+                        };
+                    }
+                    self.vfs_op.reset();
+                    if (stat_out) |p| p.* = res else self.session.resumeVfsStat(res);
+                    return true;
+                },
+            }
+        }
+        return true;
+    }
+
+    fn pollVfsOp(self: *ChildBashProc) bool {
+        if (self.vfs_op.kind == .none) return false;
+        return self.pumpVfsOpSync(null, null, null);
     }
 
     fn flushOutputs(self: *ChildBashProc, out_bytes: []const u8, err_bytes: []const u8) void {
-        if (out_bytes.len > 0 and self.out_write_h != 0) {
-            var tmp_ov: pal_abi.Overlapped = .{};
-            _ = self.vio.write(self.arena, &tmp_ov, self.out_write_h, out_bytes);
+        if (out_bytes.len > 0 and !self.out_null) {
+            if (self.out_write_h != 0) {
+                var tmp_ov: pal_abi.Overlapped = .{};
+                _ = self.vio.write(self.arena, &tmp_ov, self.out_write_h, out_bytes);
+            } else if (self.out_pal_h != 0) {
+                self.submitPalWrite(self.out_pal_h, out_bytes);
+            }
         }
-        if (err_bytes.len > 0 and self.err_write_h != 0) {
-            var tmp_ov: pal_abi.Overlapped = .{};
-            _ = self.vio.write(self.arena, &tmp_ov, self.err_write_h, err_bytes);
+        if (err_bytes.len > 0 and !self.err_null) {
+            if (self.err_write_h != 0) {
+                var tmp_ov: pal_abi.Overlapped = .{};
+                _ = self.vio.write(self.arena, &tmp_ov, self.err_write_h, err_bytes);
+            } else if (self.err_pal_h != 0) {
+                self.submitPalWrite(self.err_pal_h, err_bytes);
+            }
         }
-    }
-
-    fn evalAndFlush(self: *ChildBashProc, script: []const u8) void {
-        var out_buf: arena_mod.PalVec(u8) = .{};
-        defer out_buf.deinit(self.arena);
-        var err_buf: arena_mod.PalVec(u8) = .{};
-        defer err_buf.deinit(self.arena);
-        switch (self.rt.evalScript(script, &.{}, &out_buf, &err_buf)) {
-            .ok => |code| {
-                if (!self.has_pending_ext) {
-                    self.exit_code = code;
-                    self.rt.env.last_status = code;
-                }
-            },
-            .err => {
-                self.exit_code = 2;
-                self.rt.env.last_status = 2;
-                _ = err_buf.appendSlice(self.arena, "sh: syntax error\n");
-            },
-        }
-        self.flushOutputs(out_buf.items, err_buf.items);
     }
 
     /// Finds the earliest line boundary in `pending_input` that forms a complete
@@ -578,7 +812,7 @@ pub const ChildProcManager = struct {
         const nul = std.mem.indexOfScalar(u8, cfg, 0) orelse cfg.len;
         const prog = cfg[0..nul];
         if (isBuiltinShellProgram(prog)) {
-            self.launchBashChild(arena, parent_ov, cfg, null);
+            self.launchBashChild(arena, abi, parent_ov, cfg, null);
             return;
         }
         if (isBuiltinNodeProgram(prog)) {
@@ -716,6 +950,7 @@ pub const ChildProcManager = struct {
     fn launchBashChild(
         self: *ChildProcManager,
         arena: *arena_mod.PalArena,
+        abi: *const pal_abi.PalAbiTable,
         parent_ov: *pal_abi.ProcessSpawnOverlapped,
         cfg: []const u8,
         script_override: ?[]const u8,
@@ -740,9 +975,9 @@ pub const ChildProcManager = struct {
             .rt = rt,
             .vio = &self.vio,
             .arena = arena,
+            .abi = abi,
         };
-        child.rt.exec_ctx = child;
-        child.rt.exec_fn = ChildBashProc.onExternalRequest;
+        child.initSession();
 
         for (parsed.env_vars.items) |ev| {
             if (std.mem.indexOfScalar(u8, ev, '=')) |eq| {
@@ -760,22 +995,49 @@ pub const ChildProcManager = struct {
             child.interactive = false;
             child.input_eof = true;
             _ = child.rt.env.setPosArgs(arena, parsed.args.items);
-        } else if (parsed.args.items.len >= 2 and std.mem.eql(u8, parsed.args.items[0], "-c")) {
-            const sc = parsed.args.items[1];
-            if (!child.pending_input.appendSlice(arena, sc)) {
-                child.deinit(arena);
-                arena.destroy(child);
-                virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
-                return;
-            }
-            child.interactive = false;
-            child.input_eof = true;
-            if (parsed.args.items.len > 3) {
-                _ = child.rt.env.setPosArgs(arena, parsed.args.items[3..]);
-            }
         } else {
-            child.interactive = true;
-            child.input_eof = false;
+            // Parse shell option flags (e.g. `-c`, `-ec`, `-lc`, `-e -c`) before script arg.
+            var arg_i: usize = 0;
+            var has_c = false;
+            while (arg_i < parsed.args.items.len) : (arg_i += 1) {
+                const a = parsed.args.items[arg_i];
+                if (a.len >= 2 and a[0] == '-' and a[1] != '-') {
+                    for (a[1..]) |fl| {
+                        if (fl == 'c') has_c = true;
+                        if (fl == 'e') child.rt.env.errexit = true;
+                        if (fl == 'u') child.rt.env.nounset = true;
+                    }
+                    if (has_c) {
+                        arg_i += 1;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (has_c and arg_i < parsed.args.items.len) {
+                const sc = parsed.args.items[arg_i];
+                if (!child.pending_input.appendSlice(arena, sc)) {
+                    child.deinit(arena);
+                    arena.destroy(child);
+                    virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                    return;
+                }
+                child.interactive = false;
+                child.input_eof = true;
+                if (arg_i + 1 < parsed.args.items.len) {
+                    if (bash_env.ShellEnv.dupBytes(arena, parsed.args.items[arg_i + 1])) |a0| {
+                        arena.freeSlice(child.rt.env.arg0);
+                        child.rt.env.arg0 = a0;
+                    }
+                }
+                if (arg_i + 2 < parsed.args.items.len) {
+                    _ = child.rt.env.setPosArgs(arena, parsed.args.items[arg_i + 2 ..]);
+                }
+            } else {
+                child.interactive = true;
+                child.input_eof = false;
+            }
         }
 
         const child_h = virtual_io.CHILD_PROC_TAG | @as(u64, @intCast(self.children.items.len));
@@ -838,6 +1100,12 @@ pub const ChildProcManager = struct {
                         child.err_write_h = pair.write_h;
                         err_h_parent = pair.read_h;
                     }
+                } else if (spec.kind == .inherit) {
+                    if (s_i == 1) child.out_pal_h = 1 else if (s_i == 2) child.err_pal_h = 2;
+                } else if (spec.kind == .fd) {
+                    if (s_i == 1) child.out_pal_h = spec.fd_handle else if (s_i == 2) child.err_pal_h = spec.fd_handle;
+                } else if (spec.kind == .null_stream) {
+                    if (s_i == 1) child.out_null = true else if (s_i == 2) child.err_null = true;
                 }
             }
         }
@@ -1333,7 +1601,7 @@ pub const ChildProcManager = struct {
                             b.ext.out_h = 0;
                             b.ext.out_done = true;
                         } else {
-                            b.flushOutputs(b.ext.out_buf[0..n], &.{});
+                            b.session.appendCapturedOutput(b.ext.out_buf[0..n], &.{});
                             b.ext.out_pending = self.armAnyRead(arena, abi, &b.ext.out_ov, b.ext.out_h, &b.ext.out_buf);
                             if (!b.ext.out_pending) {
                                 self.closeAnyHandle(arena, abi, b.ext.out_h);
@@ -1354,7 +1622,7 @@ pub const ChildProcManager = struct {
                             b.ext.err_h = 0;
                             b.ext.err_done = true;
                         } else {
-                            b.flushOutputs(&.{}, b.ext.err_buf[0..n]);
+                            b.session.appendCapturedOutput(&.{}, b.ext.err_buf[0..n]);
                             b.ext.err_pending = self.armAnyRead(arena, abi, &b.ext.err_ov, b.ext.err_h, &b.ext.err_buf);
                             if (!b.ext.err_pending) {
                                 self.closeAnyHandle(arena, abi, b.ext.err_h);
@@ -1379,9 +1647,10 @@ pub const ChildProcManager = struct {
                 if (b.ext.out_done and b.ext.err_done and b.ext.wait_done) {
                     self.closeAnyHandle(arena, abi, b.ext.child_h);
                     b.ext.child_h = 0;
-                    b.exit_code = b.ext.exit_code;
-                    b.rt.env.last_status = b.ext.exit_code;
+                    const ec = b.ext.exit_code;
+                    b.exit_code = ec;
                     b.ext.reset();
+                    b.session.resumeExternal(ec);
                     self.did_progress = true;
                 }
             },
@@ -1407,7 +1676,10 @@ pub const ChildProcManager = struct {
                             if (b.ext.out_pending and (@atomicLoad(u32, &b.ext.out_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
                             if (b.ext.err_pending and (@atomicLoad(u32, &b.ext.err_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
                             if (b.ext.wait_pending and (@atomicLoad(u32, &b.ext.wait_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
+                        } else if (b.vfs_op.kind != .none) {
+                            if ((@atomicLoad(u32, &b.vfs_op.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
                         } else {
+                            if (b.session.hasActiveWork()) return true;
                             if (b.pending_input.items.len > 0) return true;
                             if (!b.interactive) return true;
                             if (!b.read_pending) return true;
@@ -1475,7 +1747,7 @@ pub const ChildProcManager = struct {
                     } else {
                         abi.handle_close(p.file_handle);
                         if (p.is_script) {
-                            self.launchBashChild(arena, p.parent_ov, p.cfg_copy, p.elf_buf.items);
+                            self.launchBashChild(arena, abi, p.parent_ov, p.cfg_copy, p.elf_buf.items);
                             p.state = .done;
                         } else if (elf_loader.extractInterpPath(p.elf_buf.items)) |ipath| {
                             const cp = @min(ipath.len, p.interp_path.len);
@@ -1619,11 +1891,32 @@ pub const ChildProcManager = struct {
                     }
                 },
                 .bash => |b| {
+                    b.drainCompletedWrites();
                     if (!b.exited) {
                         if (b.ext.state != .none) {
                             self.stepBashExternal(arena, abi, b);
                         }
-                        if (b.ext.state == .none) {
+                        if (b.vfs_op.kind != .none) {
+                            if (b.pollVfsOp()) {
+                                self.did_progress = true;
+                            }
+                        }
+                        if (b.ext.state == .none and b.vfs_op.kind == .none and b.session.hasActiveWork()) {
+                            const st = b.session.step(64);
+                            if (st != .quiescent_parked) self.did_progress = true;
+                            if (b.has_pending_ext) {
+                                self.startBashExternal(arena, abi, b);
+                            }
+                            if (!b.session.hasActiveWork()) {
+                                b.exit_code = b.session.last_exit_code;
+                                b.rt.env.last_status = b.exit_code;
+                                if (b.rt.env.exited) {
+                                    b.exited = true;
+                                    b.exit_code = b.rt.env.exit_code;
+                                }
+                            }
+                        }
+                        if (b.ext.state == .none and b.vfs_op.kind == .none and !b.session.hasActiveWork() and !b.exited) {
                             // Pump stdin pipe for interactive sessions.
                             if (b.interactive and !b.input_eof) {
                                 if (b.in_read_h == 0) {
@@ -1650,23 +1943,38 @@ pub const ChildProcManager = struct {
                                 }
                             }
 
-                            // Evaluate complete chunks one at a time; yield immediately if an external command spawns.
-                            while (!b.exited and b.ext.state == .none) {
+                            // Evaluate complete chunks one at a time on `b.session`.
+                            while (!b.exited and b.ext.state == .none and b.vfs_op.kind == .none and !b.session.hasActiveWork()) {
                                 const end = b.nextCompleteEnd(b.input_eof) orelse break;
                                 const chunk = b.pending_input.items[0..end];
                                 switch (bash_parser.checkCompleteness(arena, chunk)) {
                                     .complete => {
-                                        b.evalAndFlush(chunk);
-                                        b.consumeInputPrefix(end);
-                                        self.did_progress = true;
-                                        if (b.has_pending_ext) {
-                                            self.startBashExternal(arena, abi, b);
-                                            break;
-                                        }
-                                        if (b.rt.env.exited) {
-                                            b.exited = true;
-                                            b.exit_code = b.rt.env.last_status;
-                                            break;
+                                        if (b.session.beginScript(chunk)) {
+                                            b.consumeInputPrefix(end);
+                                            const st = b.session.step(64);
+                                            if (st != .quiescent_parked) self.did_progress = true;
+                                            if (b.has_pending_ext) {
+                                                self.startBashExternal(arena, abi, b);
+                                                break;
+                                            }
+                                            if (b.vfs_op.kind != .none) break;
+                                            if (!b.session.hasActiveWork()) {
+                                                b.exit_code = b.session.last_exit_code;
+                                                b.rt.env.last_status = b.exit_code;
+                                                if (b.rt.env.exited) {
+                                                    b.exited = true;
+                                                    b.exit_code = b.rt.env.exit_code;
+                                                    break;
+                                                }
+                                            } else {
+                                                break;
+                                            }
+                                        } else {
+                                            b.flushOutputs(&.{}, "sh: syntax error\n");
+                                            b.exit_code = 2;
+                                            b.rt.env.last_status = 2;
+                                            b.consumeInputPrefix(end);
+                                            self.did_progress = true;
                                         }
                                     },
                                     .empty => {
@@ -1692,8 +2000,8 @@ pub const ChildProcManager = struct {
                                 }
                             }
 
-                            // Re-arm stdin read or exit if input is exhausted and no external child is active.
-                            if (!b.exited and b.ext.state == .none) {
+                            // Re-arm stdin read or exit if input is exhausted and no work is active.
+                            if (!b.exited and b.ext.state == .none and b.vfs_op.kind == .none and !b.session.hasActiveWork()) {
                                 if (b.input_eof and b.pending_input.items.len == 0) {
                                     b.exited = true;
                                     b.exit_code = b.rt.env.last_status;
@@ -2148,6 +2456,393 @@ test "ChildBashProc spawns external AArch64 ELF64 asynchronously and propagates 
     try std.testing.expect(mgr.submitWait(&wait_ov, spawn_ov.child_handle));
     try std.testing.expect((wait_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
     try std.testing.expectEqual(@as(u64, 0), wait_ov.result_ext);
+
+    try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
+    try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));
+    try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.err_handle));
+    try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.child_handle));
+}
+
+test "ChildBashProc async &&/|| external chaining, -ec flag, PAL VFS file ops, and long shebang" {
+    const MockPal = struct {
+        var elf_data: [512]u8 = @splat(0);
+        var elf_len: usize = 0;
+        var read_off: usize = 0;
+        var open_kind: u8 = 0; // 1=elf, 2=script, 3=data_file
+        var file_buf: [256]u8 = @splat(0);
+        var file_len: usize = 0;
+        const script_src = "#!/usr/local/bin/env bash\necho long-shebang-ok\n";
+
+        fn pathOpen(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: usize, flags: u32) callconv(.c) void {
+            const p = path_ptr[0..path_len];
+            read_off = 0;
+            if (std.mem.eql(u8, p, "/bin/fail42")) {
+                open_kind = 1;
+                virtual_io.completeOverlapped(ov, 0, 0, 91);
+            } else if (std.mem.eql(u8, p, "/scripts/long.sh")) {
+                open_kind = 2;
+                virtual_io.completeOverlapped(ov, 0, 0, 92);
+            } else if (std.mem.eql(u8, p, "/tmp/out.txt")) {
+                open_kind = 3;
+                if ((flags & pal_abi.OPEN_FLAG_TRUNC) != 0) file_len = 0;
+                virtual_io.completeOverlapped(ov, 0, 0, 93);
+            } else {
+                virtual_io.completeOverlapped(ov, pal_abi.ERROR_NOENT, 0, 0);
+            }
+        }
+        fn read(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callconv(.c) void {
+            const src: []const u8 = switch (h) {
+                91 => elf_data[0..elf_len],
+                92 => script_src,
+                93 => file_buf[0..file_len],
+                else => {
+                    virtual_io.completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
+                    return;
+                },
+            };
+            const rem = if (read_off <= src.len) src.len - read_off else 0;
+            const n = @min(rem, len);
+            if (n > 0) {
+                @memcpy(buf[0..n], src[read_off .. read_off + n]);
+                read_off += n;
+            }
+            virtual_io.completeOverlapped(ov, 0, 0, n);
+        }
+        fn write(ov: *pal_abi.Overlapped, h: u64, buf: [*]const u8, len: usize) callconv(.c) void {
+            if (h != 93) {
+                virtual_io.completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
+                return;
+            }
+            const n = @min(len, file_buf.len - file_len);
+            if (n > 0) {
+                @memcpy(file_buf[file_len .. file_len + n], buf[0..n]);
+                file_len += n;
+            }
+            virtual_io.completeOverlapped(ov, 0, 0, n);
+        }
+        fn pathStat(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: usize, _: u32, st_ptr: [*]u8, st_len: usize) callconv(.c) void {
+            const p = path_ptr[0..path_len];
+            if (!std.mem.eql(u8, p, "/tmp/out.txt") or file_len == 0 or st_len < @sizeOf(pal_abi.AbiStat)) {
+                virtual_io.completeOverlapped(ov, pal_abi.ERROR_NOENT, 0, 0);
+                return;
+            }
+            var st: pal_abi.AbiStat = .{
+                .kind = pal_abi.STAT_KIND_FILE,
+                .size = file_len,
+                .mode = 0o100644,
+            };
+            @memcpy(st_ptr[0..@sizeOf(pal_abi.AbiStat)], std.mem.asBytes(&st));
+            virtual_io.completeOverlapped(ov, 0, 0, 0);
+        }
+        fn handleClose(_: u64) callconv(.c) void {}
+    };
+
+    var elf: [512]u8 = @splat(0);
+    elf[0] = 0x7F;
+    elf[1] = 'E';
+    elf[2] = 'L';
+    elf[3] = 'F';
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    std.mem.writeInt(u16, elf[16..18], 2, .little);
+    std.mem.writeInt(u16, elf[18..20], 183, .little);
+    std.mem.writeInt(u32, elf[20..24], 1, .little);
+    std.mem.writeInt(u64, elf[24..32], 0x400080, .little);
+    std.mem.writeInt(u64, elf[32..40], 64, .little);
+    std.mem.writeInt(u16, elf[52..54], 64, .little);
+    std.mem.writeInt(u16, elf[54..56], 56, .little);
+    std.mem.writeInt(u16, elf[56..58], 1, .little);
+    std.mem.writeInt(u32, elf[64..68], 1, .little);
+    std.mem.writeInt(u32, elf[68..72], 5, .little);
+    std.mem.writeInt(u64, elf[72..80], 0, .little);
+    std.mem.writeInt(u64, elf[80..88], 0x400000, .little);
+    std.mem.writeInt(u64, elf[88..96], 0x400000, .little);
+    std.mem.writeInt(u64, elf[96..104], 256, .little);
+    std.mem.writeInt(u64, elf[104..112], 256, .little);
+    std.mem.writeInt(u64, elf[112..120], 4096, .little);
+    const code = [_]u32{
+        0xD2800540, // mov x0, #42
+        0xD2800BC8, // mov x8, #94 (SYS_exit_group)
+        0xD4000001, // svc #0
+    };
+    for (code, 0..) |insn, idx| {
+        std.mem.writeInt(u32, elf[0x80 + idx * 4 ..][0..4], insn, .little);
+    }
+    MockPal.elf_data = elf;
+    MockPal.elf_len = 256;
+    MockPal.file_len = 0;
+
+    var abi: pal_abi.PalAbiTable = undefined;
+    abi.path_open = MockPal.pathOpen;
+    abi.read = MockPal.read;
+    abi.write = MockPal.write;
+    abi.path_stat = MockPal.pathStat;
+    abi.handle_close = MockPal.handleClose;
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var mgr: ChildProcManager = .{};
+    defer mgr.deinit(&arena);
+
+    // 1. Async `&&` / `||` chaining across external child exiting 42
+    {
+        var spawn_ov: pal_abi.ProcessSpawnOverlapped = std.mem.zeroes(pal_abi.ProcessSpawnOverlapped);
+        const cfg = "/bin/sh\x00-c\x00/bin/fail42 && echo never || echo recovered\x00\x00\x00\x00pipe\x00pipe\x00pipe\x00";
+        mgr.submitSpawn(&arena, &abi, &spawn_ov, cfg);
+        var ticks: u32 = 0;
+        while (ticks < 32) : (ticks += 1) mgr.poll(&arena, &abi);
+
+        var out_buf: [64]u8 = @splat(0);
+        var read_ov: pal_abi.Overlapped = .{};
+        try std.testing.expect(mgr.vio.read(&arena, &read_ov, spawn_ov.out_handle, &out_buf));
+        try std.testing.expectEqualStrings("recovered\n", out_buf[0..@intCast(read_ov.result_ext)]);
+
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.err_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.child_handle));
+    }
+
+    // 2. Combined `-ec` stops immediately after failing external child
+    {
+        var spawn_ov: pal_abi.ProcessSpawnOverlapped = std.mem.zeroes(pal_abi.ProcessSpawnOverlapped);
+        const cfg = "/bin/sh\x00-ec\x00/bin/fail42; echo never\x00\x00\x00\x00pipe\x00pipe\x00pipe\x00";
+        mgr.submitSpawn(&arena, &abi, &spawn_ov, cfg);
+        var ticks: u32 = 0;
+        while (ticks < 32) : (ticks += 1) mgr.poll(&arena, &abi);
+
+        var wait_ov: pal_abi.Overlapped = .{};
+        try std.testing.expect(mgr.submitWait(&wait_ov, spawn_ov.child_handle));
+        try std.testing.expect((wait_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
+        try std.testing.expectEqual(@as(u64, 42), wait_ov.result_ext);
+
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.err_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.child_handle));
+    }
+
+    // 3. PAL VFS write, stat (`test -f`), and `cat <file>`
+    {
+        var spawn_ov: pal_abi.ProcessSpawnOverlapped = std.mem.zeroes(pal_abi.ProcessSpawnOverlapped);
+        const cfg = "/bin/sh\x00-c\x00echo pal-vfs > /tmp/out.txt; if [ -f /tmp/out.txt ]; then cat /tmp/out.txt; fi\x00\x00\x00\x00pipe\x00pipe\x00pipe\x00";
+        mgr.submitSpawn(&arena, &abi, &spawn_ov, cfg);
+        var ticks: u32 = 0;
+        while (ticks < 16) : (ticks += 1) mgr.poll(&arena, &abi);
+
+        var out_buf: [64]u8 = @splat(0);
+        var read_ov: pal_abi.Overlapped = .{};
+        try std.testing.expect(mgr.vio.read(&arena, &read_ov, spawn_ov.out_handle, &out_buf));
+        try std.testing.expectEqualStrings("pal-vfs\n", out_buf[0..@intCast(read_ov.result_ext)]);
+
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.err_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.child_handle));
+    }
+
+    // 4. Long shebang (> 20 bytes)
+    {
+        var spawn_ov: pal_abi.ProcessSpawnOverlapped = std.mem.zeroes(pal_abi.ProcessSpawnOverlapped);
+        const cfg = "/scripts/long.sh\x00\x00\x00\x00pipe\x00pipe\x00pipe\x00";
+        mgr.submitSpawn(&arena, &abi, &spawn_ov, cfg);
+        var ticks: u32 = 0;
+        while (ticks < 16) : (ticks += 1) mgr.poll(&arena, &abi);
+
+        var out_buf: [64]u8 = @splat(0);
+        var read_ov: pal_abi.Overlapped = .{};
+        try std.testing.expect(mgr.vio.read(&arena, &read_ov, spawn_ov.out_handle, &out_buf));
+        try std.testing.expectEqualStrings("long-shebang-ok\n", out_buf[0..@intCast(read_ov.result_ext)]);
+
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.err_handle));
+        try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.child_handle));
+    }
+}
+
+test "ChildBashProc multi-tick async resumability inside if, for, functions, $(), and slow PAL VFS" {
+    const SlowBashPal = struct {
+        var elf_data: [512]u8 = @splat(0);
+        var elf_len: usize = 0;
+        var elf_read_off: usize = 0;
+        var slow_read_off: usize = 0;
+        const slow_file_data = "SLOWFILE\n";
+
+        const Deferred = struct {
+            ov: *pal_abi.Overlapped,
+            kind: u8, // 1=open slow, 2=read slow, 3=stat slow
+            buf: ?[*]u8 = null,
+            len: usize = 0,
+        };
+        var queue: [8]Deferred = undefined;
+        var qlen: usize = 0;
+
+        fn push(d: Deferred) void {
+            if (qlen < queue.len) {
+                queue[qlen] = d;
+                qlen += 1;
+            }
+        }
+
+        fn pumpOne() void {
+            if (qlen == 0) return;
+            const d = queue[0];
+            for (1..qlen) |i| queue[i - 1] = queue[i];
+            qlen -= 1;
+            if (d.kind == 1) {
+                slow_read_off = 0;
+                virtual_io.completeOverlapped(d.ov, 0, 0, 202);
+            } else if (d.kind == 2) {
+                const rem = slow_file_data.len - slow_read_off;
+                const n = @min(rem, d.len);
+                if (n > 0) {
+                    @memcpy(d.buf.?[0..n], slow_file_data[slow_read_off .. slow_read_off + n]);
+                    slow_read_off += n;
+                }
+                virtual_io.completeOverlapped(d.ov, 0, 0, n);
+            } else if (d.kind == 3) {
+                var st: pal_abi.AbiStat = .{
+                    .kind = pal_abi.STAT_KIND_FILE,
+                    .size = slow_file_data.len,
+                    .mode = 0o100644,
+                };
+                @memcpy(d.buf.?[0..@sizeOf(pal_abi.AbiStat)], std.mem.asBytes(&st));
+                virtual_io.completeOverlapped(d.ov, 0, 0, 0);
+            }
+        }
+
+        fn pathOpen(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: usize, _: u32) callconv(.c) void {
+            const p = path_ptr[0..path_len];
+            if (std.mem.eql(u8, p, "/bin/hi")) {
+                elf_read_off = 0;
+                virtual_io.completeOverlapped(ov, 0, 0, 201);
+            } else if (std.mem.eql(u8, p, "/slow/flag.txt")) {
+                // Defer completion to simulate slow async `user_mounts`!
+                push(.{ .ov = ov, .kind = 1 });
+            } else {
+                virtual_io.completeOverlapped(ov, pal_abi.ERROR_NOENT, 0, 0);
+            }
+        }
+        fn read(ov: *pal_abi.Overlapped, h: u64, buf: [*]u8, len: usize) callconv(.c) void {
+            if (h == 201) {
+                const rem = elf_len - elf_read_off;
+                const n = @min(rem, len);
+                if (n > 0) {
+                    @memcpy(buf[0..n], elf_data[elf_read_off .. elf_read_off + n]);
+                    elf_read_off += n;
+                }
+                virtual_io.completeOverlapped(ov, 0, 0, n);
+            } else if (h == 202) {
+                push(.{ .ov = ov, .kind = 2, .buf = buf, .len = len });
+            } else {
+                virtual_io.completeOverlapped(ov, pal_abi.ERROR_BADF, 0, 0);
+            }
+        }
+        fn pathStat(ov: *pal_abi.Overlapped, path_ptr: [*]const u8, path_len: usize, _: u32, st_ptr: [*]u8, st_len: usize) callconv(.c) void {
+            const p = path_ptr[0..path_len];
+            if (std.mem.eql(u8, p, "/slow/flag.txt") and st_len >= @sizeOf(pal_abi.AbiStat)) {
+                push(.{ .ov = ov, .kind = 3, .buf = st_ptr, .len = st_len });
+                return;
+            }
+            virtual_io.completeOverlapped(ov, pal_abi.ERROR_NOENT, 0, 0);
+        }
+        fn handleClose(_: u64) callconv(.c) void {}
+    };
+
+    // Build minimal AArch64 ELF64 `/bin/hi` that writes "hi" to fd 1 and exits 0.
+    var elf: [512]u8 = @splat(0);
+    elf[0] = 0x7F;
+    elf[1] = 'E';
+    elf[2] = 'L';
+    elf[3] = 'F';
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    std.mem.writeInt(u16, elf[16..18], 2, .little);
+    std.mem.writeInt(u16, elf[18..20], 183, .little);
+    std.mem.writeInt(u32, elf[20..24], 1, .little);
+    std.mem.writeInt(u64, elf[24..32], 0x400080, .little);
+    std.mem.writeInt(u64, elf[32..40], 64, .little);
+    std.mem.writeInt(u16, elf[52..54], 64, .little);
+    std.mem.writeInt(u16, elf[54..56], 56, .little);
+    std.mem.writeInt(u16, elf[56..58], 1, .little);
+    std.mem.writeInt(u32, elf[64..68], 1, .little);
+    std.mem.writeInt(u32, elf[68..72], 5, .little);
+    std.mem.writeInt(u64, elf[72..80], 0, .little);
+    std.mem.writeInt(u64, elf[80..88], 0x400000, .little);
+    std.mem.writeInt(u64, elf[88..96], 0x400000, .little);
+    std.mem.writeInt(u64, elf[96..104], 256, .little);
+    std.mem.writeInt(u64, elf[104..112], 256, .little);
+    std.mem.writeInt(u64, elf[112..120], 4096, .little);
+    const code = [_]u32{
+        0xD2800020, // mov x0, #1
+        0x100000E1, // adr x1, +0x1C -> 0x4000A0
+        0xD2800042, // mov x2, #2
+        0xD2800808, // mov x8, #64 (SYS_write)
+        0xD4000001, // svc #0
+        0xD2800000, // mov x0, #0
+        0xD2800BC8, // mov x8, #94 (SYS_exit_group)
+        0xD4000001, // svc #0
+    };
+    for (code, 0..) |insn, idx| {
+        std.mem.writeInt(u32, elf[0x80 + idx * 4 ..][0..4], insn, .little);
+    }
+    elf[0xA0] = 'h';
+    elf[0xA1] = 'i';
+    SlowBashPal.elf_data = elf;
+    SlowBashPal.elf_len = 256;
+    SlowBashPal.qlen = 0;
+
+    var abi: pal_abi.PalAbiTable = undefined;
+    abi.path_open = SlowBashPal.pathOpen;
+    abi.read = SlowBashPal.read;
+    abi.path_stat = SlowBashPal.pathStat;
+    abi.handle_close = SlowBashPal.handleClose;
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    var mgr: ChildProcManager = .{};
+    defer mgr.deinit(&arena);
+
+    const script =
+        \\if [ -f /slow/flag.txt ]; then cat /slow/flag.txt; fi
+        \\for x in a b; do /bin/hi; echo ":$x"; done
+        \\greet() { /bin/hi; echo ":$1"; }
+        \\greet world
+        \\R=$(/bin/hi)
+        \\echo "sub=$R"
+    ;
+    var cfg_buf: arena_mod.PalVec(u8) = .{};
+    defer cfg_buf.deinit(&arena);
+    try std.testing.expect(cfg_buf.appendSlice(&arena, "/bin/sh\x00-c\x00"));
+    try std.testing.expect(cfg_buf.appendSlice(&arena, script));
+    try std.testing.expect(cfg_buf.appendSlice(&arena, "\x00\x00\x00\x00pipe\x00pipe\x00pipe\x00"));
+
+    var spawn_ov: pal_abi.ProcessSpawnOverlapped = std.mem.zeroes(pal_abi.ProcessSpawnOverlapped);
+    mgr.submitSpawn(&arena, &abi, &spawn_ov, cfg_buf.items);
+
+    var ticks: u32 = 0;
+    while (ticks < 128) : (ticks += 1) {
+        mgr.poll(&arena, &abi);
+        SlowBashPal.pumpOne();
+    }
+
+    var wait_ov: pal_abi.Overlapped = .{};
+    try std.testing.expect(mgr.submitWait(&wait_ov, spawn_ov.child_handle));
+    try std.testing.expect((wait_ov.flags & pal_abi.FLAG_COMPLETED) != 0);
+    try std.testing.expectEqual(@as(u64, 0), wait_ov.result_ext);
+
+    var out_buf: [256]u8 = @splat(0);
+    var read_ov: pal_abi.Overlapped = .{};
+    try std.testing.expect(mgr.vio.read(&arena, &read_ov, spawn_ov.out_handle, &out_buf));
+    try std.testing.expectEqualStrings(
+        "SLOWFILE\nhi:a\nhi:b\nhi:world\nsub=hi\n",
+        out_buf[0..@intCast(read_ov.result_ext)],
+    );
 
     try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.in_handle));
     try std.testing.expect(mgr.closeHandle(&arena, spawn_ov.out_handle));

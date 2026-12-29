@@ -21,6 +21,7 @@ pub const TokenKind = enum(u8) {
     redir_in, // <
     redir_heredoc, // <<
     redir_heredoc_strip, // <<-
+    redir_herestring, // <<<
     redir_err, // 2>
     redir_err_append, // 2>>
     redir_err_to_out, // 2>&1
@@ -116,6 +117,10 @@ pub const Lexer = struct {
             self.pos += 1;
             if (self.pos < self.src.len and self.src[self.pos] == '<') {
                 self.pos += 1;
+                if (self.pos < self.src.len and self.src[self.pos] == '<') {
+                    self.pos += 1;
+                    return .{ .kind = .redir_herestring, .text = self.src[start..self.pos] };
+                }
                 if (self.pos < self.src.len and self.src[self.pos] == '-') {
                     self.pos += 1;
                     return .{ .kind = .redir_heredoc_strip, .text = self.src[start..self.pos] };

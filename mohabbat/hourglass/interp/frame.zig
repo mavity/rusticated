@@ -37,6 +37,9 @@ pub const InterpFrame = struct {
     pooled: bool = false,
     saved_slab: ?*FrameSlab = null,
     saved_used: usize = 0,
+    /// Optional frontend-owned per-frame metadata (e.g. JS lexical scope record
+    /// or Bash function/local scope), passed to `InterpEnv.on_frame_pop` on return/unwind.
+    user_data: usize = 0,
 
     pub fn create(
         arena: *arena_mod.PalArena,

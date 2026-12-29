@@ -206,7 +206,39 @@ pub const JsRuntime = struct {
     gen_states: arena_mod.PalVec(*GenState) = .{},
     active_gen: ?*GenState = null,
     async_states: arena_mod.PalVec(*AsyncState) = .{},
+    suspended_async_id: ?i32 = null,
+    allow_stackless_push: bool = false,
     rng_state: u64 = 0x9E37_79B9_7F4A_7C15,
+
+    const JsCallScope = struct {
+        prev_env: GcRef,
+        prev_callee: DynVal,
+        prev_args: []const DynVal,
+        args_copy: []DynVal = &.{},
+        new_instance: DynVal = DynVal.undefined_val,
+        prev_derived_this: DynVal = DynVal.undefined_val,
+        is_new: bool = false,
+    };
+
+    pub fn onFramePop(ctx: ?*anyopaque, ud: usize, ret_val: *u64) void {
+        const self: *JsRuntime = @ptrCast(@alignCast(ctx.?));
+        const scope: *JsCallScope = @ptrFromInt(ud);
+        if (scope.is_new) {
+            const rv: DynVal = .{ .bits = ret_val.* };
+            if (!rv.isNonNullGcRef()) {
+                ret_val.* = if (self.last_derived_this.isNonNullGcRef())
+                    self.last_derived_this.bits
+                else
+                    scope.new_instance.bits;
+            }
+            self.last_derived_this = scope.prev_derived_this;
+        }
+        self.cur_env = scope.prev_env;
+        self.cur_callee = scope.prev_callee;
+        self.cur_call_args = scope.prev_args;
+        if (scope.args_copy.len > 0) self.arena.freeSlice(scope.args_copy);
+        self.arena.destroy(scope);
+    }
 
     const AsyncState = struct {
         fiber: frame_mod.Fiber = .{},
@@ -888,6 +920,9 @@ pub const JsRuntime = struct {
     }
 
     fn callBuiltinMethod(self: *JsRuntime, recv: DynVal, prop_name: []const u8, args: []const DynVal, out_val: *DynVal) bool {
+        const prev_push = self.allow_stackless_push;
+        self.allow_stackless_push = false;
+        defer self.allow_stackless_push = prev_push;
         // Primitive Number methods (`toString(radix)`, `toFixed(d)`)
         if (recv.asInt32() != null or recv.asFloat() != null) {
             if (std.mem.eql(u8, prop_name, "toString")) {
@@ -1862,7 +1897,7 @@ pub const JsRuntime = struct {
             }
             if (!self.set_proto.isNull()) {
                 const fn_v = self.getPropStr(self.set_proto, prop_name);
-                if (fn_v.isNonNullGcRef()) return self.invokeCallable(fn_v, recv, args, out_val) == .completed;
+                if (fn_v.isNonNullGcRef()) return self.invokeCallableSync(fn_v, recv, args, out_val) == .completed;
             }
         }
 
@@ -1871,7 +1906,7 @@ pub const JsRuntime = struct {
             if (!self.array_proto.isNull()) {
                 const proto_fn = self.getPropStr(self.array_proto, prop_name);
                 if (proto_fn.isNonNullGcRef()) {
-                    return self.invokeCallable(proto_fn, recv, args, out_val) == .completed;
+                    return self.invokeCallableSync(proto_fn, recv, args, out_val) == .completed;
                 }
             }
             if (std.mem.eql(u8, prop_name, "shift")) {
@@ -2202,6 +2237,39 @@ pub const JsRuntime = struct {
                 out_val.* = DynVal.fromGcRef(res_p);
                 return .completed;
             }
+            // Stackless call: push callee frame directly onto `fiber` and return
+            // `.pushed_frame` to `despatch.runFiber` with zero Zig stack recursion!
+            if (self.allow_stackless_push) {
+                if (fiber.top_frame) |caller_f| {
+                    const ret_slot: u32 = if (caller_f.pc > 0) caller_f.pc - 1 else 0;
+                    const scope = self.arena.create(JsCallScope) orelse return .trap;
+                    var args_copy: []DynVal = &.{};
+                    if (args.len > 0) {
+                        args_copy = self.arena.allocSlice(DynVal, args.len) orelse {
+                            self.arena.destroy(scope);
+                            return .trap;
+                        };
+                        @memcpy(args_copy, args);
+                    }
+                    scope.* = .{
+                        .prev_env = self.cur_env,
+                        .prev_callee = self.cur_callee,
+                        .prev_args = self.cur_call_args,
+                        .args_copy = args_copy,
+                    };
+                    if (fiber.pushFrame(self.arena, f, raw_args[0..@min(pass_n, raw_args.len)], ret_slot, true) != .none) {
+                        if (args_copy.len > 0) self.arena.freeSlice(args_copy);
+                        self.arena.destroy(scope);
+                        return .trap;
+                    }
+                    fiber.top_frame.?.user_data = @intFromPtr(scope);
+                    self.cur_env = call_env;
+                    self.cur_call_args = args_copy;
+                    self.cur_callee = callee;
+                    return .pushed_frame;
+                }
+            }
+
             const prev_env = self.cur_env;
             const prev_args = self.cur_call_args;
             const prev_callee = self.cur_callee;
@@ -2230,6 +2298,84 @@ pub const JsRuntime = struct {
         return .trap;
     }
 
+    /// Pushes a JS closure onto an idle `fiber` (for event-loop callbacks such
+    /// as `setTimeout`, `setImmediate`, `process.nextTick`, and microtasks) so
+    /// the host can step it stacklessly and suspend/resume across async PAL I/O.
+    /// Returns `.pushed_frame` if a closure frame was pushed onto `fiber`,
+    /// `.completed` / `.suspend_fiber` / `.trap` for native or async callables.
+    pub fn pushCallableOnFiber(
+        self: *JsRuntime,
+        fiber: *frame_mod.Fiber,
+        callee: DynVal,
+        this_val: DynVal,
+        args: []const DynVal,
+        out_val: *DynVal,
+    ) despatch.HostCallOutcome {
+        const ref = callee.asGcRef() orelse return .trap;
+        if (JsClosure.funcId(&self.heap, ref)) |fid| {
+            const gen_flags: i32 = if (JsObject.slotSlice(&self.heap, ref)) |sl| (sl[3].asInt32() orelse 0) else 0;
+            const is_gen = (gen_flags & 2) != 0;
+            const is_async_fn = (gen_flags & 1) != 0;
+            if (!is_gen and !is_async_fn and fid < self.funcs.items.len) {
+                const f = self.funcs.items[fid];
+                const is_arrow = (gen_flags & 4) != 0;
+                const parent_env = JsClosure.envRef(&self.heap, ref);
+                const eff_this = if (is_arrow)
+                    (if (parent_env.asGcRef()) |per| self.getPropStr(per, "__this") else DynVal.undefined_val)
+                else
+                    this_val;
+                const call_env = JsObject.allocWithProto(&self.heap, 8, if (parent_env.isNonNullGcRef()) parent_env else DynVal.fromGcRef(self.global_obj)) orelse return .trap;
+                if (!is_arrow) _ = self.setPropStr(call_env, "__this", this_val);
+
+                var raw_args: [33]u64 = @splat(DynVal.undefined_val.bits);
+                raw_args[0] = eff_this.bits;
+                const n_copy = @min(args.len, 32);
+                for (0..n_copy) |i| raw_args[i + 1] = args[i].bits;
+                const pass_n = @max(@as(usize, f.param_count), 1);
+
+                const scope = self.arena.create(JsCallScope) orelse return .trap;
+                var args_copy: []DynVal = &.{};
+                if (args.len > 0) {
+                    args_copy = self.arena.allocSlice(DynVal, args.len) orelse {
+                        self.arena.destroy(scope);
+                        return .trap;
+                    };
+                    @memcpy(args_copy, args);
+                }
+                scope.* = .{
+                    .prev_env = self.cur_env,
+                    .prev_callee = self.cur_callee,
+                    .prev_args = self.cur_call_args,
+                    .args_copy = args_copy,
+                };
+                if (fiber.pushFrame(self.arena, f, raw_args[0..@min(pass_n, raw_args.len)], 0, false) != .none) {
+                    if (args_copy.len > 0) self.arena.freeSlice(args_copy);
+                    self.arena.destroy(scope);
+                    return .trap;
+                }
+                fiber.top_frame.?.user_data = @intFromPtr(scope);
+                self.cur_env = call_env;
+                self.cur_call_args = args_copy;
+                self.cur_callee = callee;
+                return .pushed_frame;
+            }
+        }
+        return self.invokeCallable(callee, this_val, args, out_val);
+    }
+
+    pub fn invokeCallableSync(
+        self: *JsRuntime,
+        callee: DynVal,
+        this_val: DynVal,
+        args: []const DynVal,
+        out_val: *DynVal,
+    ) despatch.HostCallOutcome {
+        const prev = self.allow_stackless_push;
+        self.allow_stackless_push = false;
+        defer self.allow_stackless_push = prev;
+        return self.invokeCallable(callee, this_val, args, out_val);
+    }
+
     pub fn drainMicrotasks(self: *JsRuntime) void {
         var guard: u32 = 0;
         while (self.microtasks.items.len > 0 and guard < 1024) : (guard += 1) {
@@ -2240,7 +2386,7 @@ pub const JsRuntime = struct {
             self.microtasks.items.len = rem;
             var out_v: DynVal = DynVal.undefined_val;
             const args = [_]DynVal{mt.arg};
-            _ = self.invokeCallable(mt.cb, DynVal.undefined_val, &args, &out_v);
+            _ = self.invokeCallableSync(mt.cb, DynVal.undefined_val, &args, &out_v);
         }
     }
 
@@ -2252,6 +2398,13 @@ pub const JsRuntime = struct {
                 const h = self.try_stack.items[self.try_stack.items.len - 1];
                 self.try_stack.items.len -= 1;
                 while (fiber.call_depth > h.frame_depth) {
+                    if (fiber.top_frame) |tf| {
+                        if (tf.user_data != 0) {
+                            var dummy: u64 = 0;
+                            onFramePop(self, tf.user_data, &dummy);
+                            tf.user_data = 0;
+                        }
+                    }
                     _ = fiber.popFrame(self.arena);
                 }
                 if (fiber.top_frame) |tf| {
@@ -2333,12 +2486,47 @@ pub const JsRuntime = struct {
                 if (slots[2].asGcRef()) |fa| _ = JsArray.push(&self.heap, self.arena, fa, DynVal.fromGcRef(ok_cb));
                 if (slots[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, DynVal.fromGcRef(err_cb));
             }
+        } else if (st == .suspended) {
+            // Suspended on an async host PAL I/O op (`pending_io`): leave the
+            // async fiber parked so `NodeGuest.step()` resumes it on completion!
+            self.suspended_async_id = aid;
         } else {
             as.done = true;
             const err_v = if (self.has_exception) self.last_exception else DynVal.undefined_val;
             self.has_exception = false;
             as.fiber.deinit(self.arena);
             self.settlePromiseAndQueue(as.result_promise, false, err_v);
+        }
+    }
+
+    pub fn resumeSuspendedAsync(self: *JsRuntime, ok: bool, val: DynVal) void {
+        const aid = self.suspended_async_id orelse return;
+        self.suspended_async_id = null;
+        if (aid < 0 or @as(usize, @intCast(aid)) >= self.async_states.items.len) return;
+        const as = self.async_states.items[@intCast(aid)];
+        if (as.done) return;
+        if (ok) {
+            _ = as.fiber.resumeWithHostResult(val.bits);
+            self.stepAsyncState(as, aid);
+        } else {
+            const prev_fiber = self.active_fiber;
+            const prev_env = self.cur_env;
+            const prev_callee = self.cur_callee;
+            self.active_fiber = &as.fiber;
+            self.cur_env = as.env_ref;
+            self.cur_callee = as.callee_val;
+            const th = self.throwException(val);
+            self.active_fiber = prev_fiber;
+            self.cur_env = prev_env;
+            self.cur_callee = prev_callee;
+            if (th == .completed) {
+                as.fiber.state = .ready;
+                self.stepAsyncState(as, aid);
+            } else {
+                as.done = true;
+                as.fiber.deinit(self.arena);
+                self.settlePromiseAndQueue(as.result_promise, false, val);
+            }
         }
     }
 
@@ -2646,6 +2834,39 @@ pub const JsRuntime = struct {
                 var sbuf: arena_mod.PalVec(u8) = .{};
                 defer sbuf.deinit(self.arena);
                 self.formatValue(args[0], &sbuf);
+                if (self.allow_stackless_push) {
+                    if (self.active_fiber) |fiber| {
+                        if (fiber.top_frame) |caller_f| {
+                            const base_id: u32 = @intCast(self.funcs.items.len);
+                            var prog: parser_mod.JsProgram = .{};
+                            var comp = parser_mod.ProgramCompiler.init(self.arena, &self.atoms, sbuf.items, &prog, base_id);
+                            defer comp.deinit();
+                            if (comp.compileProgram() != .none) {
+                                prog.deinit(self.arena);
+                                return .trap;
+                            }
+                            for (prog.funcs.items) |f| {
+                                if (!self.funcs.append(self.arena, f)) return .trap;
+                            }
+                            prog.funcs.deinit(self.arena);
+                            const entry_f = self.funcs.items[prog.entry_func];
+                            const ret_slot: u32 = if (caller_f.pc > 0) caller_f.pc - 1 else 0;
+                            const scope = self.arena.create(JsCallScope) orelse return .trap;
+                            scope.* = .{
+                                .prev_env = self.cur_env,
+                                .prev_callee = self.cur_callee,
+                                .prev_args = self.cur_call_args,
+                            };
+                            const this_arg = [_]u64{DynVal.fromGcRef(self.global_obj).bits};
+                            if (fiber.pushFrame(self.arena, entry_f, &this_arg, ret_slot, true) != .none) {
+                                self.arena.destroy(scope);
+                                return .trap;
+                            }
+                            fiber.top_frame.?.user_data = @intFromPtr(scope);
+                            return .pushed_frame;
+                        }
+                    }
+                }
                 const r = self.evalScript(sbuf.items);
                 if (r.isErr()) return .trap;
                 out_val.* = .{ .bits = r.ok };
@@ -2659,7 +2880,7 @@ pub const JsRuntime = struct {
                     const rej_fn = JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_SETTLE_REJECT, p_dv) orelse return .trap;
                     var dummy: DynVal = DynVal.undefined_val;
                     const cargs = [_]DynVal{ DynVal.fromGcRef(res_fn), DynVal.fromGcRef(rej_fn) };
-                    _ = self.invokeCallable(args[0], DynVal.undefined_val, &cargs, &dummy);
+                    _ = self.invokeCallableSync(args[0], DynVal.undefined_val, &cargs, &dummy);
                 }
                 out_val.* = p_dv;
                 return .completed;
@@ -2698,6 +2919,27 @@ pub const JsRuntime = struct {
             },
             NATIVE_SET_CTOR => {
                 const s = JsSet.alloc(&self.heap) orelse return .trap;
+                if (args.len >= 1) {
+                    if (args[0].asGcRef()) |ar| {
+                        if (JsArray.isArray(&self.heap, ar)) {
+                            if (JsSet.valsArr(&self.heap, s)) |va| {
+                                const len = JsArray.length(&self.heap, ar);
+                                for (0..len) |i| {
+                                    const el = JsArray.getElem(&self.heap, ar, @intCast(i));
+                                    var dup = false;
+                                    const cur_len = JsArray.length(&self.heap, va);
+                                    for (0..cur_len) |j| {
+                                        if (self.strictEquals(JsArray.getElem(&self.heap, va, @intCast(j)), el)) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dup) _ = JsArray.push(&self.heap, self.arena, va, el);
+                                }
+                            }
+                        }
+                    }
+                }
                 out_val.* = DynVal.fromGcRef(s);
                 return .completed;
             },
@@ -3074,7 +3316,7 @@ pub const JsRuntime = struct {
                     for (0..len) |i| {
                         var mr: DynVal = DynVal.undefined_val;
                         const cargs = [_]DynVal{ JsArray.getElem(&self.heap, arr, @intCast(i)), DynVal.fromInt32(@intCast(i)) };
-                        _ = self.invokeCallable(args[1], DynVal.undefined_val, &cargs, &mr);
+                        _ = self.invokeCallableSync(args[1], DynVal.undefined_val, &cargs, &mr);
                         _ = JsArray.setElem(&self.heap, self.arena, arr, @intCast(i), mr);
                     }
                 }
@@ -3776,7 +4018,7 @@ pub const JsRuntime = struct {
                                 if (asl[1].isNonNullGcRef()) {
                                     var dummy: DynVal = DynVal.undefined_val;
                                     const sargs = [_]DynVal{dargs[2]};
-                                    _ = self.invokeCallable(asl[1], dargs[0], &sargs, &dummy);
+                                    _ = self.invokeCallableSync(asl[1], dargs[0], &sargs, &dummy);
                                     out_val = dargs[2];
                                     return .completed;
                                 }
@@ -3861,6 +4103,48 @@ pub const JsRuntime = struct {
                 const recv = dargs[0];
                 const a: atom_mod.Atom = @enumFromInt(dargs[1].asSymbol() orelse 0);
                 const pname = self.atoms.slice(a) orelse "";
+                if (recv.asGcRef()) |rref| {
+                    if (JsClosure.isClosure(&self.heap, rref) or JsNativeFn.isNativeFn(&self.heap, rref)) {
+                        if (std.mem.eql(u8, pname, "call")) {
+                            const margs = dargs[2..argc];
+                            const this_a = if (margs.len >= 1) margs[0] else DynVal.undefined_val;
+                            const call_a = if (margs.len >= 2) margs[1..] else &[_]DynVal{};
+                            return self.invokeCallable(recv, this_a, call_a, &out_val);
+                        }
+                        if (std.mem.eql(u8, pname, "apply")) {
+                            const margs = dargs[2..argc];
+                            const this_a = if (margs.len >= 1) margs[0] else DynVal.undefined_val;
+                            var unpacked: [64]DynVal = undefined;
+                            var ulen: usize = 0;
+                            if (margs.len >= 2) {
+                                if (margs[1].asGcRef()) |ar| {
+                                    if (JsArray.isArray(&self.heap, ar)) {
+                                        const n = @min(JsArray.length(&self.heap, ar), unpacked.len);
+                                        for (0..n) |i| unpacked[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
+                                        ulen = n;
+                                    }
+                                }
+                            }
+                            return self.invokeCallable(recv, this_a, unpacked[0..ulen], &out_val);
+                        }
+                    }
+                    if (JsArray.isArray(&self.heap, rref) and !self.array_proto.isNull()) {
+                        const proto_fn = self.getPropStr(self.array_proto, pname);
+                        if (proto_fn.isNonNullGcRef()) {
+                            return self.invokeCallable(proto_fn, recv, dargs[2..argc], &out_val);
+                        }
+                    } else if (JsMap.isMap(&self.heap, rref) and !self.map_proto.isNull()) {
+                        const proto_fn = self.getPropStr(self.map_proto, pname);
+                        if (proto_fn.isNonNullGcRef()) {
+                            return self.invokeCallable(proto_fn, recv, dargs[2..argc], &out_val);
+                        }
+                    } else if (JsSet.isSet(&self.heap, rref) and !self.set_proto.isNull()) {
+                        const proto_fn = self.getPropStr(self.set_proto, pname);
+                        if (proto_fn.isNonNullGcRef()) {
+                            return self.invokeCallable(proto_fn, recv, dargs[2..argc], &out_val);
+                        }
+                    }
+                }
                 if (self.callBuiltinMethod(recv, pname, dargs[2..argc], &out_val)) {
                     return .completed;
                 }
@@ -3888,7 +4172,7 @@ pub const JsRuntime = struct {
                             if (sup.isNonNullGcRef()) {
                                 var sres: DynVal = DynVal.undefined_val;
                                 const instance = JsObject.allocWithProto(&self.heap, 8, proto) orelse return .trap;
-                                const st = self.invokeCallable(sup, DynVal.fromGcRef(instance), dargs[1..argc], &sres);
+                                const st = self.invokeCallableSync(sup, DynVal.fromGcRef(instance), dargs[1..argc], &sres);
                                 if (st != .completed) return st;
                                 if (sres.asGcRef()) |sr| {
                                     if (JsTypedView.isTypedView(&self.heap, sr)) {
@@ -3909,9 +4193,22 @@ pub const JsRuntime = struct {
                     const instance = JsObject.allocWithProto(&self.heap, 8, proto) orelse return .trap;
                     const prev_derived = self.last_derived_this;
                     self.last_derived_this = DynVal.undefined_val;
-                    defer self.last_derived_this = prev_derived;
                     var ret_v: DynVal = DynVal.undefined_val;
                     const st = self.invokeCallable(ctor, DynVal.fromGcRef(instance), dargs[1..argc], &ret_v);
+                    if (st == .pushed_frame) {
+                        if (self.active_fiber) |fiber| {
+                            if (fiber.top_frame) |tf| {
+                                if (tf.user_data != 0) {
+                                    const scope: *JsCallScope = @ptrFromInt(tf.user_data);
+                                    scope.is_new = true;
+                                    scope.new_instance = DynVal.fromGcRef(instance);
+                                    scope.prev_derived_this = prev_derived;
+                                }
+                            }
+                        }
+                        return .pushed_frame;
+                    }
+                    defer self.last_derived_this = prev_derived;
                     if (st != .completed) return st;
                     out_val = if (ret_v.isNonNullGcRef()) ret_v else if (self.last_derived_this.isNonNullGcRef()) self.last_derived_this else DynVal.fromGcRef(instance);
                     return .completed;
@@ -4250,7 +4547,7 @@ pub const JsRuntime = struct {
                         const it_fn = self.getPropOnAny(ref, a_it);
                         if (it_fn.isNonNullGcRef()) {
                             var it_obj: DynVal = DynVal.undefined_val;
-                            if (self.invokeCallable(it_fn, dargs[0], &.{}, &it_obj) == .completed) {
+                            if (self.invokeCallableSync(it_fn, dargs[0], &.{}, &it_obj) == .completed) {
                                 if (it_obj.asGcRef()) |ir| {
                                     const next_fn = self.getPropStr(ir, "next");
                                     if (next_fn.isNonNullGcRef()) {
@@ -4258,7 +4555,7 @@ pub const JsRuntime = struct {
                                         var guard: u32 = 0;
                                         while (guard < 65536) : (guard += 1) {
                                             var step_v: DynVal = DynVal.undefined_val;
-                                            if (self.invokeCallable(next_fn, it_obj, &.{}, &step_v) != .completed) break;
+                                            if (self.invokeCallableSync(next_fn, it_obj, &.{}, &step_v) != .completed) break;
                                             const sr = step_v.asGcRef() orelse break;
                                             if (self.isTruthy(self.getPropStr(sr, "done"))) break;
                                             _ = JsArray.push(&self.heap, self.arena, arr, self.getPropStr(sr, "value"));
@@ -4350,6 +4647,24 @@ pub const JsRuntime = struct {
                         ulen = n;
                     }
                 }
+                if (recv.asGcRef()) |rref| {
+                    if (JsArray.isArray(&self.heap, rref) and !self.array_proto.isNull()) {
+                        const proto_fn = self.getPropStr(self.array_proto, pname);
+                        if (proto_fn.isNonNullGcRef()) {
+                            return self.invokeCallable(proto_fn, recv, unpacked[0..ulen], &out_val);
+                        }
+                    } else if (JsMap.isMap(&self.heap, rref) and !self.map_proto.isNull()) {
+                        const proto_fn = self.getPropStr(self.map_proto, pname);
+                        if (proto_fn.isNonNullGcRef()) {
+                            return self.invokeCallable(proto_fn, recv, unpacked[0..ulen], &out_val);
+                        }
+                    } else if (JsSet.isSet(&self.heap, rref) and !self.set_proto.isNull()) {
+                        const proto_fn = self.getPropStr(self.set_proto, pname);
+                        if (proto_fn.isNonNullGcRef()) {
+                            return self.invokeCallable(proto_fn, recv, unpacked[0..ulen], &out_val);
+                        }
+                    }
+                }
                 if (self.callBuiltinMethod(recv, pname, unpacked[0..ulen], &out_val)) {
                     return .completed;
                 }
@@ -4380,7 +4695,7 @@ pub const JsRuntime = struct {
                             if (sup.isNonNullGcRef()) {
                                 var sres: DynVal = DynVal.undefined_val;
                                 const instance = JsObject.allocWithProto(&self.heap, 8, proto) orelse return .trap;
-                                const st = self.invokeCallable(sup, DynVal.fromGcRef(instance), unpacked[0..ulen], &sres);
+                                const st = self.invokeCallableSync(sup, DynVal.fromGcRef(instance), unpacked[0..ulen], &sres);
                                 if (st != .completed) return st;
                                 if (sres.asGcRef()) |sr| {
                                     if (JsTypedView.isTypedView(&self.heap, sr)) {
@@ -4399,6 +4714,19 @@ pub const JsRuntime = struct {
                     const instance = JsObject.allocWithProto(&self.heap, 8, proto) orelse return .trap;
                     var ret_v: DynVal = DynVal.undefined_val;
                     const st = self.invokeCallable(ctor, DynVal.fromGcRef(instance), unpacked[0..ulen], &ret_v);
+                    if (st == .pushed_frame) {
+                        if (self.active_fiber) |fiber| {
+                            if (fiber.top_frame) |tf| {
+                                if (tf.user_data != 0) {
+                                    const scope: *JsCallScope = @ptrFromInt(tf.user_data);
+                                    scope.is_new = true;
+                                    scope.new_instance = DynVal.fromGcRef(instance);
+                                    scope.prev_derived_this = self.last_derived_this;
+                                }
+                            }
+                        }
+                        return .pushed_frame;
+                    }
                     if (st != .completed) return st;
                     out_val = if (ret_v.isNonNullGcRef()) ret_v else DynVal.fromGcRef(instance);
                     return .completed;
@@ -4660,6 +4988,8 @@ pub const JsRuntime = struct {
                 .ctx = self,
                 .call_fn = handleHostCall,
             },
+            .on_frame_pop_ctx = self,
+            .on_frame_pop_fn = onFramePop,
         };
         var fiber: frame_mod.Fiber = .{};
         defer fiber.deinit(self.arena);

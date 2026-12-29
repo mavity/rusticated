@@ -526,6 +526,8 @@ pub const NodeGuest = struct {
     abi: *const pal_abi.PalAbiTable,
     rt: js_runtime.JsRuntime,
     phase: GuestPhase = .uninit,
+    return_phase: GuestPhase = .draining_timers,
+    repl_eval_active: bool = false,
     exit_code: i32 = 0,
     exited: bool = false,
     print_result: bool = false,
@@ -929,7 +931,8 @@ pub const NodeGuest = struct {
             }
             return false;
         }
-        // Like Node.js REPL, evaluate bare `{ ... }` object literals as `({ ... })`.
+        // Compile and push onto `self.fiber` so REPL expressions can suspend
+        // asynchronously on `fs.readFileSync`, `execFileSync`, or `await`!
         var wrapped: arena_mod.PalVec(u8) = .{};
         defer wrapped.deinit(self.arena);
         const eval_src: []const u8 = if (line.len >= 2 and line[0] == '{' and line[line.len - 1] == '}') blk: {
@@ -938,12 +941,51 @@ pub const NodeGuest = struct {
             _ = wrapped.append(self.arena, ')');
             break :blk wrapped.items;
         } else line;
-        var ev = self.rt.evalScript(eval_src);
-        if (ev.isErr() and eval_src.ptr != line.ptr) {
-            self.rt.has_exception = false;
-            ev = self.rt.evalScript(line);
+
+        const base_id: u32 = @intCast(self.rt.funcs.items.len);
+        var prog: js_parser.JsProgram = .{};
+        var comp = js_parser.ProgramCompiler.init(self.arena, &self.rt.atoms, eval_src, &prog, base_id);
+        var perr = comp.compileProgram();
+        comp.deinit();
+        if (perr != .none and eval_src.ptr != line.ptr) {
+            prog.deinit(self.arena);
+            prog = .{};
+            var comp2 = js_parser.ProgramCompiler.init(self.arena, &self.rt.atoms, line, &prog, base_id);
+            perr = comp2.compileProgram();
+            comp2.deinit();
         }
-        if (ev.isErr()) {
+        if (perr != .none) {
+            prog.deinit(self.arena);
+            self.writeStream(true, "Uncaught SyntaxError\r\n");
+            return false;
+        }
+        for (prog.funcs.items) |f| {
+            if (!self.rt.funcs.append(self.arena, f)) {
+                prog.funcs.deinit(self.arena);
+                return false;
+            }
+        }
+        prog.funcs.deinit(self.arena);
+
+        const entry_f = self.rt.funcs.items[prog.entry_func];
+        self.ensureEnvReady();
+        self.fiber.deinit(self.arena);
+        self.fiber = .{};
+        const this_arg = [_]u64{DynVal.fromGcRef(self.rt.global_obj).bits};
+        if (self.fiber.pushFrame(self.arena, entry_f, &this_arg, 0, false) != .none) {
+            self.writeStream(true, "Uncaught Error\r\n");
+            return false;
+        }
+        self.fiber_active = true;
+        self.repl_eval_active = true;
+        self.return_phase = .draining_timers;
+        self.phase = .running;
+        return false;
+    }
+
+    fn finishReplResult(self: *NodeGuest, ok: bool, val_bits: u64) void {
+        self.repl_eval_active = false;
+        if (!ok) {
             if (self.rt.has_exception) {
                 var eb: arena_mod.PalVec(u8) = .{};
                 defer eb.deinit(self.arena);
@@ -954,34 +996,32 @@ pub const NodeGuest = struct {
             } else {
                 self.writeStream(true, "Uncaught Error\r\n");
             }
-        } else {
-            const dv: DynVal = .{ .bits = ev.ok };
-            _ = self.rt.setGlobal("_", dv);
-            const fr = self.rt.evalScript(if (self.isStdinTty()) "__mohabbatReplFormat(_, true)" else "__mohabbatReplFormat(_, false)");
-            var ob: arena_mod.PalVec(u8) = .{};
-            defer ob.deinit(self.arena);
-            if (!fr.isErr()) {
-                self.rt.formatValue(.{ .bits = fr.ok }, &ob);
-            } else {
-                self.rt.has_exception = false;
-                self.rt.formatValue(dv, &ob);
-            }
-            // Normalize bare \n to \r\n for raw PTY terminals.
-            if (self.isStdinTty()) {
-                var crlf: arena_mod.PalVec(u8) = .{};
-                defer crlf.deinit(self.arena);
-                for (ob.items) |ch| {
-                    if (ch == '\n') _ = crlf.append(self.arena, '\r');
-                    _ = crlf.append(self.arena, ch);
-                }
-                _ = crlf.appendSlice(self.arena, "\r\n");
-                self.writeStream(false, crlf.items);
-            } else {
-                _ = ob.append(self.arena, '\n');
-                self.writeStream(false, ob.items);
-            }
+            return;
         }
-        return self.exited;
+        const dv: DynVal = .{ .bits = val_bits };
+        _ = self.rt.setGlobal("_", dv);
+        const fr = self.rt.evalScript(if (self.isStdinTty()) "__mohabbatReplFormat(_, true)" else "__mohabbatReplFormat(_, false)");
+        var ob: arena_mod.PalVec(u8) = .{};
+        defer ob.deinit(self.arena);
+        if (!fr.isErr()) {
+            self.rt.formatValue(.{ .bits = fr.ok }, &ob);
+        } else {
+            self.rt.has_exception = false;
+            self.rt.formatValue(dv, &ob);
+        }
+        if (self.isStdinTty()) {
+            var crlf: arena_mod.PalVec(u8) = .{};
+            defer crlf.deinit(self.arena);
+            for (ob.items) |ch| {
+                if (ch == '\n') _ = crlf.append(self.arena, '\r');
+                _ = crlf.append(self.arena, ch);
+            }
+            _ = crlf.appendSlice(self.arena, "\r\n");
+            self.writeStream(false, crlf.items);
+        } else {
+            _ = ob.append(self.arena, '\n');
+            self.writeStream(false, ob.items);
+        }
     }
 
     fn writeErrnoCode(err: u32, buf: *[16]u8) []const u8 {
@@ -1495,15 +1535,7 @@ pub const NodeGuest = struct {
         prog.funcs.deinit(self.arena);
 
         const entry_f = self.rt.funcs.items[prog.entry_func];
-        self.env = .{
-            .arena = self.arena,
-            .gc_heap = &self.rt.heap,
-            .ic_ctx = &self.rt,
-            .host = .{
-                .ctx = &self.rt,
-                .call_fn = jsHostCallBridge,
-            },
-        };
+        self.ensureEnvReady();
         self.fiber.deinit(self.arena);
         self.fiber = .{};
         const this_arg = [_]u64{DynVal.fromGcRef(self.rt.global_obj).bits};
@@ -1512,7 +1544,23 @@ pub const NodeGuest = struct {
             return;
         }
         self.fiber_active = true;
+        self.repl_eval_active = false;
+        self.return_phase = .draining_timers;
         self.phase = .running;
+    }
+
+    fn ensureEnvReady(self: *NodeGuest) void {
+        self.env = .{
+            .arena = self.arena,
+            .gc_heap = &self.rt.heap,
+            .ic_ctx = &self.rt,
+            .host = .{
+                .ctx = &self.rt,
+                .call_fn = jsHostCallBridge,
+            },
+            .on_frame_pop_ctx = &self.rt,
+            .on_frame_pop_fn = js_runtime.JsRuntime.onFramePop,
+        };
     }
 
     fn jsHostCallBridge(ctx: ?*anyopaque, op_raw: u16, raw_args: []const u64, out_raw: *u64) despatch.HostCallOutcome {
@@ -2333,6 +2381,26 @@ pub const NodeGuest = struct {
         return op;
     }
 
+    fn beginInvokeOnFiber(self: *NodeGuest, cb: DynVal, args: []const DynVal, return_phase: GuestPhase) bool {
+        self.ensureEnvReady();
+        self.fiber.deinit(self.arena);
+        self.fiber = .{};
+        self.rt.active_fiber = &self.fiber;
+        self.rt.active_env = &self.env;
+        self.rt.allow_stackless_push = true;
+        defer self.rt.allow_stackless_push = false;
+        var out_v: DynVal = DynVal.undefined_val;
+        const st = self.rt.pushCallableOnFiber(&self.fiber, cb, DynVal.undefined_val, args, &out_v);
+        if (st == .pushed_frame or st == .suspend_fiber) {
+            self.fiber_active = true;
+            self.repl_eval_active = false;
+            self.return_phase = return_phase;
+            self.phase = .running;
+            return true;
+        }
+        return false;
+    }
+
     fn invokeWithArgsArr(self: *NodeGuest, cb: DynVal, args_arr: DynVal) void {
         var unpacked: [16]DynVal = undefined;
         var ulen: usize = 0;
@@ -2343,8 +2411,7 @@ pub const NodeGuest = struct {
                 ulen = n;
             }
         }
-        var out_v: DynVal = DynVal.undefined_val;
-        _ = self.rt.invokeCallable(cb, DynVal.undefined_val, unpacked[0..ulen], &out_v);
+        _ = self.beginInvokeOnFiber(cb, unpacked[0..ulen], .draining_timers);
     }
 
     fn handleNativeCall(
@@ -2370,6 +2437,21 @@ pub const NodeGuest = struct {
             }
             out_val.* = res;
             return .completed;
+        }
+
+        // If another fiber (e.g. an `async` function) already owns the in-flight
+        // `pending_io` slot, rewind `pc` by 1 and park this fiber until `pending_io`
+        // completes and frees the slot!
+        if (self.pending_io.kind != .none and !self.pending_io.completed) {
+            const is_sync_io_nid = (nid >= 100 and nid <= 111) or nid == NID_PROC_CHILD_SPAWN_SYNC or (nid >= 150 and nid <= 164);
+            if (is_sync_io_nid) {
+                if (rt.active_fiber) |af| {
+                    if (af.top_frame) |tf| {
+                        if (tf.pc > 0) tf.pc -= 1;
+                    }
+                }
+                return .suspend_fiber;
+            }
         }
 
         switch (nid) {
@@ -3616,6 +3698,45 @@ pub const NodeGuest = struct {
             .running => {
                 if (self.pending_io.kind != .none) {
                     if (!self.pollPendingIo()) return .suspended;
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
+                    const res = self.pending_io.result_val;
+                    self.pending_io.kind = .none;
+                    self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    self.rt.active_fiber = &self.fiber;
+                    self.rt.active_env = &self.env;
+                    if (self.rt.suspended_async_id != null) {
+                        self.rt.allow_stackless_push = true;
+                        defer self.rt.allow_stackless_push = false;
+                        self.rt.resumeSuspendedAsync(
+                            !failed,
+                            if (failed) self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "io", self.pending_io.path_buf.items) else res,
+                        );
+                        // Wake main fiber if it had parked waiting for `pending_io` to free up.
+                        if (self.fiber.state == .suspended) self.fiber.state = .ready;
+                        return .yielded;
+                    } else if (failed) {
+                        const err_v = self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "io", self.pending_io.path_buf.items);
+                        if (self.rt.throwException(err_v) == .trap) {
+                            if (self.repl_eval_active) {
+                                self.finishReplResult(false, 0);
+                                self.fiber_active = false;
+                                self.phase = self.return_phase;
+                                return .yielded;
+                            }
+                            var ebuf: arena_mod.PalVec(u8) = .{};
+                            defer ebuf.deinit(self.arena);
+                            self.rt.formatValue(self.rt.last_exception, &ebuf);
+                            _ = ebuf.append(self.arena, '\n');
+                            self.writeStream(true, ebuf.items);
+                            self.finishExit(1);
+                            return .exited;
+                        }
+                        self.fiber.state = .ready;
+                    } else {
+                        _ = self.fiber.resumeWithHostResult(res.bits);
+                    }
                 }
                 if (!self.rt.awaiting_promise.isNull()) {
                     const pr = self.rt.awaiting_promise;
@@ -3623,15 +3744,34 @@ pub const NodeGuest = struct {
                     if (JsPromise.state(&self.rt.heap, pr) == JsPromise.STATE_PENDING) {
                         return .suspended;
                     }
+                    const pval = JsPromise.value(&self.rt.heap, pr);
                     self.rt.awaiting_promise = GcRef.null_ref;
+                    _ = self.fiber.resumeWithHostResult(pval.bits);
                 }
                 self.rt.active_fiber = &self.fiber;
                 self.rt.active_env = &self.env;
+                self.rt.allow_stackless_push = true;
                 const st = despatch.runFiber(&self.env, &self.fiber);
+                self.rt.allow_stackless_push = false;
                 switch (st) {
-                    .suspended => return .suspended,
+                    .suspended => {
+                        // Cooperative safepoint budget exhaustion (0xFFFF) with no pending I/O:
+                        // stay runnable and yield a turn rather than parking as quiescent.
+                        if (self.pending_io.kind == .none and self.rt.awaiting_promise.isNull() and self.fiber.suspend_reason == 0xFFFF) {
+                            self.fiber.state = .ready;
+                            self.fiber.budget_remaining = 10_000;
+                            return .yielded;
+                        }
+                        return .suspended;
+                    },
                     .trapped => {
                         if (self.exited) return .exited;
+                        if (self.repl_eval_active) {
+                            self.finishReplResult(false, 0);
+                            self.fiber_active = false;
+                            self.phase = self.return_phase;
+                            return .yielded;
+                        }
                         if (self.rt.has_exception) {
                             var ebuf: arena_mod.PalVec(u8) = .{};
                             defer ebuf.deinit(self.arena);
@@ -3643,7 +3783,9 @@ pub const NodeGuest = struct {
                         return .exited;
                     },
                     .completed => {
-                        if (self.print_result) {
+                        if (self.repl_eval_active) {
+                            self.finishReplResult(true, self.fiber.return_value);
+                        } else if (self.print_result) {
                             var out_b: arena_mod.PalVec(u8) = .{};
                             defer out_b.deinit(self.arena);
                             self.rt.formatValue(.{ .bits = self.fiber.return_value }, &out_b);
@@ -3651,13 +3793,34 @@ pub const NodeGuest = struct {
                             self.writeStream(false, out_b.items);
                         }
                         self.fiber_active = false;
-                        self.phase = .draining_timers;
+                        self.phase = self.return_phase;
                         return .yielded;
                     },
                     else => return .yielded,
                 }
             },
             .draining_timers => {
+                // 0. Poll any `async` function fiber suspended on `pending_io`!
+                if (self.rt.suspended_async_id != null and self.pending_io.kind != .none) {
+                    if (!self.pollPendingIo()) return .suspended;
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
+                    const res = self.pending_io.result_val;
+                    self.pending_io.kind = .none;
+                    self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    self.ensureEnvReady();
+                    self.rt.active_fiber = &self.fiber;
+                    self.rt.active_env = &self.env;
+                    self.rt.allow_stackless_push = true;
+                    defer self.rt.allow_stackless_push = false;
+                    self.rt.resumeSuspendedAsync(
+                        !failed,
+                        if (failed) self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_IO, "io", self.pending_io.path_buf.items) else res,
+                    );
+                    if (self.exited) return .exited;
+                    return .yielded;
+                }
                 self.rt.active_fiber = &self.fiber;
                 self.rt.active_env = &self.env;
                 // 1. Drain process.nextTick queue strictly ahead of Promise microtasks.
@@ -3670,9 +3833,14 @@ pub const NodeGuest = struct {
                     if (self.exited) return .exited;
                     return .yielded;
                 }
-                // 2. Drain Promise microtasks.
+                // 2. Drain Promise microtasks one at a time on `self.fiber` so they can suspend!
                 if (self.rt.microtasks.items.len > 0) {
-                    self.rt.drainMicrotasks();
+                    const mt = self.rt.microtasks.items[0];
+                    const rem = self.rt.microtasks.items.len - 1;
+                    if (rem > 0) std.mem.copyForwards(js_runtime.Microtask, self.rt.microtasks.items[0..rem], self.rt.microtasks.items[1..]);
+                    self.rt.microtasks.items.len = rem;
+                    const args = [_]DynVal{mt.arg};
+                    _ = self.beginInvokeOnFiber(mt.cb, &args, .draining_timers);
                     if (self.exited) return .exited;
                     return .yielded;
                 }
@@ -3923,6 +4091,7 @@ pub const NodeGuest = struct {
                         self.repl_cursor = 0;
                         self.repl_hist_idx = self.repl_history.items.len;
                         if (should_exit) return .exited;
+                        if (self.phase == .running) return .yielded;
                         self.writeStream(false, "> ");
                     } else if (b >= 0x20) {
                         if (self.repl_cursor == self.repl_line.items.len) {
@@ -4291,4 +4460,208 @@ test "NodeGuest supports ESM import/export/import.meta and interactive REPL" {
     }
     try std.testing.expectEqual(@as(i32, 0), guest2.exit_code);
     try std.testing.expectEqualStrings("y.mjs:42:string\n", ReplPal.out_buf[0..ReplPal.out_len]);
+}
+
+test "NodeGuest multi-tick async resumability across nested JS calls, eval, timers, microtasks, and async functions" {
+    const SlowPal = struct {
+        var out_buf: [2048]u8 = undefined;
+        var out_len: usize = 0;
+        var err_buf: [2048]u8 = undefined;
+        var err_len: usize = 0;
+
+        // Deferred Overlapped queue: ops do NOT complete until `pumpDeferred()` is called!
+        const DeferredOp = struct {
+            ov: *pal_abi.Overlapped,
+            kind: u8, // 1=open, 2=read, 3=timer
+            buf: ?[*]u8 = null,
+            len: usize = 0,
+            read_done: bool = false,
+        };
+        var pending: [16]DeferredOp = undefined;
+        var pending_len: usize = 0;
+        var read_off: usize = 0;
+        var suspend_count: u32 = 0;
+        const slow_payload = "SLOWOK";
+
+        fn pushDeferred(op: DeferredOp) void {
+            if (pending_len < pending.len) {
+                pending[pending_len] = op;
+                pending_len += 1;
+            }
+        }
+
+        fn pumpDeferred() void {
+            if (pending_len == 0) return;
+            const op = pending[0];
+            for (1..pending_len) |i| pending[i - 1] = pending[i];
+            pending_len -= 1;
+            if (op.kind == 1) {
+                read_off = 0;
+                op.ov.result_ext = 55;
+                op.ov.@"error" = 0;
+                @atomicStore(u32, &op.ov.flags, pal_abi.FLAG_COMPLETED, .release);
+            } else if (op.kind == 2) {
+                const rem = slow_payload.len - read_off;
+                const n = @min(rem, op.len);
+                if (n > 0) {
+                    @memcpy(op.buf.?[0..n], slow_payload[read_off .. read_off + n]);
+                    read_off += n;
+                }
+                op.ov.result_ext = n;
+                op.ov.@"error" = 0;
+                @atomicStore(u32, &op.ov.flags, pal_abi.FLAG_COMPLETED, .release);
+            } else if (op.kind == 3) {
+                op.ov.@"error" = 0;
+                @atomicStore(u32, &op.ov.flags, pal_abi.FLAG_COMPLETED, .release);
+            }
+        }
+
+        fn dummyAlloc(_: usize, _: usize, _: u32) callconv(pal_abi.pal_cc) ?[*]u8 { return null; }
+        fn dummyProtect(_: [*]u8, _: usize, _: u32) callconv(pal_abi.pal_cc) i32 { return 0; }
+        fn dummyFree(_: [*]u8, _: usize) callconv(pal_abi.pal_cc) void {}
+        fn dummyFlush(_: [*]const u8, _: usize) callconv(pal_abi.pal_cc) void {}
+        fn dummyPanic(_: [*]const u8, _: usize) callconv(pal_abi.pal_cc) noreturn { @trap(); }
+        fn dummyDebug(_: i32) callconv(pal_abi.pal_cc) void {}
+        fn dummyExit(_: i32, _: ?*const pal_abi.ReloadRequest) callconv(pal_abi.pal_cc) u32 { return 0; }
+        fn dummyTime() callconv(pal_abi.pal_cc) u64 { return 1_000_000_000; }
+        fn dummyRand(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) void { for (0..n) |i| p[i] = @truncate(i +% 1); }
+        fn dummyStr(_: [*]u8, _: usize) callconv(pal_abi.pal_cc) u64 { return 0; }
+        fn dummySetCwd(_: [*]const u8, _: usize) callconv(pal_abi.pal_cc) u32 { return 0; }
+        fn dummyPlat(_: [*]u8, _: usize) callconv(pal_abi.pal_cc) u32 { return 0; }
+        fn slowTimer(ov: *pal_abi.Overlapped, _: u32) callconv(pal_abi.pal_cc) void {
+            pushDeferred(.{ .ov = ov, .kind = 3 });
+        }
+        fn dummyCancel(_: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {}
+        fn slowRead(ov: *pal_abi.Overlapped, h: u64, p: [*]u8, n: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 55) {
+                pushDeferred(.{ .ov = ov, .kind = 2, .buf = p, .len = n });
+                return;
+            }
+            ov.result_ext = 0;
+            ov.flags = pal_abi.FLAG_COMPLETED;
+        }
+        fn dummyWrite(ov: *pal_abi.Overlapped, h: u64, p: [*]const u8, n: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 1) {
+                const cp = @min(n, out_buf.len - out_len);
+                @memcpy(out_buf[out_len .. out_len + cp], p[0..cp]);
+                out_len += cp;
+            } else if (h == 2) {
+                const cp = @min(n, err_buf.len - err_len);
+                @memcpy(err_buf[err_len .. err_len + cp], p[0..cp]);
+                err_len += cp;
+            }
+            ov.result_ext = n;
+            ov.flags = pal_abi.FLAG_COMPLETED;
+        }
+        fn dummySeek(ov: *pal_abi.Overlapped, _: u64, _: i64, _: u32) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyTrunc(ov: *pal_abi.Overlapped, _: u64, _: i64) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyClose(_: u64) callconv(pal_abi.pal_cc) void {}
+        fn slowOpen(ov: *pal_abi.Overlapped, p: [*]const u8, n: usize, _: u32) callconv(pal_abi.pal_cc) void {
+            if (std.mem.eql(u8, p[0..n], "/slow.txt")) {
+                pushDeferred(.{ .ov = ov, .kind = 1 });
+                return;
+            }
+            ov.@"error" = pal_abi.ERROR_NOENT;
+            ov.flags = pal_abi.FLAG_COMPLETED;
+        }
+        fn dummyStat(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void { ov.@"error" = 2; ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyLink(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: [*]const u8, _: usize, _: u32) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyReadlink(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyChmod(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyTimes(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: i64, _: u32, _: i64, _: u32, _: u32) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyRename(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyNetOpen(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32, _: u32) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyNetAccept(ov: *pal_abi.Overlapped, _: u64) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyNetLookup(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyProcSpawn(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyProcWait(ov: *pal_abi.Overlapped, _: u64) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyProcPipe(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummyProcSig(_: u64, _: u32) callconv(pal_abi.pal_cc) void {}
+        fn dummyIsatty(_: u32) callconv(pal_abi.pal_cc) u32 { return 0; }
+        fn dummyTtySize(_: u64) callconv(pal_abi.pal_cc) u32 { return 0; }
+        fn dummyTtySetSize(_: u64, _: u32, _: u32) callconv(pal_abi.pal_cc) u32 { return 0; }
+        fn dummyTtyMode(_: u64, _: u32) callconv(pal_abi.pal_cc) void {}
+        fn dummySigWait(_: *pal_abi.Overlapped, _: u32) callconv(pal_abi.pal_cc) void {}
+        fn dummyCertVerify(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+        fn dummySysWait(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void { ov.flags = pal_abi.FLAG_COMPLETED; }
+    };
+    SlowPal.out_len = 0;
+    SlowPal.err_len = 0;
+    SlowPal.pending_len = 0;
+    SlowPal.suspend_count = 0;
+
+    const abi: pal_abi.PalAbiTable = .{
+        .wasm_bytes = null, .wasm_len = 0, .kwemu_bytes = null, .kwemu_len = 0,
+        .alloc_mem = SlowPal.dummyAlloc, .protect_mem = SlowPal.dummyProtect, .free_mem = SlowPal.dummyFree,
+        .flush_icache = SlowPal.dummyFlush, .host_panic = SlowPal.dummyPanic, .rusticated_debug = SlowPal.dummyDebug,
+        .process_exit = SlowPal.dummyExit, .get_time = SlowPal.dummyTime, .get_random = SlowPal.dummyRand,
+        .get_args = SlowPal.dummyStr, .get_env = SlowPal.dummyStr, .get_cwd = SlowPal.dummyStr,
+        .set_cwd = SlowPal.dummySetCwd, .get_platform_info = SlowPal.dummyPlat, .timer_set = SlowPal.slowTimer,
+        .cancel = SlowPal.dummyCancel, .read = SlowPal.slowRead, .write = SlowPal.dummyWrite,
+        .seek = SlowPal.dummySeek, .handle_truncate = SlowPal.dummyTrunc, .handle_close = SlowPal.dummyClose,
+        .path_open = SlowPal.slowOpen, .dir_read = SlowPal.slowRead, .path_stat = SlowPal.dummyStat,
+        .path_link = SlowPal.dummyLink, .path_symlink = SlowPal.dummyLink, .path_readlink = SlowPal.dummyReadlink,
+        .path_chmod = SlowPal.dummyChmod, .path_set_times = SlowPal.dummyTimes, .path_remove = SlowPal.slowOpen,
+        .path_mkdir = SlowPal.slowOpen, .path_rename = SlowPal.dummyRename, .net_open = SlowPal.dummyNetOpen,
+        .net_accept = SlowPal.dummyNetAccept, .net_lookup = SlowPal.dummyNetLookup, .net_cert_verify = SlowPal.dummyCertVerify,
+        .process_spawn = SlowPal.dummyProcSpawn, .process_pipe = SlowPal.dummyProcPipe, .process_wait = SlowPal.dummyProcWait,
+        .process_signal = SlowPal.dummyProcSig, .signal_wait = SlowPal.dummySigWait, .tty_set_mode = SlowPal.dummyTtyMode,
+        .tty_get_size = SlowPal.dummyTtySize, .tty_set_size = SlowPal.dummyTtySetSize, .fd_isatty = SlowPal.dummyIsatty,
+        .system_info_wait = SlowPal.dummySysWait, .watch_read = SlowPal.slowRead,
+    };
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    const guest = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 4 * 1024 * 1024).?;
+    defer guest.deinit();
+
+    const js_src =
+        \\const fs = require('node:fs');
+        \\function h(tag) {
+        \\  const v = fs.readFileSync('/slow.txt', 'utf8');
+        \\  return tag + ':' + v;
+        \\}
+        \\function g(tag) { return h(tag); }
+        \\function f(tag) { return g(tag); }
+        \\console.log(f('deep'));
+        \\console.log('eval:' + eval("fs.readFileSync('/slow.txt', 'utf8')"));
+        \\Promise.resolve().then(() => {
+        \\  console.log('micro:' + fs.readFileSync('/slow.txt', 'utf8'));
+        \\});
+        \\setTimeout(() => {
+        \\  console.log('timer:' + fs.readFileSync('/slow.txt', 'utf8'));
+        \\}, 1);
+        \\async function af() {
+        \\  return 'async:' + fs.readFileSync('/slow.txt', 'utf8');
+        \\}
+        \\af().then((v) => console.log(v));
+        \\console.log('map:' + ['/slow.txt', '/slow.txt'].map((p) => fs.readFileSync(p, 'utf8')).join('+'));
+        \\new Set(['/slow.txt']).forEach((p) => console.log('set:' + fs.readFileSync(p, 'utf8')));
+    ;
+
+    const argv = [_][]const u8{ "node", "-e", js_src };
+    guest.start(&argv, &.{});
+    var steps: u32 = 0;
+    while (!guest.exited and steps < 500) : (steps += 1) {
+        const st = guest.step(10000);
+        if (st == .suspended) {
+            SlowPal.suspend_count += 1;
+            SlowPal.pumpDeferred();
+        }
+    }
+    if (guest.exit_code != 0) {
+        std.debug.print("SlowPal stderr: {s}\nstdout: {s}\n", .{ SlowPal.err_buf[0..SlowPal.err_len], SlowPal.out_buf[0..SlowPal.out_len] });
+    }
+    try std.testing.expectEqual(@as(i32, 0), guest.exit_code);
+    // Must have actually suspended across multiple ticks!
+    try std.testing.expect(SlowPal.suspend_count >= 5);
+    const out = SlowPal.out_buf[0..SlowPal.out_len];
+    try std.testing.expect(std.mem.indexOf(u8, out, "deep:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "eval:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "micro:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "timer:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "async:SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "map:SLOWOK+SLOWOK\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "set:SLOWOK\n") != null);
 }

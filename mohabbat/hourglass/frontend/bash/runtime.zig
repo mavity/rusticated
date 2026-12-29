@@ -38,6 +38,37 @@ pub const WriteFileFn = *const fn (
     append: bool,
 ) bool;
 
+pub const StatFileResult = struct {
+    exists: bool = false,
+    is_dir: bool = false,
+    size: u64 = 0,
+};
+
+pub const StatFileFn = *const fn (
+    ctx: ?*anyopaque,
+    path: []const u8,
+) StatFileResult;
+
+pub const AsyncOpResult = enum(u8) {
+    completed = 0,
+    pending = 1,
+};
+
+pub const BashAsyncHost = struct {
+    ctx: ?*anyopaque = null,
+    /// Starts an external command asynchronously. Returns `true` if started
+    /// (fiber will suspend until `session.resumeExternal(exit_code)`).
+    start_exec_fn: ?*const fn (ctx: ?*anyopaque, argv: []const []const u8, stdin_bytes: []const u8) bool = null,
+    /// Async PAL VFS read (`<`, `cat <file>`, `source`).
+    start_read_fn: ?*const fn (ctx: ?*anyopaque, path: []const u8, out_buf: *arena_mod.PalVec(u8), ok_out: *bool) AsyncOpResult = null,
+    /// Async PAL VFS write (`>`, `>>`, `2>`, `2>>`).
+    start_write_fn: ?*const fn (ctx: ?*anyopaque, path: []const u8, data: []const u8, append: bool, ok_out: *bool) AsyncOpResult = null,
+    /// Async PAL VFS stat (`test -e/-f/-d/-s`).
+    start_stat_fn: ?*const fn (ctx: ?*anyopaque, path: []const u8, out_stat: *StatFileResult) AsyncOpResult = null,
+    /// Flushes builtin stdout/stderr bytes.
+    flush_output_fn: ?*const fn (ctx: ?*anyopaque, stdout_bytes: []const u8, stderr_bytes: []const u8) void = null,
+};
+
 pub const FeedKind = enum(u8) {
     empty = 0,
     need_more_input = 1,
@@ -117,7 +148,9 @@ pub const BashRuntime = struct {
     vfs_ctx: ?*anyopaque = null,
     read_file_fn: ?ReadFileFn = null,
     write_file_fn: ?WriteFileFn = null,
+    stat_file_fn: ?StatFileFn = null,
     external_sched: ?*scheduler.FiberScheduler = null,
+    session_ctx: ?*BashSession = null,
     breaking: bool = false,
     continuing: bool = false,
 
@@ -260,7 +293,7 @@ pub const BashRuntime = struct {
     /// Executes a pipeline (`cmd1 | cmd2 | ...`).
     /// For multi-stage pipelines, spawns one sibling SRK `Fiber` per stage wired
     /// through asynchronous `VirtualPipe` ring buffers on `FiberScheduler`!
-    fn execPipeline(
+    pub fn execPipeline(
         self: *BashRuntime,
         pipe: *const parser_mod.Pipeline,
         stdin_bytes: []const u8,
@@ -535,6 +568,9 @@ pub const BashRuntime = struct {
 
     fn cmdSubCallback(ctx_ptr: ?*anyopaque, src: []const u8, out: *arena_mod.PalVec(u8)) bool {
         const self: *BashRuntime = @ptrCast(@alignCast(ctx_ptr.?));
+        if (self.session_ctx) |sess| {
+            return sess.resolveCmdSub(src, out);
+        }
         var sub_env = self.env.cloneForSubshell(self.arena) orelse return false;
         defer sub_env.deinit(self.arena);
         var sub_rt: BashRuntime = .{
@@ -634,6 +670,35 @@ pub const BashRuntime = struct {
                     .cmdsub_fn = cmdSubCallback,
                 };
                 var last: i32 = 0;
+                if (!cmd.for_has_in) {
+                    var pos_copy: arena_mod.PalVec([]u8) = .{};
+                    defer {
+                        for (pos_copy.items) |p| self.arena.freeSlice(p);
+                        pos_copy.deinit(self.arena);
+                    }
+                    for (self.env.pos_args.items) |pa| {
+                        const dup = env_mod.ShellEnv.dupBytes(self.arena, pa) orelse return 1;
+                        if (!pos_copy.append(self.arena, dup)) {
+                            self.arena.freeSlice(dup);
+                            return 1;
+                        }
+                    }
+                    for (pos_copy.items) |val| {
+                        if (self.env.exited or self.env.returning) break;
+                        if (!self.env.setVar(self.arena, cmd.for_var, val, false)) return 1;
+                        const br = self.execListViaSrk(body, stdin_bytes, stdout_buf, stderr_buf);
+                        last = if (br.isErr()) 1 else br.ok;
+                        if (self.breaking) {
+                            self.breaking = false;
+                            break;
+                        }
+                        if (self.continuing) {
+                            self.continuing = false;
+                            continue;
+                        }
+                    }
+                    return last;
+                }
                 for (cmd.for_words.items) |w| {
                     if (self.env.exited or self.env.returning) break;
                     const expanded = expand_mod.expandWord(&ectx, w) orelse return 1;
@@ -798,6 +863,14 @@ pub const BashRuntime = struct {
                     _ = redir_in_buf.appendSlice(self.arena, exp_hd);
                     eff_stdin = redir_in_buf.items;
                 },
+                .herestring => {
+                    const exp_hs = expand_mod.expandWord(&ectx, r.target) orelse return 1;
+                    defer self.arena.freeSlice(exp_hs);
+                    redir_in_buf.items.len = 0;
+                    _ = redir_in_buf.appendSlice(self.arena, exp_hs);
+                    _ = redir_in_buf.append(self.arena, '\n');
+                    eff_stdin = redir_in_buf.items;
+                },
                 .in_file => {
                     const path = expand_mod.expandWord(&ectx, r.target) orelse return 1;
                     defer self.arena.freeSlice(path);
@@ -881,6 +954,60 @@ pub const BashRuntime = struct {
         if (std.mem.eql(u8, cmd_name, "true") or std.mem.eql(u8, cmd_name, ":")) return 0;
         if (std.mem.eql(u8, cmd_name, "false")) return 1;
         if (std.mem.eql(u8, cmd_name, "echo")) return builtinEcho(self.arena, cmd_args, stdout_buf);
+        if (std.mem.eql(u8, cmd_name, "printf")) return builtinPrintf(self.arena, cmd_args, stdout_buf);
+        if (std.mem.eql(u8, cmd_name, "eval")) {
+            if (cmd_args.len == 0) return 0;
+            var joined: arena_mod.PalVec(u8) = .{};
+            defer joined.deinit(self.arena);
+            for (cmd_args, 0..) |a, idx| {
+                if (idx > 0) _ = joined.append(self.arena, ' ');
+                _ = joined.appendSlice(self.arena, a);
+            }
+            if (self.session_ctx) |sess| {
+                return if (sess.queueEval(joined.items)) 0 else 1;
+            }
+            const r = self.evalScript(joined.items, stdin_bytes, stdout_buf, eff_stderr);
+            return if (r.isErr()) 1 else r.ok;
+        }
+        if (std.mem.eql(u8, cmd_name, "command")) {
+            if (cmd_args.len == 0) return 0;
+            if (std.mem.eql(u8, cmd_args[0], "-v") or std.mem.eql(u8, cmd_args[0], "-V")) {
+                if (cmd_args.len < 2) return 1;
+                const target = cmd_args[1];
+                if (isShellBuiltin(target) or self.env.getFunc(target) != null) {
+                    _ = stdout_buf.appendSlice(self.arena, target);
+                    _ = stdout_buf.append(self.arena, '\n');
+                    return 0;
+                }
+                return 1;
+            }
+            return self.dispatchSimple(cmd_args, stdin_bytes, stdout_buf, eff_stderr);
+        }
+        if (std.mem.eql(u8, cmd_name, "type")) {
+            var rc: i32 = 0;
+            for (cmd_args) |target| {
+                if (isShellBuiltin(target)) {
+                    _ = stdout_buf.appendSlice(self.arena, target);
+                    _ = stdout_buf.appendSlice(self.arena, " is a shell builtin\n");
+                } else if (self.env.getFunc(target) != null) {
+                    _ = stdout_buf.appendSlice(self.arena, target);
+                    _ = stdout_buf.appendSlice(self.arena, " is a function\n");
+                } else {
+                    rc = 1;
+                }
+            }
+            return rc;
+        }
+        if (std.mem.eql(u8, cmd_name, "local")) {
+            for (cmd_args) |arg| {
+                if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+                    _ = self.env.setVar(self.arena, arg[0..eq], arg[eq + 1 ..], false);
+                } else if (self.env.getVar(arg) == null) {
+                    _ = self.env.setVar(self.arena, arg, "", false);
+                }
+            }
+            return 0;
+        }
         if (std.mem.eql(u8, cmd_name, "pwd")) {
             _ = stdout_buf.appendSlice(self.arena, self.env.cwd);
             _ = stdout_buf.append(self.arena, '\n');
@@ -952,7 +1079,7 @@ pub const BashRuntime = struct {
                 cmd_args[0 .. cmd_args.len - 1]
             else
                 cmd_args;
-            return builtinTest(args_clean, is_double);
+            return self.builtinTest(args_clean, is_double);
         }
         if (std.mem.eql(u8, cmd_name, "source") or std.mem.eql(u8, cmd_name, ".")) {
             if (cmd_args.len == 0) {
@@ -982,8 +1109,30 @@ pub const BashRuntime = struct {
             return 0;
         }
         if (std.mem.eql(u8, cmd_name, "cat")) {
-            _ = stdout_buf.appendSlice(self.arena, stdin_bytes);
-            return 0;
+            if (cmd_args.len == 0) {
+                _ = stdout_buf.appendSlice(self.arena, stdin_bytes);
+                return 0;
+            }
+            var rc: i32 = 0;
+            for (cmd_args) |arg| {
+                if (std.mem.eql(u8, arg, "-")) {
+                    _ = stdout_buf.appendSlice(self.arena, stdin_bytes);
+                } else if (self.read_file_fn) |rf| {
+                    var fbuf: arena_mod.PalVec(u8) = .{};
+                    defer fbuf.deinit(self.arena);
+                    if (rf(self.vfs_ctx, arg, &fbuf)) {
+                        _ = stdout_buf.appendSlice(self.arena, fbuf.items);
+                    } else {
+                        _ = eff_stderr.appendSlice(self.arena, "cat: ");
+                        _ = eff_stderr.appendSlice(self.arena, arg);
+                        _ = eff_stderr.appendSlice(self.arena, ": No such file or directory\n");
+                        rc = 1;
+                    }
+                } else {
+                    rc = 1;
+                }
+            }
+            return rc;
         }
         if (std.mem.eql(u8, cmd_name, "tr")) {
             return builtinTr(self.arena, cmd_args, stdin_bytes, stdout_buf);
@@ -991,6 +1140,9 @@ pub const BashRuntime = struct {
 
         // User-defined shell function dispatch (with saved/restored positional params)
         if (self.env.getFunc(cmd_name)) |func_body_ref| {
+            if (self.session_ctx) |sess| {
+                return if (sess.queueFuncCall(func_body_ref, cmd_args)) 0 else 1;
+            }
             const body_copy = env_mod.ShellEnv.dupBytes(self.arena, func_body_ref) orelse return 1;
             defer self.arena.freeSlice(body_copy);
 
@@ -1018,7 +1170,148 @@ pub const BashRuntime = struct {
         _ = eff_stderr.appendSlice(self.arena, ": command not found\n");
         return 127;
     }
+
+    fn builtinTest(self: *BashRuntime, args: []const []const u8, glob_eq: bool) i32 {
+        if (args.len == 0) return 1;
+        if (args.len == 1) return if (args[0].len > 0) 0 else 1;
+        if (args.len == 2) {
+            if (std.mem.eql(u8, args[0], "-z")) return if (args[1].len == 0) 0 else 1;
+            if (std.mem.eql(u8, args[0], "-n")) return if (args[1].len > 0) 0 else 1;
+            if (std.mem.eql(u8, args[0], "!")) return if (args[1].len == 0) 0 else 1;
+            if (std.mem.eql(u8, args[0], "-e") or std.mem.eql(u8, args[0], "-f") or std.mem.eql(u8, args[0], "-d") or std.mem.eql(u8, args[0], "-s")) {
+                var st: StatFileResult = .{};
+                if (self.stat_file_fn) |sf| {
+                    st = sf(self.vfs_ctx, args[1]);
+                } else if (self.read_file_fn) |rf| {
+                    var tmp: arena_mod.PalVec(u8) = .{};
+                    defer tmp.deinit(self.arena);
+                    if (rf(self.vfs_ctx, args[1], &tmp)) {
+                        st = .{ .exists = true, .is_dir = false, .size = tmp.items.len };
+                    }
+                }
+                if (!st.exists) return 1;
+                if (std.mem.eql(u8, args[0], "-e")) return 0;
+                if (std.mem.eql(u8, args[0], "-f")) return if (!st.is_dir) 0 else 1;
+                if (std.mem.eql(u8, args[0], "-d")) return if (st.is_dir) 0 else 1;
+                if (std.mem.eql(u8, args[0], "-s")) return if (st.size > 0) 0 else 1;
+            }
+        }
+        if (args.len == 3) {
+            if (std.mem.eql(u8, args[0], "!")) {
+                return if (self.builtinTest(args[1..], glob_eq) == 0) 1 else 0;
+            }
+            const a = args[0];
+            const op = args[1];
+            const b = args[2];
+            if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==")) {
+                return if (if (glob_eq) globMatch(b, a) else std.mem.eql(u8, a, b)) 0 else 1;
+            }
+            if (std.mem.eql(u8, op, "!=")) {
+                return if (if (glob_eq) !globMatch(b, a) else !std.mem.eql(u8, a, b)) 0 else 1;
+            }
+            const ai = std.fmt.parseInt(i64, a, 10) catch return 2;
+            const bi = std.fmt.parseInt(i64, b, 10) catch return 2;
+            if (std.mem.eql(u8, op, "-eq")) return if (ai == bi) 0 else 1;
+            if (std.mem.eql(u8, op, "-ne")) return if (ai != bi) 0 else 1;
+            if (std.mem.eql(u8, op, "-lt")) return if (ai < bi) 0 else 1;
+            if (std.mem.eql(u8, op, "-le")) return if (ai <= bi) 0 else 1;
+            if (std.mem.eql(u8, op, "-gt")) return if (ai > bi) 0 else 1;
+            if (std.mem.eql(u8, op, "-ge")) return if (ai >= bi) 0 else 1;
+        }
+        if (args.len >= 4 and std.mem.eql(u8, args[0], "!")) {
+            return if (self.builtinTest(args[1..], glob_eq) == 0) 1 else 0;
+        }
+        return 1;
+    }
 };
+
+fn isShellBuiltin(name: []const u8) bool {
+    const builtins = [_][]const u8{
+        "true", ":", "false", "echo", "printf", "pwd", "cd", "export", "unset",
+        "exit", "return", "break", "continue", "shift", "set", "test", "[", "[[",
+        "source", ".", "read", "cat", "tr", "eval", "command", "type", "local",
+    };
+    for (builtins) |b| {
+        if (std.mem.eql(u8, name, b)) return true;
+    }
+    return false;
+}
+
+fn appendIntDec(arena: *arena_mod.PalArena, out: *arena_mod.PalVec(u8), v: i64) void {
+    if (v < 0) {
+        _ = out.append(arena, '-');
+        const mag: u64 = @intCast(-%@as(i128, v));
+        appendUintBase(arena, out, mag, 10, false);
+    } else {
+        appendUintBase(arena, out, @intCast(v), 10, false);
+    }
+}
+
+fn appendUintBase(arena: *arena_mod.PalArena, out: *arena_mod.PalVec(u8), v_in: u64, base: u64, upper: bool) void {
+    if (v_in == 0) {
+        _ = out.append(arena, '0');
+        return;
+    }
+    const digits = if (upper) "0123456789ABCDEF" else "0123456789abcdef";
+    var tmp: [24]u8 = undefined;
+    var n: usize = 0;
+    var v = v_in;
+    while (v > 0) : (v /= base) {
+        tmp[n] = digits[@intCast(v % base)];
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        _ = out.append(arena, tmp[n]);
+    }
+}
+
+fn builtinPrintf(arena: *arena_mod.PalArena, args: []const []const u8, out: *arena_mod.PalVec(u8)) i32 {
+    if (args.len == 0) return 0;
+    const fmt = args[0];
+    var arg_i: usize = 1;
+    var i: usize = 0;
+    while (i < fmt.len) {
+        if (fmt[i] == '\\' and i + 1 < fmt.len) {
+            const ch: u8 = switch (fmt[i + 1]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '\\' => '\\',
+                else => fmt[i + 1],
+            };
+            _ = out.append(arena, ch);
+            i += 2;
+        } else if (fmt[i] == '%' and i + 1 < fmt.len) {
+            const spec = fmt[i + 1];
+            i += 2;
+            if (spec == '%') {
+                _ = out.append(arena, '%');
+                continue;
+            }
+            const a = if (arg_i < args.len) blk: {
+                const s = args[arg_i];
+                arg_i += 1;
+                break :blk s;
+            } else "";
+            switch (spec) {
+                's' => _ = out.appendSlice(arena, a),
+                'd', 'i' => appendIntDec(arena, out, std.fmt.parseInt(i64, a, 10) catch 0),
+                'u' => appendUintBase(arena, out, std.fmt.parseInt(u64, a, 10) catch 0, 10, false),
+                'x' => appendUintBase(arena, out, std.fmt.parseInt(u64, a, 10) catch 0, 16, false),
+                'X' => appendUintBase(arena, out, std.fmt.parseInt(u64, a, 10) catch 0, 16, true),
+                else => {
+                    _ = out.append(arena, '%');
+                    _ = out.append(arena, spec);
+                },
+            }
+        } else {
+            _ = out.append(arena, fmt[i]);
+            i += 1;
+        }
+    }
+    return 0;
+}
 
 fn builtinEcho(arena: *arena_mod.PalArena, args: []const []const u8, out: *arena_mod.PalVec(u8)) i32 {
     var no_nl = false;
@@ -1060,36 +1353,6 @@ fn globMatch(pat: []const u8, text: []const u8) bool {
     return pi == pat.len;
 }
 
-fn builtinTest(args: []const []const u8, glob_eq: bool) i32 {
-    if (args.len == 0) return 1;
-    if (args.len == 1) return if (args[0].len > 0) 0 else 1;
-    if (args.len == 2) {
-        if (std.mem.eql(u8, args[0], "-z")) return if (args[1].len == 0) 0 else 1;
-        if (std.mem.eql(u8, args[0], "-n")) return if (args[1].len > 0) 0 else 1;
-        if (std.mem.eql(u8, args[0], "!")) return if (args[1].len == 0) 0 else 1;
-    }
-    if (args.len == 3) {
-        const a = args[0];
-        const op = args[1];
-        const b = args[2];
-        if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==")) {
-            return if (if (glob_eq) globMatch(b, a) else std.mem.eql(u8, a, b)) 0 else 1;
-        }
-        if (std.mem.eql(u8, op, "!=")) {
-            return if (if (glob_eq) !globMatch(b, a) else !std.mem.eql(u8, a, b)) 0 else 1;
-        }
-        const ai = std.fmt.parseInt(i64, a, 10) catch return 2;
-        const bi = std.fmt.parseInt(i64, b, 10) catch return 2;
-        if (std.mem.eql(u8, op, "-eq")) return if (ai == bi) 0 else 1;
-        if (std.mem.eql(u8, op, "-ne")) return if (ai != bi) 0 else 1;
-        if (std.mem.eql(u8, op, "-lt")) return if (ai < bi) 0 else 1;
-        if (std.mem.eql(u8, op, "-le")) return if (ai <= bi) 0 else 1;
-        if (std.mem.eql(u8, op, "-gt")) return if (ai > bi) 0 else 1;
-        if (std.mem.eql(u8, op, "-ge")) return if (ai >= bi) 0 else 1;
-    }
-    return 1;
-}
-
 fn builtinTr(arena: *arena_mod.PalArena, args: []const []const u8, stdin_bytes: []const u8, out: *arena_mod.PalVec(u8)) i32 {
     if (args.len < 2) {
         _ = out.appendSlice(arena, stdin_bytes);
@@ -1108,6 +1371,1064 @@ fn builtinTr(arena: *arena_mod.PalArena, args: []const []const u8, stdin_bytes: 
     }
     return 0;
 }
+
+/// Persistent, stackless, fully resumable Bash execution session over SRK
+/// `FiberScheduler`. Lowers `List` (`;`, `&&`, `||`), `if`/`elif`/`else`,
+/// `while`/`until`, `for`, `case`, `{ ...; }`, shell function calls, `eval`,
+/// `$(...)`, external child spawns, and async PAL VFS ops into heap-allocated
+/// SRK `InterpFrame`s with zero Zig-stack recursion.
+pub const BashSession = struct {
+    const RETRY_SENTINEL: u64 = 0xFFFF_FFFF;
+
+    const HOST_EXEC_PIPE: u16 = 1;
+    const HOST_SET_STATUS: u16 = 2;
+    const HOST_CHECK_STOP: u16 = 3;
+    const HOST_FOR_INIT: u16 = 4;
+    const HOST_FOR_NEXT: u16 = 5;
+    const HOST_FOR_END: u16 = 6;
+    const HOST_CASE_MATCH: u16 = 7;
+    const HOST_LOOP_CTRL: u16 = 8; // returns 0=normal, 1=break, 2=continue, 3=exit/return
+    const HOST_FINISH_SUBST: u16 = 9;
+
+    const OwnedScript = struct {
+        src: []u8,
+        list: *parser_mod.List,
+    };
+
+    const ForIter = struct {
+        var_name: []const u8 = &.{},
+        items: arena_mod.PalVec([]u8) = .{},
+        idx: usize = 0,
+        active: bool = false,
+
+        fn deinit(self: *ForIter, arena: *arena_mod.PalArena) void {
+            for (self.items.items) |it| arena.freeSlice(it);
+            self.items.deinit(arena);
+            self.active = false;
+        }
+    };
+
+    const SubstCacheEntry = struct {
+        script: []u8,
+        output: []u8,
+    };
+
+    const VfsReadCacheEntry = struct {
+        path: []u8,
+        ok: bool,
+        data: []u8,
+    };
+
+    const VfsStatCacheEntry = struct {
+        path: []u8,
+        res: StatFileResult,
+    };
+
+    const BashFuncScope = struct {
+        saved_pos: arena_mod.PalVec([]u8) = .{},
+        prev_returning: bool = false,
+        is_func: bool = false,
+    };
+
+    const FiberRole = struct {
+        capture_buf: ?*arena_mod.PalVec(u8) = null,
+        subst_script: ?[]u8 = null,
+    };
+
+    arena: *arena_mod.PalArena,
+    rt: *BashRuntime,
+    host: BashAsyncHost = .{},
+    sched: scheduler.FiberScheduler = .{},
+    scripts: arena_mod.PalVec(OwnedScript) = .{},
+    funcs: arena_mod.PalVec(*func_mod.SrkFunc) = .{},
+    pipe_nodes: arena_mod.PalVec(*const parser_mod.Pipeline) = .{},
+    cmd_nodes: arena_mod.PalVec(*const parser_mod.Command) = .{},
+    for_iters: arena_mod.PalVec(ForIter) = .{},
+    fiber_roles: arena_mod.PalVec(FiberRole) = .{},
+
+    active_fid: scheduler.FiberId = 0,
+    root_fid: ?scheduler.FiberId = null,
+    parked_fid: ?scheduler.FiberId = null,
+    last_exit_code: i32 = 0,
+    active: bool = false,
+
+    // Per-command async caches (cleared when `HOST_EXEC_PIPE` completes)
+    subst_cache: arena_mod.PalVec(SubstCacheEntry) = .{},
+    vfs_read_cache: arena_mod.PalVec(VfsReadCacheEntry) = .{},
+    vfs_stat_cache: arena_mod.PalVec(VfsStatCacheEntry) = .{},
+    vfs_write_done: bool = false,
+    vfs_write_ok: bool = true,
+
+    // Pending suspension triggers set during `HOST_EXEC_PIPE`
+    need_subst_script: ?[]u8 = null,
+    need_vfs_wait: bool = false,
+    pending_vfs_path: []u8 = &.{},
+    need_ext_wait: bool = false,
+    pending_func_src: ?[]u8 = null,
+    pending_func_args: arena_mod.PalVec([]u8) = .{},
+    pending_eval_src: ?[]u8 = null,
+
+    pub fn init(arena: *arena_mod.PalArena, rt: *BashRuntime, host: BashAsyncHost) BashSession {
+        return .{
+            .arena = arena,
+            .rt = rt,
+            .host = host,
+        };
+    }
+
+    pub fn deinit(self: *BashSession) void {
+        self.resetExecution();
+        self.scripts.deinit(self.arena);
+        self.funcs.deinit(self.arena);
+        self.pipe_nodes.deinit(self.arena);
+        self.cmd_nodes.deinit(self.arena);
+        self.for_iters.deinit(self.arena);
+        self.fiber_roles.deinit(self.arena);
+        self.subst_cache.deinit(self.arena);
+        self.vfs_read_cache.deinit(self.arena);
+        self.vfs_stat_cache.deinit(self.arena);
+        self.pending_func_args.deinit(self.arena);
+        self.sched.deinit(self.arena);
+    }
+
+    pub fn clearCmdCaches(self: *BashSession) void {
+        for (self.subst_cache.items) |e| {
+            self.arena.freeSlice(e.script);
+            self.arena.freeSlice(e.output);
+        }
+        self.subst_cache.items.len = 0;
+        for (self.vfs_read_cache.items) |e| {
+            self.arena.freeSlice(e.path);
+            self.arena.freeSlice(e.data);
+        }
+        self.vfs_read_cache.items.len = 0;
+        for (self.vfs_stat_cache.items) |e| {
+            self.arena.freeSlice(e.path);
+        }
+        self.vfs_stat_cache.items.len = 0;
+        self.vfs_write_done = false;
+        self.vfs_write_ok = true;
+    }
+
+    fn clearPendingTriggers(self: *BashSession) void {
+        if (self.need_subst_script) |s| {
+            self.arena.freeSlice(s);
+            self.need_subst_script = null;
+        }
+        if (self.pending_func_src) |s| {
+            self.arena.freeSlice(s);
+            self.pending_func_src = null;
+        }
+        for (self.pending_func_args.items) |a| self.arena.freeSlice(a);
+        self.pending_func_args.items.len = 0;
+        if (self.pending_eval_src) |s| {
+            self.arena.freeSlice(s);
+            self.pending_eval_src = null;
+        }
+        self.need_vfs_wait = false;
+        self.need_ext_wait = false;
+    }
+
+    pub fn resetExecution(self: *BashSession) void {
+        self.clearPendingTriggers();
+        self.clearCmdCaches();
+        if (self.pending_vfs_path.len > 0) {
+            self.arena.freeSlice(self.pending_vfs_path);
+            self.pending_vfs_path = &.{};
+        }
+        for (self.for_iters.items) |*it| it.deinit(self.arena);
+        self.for_iters.items.len = 0;
+        for (self.fiber_roles.items) |*fr| {
+            if (fr.capture_buf) |cb| {
+                cb.deinit(self.arena);
+                self.arena.destroy(cb);
+            }
+            if (fr.subst_script) |ss| self.arena.freeSlice(ss);
+        }
+        self.fiber_roles.items.len = 0;
+        self.sched.deinit(self.arena);
+        self.sched = .{};
+        for (self.funcs.items) |f| {
+            f.deinit(self.arena);
+            self.arena.destroy(f);
+        }
+        self.funcs.items.len = 0;
+        for (self.scripts.items) |s| {
+            s.list.deinit(self.arena);
+            self.arena.destroy(s.list);
+            self.arena.freeSlice(s.src);
+        }
+        self.scripts.items.len = 0;
+        self.pipe_nodes.items.len = 0;
+        self.cmd_nodes.items.len = 0;
+        self.root_fid = null;
+        self.parked_fid = null;
+        self.active = false;
+    }
+
+    pub fn hasActiveWork(self: *const BashSession) bool {
+        return self.active;
+    }
+
+    fn parseAndCompile(self: *BashSession, script: []const u8, is_subst: bool) ?*func_mod.SrkFunc {
+        const dup = self.arena.allocSlice(u8, script.len) orelse return null;
+        @memcpy(dup, script);
+        var p = parser_mod.Parser.init(self.arena, dup);
+        const lst_val = p.parseScript() orelse {
+            self.arena.freeSlice(dup);
+            return null;
+        };
+        const lst_ptr = self.arena.create(parser_mod.List) orelse {
+            var tmp = lst_val;
+            tmp.deinit(self.arena);
+            self.arena.freeSlice(dup);
+            return null;
+        };
+        lst_ptr.* = lst_val;
+        if (!self.scripts.append(self.arena, .{ .src = dup, .list = lst_ptr })) {
+            lst_ptr.deinit(self.arena);
+            self.arena.destroy(lst_ptr);
+            self.arena.freeSlice(dup);
+            return null;
+        }
+
+        const f = self.arena.create(func_mod.SrkFunc) orelse return null;
+        f.* = .{ .id = @intCast(self.funcs.items.len), .param_count = 0, .result_type = .i32 };
+        if (!self.funcs.append(self.arena, f)) {
+            self.arena.destroy(f);
+            return null;
+        }
+
+        const b_entry = f.createBlock(self.arena) orelse return null;
+        var cur_blk = b_entry;
+        const res_v = self.lowerList(f, &cur_blk, lst_ptr, null, null) orelse return null;
+        if (is_subst) {
+            _ = f.emitCallHost(self.arena, cur_blk, HOST_FINISH_SUBST, .i32, &.{res_v}) orelse return null;
+            const retry_v = f.emitConstI32(self.arena, cur_blk, -1) orelse return null;
+            _ = f.emitRet(self.arena, cur_blk, retry_v) orelse return null;
+        } else {
+            _ = f.emitRet(self.arena, cur_blk, res_v) orelse return null;
+        }
+        return f;
+    }
+
+    fn lowerList(
+        self: *BashSession,
+        f: *func_mod.SrkFunc,
+        cur_blk: *op_mod.BlockId,
+        list: *const parser_mod.List,
+        break_blk: ?op_mod.BlockId,
+        cont_blk: ?op_mod.BlockId,
+    ) ?op_mod.ValueId {
+        const n = list.entries.items.len;
+        if (n == 0) {
+            return f.emitConstI32(self.arena, cur_blk.*, 0);
+        }
+        const entry_blks = self.arena.allocSlice(op_mod.BlockId, n) orelse return null;
+        defer self.arena.freeSlice(entry_blks);
+        for (0..n) |i| {
+            entry_blks[i] = f.createBlock(self.arena) orelse return null;
+        }
+        const b_done = f.createBlock(self.arena) orelse return null;
+        const done_param = f.emitBlockParam(self.arena, b_done, .i32) orelse return null;
+
+        _ = f.emitBr(self.arena, cur_blk.*, entry_blks[0]) orelse return null;
+
+        for (list.entries.items, 0..) |*entry, i| {
+            var blk = entry_blks[i];
+            f.beginBlock(blk);
+            _ = f.emitSafepointPoll(self.arena, blk) orelse return null;
+
+            const ctrl = f.emitCallHost(self.arena, blk, HOST_LOOP_CTRL, .i32, &.{}) orelse return null;
+            const c0 = f.emitConstI32(self.arena, blk, 0) orelse return null;
+            const has_ctrl = f.emitBinary(self.arena, blk, .icmp_ne, .i32, ctrl, c0) orelse return null;
+            const b_ctrl = f.createBlock(self.arena) orelse return null;
+            const b_run = f.createBlock(self.arena) orelse return null;
+            _ = f.emitBrIf(self.arena, blk, has_ctrl, b_ctrl, b_run) orelse return null;
+
+            f.beginBlock(b_ctrl);
+            if (break_blk) |bb| {
+                const c1 = f.emitConstI32(self.arena, b_ctrl, 1) orelse return null;
+                const is_brk = f.emitBinary(self.arena, b_ctrl, .icmp_eq, .i32, ctrl, c1) orelse return null;
+                const b_not_brk = f.createBlock(self.arena) orelse return null;
+                _ = f.emitBrIf(self.arena, b_ctrl, is_brk, bb, b_not_brk) orelse return null;
+                f.beginBlock(b_not_brk);
+                if (cont_blk) |cb| {
+                    const c2 = f.emitConstI32(self.arena, b_not_brk, 2) orelse return null;
+                    const is_cnt = f.emitBinary(self.arena, b_not_brk, .icmp_eq, .i32, ctrl, c2) orelse return null;
+                    const b_stop = f.createBlock(self.arena) orelse return null;
+                    _ = f.emitBrIf(self.arena, b_not_brk, is_cnt, cb, b_stop) orelse return null;
+                    f.beginBlock(b_stop);
+                    const cur_st = f.emitCallHost(self.arena, b_stop, HOST_CHECK_STOP, .i32, &.{}) orelse return null;
+                    _ = f.emitBrWithArgs(self.arena, b_stop, b_done, &.{cur_st}) orelse return null;
+                } else {
+                    const cur_st = f.emitCallHost(self.arena, b_not_brk, HOST_CHECK_STOP, .i32, &.{}) orelse return null;
+                    _ = f.emitBrWithArgs(self.arena, b_not_brk, b_done, &.{cur_st}) orelse return null;
+                }
+            } else {
+                const cur_st = f.emitCallHost(self.arena, b_ctrl, HOST_CHECK_STOP, .i32, &.{}) orelse return null;
+                _ = f.emitBrWithArgs(self.arena, b_ctrl, b_done, &.{cur_st}) orelse return null;
+            }
+
+            blk = b_run;
+            f.beginBlock(blk);
+            const st_v = self.lowerPipeline(f, &blk, &entry.pipeline, entry.op == .bg, break_blk, cont_blk) orelse return null;
+            const op_c = f.emitConstI32(self.arena, blk, @intFromEnum(entry.op)) orelse return null;
+            const final_st = f.emitCallHost(self.arena, blk, HOST_SET_STATUS, .i32, &.{ st_v, op_c }) orelse return null;
+
+            const next_idx = i + 1;
+            if (next_idx >= n) {
+                _ = f.emitBrWithArgs(self.arena, blk, b_done, &.{final_st}) orelse return null;
+            } else if (entry.op == .and_if or entry.op == .or_if) {
+                var skip_target_idx = next_idx + 1;
+                while (skip_target_idx < n) : (skip_target_idx += 1) {
+                    const prev_op = list.entries.items[skip_target_idx - 1].op;
+                    if (prev_op != entry.op) break;
+                }
+                const z0 = f.emitConstI32(self.arena, blk, 0) orelse return null;
+                const cond_take_next = if (entry.op == .and_if)
+                    f.emitBinary(self.arena, blk, .icmp_eq, .i32, final_st, z0) orelse return null
+                else
+                    f.emitBinary(self.arena, blk, .icmp_ne, .i32, final_st, z0) orelse return null;
+                if (skip_target_idx >= n) {
+                    const b_short = f.createBlock(self.arena) orelse return null;
+                    _ = f.emitBrIf(self.arena, blk, cond_take_next, entry_blks[next_idx], b_short) orelse return null;
+                    f.beginBlock(b_short);
+                    _ = f.emitBrWithArgs(self.arena, b_short, b_done, &.{final_st}) orelse return null;
+                } else {
+                    _ = f.emitBrIf(self.arena, blk, cond_take_next, entry_blks[next_idx], entry_blks[skip_target_idx]) orelse return null;
+                }
+            } else {
+                _ = f.emitBr(self.arena, blk, entry_blks[next_idx]) orelse return null;
+            }
+        }
+
+        cur_blk.* = b_done;
+        f.beginBlock(b_done);
+        return done_param;
+    }
+
+    fn lowerPipeline(
+        self: *BashSession,
+        f: *func_mod.SrkFunc,
+        cur_blk: *op_mod.BlockId,
+        pipe: *const parser_mod.Pipeline,
+        is_bg: bool,
+        break_blk: ?op_mod.BlockId,
+        cont_blk: ?op_mod.BlockId,
+    ) ?op_mod.ValueId {
+        if (!is_bg and !pipe.negated and pipe.cmds.items.len == 1) {
+            const cmd = pipe.cmds.items[0];
+            switch (cmd.kind) {
+                .group => {
+                    const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    return self.lowerList(f, cur_blk, body, break_blk, cont_blk);
+                },
+                .if_stmt => {
+                    const cond = cmd.cond orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    const cond_st = self.lowerList(f, cur_blk, cond, break_blk, cont_blk) orelse return null;
+                    const z0 = f.emitConstI32(self.arena, cur_blk.*, 0) orelse return null;
+                    const is_true = f.emitBinary(self.arena, cur_blk.*, .icmp_eq, .i32, cond_st, z0) orelse return null;
+                    const b_then = f.createBlock(self.arena) orelse return null;
+                    const b_else = f.createBlock(self.arena) orelse return null;
+                    const b_merge = f.createBlock(self.arena) orelse return null;
+                    const merge_p = f.emitBlockParam(self.arena, b_merge, .i32) orelse return null;
+                    _ = f.emitBrIf(self.arena, cur_blk.*, is_true, b_then, b_else) orelse return null;
+
+                    var tb = b_then;
+                    f.beginBlock(tb);
+                    const tv = if (cmd.body) |b|
+                        (self.lowerList(f, &tb, b, break_blk, cont_blk) orelse return null)
+                    else
+                        (f.emitConstI32(self.arena, tb, 0) orelse return null);
+                    _ = f.emitBrWithArgs(self.arena, tb, b_merge, &.{tv}) orelse return null;
+
+                    var eb = b_else;
+                    f.beginBlock(eb);
+                    const ev = if (cmd.else_body) |eb_list|
+                        (self.lowerList(f, &eb, eb_list, break_blk, cont_blk) orelse return null)
+                    else
+                        (f.emitConstI32(self.arena, eb, 0) orelse return null);
+                    _ = f.emitBrWithArgs(self.arena, eb, b_merge, &.{ev}) orelse return null;
+
+                    cur_blk.* = b_merge;
+                    f.beginBlock(b_merge);
+                    return merge_p;
+                },
+                .while_stmt => {
+                    const cond = cmd.cond orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    const b_hdr = f.createBlock(self.arena) orelse return null;
+                    const b_body = f.createBlock(self.arena) orelse return null;
+                    const b_exit = f.createBlock(self.arena) orelse return null;
+                    _ = f.emitBr(self.arena, cur_blk.*, b_hdr) orelse return null;
+
+                    var hb = b_hdr;
+                    f.beginBlock(hb);
+                    _ = f.emitSafepointPoll(self.arena, hb) orelse return null;
+                    const cond_st = self.lowerList(f, &hb, cond, b_exit, b_hdr) orelse return null;
+                    const z0 = f.emitConstI32(self.arena, hb, 0) orelse return null;
+                    const keep = if (cmd.is_until)
+                        f.emitBinary(self.arena, hb, .icmp_ne, .i32, cond_st, z0) orelse return null
+                    else
+                        f.emitBinary(self.arena, hb, .icmp_eq, .i32, cond_st, z0) orelse return null;
+                    _ = f.emitBrIf(self.arena, hb, keep, b_body, b_exit) orelse return null;
+
+                    var bb = b_body;
+                    f.beginBlock(bb);
+                    _ = self.lowerList(f, &bb, body, b_exit, b_hdr) orelse return null;
+                    _ = f.emitBr(self.arena, bb, b_hdr) orelse return null;
+
+                    cur_blk.* = b_exit;
+                    f.beginBlock(b_exit);
+                    return f.emitCallHost(self.arena, b_exit, HOST_CHECK_STOP, .i32, &.{});
+                },
+                .for_stmt => {
+                    const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    const cmd_idx: u32 = @intCast(self.cmd_nodes.items.len);
+                    if (!self.cmd_nodes.append(self.arena, cmd)) return null;
+                    const cidx_v = f.emitConstI32(self.arena, cur_blk.*, @bitCast(cmd_idx)) orelse return null;
+                    const iter_id = f.emitCallHost(self.arena, cur_blk.*, HOST_FOR_INIT, .i32, &.{cidx_v}) orelse return null;
+
+                    const b_hdr = f.createBlock(self.arena) orelse return null;
+                    const b_body = f.createBlock(self.arena) orelse return null;
+                    const b_exit = f.createBlock(self.arena) orelse return null;
+                    _ = f.emitBr(self.arena, cur_blk.*, b_hdr) orelse return null;
+
+                    f.beginBlock(b_hdr);
+                    _ = f.emitSafepointPoll(self.arena, b_hdr) orelse return null;
+                    const has_next = f.emitCallHost(self.arena, b_hdr, HOST_FOR_NEXT, .i32, &.{iter_id}) orelse return null;
+                    _ = f.emitBrIf(self.arena, b_hdr, has_next, b_body, b_exit) orelse return null;
+
+                    var bb = b_body;
+                    f.beginBlock(bb);
+                    _ = self.lowerList(f, &bb, body, b_exit, b_hdr) orelse return null;
+                    _ = f.emitBr(self.arena, bb, b_hdr) orelse return null;
+
+                    cur_blk.* = b_exit;
+                    f.beginBlock(b_exit);
+                    return f.emitCallHost(self.arena, b_exit, HOST_FOR_END, .i32, &.{iter_id});
+                },
+                .case_stmt => {
+                    const cmd_idx: u32 = @intCast(self.cmd_nodes.items.len);
+                    if (!self.cmd_nodes.append(self.arena, cmd)) return null;
+                    const cidx_v = f.emitConstI32(self.arena, cur_blk.*, @bitCast(cmd_idx)) orelse return null;
+                    const arm_idx = f.emitCallHost(self.arena, cur_blk.*, HOST_CASE_MATCH, .i32, &.{cidx_v}) orelse return null;
+                    const b_merge = f.createBlock(self.arena) orelse return null;
+                    const merge_p = f.emitBlockParam(self.arena, b_merge, .i32) orelse return null;
+
+                    var chk_blk = cur_blk.*;
+                    for (cmd.case_arms.items, 0..) |*arm, ai| {
+                        const ai_c = f.emitConstI32(self.arena, chk_blk, @intCast(ai)) orelse return null;
+                        const is_m = f.emitBinary(self.arena, chk_blk, .icmp_eq, .i32, arm_idx, ai_c) orelse return null;
+                        const b_arm = f.createBlock(self.arena) orelse return null;
+                        const b_nxt = f.createBlock(self.arena) orelse return null;
+                        _ = f.emitBrIf(self.arena, chk_blk, is_m, b_arm, b_nxt) orelse return null;
+
+                        var ab = b_arm;
+                        f.beginBlock(ab);
+                        const av = if (arm.body) |b|
+                            (self.lowerList(f, &ab, b, break_blk, cont_blk) orelse return null)
+                        else
+                            (f.emitConstI32(self.arena, ab, 0) orelse return null);
+                        _ = f.emitBrWithArgs(self.arena, ab, b_merge, &.{av}) orelse return null;
+
+                        chk_blk = b_nxt;
+                        f.beginBlock(chk_blk);
+                    }
+                    const z0 = f.emitConstI32(self.arena, chk_blk, 0) orelse return null;
+                    _ = f.emitBrWithArgs(self.arena, chk_blk, b_merge, &.{z0}) orelse return null;
+
+                    cur_blk.* = b_merge;
+                    f.beginBlock(b_merge);
+                    return merge_p;
+                },
+                else => {},
+            }
+        }
+
+        const pipe_idx: u32 = @intCast(self.pipe_nodes.items.len);
+        if (!self.pipe_nodes.append(self.arena, pipe)) return null;
+        const b_cmd = f.createBlock(self.arena) orelse return null;
+        const b_after = f.createBlock(self.arena) orelse return null;
+        const after_p = f.emitBlockParam(self.arena, b_after, .i32) orelse return null;
+        _ = f.emitBr(self.arena, cur_blk.*, b_cmd) orelse return null;
+
+        f.beginBlock(b_cmd);
+        _ = f.emitSafepointPoll(self.arena, b_cmd) orelse return null;
+        const pidx_v = f.emitConstI32(self.arena, b_cmd, @bitCast(pipe_idx)) orelse return null;
+        const bg_v = f.emitConstI32(self.arena, b_cmd, if (is_bg) 1 else 0) orelse return null;
+        const rc = f.emitCallHost(self.arena, b_cmd, HOST_EXEC_PIPE, .i32, &.{ pidx_v, bg_v }) orelse return null;
+        const retry_c = f.emitConstI32(self.arena, b_cmd, -1) orelse return null;
+        const is_retry = f.emitBinary(self.arena, b_cmd, .icmp_eq, .i32, rc, retry_c) orelse return null;
+        const b_pass = f.createBlock(self.arena) orelse return null;
+        _ = f.emitBrIf(self.arena, b_cmd, is_retry, b_cmd, b_pass) orelse return null;
+
+        f.beginBlock(b_pass);
+        _ = f.emitBrWithArgs(self.arena, b_pass, b_after, &.{rc}) orelse return null;
+
+        cur_blk.* = b_after;
+        f.beginBlock(b_after);
+        return after_p;
+    }
+
+    fn makeInterpEnv(self: *BashSession) despatch.InterpEnv {
+        return .{
+            .arena = self.arena,
+            .host = .{ .ctx = self, .call_fn = onHost },
+            .on_frame_pop_ctx = self,
+            .on_frame_pop_fn = onFramePop,
+        };
+    }
+
+    pub fn beginScript(self: *BashSession, script: []const u8) bool {
+        self.resetExecution();
+        const f = self.parseAndCompile(script, false) orelse return false;
+        const fid = self.sched.spawn(self.arena, f, &.{}, self.makeInterpEnv(), 4096) orelse return false;
+        while (self.fiber_roles.items.len <= fid) {
+            if (!self.fiber_roles.append(self.arena, .{})) return false;
+        }
+        self.root_fid = fid;
+        self.active_fid = fid;
+        self.active = true;
+        return true;
+    }
+
+    pub fn step(self: *BashSession, max_turns: usize) scheduler.SchedulerStatus {
+        if (!self.active) return .all_done;
+        var turns: usize = 0;
+        while (turns < max_turns) : (turns += 1) {
+            _ = self.sched.pollParked();
+            const n = self.sched.fibers.items.len;
+            var picked: ?usize = null;
+            for (0..n) |s| {
+                const idx = (self.sched.rr_cursor + s) % n;
+                const sf = &self.sched.fibers.items[idx];
+                if (sf.active and sf.fiber.state == .ready) {
+                    picked = idx;
+                    break;
+                }
+            }
+            if (picked) |idx| {
+                self.active_fid = @intCast(idx);
+            }
+            const st = self.sched.step(1);
+            if (st == .all_done or st == .trapped) {
+                if (self.root_fid) |rfid| {
+                    if (self.sched.get(rfid)) |sf| {
+                        self.last_exit_code = if (self.rt.env.exited)
+                            self.rt.env.exit_code
+                        else
+                            @bitCast(@as(u32, @truncate(sf.exit_value)));
+                    }
+                }
+                self.active = false;
+                return st;
+            }
+            if (st == .quiescent_parked) return .quiescent_parked;
+        }
+        return .has_runnable;
+    }
+
+    pub fn resumeExternal(self: *BashSession, exit_code: i32) void {
+        self.need_ext_wait = false;
+        self.clearCmdCaches();
+        self.rt.env.last_status = exit_code;
+        if (self.parked_fid) |fid| {
+            self.parked_fid = null;
+            if (self.sched.get(fid)) |sf| {
+                _ = sf.fiber.resumeWithHostResult(@as(u32, @bitCast(exit_code)));
+            }
+        }
+    }
+
+    pub fn resumeVfsRead(self: *BashSession, ok: bool, data: []const u8) void {
+        self.need_vfs_wait = false;
+        const p_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, self.pending_vfs_path) orelse &.{};
+        const d_dup: []u8 = if (ok and data.len > 0) (env_mod.ShellEnv.dupBytes(self.arena, data) orelse &.{}) else &.{};
+        _ = self.vfs_read_cache.append(self.arena, .{ .path = p_dup, .ok = ok, .data = d_dup });
+        if (self.pending_vfs_path.len > 0) {
+            self.arena.freeSlice(self.pending_vfs_path);
+            self.pending_vfs_path = &.{};
+        }
+        if (self.parked_fid) |fid| {
+            self.parked_fid = null;
+            if (self.sched.get(fid)) |sf| {
+                _ = sf.fiber.resumeWithHostResult(RETRY_SENTINEL);
+            }
+        }
+    }
+
+    pub fn resumeVfsWrite(self: *BashSession, ok: bool) void {
+        self.need_vfs_wait = false;
+        self.vfs_write_done = true;
+        self.vfs_write_ok = ok;
+        if (self.pending_vfs_path.len > 0) {
+            self.arena.freeSlice(self.pending_vfs_path);
+            self.pending_vfs_path = &.{};
+        }
+        if (self.parked_fid) |fid| {
+            self.parked_fid = null;
+            if (self.sched.get(fid)) |sf| {
+                _ = sf.fiber.resumeWithHostResult(RETRY_SENTINEL);
+            }
+        }
+    }
+
+    pub fn resumeVfsStat(self: *BashSession, res: StatFileResult) void {
+        self.need_vfs_wait = false;
+        const p_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, self.pending_vfs_path) orelse &.{};
+        _ = self.vfs_stat_cache.append(self.arena, .{ .path = p_dup, .res = res });
+        if (self.pending_vfs_path.len > 0) {
+            self.arena.freeSlice(self.pending_vfs_path);
+            self.pending_vfs_path = &.{};
+        }
+        if (self.parked_fid) |fid| {
+            self.parked_fid = null;
+            if (self.sched.get(fid)) |sf| {
+                _ = sf.fiber.resumeWithHostResult(RETRY_SENTINEL);
+            }
+        }
+    }
+
+    fn resolveCmdSub(self: *BashSession, src: []const u8, out: *arena_mod.PalVec(u8)) bool {
+        for (self.subst_cache.items) |e| {
+            if (std.mem.eql(u8, e.script, src)) {
+                return out.appendSlice(self.arena, e.output);
+            }
+        }
+        if (self.need_subst_script == null) {
+            self.need_subst_script = env_mod.ShellEnv.dupBytes(self.arena, src);
+        }
+        return false;
+    }
+
+    fn queueFuncCall(self: *BashSession, body_src: []const u8, args: []const []const u8) bool {
+        if (self.pending_func_src) |old| self.arena.freeSlice(old);
+        self.pending_func_src = env_mod.ShellEnv.dupBytes(self.arena, body_src) orelse return false;
+        for (self.pending_func_args.items) |a| self.arena.freeSlice(a);
+        self.pending_func_args.items.len = 0;
+        for (args) |a| {
+            const d = env_mod.ShellEnv.dupBytes(self.arena, a) orelse return false;
+            if (!self.pending_func_args.append(self.arena, d)) {
+                self.arena.freeSlice(d);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn queueEval(self: *BashSession, src: []const u8) bool {
+        if (self.pending_eval_src) |old| self.arena.freeSlice(old);
+        self.pending_eval_src = env_mod.ShellEnv.dupBytes(self.arena, src) orelse return false;
+        return true;
+    }
+
+    fn onSessionExecExternal(
+        ctx: ?*anyopaque,
+        argv: []const []const u8,
+        stdin_bytes: []const u8,
+        _: *arena_mod.PalVec(u8),
+        _: *arena_mod.PalVec(u8),
+    ) i32 {
+        const self: *BashSession = @ptrCast(@alignCast(ctx.?));
+        if (self.need_subst_script != null or self.need_vfs_wait) return 0;
+        if (self.host.start_exec_fn) |ef| {
+            if (ef(self.host.ctx, argv, stdin_bytes)) {
+                self.need_ext_wait = true;
+                return 0;
+            }
+        }
+        return 127;
+    }
+
+    fn onSessionReadFile(ctx: ?*anyopaque, path: []const u8, out_buf: *arena_mod.PalVec(u8)) bool {
+        const self: *BashSession = @ptrCast(@alignCast(ctx.?));
+        if (self.need_subst_script != null or self.need_vfs_wait) return false;
+        for (self.vfs_read_cache.items) |e| {
+            if (std.mem.eql(u8, e.path, path)) {
+                if (e.ok and e.data.len > 0) _ = out_buf.appendSlice(self.arena, e.data);
+                return e.ok;
+            }
+        }
+        if (self.host.start_read_fn) |rf| {
+            var ok: bool = false;
+            const res = rf(self.host.ctx, path, out_buf, &ok);
+            if (res == .pending) {
+                self.need_vfs_wait = true;
+                if (self.pending_vfs_path.len > 0) self.arena.freeSlice(self.pending_vfs_path);
+                self.pending_vfs_path = env_mod.ShellEnv.dupBytes(self.arena, path) orelse &.{};
+                return false;
+            }
+            const p_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, path) orelse &.{};
+            const d_dup: []u8 = if (ok and out_buf.items.len > 0) (env_mod.ShellEnv.dupBytes(self.arena, out_buf.items) orelse &.{}) else &.{};
+            _ = self.vfs_read_cache.append(self.arena, .{ .path = p_dup, .ok = ok, .data = d_dup });
+            return ok;
+        }
+        return false;
+    }
+
+    fn onSessionWriteFile(ctx: ?*anyopaque, path: []const u8, data: []const u8, append: bool) bool {
+        const self: *BashSession = @ptrCast(@alignCast(ctx.?));
+        if (self.need_subst_script != null or self.need_vfs_wait) return false;
+        if (self.vfs_write_done) return self.vfs_write_ok;
+        if (self.host.start_write_fn) |wf| {
+            var ok: bool = false;
+            const res = wf(self.host.ctx, path, data, append, &ok);
+            if (res == .pending) {
+                self.need_vfs_wait = true;
+                if (self.pending_vfs_path.len > 0) self.arena.freeSlice(self.pending_vfs_path);
+                self.pending_vfs_path = env_mod.ShellEnv.dupBytes(self.arena, path) orelse &.{};
+                return false;
+            }
+            return ok;
+        }
+        return false;
+    }
+
+    fn onSessionStatFile(ctx: ?*anyopaque, path: []const u8) StatFileResult {
+        const self: *BashSession = @ptrCast(@alignCast(ctx.?));
+        if (self.need_subst_script != null or self.need_vfs_wait) return .{};
+        for (self.vfs_stat_cache.items) |e| {
+            if (std.mem.eql(u8, e.path, path)) return e.res;
+        }
+        if (self.host.start_stat_fn) |sf| {
+            var st: StatFileResult = .{};
+            const res = sf(self.host.ctx, path, &st);
+            if (res == .pending) {
+                self.need_vfs_wait = true;
+                if (self.pending_vfs_path.len > 0) self.arena.freeSlice(self.pending_vfs_path);
+                self.pending_vfs_path = env_mod.ShellEnv.dupBytes(self.arena, path) orelse &.{};
+                return .{};
+            }
+            const p_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, path) orelse &.{};
+            _ = self.vfs_stat_cache.append(self.arena, .{ .path = p_dup, .res = st });
+            return st;
+        }
+        return .{};
+    }
+
+    fn onFramePop(ctx: ?*anyopaque, ud: usize, _: *u64) void {
+        const self: *BashSession = @ptrCast(@alignCast(ctx.?));
+        const scope: *BashFuncScope = @ptrFromInt(ud);
+        if (scope.is_func) {
+            for (self.rt.env.pos_args.items) |a| self.arena.freeSlice(a);
+            self.rt.env.pos_args.deinit(self.arena);
+            self.rt.env.pos_args = scope.saved_pos;
+            self.rt.env.returning = scope.prev_returning;
+        }
+        self.arena.destroy(scope);
+    }
+
+    fn onHost(ctx_ptr: ?*anyopaque, host_id: u16, args: []const u64, out_val: *u64) despatch.HostCallOutcome {
+        const self: *BashSession = @ptrCast(@alignCast(ctx_ptr.?));
+        switch (host_id) {
+            HOST_LOOP_CTRL => {
+                if (self.rt.breaking) {
+                    self.rt.breaking = false;
+                    out_val.* = 1;
+                } else if (self.rt.continuing) {
+                    self.rt.continuing = false;
+                    out_val.* = 2;
+                } else if (self.rt.env.exited or self.rt.env.returning) {
+                    out_val.* = 3;
+                } else {
+                    out_val.* = 0;
+                }
+                return .completed;
+            },
+            HOST_CHECK_STOP => {
+                out_val.* = @as(u32, @bitCast(self.rt.env.last_status));
+                return .completed;
+            },
+            HOST_SET_STATUS => {
+                const st: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                const op: parser_mod.ListOp = @enumFromInt(@as(u8, @truncate(args[1])));
+                self.rt.env.last_status = st;
+                if (self.rt.env.errexit and st != 0 and op == .seq) {
+                    self.rt.env.exited = true;
+                    self.rt.env.exit_code = st;
+                }
+                out_val.* = @as(u32, @bitCast(st));
+                return .completed;
+            },
+            HOST_FOR_INIT => {
+                const cmd_idx: usize = @intCast(@as(u32, @truncate(args[0])));
+                const cmd = self.cmd_nodes.items[cmd_idx];
+                var it: ForIter = .{ .var_name = cmd.for_var, .active = true };
+                if (!cmd.for_has_in) {
+                    for (self.rt.env.pos_args.items) |pa| {
+                        const d = env_mod.ShellEnv.dupBytes(self.arena, pa) orelse return .trap;
+                        if (!it.items.append(self.arena, d)) {
+                            self.arena.freeSlice(d);
+                            return .trap;
+                        }
+                    }
+                } else {
+                    var ectx: expand_mod.ExpandCtx = .{
+                        .arena = self.arena,
+                        .env = &self.rt.env,
+                        .cmdsub_ctx = self.rt,
+                        .cmdsub_fn = BashRuntime.cmdSubCallback,
+                    };
+                    for (cmd.for_words.items) |w| {
+                        const ex = expand_mod.expandWord(&ectx, w) orelse return .trap;
+                        if (!it.items.append(self.arena, ex)) {
+                            self.arena.freeSlice(ex);
+                            return .trap;
+                        }
+                    }
+                }
+                const slot: u32 = @intCast(self.for_iters.items.len);
+                if (!self.for_iters.append(self.arena, it)) {
+                    it.deinit(self.arena);
+                    return .trap;
+                }
+                out_val.* = slot;
+                return .completed;
+            },
+            HOST_FOR_NEXT => {
+                const slot: usize = @intCast(@as(u32, @truncate(args[0])));
+                const it = &self.for_iters.items[slot];
+                if (self.rt.env.exited or self.rt.env.returning or it.idx >= it.items.items.len) {
+                    out_val.* = 0;
+                    return .completed;
+                }
+                const val = it.items.items[it.idx];
+                it.idx += 1;
+                _ = self.rt.env.setVar(self.arena, it.var_name, val, false);
+                out_val.* = 1;
+                return .completed;
+            },
+            HOST_FOR_END => {
+                const slot: usize = @intCast(@as(u32, @truncate(args[0])));
+                self.for_iters.items[slot].deinit(self.arena);
+                out_val.* = @as(u32, @bitCast(self.rt.env.last_status));
+                return .completed;
+            },
+            HOST_CASE_MATCH => {
+                const cmd_idx: usize = @intCast(@as(u32, @truncate(args[0])));
+                const cmd = self.cmd_nodes.items[cmd_idx];
+                var ectx: expand_mod.ExpandCtx = .{
+                    .arena = self.arena,
+                    .env = &self.rt.env,
+                    .cmdsub_ctx = self.rt,
+                    .cmdsub_fn = BashRuntime.cmdSubCallback,
+                };
+                const subj = expand_mod.expandWord(&ectx, cmd.case_word) orelse return .trap;
+                defer self.arena.freeSlice(subj);
+                for (cmd.case_arms.items, 0..) |*arm, ai| {
+                    for (arm.patterns.items) |pat_raw| {
+                        const pat = expand_mod.expandWord(&ectx, pat_raw) orelse return .trap;
+                        defer self.arena.freeSlice(pat);
+                        if (globMatch(pat, subj)) {
+                            out_val.* = @intCast(ai);
+                            return .completed;
+                        }
+                    }
+                }
+                out_val.* = RETRY_SENTINEL;
+                return .completed;
+            },
+            HOST_FINISH_SUBST => {
+                if (self.active_fid < self.fiber_roles.items.len) {
+                    const role = &self.fiber_roles.items[self.active_fid];
+                    if (role.subst_script) |ss| {
+                        const raw = if (role.capture_buf) |cb| cb.items else &[_]u8{};
+                        const trimmed = std.mem.trimEnd(u8, raw, "\n");
+                        const s_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, ss) orelse &.{};
+                        const o_dup: []u8 = env_mod.ShellEnv.dupBytes(self.arena, trimmed) orelse &.{};
+                        _ = self.subst_cache.append(self.arena, .{ .script = s_dup, .output = o_dup });
+                    }
+                }
+                out_val.* = 0;
+                return .completed;
+            },
+            HOST_EXEC_PIPE => {
+                const pipe_idx: usize = @intCast(@as(u32, @truncate(args[0])));
+                const is_bg = args[1] != 0;
+                const pipe = self.pipe_nodes.items[pipe_idx];
+
+                self.clearPendingTriggers();
+
+                const prev_sess = self.rt.session_ctx;
+                const prev_ectx = self.rt.exec_ctx;
+                const prev_efn = self.rt.exec_fn;
+                const prev_vctx = self.rt.vfs_ctx;
+                const prev_rfn = self.rt.read_file_fn;
+                const prev_wfn = self.rt.write_file_fn;
+                const prev_sfn = self.rt.stat_file_fn;
+                self.rt.session_ctx = self;
+                self.rt.exec_ctx = self;
+                self.rt.exec_fn = onSessionExecExternal;
+                self.rt.vfs_ctx = self;
+                self.rt.read_file_fn = onSessionReadFile;
+                self.rt.write_file_fn = onSessionWriteFile;
+                self.rt.stat_file_fn = onSessionStatFile;
+                defer {
+                    self.rt.session_ctx = prev_sess;
+                    self.rt.exec_ctx = prev_ectx;
+                    self.rt.exec_fn = prev_efn;
+                    self.rt.vfs_ctx = prev_vctx;
+                    self.rt.read_file_fn = prev_rfn;
+                    self.rt.write_file_fn = prev_wfn;
+                    self.rt.stat_file_fn = prev_sfn;
+                }
+
+                var out_buf: arena_mod.PalVec(u8) = .{};
+                defer out_buf.deinit(self.arena);
+                var err_buf: arena_mod.PalVec(u8) = .{};
+                defer err_buf.deinit(self.arena);
+
+                var status: i32 = 0;
+                if (is_bg) {
+                    if (self.rt.env.cloneForSubshell(self.arena)) |bg_env_init| {
+                        var bg_env = bg_env_init;
+                        defer bg_env.deinit(self.arena);
+                        var bg_rt: BashRuntime = .{
+                            .arena = self.arena,
+                            .env = bg_env,
+                            .exec_ctx = self,
+                            .exec_fn = onSessionExecExternal,
+                            .vfs_ctx = self,
+                            .read_file_fn = onSessionReadFile,
+                            .write_file_fn = onSessionWriteFile,
+                            .stat_file_fn = onSessionStatFile,
+                        };
+                        _ = bg_rt.execPipeline(pipe, &.{}, &out_buf, &err_buf);
+                        bg_rt.io_tbl.deinit(self.arena);
+                        bg_env = bg_rt.env;
+                    }
+                    status = 0;
+                } else {
+                    status = self.rt.execPipeline(pipe, &.{}, &out_buf, &err_buf);
+                }
+
+                if (self.need_subst_script) |sub_src| {
+                    const sub_f = self.parseAndCompile(sub_src, true) orelse {
+                        self.clearPendingTriggers();
+                        out_val.* = 1;
+                        return .completed;
+                    };
+                    const sub_fid = self.sched.spawn(self.arena, sub_f, &.{}, self.makeInterpEnv(), 4096) orelse {
+                        self.clearPendingTriggers();
+                        out_val.* = 1;
+                        return .completed;
+                    };
+                    while (self.fiber_roles.items.len <= sub_fid) {
+                        _ = self.fiber_roles.append(self.arena, .{});
+                    }
+                    const cap_buf = self.arena.create(arena_mod.PalVec(u8)) orelse return .trap;
+                    cap_buf.* = .{};
+                    self.fiber_roles.items[sub_fid] = .{
+                        .capture_buf = cap_buf,
+                        .subst_script = env_mod.ShellEnv.dupBytes(self.arena, sub_src),
+                    };
+                    self.clearPendingTriggers();
+                    self.sched.parkOnFiber(self.active_fid, sub_fid);
+                    return .suspend_fiber;
+                }
+
+                if (self.need_vfs_wait) {
+                    self.parked_fid = self.active_fid;
+                    return .suspend_fiber;
+                }
+
+                if (self.need_ext_wait) {
+                    self.emitOutput(out_buf.items, err_buf.items);
+                    self.parked_fid = self.active_fid;
+                    return .suspend_fiber;
+                }
+
+                if (self.pending_func_src) |fsrc| {
+                    const fn_srk = self.parseAndCompile(fsrc, false) orelse {
+                        self.clearPendingTriggers();
+                        self.clearCmdCaches();
+                        out_val.* = 1;
+                        return .completed;
+                    };
+                    const sf = self.sched.get(self.active_fid) orelse return .trap;
+                    const caller_f = sf.fiber.top_frame orelse return .trap;
+                    const ret_slot: u32 = if (caller_f.pc > 0) caller_f.pc - 1 else 0;
+
+                    const scope = self.arena.create(BashFuncScope) orelse return .trap;
+                    scope.* = .{
+                        .saved_pos = self.rt.env.pos_args,
+                        .prev_returning = self.rt.env.returning,
+                        .is_func = true,
+                    };
+                    self.rt.env.pos_args = .{};
+                    var arg_slices: [32][]const u8 = undefined;
+                    const ac = @min(self.pending_func_args.items.len, arg_slices.len);
+                    for (0..ac) |ai| arg_slices[ai] = self.pending_func_args.items[ai];
+                    _ = self.rt.env.setPosArgs(self.arena, arg_slices[0..ac]);
+                    self.rt.env.returning = false;
+
+                    if (sf.fiber.pushFrame(self.arena, fn_srk, &.{}, ret_slot, true) != .none) {
+                        self.arena.destroy(scope);
+                        return .trap;
+                    }
+                    sf.fiber.top_frame.?.user_data = @intFromPtr(scope);
+                    self.clearPendingTriggers();
+                    self.clearCmdCaches();
+                    return .pushed_frame;
+                }
+
+                if (self.pending_eval_src) |esrc| {
+                    const ev_srk = self.parseAndCompile(esrc, false) orelse {
+                        self.clearPendingTriggers();
+                        self.clearCmdCaches();
+                        out_val.* = 1;
+                        return .completed;
+                    };
+                    const sf = self.sched.get(self.active_fid) orelse return .trap;
+                    const caller_f = sf.fiber.top_frame orelse return .trap;
+                    const ret_slot: u32 = if (caller_f.pc > 0) caller_f.pc - 1 else 0;
+                    if (sf.fiber.pushFrame(self.arena, ev_srk, &.{}, ret_slot, true) != .none) return .trap;
+                    self.clearPendingTriggers();
+                    self.clearCmdCaches();
+                    return .pushed_frame;
+                }
+
+                self.emitOutput(out_buf.items, err_buf.items);
+                self.clearCmdCaches();
+                out_val.* = @as(u32, @bitCast(status));
+                return .completed;
+            },
+            else => return .trap,
+        }
+    }
+
+    fn emitOutput(self: *BashSession, out_bytes: []const u8, err_bytes: []const u8) void {
+        if (self.active_fid < self.fiber_roles.items.len) {
+            if (self.fiber_roles.items[self.active_fid].capture_buf) |cb| {
+                if (out_bytes.len > 0) _ = cb.appendSlice(self.arena, out_bytes);
+                if (err_bytes.len > 0) {
+                    if (self.host.flush_output_fn) |ff| ff(self.host.ctx, &.{}, err_bytes);
+                }
+                return;
+            }
+        }
+        if (out_bytes.len > 0 or err_bytes.len > 0) {
+            if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
+        }
+    }
+
+    pub fn appendCapturedOutput(self: *BashSession, out_bytes: []const u8, err_bytes: []const u8) void {
+        if (self.parked_fid) |pfid| {
+            if (pfid < self.fiber_roles.items.len) {
+                if (self.fiber_roles.items[pfid].capture_buf) |cb| {
+                    if (out_bytes.len > 0) _ = cb.appendSlice(self.arena, out_bytes);
+                    if (err_bytes.len > 0) {
+                        if (self.host.flush_output_fn) |ff| ff(self.host.ctx, &.{}, err_bytes);
+                    }
+                    return;
+                }
+            }
+        }
+        if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
+    }
+};
 
 test "BashRuntime executes async VirtualPipe pipelines, command substitution, loops, and subshells over SRK" {
     var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
@@ -1366,4 +2687,60 @@ test "BashRuntime heredocs (expanded & literal) and chunked streaming pipeline" 
     try std.testing.expectEqual(@as(usize, 6000), out.items.len);
     try std.testing.expectEqual(@as(u8, 'A'), out.items[0]);
     try std.testing.expectEqual(@as(u8, 'A'), out.items[5999]);
+}
+
+test "BashRuntime elif, here-strings, for without in, printf, eval, command/type, cat file, and test -e/-f/-d/-s" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    const StatVfs = struct {
+        arena: *arena_mod.PalArena,
+        fn readFile(ctx: ?*anyopaque, path: []const u8, out_buf: *arena_mod.PalVec(u8)) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, path, "/data.txt")) return out_buf.appendSlice(self.arena, "file-body\n");
+            return false;
+        }
+        fn statFile(_: ?*anyopaque, path: []const u8) StatFileResult {
+            if (std.mem.eql(u8, path, "/data.txt")) return .{ .exists = true, .is_dir = false, .size = 10 };
+            if (std.mem.eql(u8, path, "/mydir")) return .{ .exists = true, .is_dir = true, .size = 0 };
+            return .{};
+        }
+    };
+    var vfs: StatVfs = .{ .arena = &arena };
+
+    var rt = BashRuntime.init(&arena, "/work").?;
+    defer rt.deinit();
+    rt.vfs_ctx = &vfs;
+    rt.read_file_fn = StatVfs.readFile;
+    rt.stat_file_fn = StatVfs.statFile;
+    try std.testing.expect(rt.env.setPosArgs(&arena, &.{ "one", "two" }));
+
+    var out: arena_mod.PalVec(u8) = .{};
+    defer out.deinit(&arena);
+    var err_out: arena_mod.PalVec(u8) = .{};
+    defer err_out.deinit(&arena);
+
+    const script =
+        \\X=2
+        \\if [ "$X" -eq 1 ]; then
+        \\  echo one
+        \\elif [ "$X" -eq 2 ]; then
+        \\  echo two
+        \\else
+        \\  echo other
+        \\fi
+        \\cat <<< "hi-$X"
+        \\for a; do printf "[%s]" "$a"; done
+        \\printf "\nhex=%x dec=%d\n" 255 -7
+        \\eval "echo eval-ok"
+        \\command -v printf
+        \\if [ -f /data.txt ] && [ -d /mydir ] && [ -s /data.txt ]; then cat /data.txt; fi
+    ;
+    const r = rt.evalScript(script, &.{}, &out, &err_out);
+    try std.testing.expect(!r.isErr());
+    try std.testing.expectEqual(@as(i32, 0), r.ok);
+    try std.testing.expectEqualStrings(
+        "two\nhi-2\n[one][two]\nhex=ff dec=-7\neval-ok\nprintf\nfile-body\n",
+        out.items,
+    );
 }

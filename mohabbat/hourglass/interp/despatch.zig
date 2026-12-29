@@ -25,6 +25,9 @@ pub const HostCallOutcome = enum(u8) {
     completed = 0,
     suspend_fiber = 1,
     trap = 2,
+    /// Host call pushed a callee `InterpFrame` onto the active `Fiber`; the
+    /// interpreter switches directly to `fiber.top_frame` with zero Zig recursion.
+    pushed_frame = 3,
 };
 
 pub const HostBridge = struct {
@@ -37,6 +40,7 @@ pub const TlbFillFn = *const fn (?*anyopaque, u64, soft_tlb_mod.AccessKind) ?u64
 pub const IcGetPropFn = *const fn (?*anyopaque, u64, u32) u64;
 pub const IcSetPropFn = *const fn (?*anyopaque, u64, u32, u64) bool;
 pub const WasmJitCompileFn = *const fn (*const func_mod.SrkFunc) usize;
+pub const FramePopFn = *const fn (?*anyopaque, usize, *u64) void;
 
 pub const InterpEnv = struct {
     arena: *arena_mod.PalArena,
@@ -54,6 +58,8 @@ pub const InterpEnv = struct {
     tlb_fill_ctx: ?*anyopaque = null,
     tlb_fill_fn: ?TlbFillFn = null,
     host: HostBridge = .{},
+    on_frame_pop_ctx: ?*anyopaque = null,
+    on_frame_pop_fn: ?FramePopFn = null,
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
     wasm_jit_compile_fn: ?WasmJitCompileFn = null,
     jit_entries: []usize = &.{},
@@ -181,7 +187,7 @@ fn jitCallHostBridge(
             }
             return host_out;
         },
-        .suspend_fiber => {
+        .suspend_fiber, .pushed_frame => {
             vm_ctx.trap_code = @intFromEnum(errors.VmError.suspended);
             return 0;
         },
@@ -1493,6 +1499,12 @@ pub fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) 
                         fiber.suspend_reason = span.target_id;
                         return .suspended;
                     },
+                    .pushed_frame => {
+                        frame = fiber.top_frame orelse return trapFiber(fiber, .invalid_srk);
+                        func = frame.func;
+                        insts = func.insts.items;
+                        continue;
+                    },
                     .trap => return trapFiber(fiber, .unreachable_trap),
                 }
             },
@@ -1506,9 +1518,15 @@ pub fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) 
                 }
             },
             .ret => {
-                const ret_val: u64 = if (inst.arg0.isNone()) 0 else a0;
+                var ret_val: u64 = if (inst.arg0.isNone()) 0 else a0;
                 const ret_slot = frame.return_slot;
                 const has_ret = frame.has_return_slot;
+                const pop_ud = frame.user_data;
+                if (pop_ud != 0) {
+                    if (env.on_frame_pop_fn) |pop_fn| {
+                        pop_fn(env.on_frame_pop_ctx, pop_ud, &ret_val);
+                    }
+                }
                 const prev = fiber.popFrame(env.arena);
                 if (fiber.call_depth == stop_depth) {
                     fiber.return_value = ret_val;
