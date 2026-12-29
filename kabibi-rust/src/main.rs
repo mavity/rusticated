@@ -135,7 +135,7 @@ fn format_epoch_ns(ns: i64) -> String {
 
 /// Loads directory entries strictly asynchronously using `std::fs::read_dir` + `metadata`
 /// (real `mode()` and `modified_ns()` timestamps).
-async fn load_dir_entries(dir: &str) -> Vec<PaneEntry> {
+async fn load_dir_entries(dir: &str, show_hidden: bool) -> Vec<PaneEntry> {
     let mut entries = vec![PaneEntry::parent_dir()];
     let Ok(mut rd) = std::fs::read_dir(dir).await else {
         return entries;
@@ -145,6 +145,9 @@ async fn load_dir_entries(dir: &str) -> Vec<PaneEntry> {
     while let Some(Ok(ent)) = rd.next() {
         let name = ent.file_name().to_string();
         if name == "." || name == ".." {
+            continue;
+        }
+        if !show_hidden && name.starts_with('.') {
             continue;
         }
         let full = file_ops::join_path(dir, &name);
@@ -201,11 +204,91 @@ async fn load_dir_entries(dir: &str) -> Vec<PaneEntry> {
 }
 
 async fn refresh_pane_and_git(app: &mut AppWidget, pane: usize, dir: &str) {
-    let entries = load_dir_entries(dir).await;
+    let entries = load_dir_entries(dir, app.show_hidden).await;
     app.set_pane_entries(pane, dir, entries);
     if let Some(info) = git::repo_badge_info(dir).await {
         app.apply_git_badge(dir, &info);
     }
+}
+
+async fn create_dir_all_async(path: &str) -> std::io::Result<()> {
+    let mut cur = String::new();
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        cur.push('/');
+    }
+    for part in normalized.split('/').filter(|s| !s.is_empty()) {
+        if !cur.is_empty() && !cur.ends_with('/') {
+            cur.push('/');
+        }
+        cur.push_str(part);
+        // Skip bare Windows drive root like `C:`
+        if cur.len() == 2 && cur.as_bytes()[1] == b':' {
+            continue;
+        }
+        match std::fs::metadata(&cur).await {
+            Ok(m) if m.is_dir() => continue,
+            _ => match std::fs::create_dir(&cur).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    Ok(())
+}
+
+async fn run_find_files(
+    root: &str,
+    path_glob: &str,
+    content_query: &str,
+    max_results: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_string()];
+    let query_lower = content_query.to_lowercase();
+    while let Some(dir) = stack.pop() {
+        if out.len() >= max_results {
+            break;
+        }
+        let Ok(mut rd) = std::fs::read_dir(&dir).await else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        while let Some(Ok(ent)) = rd.next() {
+            if out.len() >= max_results {
+                break;
+            }
+            let name = ent.file_name().to_string();
+            if name == "." || name == ".." || name == ".git" {
+                continue;
+            }
+            let full = file_ops::join_path(&dir, &name);
+            let is_dir = match std::fs::metadata(&full).await {
+                Ok(m) => m.is_dir(),
+                Err(_) => false,
+            };
+            if is_dir {
+                subdirs.push(full);
+                continue;
+            }
+            if !ui::filepane::glob_match_ci(path_glob, &name) {
+                continue;
+            }
+            if !query_lower.is_empty() {
+                let Ok(text) = std::fs::read_to_string(&full).await else {
+                    continue;
+                };
+                if !text.to_lowercase().contains(&query_lower) {
+                    continue;
+                }
+            }
+            out.push(full);
+        }
+        subdirs.reverse();
+        stack.extend(subdirs);
+    }
+    out
 }
 
 async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
@@ -292,6 +375,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         let active_pane = host.root.panels.active_pane;
                         refresh_pane_and_git(&mut host.root, active_pane, &nc).await;
                     }
+                    host.root.on_shell_command_finished();
                     needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Eof) => {
@@ -299,6 +383,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.shell.running = false;
                     active_block_id = None;
                     active_sentinel.clear();
+                    host.root.on_shell_command_finished();
                     needs_redraw = true;
                 }
             }
@@ -383,12 +468,152 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 AppEffect::LoadPaneDir { pane, dir } => {
                     refresh_pane_and_git(&mut host.root, pane, &dir).await;
                 }
+                AppEffect::RefreshBothPanes => {
+                    let ld = host.root.panels.left.dir.clone();
+                    let rd = host.root.panels.right.dir.clone();
+                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                }
                 AppEffect::OpenEditor { path } => {
                     host.root.editor = Some(Editor::open(path, false).await);
+                }
+                AppEffect::OpenGitNav { pane, dir } => {
+                    match ui::git_navigator::load_git_nav_state(&dir, 200).await {
+                        Ok(nav) => {
+                            if pane == 0 {
+                                host.root.panels.left.enter_git_nav(nav);
+                            } else {
+                                host.root.panels.right.enter_git_nav(nav);
+                            }
+                        }
+                        Err(e) => {
+                            host.root.show_error("Git Navigator", e);
+                        }
+                    }
+                }
+                AppEffect::OpenGitSnapshot {
+                    pane,
+                    repo_dir,
+                    commit_oid,
+                    commit_summary,
+                    sub_path,
+                } => {
+                    match ui::git_navigator::load_snapshot_entries(&repo_dir, &commit_oid, &sub_path)
+                        .await
+                    {
+                        Ok((parent_oid, entries)) => {
+                            let snap = ui::git_navigator::GitSnapshotState {
+                                repo_dir,
+                                commit_oid,
+                                parent_oid,
+                                commit_summary,
+                                sub_path,
+                                entries,
+                            };
+                            if pane == 0 {
+                                host.root.panels.left.enter_git_snapshot(snap);
+                            } else {
+                                host.root.panels.right.enter_git_snapshot(snap);
+                            }
+                        }
+                        Err(e) => {
+                            host.root.show_error("Git Snapshot", e);
+                        }
+                    }
+                }
+                AppEffect::OpenGitFileDiff {
+                    repo_dir,
+                    commit_oid,
+                    parent_oid,
+                    file_path,
+                } => {
+                    let cur_bytes =
+                        ui::git_navigator::read_commit_blob(&repo_dir, &commit_oid, &file_path)
+                            .await
+                            .unwrap_or_default();
+                    let short_cur = &commit_oid[..commit_oid.len().min(7)];
+                    let mut ed = Editor::open_read_only_content(
+                        format!("{file_path} @{short_cur}"),
+                        cur_bytes,
+                    );
+                    if let Some(p_oid) = parent_oid {
+                        let parent_bytes =
+                            ui::git_navigator::read_commit_blob(&repo_dir, &p_oid, &file_path)
+                                .await
+                                .unwrap_or_default();
+                        let (parent_lines, _) = ui::editor::encoding::decode_bytes(
+                            &parent_bytes,
+                            ui::editor::encoding::detect_encoding(&parent_bytes),
+                        );
+                        let short_p = &p_oid[..p_oid.len().min(7)];
+                        ed.set_diff_sides(parent_lines, short_p, short_cur);
+                        ed.diff_mode = true;
+                    }
+                    host.root.editor = Some(ed);
+                }
+                AppEffect::OpenCommitEditor {
+                    pane,
+                    repo_dir,
+                    commit_oid,
+                } => {
+                    let nav_opt = if pane == 0 {
+                        host.root.panels.left.git_nav.as_ref()
+                    } else {
+                        host.root.panels.right.git_nav.as_ref()
+                    };
+                    if let Some(nav) = nav_opt {
+                        if let Some((idx, c)) = nav
+                            .commits
+                            .iter()
+                            .enumerate()
+                            .find(|(_, c)| c.oid_hex == commit_oid)
+                        {
+                            host.root.commit_editor =
+                                Some(ui::git_commit_editor::GitCommitEditor::from_commit(
+                                    repo_dir,
+                                    c,
+                                    idx == 0,
+                                    idx + 1,
+                                ));
+                        }
+                    }
+                }
+                AppEffect::SaveCommitEditor => {
+                    if let Some(ce) = host.root.commit_editor.as_mut() {
+                        match ce.save_rewrite().await {
+                            Ok(_) => {
+                                let repo_dir = ce.repo_dir.clone();
+                                let active_pane = host.root.panels.active_pane;
+                                if let Ok(nav) =
+                                    ui::git_navigator::load_git_nav_state(&repo_dir, 200).await
+                                {
+                                    if active_pane == 0 {
+                                        host.root.panels.left.enter_git_nav(nav);
+                                    } else {
+                                        host.root.panels.right.enter_git_nav(nav);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                ce.status_msg = format!("Error: {e}");
+                            }
+                        }
+                    }
                 }
                 AppEffect::SaveEditor => {
                     if let Some(ed) = host.root.editor.as_mut() {
                         ed.save().await;
+                    }
+                }
+                AppEffect::SaveAndCloseEditor => {
+                    let mut was_standalone = false;
+                    if let Some(ed) = host.root.editor.as_mut() {
+                        ed.save().await;
+                        was_standalone = ed.standalone;
+                    }
+                    host.root.editor = None;
+                    if was_standalone {
+                        should_quit = true;
                     }
                 }
                 AppEffect::InspectGit { dir } => {
@@ -405,16 +630,37 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.shell.finish_block(bid, 0);
                 }
                 AppEffect::Mkdir { dir, name } => {
-                    let target = file_ops::join_path(&dir, &name);
-                    let _ = std::fs::create_dir(&target).await;
+                    let target = if name.starts_with('/')
+                        || (name.len() >= 2 && name.as_bytes()[1] == b':')
+                    {
+                        name
+                    } else {
+                        file_ops::join_path(&dir, &name)
+                    };
+                    if let Err(e) = create_dir_all_async(&target).await {
+                        host.root
+                            .show_error("Make Directory Failed", format!("{target}: {e}"));
+                    }
                     let active_pane = host.root.panels.active_pane;
                     refresh_pane_and_git(&mut host.root, active_pane, &dir).await;
                 }
                 AppEffect::Copy { sources, dest } => {
+                    let dest_is_dir = std::fs::metadata(&dest)
+                        .await
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
                     for src in &sources {
-                        let name = ui::filepane::dir_title_name(src);
-                        let dst = file_ops::join_path(&dest, &name);
-                        let _ = file_ops::copy_entry_checked(src, &dst, true).await;
+                        let dst = if dest_is_dir || sources.len() > 1 {
+                            let name = ui::filepane::dir_title_name(src);
+                            file_ops::join_path(&dest, &name)
+                        } else {
+                            dest.clone()
+                        };
+                        if let Err(e) = file_ops::copy_entry_checked(src, &dst, true).await {
+                            host.root
+                                .show_error("Copy Failed", format!("{src} -> {dst}: {e}"));
+                            break;
+                        }
                     }
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
@@ -422,10 +668,22 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     refresh_pane_and_git(&mut host.root, 1, &rd).await;
                 }
                 AppEffect::Move { sources, dest } => {
+                    let dest_is_dir = std::fs::metadata(&dest)
+                        .await
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
                     for src in &sources {
-                        let name = ui::filepane::dir_title_name(src);
-                        let dst = file_ops::join_path(&dest, &name);
-                        let _ = std::fs::rename(src, &dst).await;
+                        let dst = if dest_is_dir || sources.len() > 1 {
+                            let name = ui::filepane::dir_title_name(src);
+                            file_ops::join_path(&dest, &name)
+                        } else {
+                            dest.clone()
+                        };
+                        if let Err(e) = std::fs::rename(src, &dst).await {
+                            host.root
+                                .show_error("Move Failed", format!("{src} -> {dst}: {e}"));
+                            break;
+                        }
                     }
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
@@ -434,12 +692,49 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 }
                 AppEffect::Delete { targets } => {
                     for t in &targets {
-                        let _ = file_ops::delete_entry(t).await;
+                        if let Err(e) = file_ops::delete_entry(t).await {
+                            host.root
+                                .show_error("Delete Failed", format!("{t}: {e}"));
+                            break;
+                        }
                     }
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
                     refresh_pane_and_git(&mut host.root, 0, &ld).await;
                     refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                }
+                AppEffect::FindFiles {
+                    dir,
+                    path_glob,
+                    content_query,
+                    max_results,
+                } => {
+                    let label = if content_query.is_empty() {
+                        format!("find {path_glob}")
+                    } else {
+                        format!("find {path_glob} ~ {content_query}")
+                    };
+                    let bid = host
+                        .root
+                        .shell
+                        .push_block(BlockKind::Command, &label, BlockStatus::Active);
+                    let matches = run_find_files(&dir, &path_glob, &content_query, max_results).await;
+                    if matches.is_empty() {
+                        host.root.shell.append_output(bid, "(no matches)\n");
+                    } else {
+                        for m in &matches {
+                            host.root.shell.append_output(bid, m);
+                            host.root.shell.append_output(bid, "\n");
+                        }
+                        if matches.len() >= max_results {
+                            host.root.shell.append_output(
+                                bid,
+                                &format!("(stopped at {max_results} matches)\n"),
+                            );
+                        }
+                    }
+                    host.root.shell.finish_block(bid, 0);
+                    host.root.on_shell_command_finished();
                 }
                 AppEffect::RunShellLine(line) => {
                     host.root.shell.footer_hint.clear();
@@ -461,6 +756,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             host.root.shell.append_output(bid, "\n");
                         }
                         host.root.shell.finish_block(bid, 0);
+                        host.root.on_shell_command_finished();
                         continue;
                     }
                     if line.starts_with("/model") {
@@ -483,6 +779,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         host.root.shell.append_output(bid, &reply);
                         host.root.shell.append_output(bid, "\n");
                         host.root.shell.finish_block(bid, 0);
+                        host.root.on_shell_command_finished();
                         continue;
                     }
                     if line == "/jobs" {
@@ -505,6 +802,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             }
                         }
                         host.root.shell.finish_block(bid, 0);
+                        host.root.on_shell_command_finished();
                         continue;
                     }
 
@@ -527,6 +825,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         let rd = host.root.panels.right.dir.clone();
                         refresh_pane_and_git(&mut host.root, 0, &ld).await;
                         refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                        host.root.on_shell_command_finished();
                         continue;
                     }
 

@@ -10,7 +10,7 @@ use crate::ui::widget::{
     Constraints, Event, KeyCode, RenderContext, Size, Theme, Widget, ansi_frame,
 };
 use crate::ui::widgets::{
-    Button, ButtonRow, Label, ProgressBar, TextBlock, TextInput, truncate_end,
+    Button, ButtonRow, Checkbox, Label, ProgressBar, TextBlock, TextInput, truncate_end,
 };
 
 pub const COLOR_DLG_BG: Color = Color(0x2D3642);
@@ -187,10 +187,27 @@ fn draw_dialog_border(buf: &mut CellBuf, width: usize, height: usize, title: &st
     );
 }
 
+/// User decision on a file copy/move collision prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollisionAction {
+    Skip,
+    Overwrite,
+    SkipAll,
+    OverwriteAll,
+    Cancel,
+}
+
 /// Outcome returned when a dialog is submitted or cancelled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogOutcome {
     Submit(String),
+    SubmitFields(Vec<String>),
+    SubmitSettings {
+        show_panels: bool,
+        show_hidden: bool,
+        enable_ai: bool,
+    },
+    CollisionChoice(CollisionAction),
     Confirm,
     Cancel,
 }
@@ -199,11 +216,20 @@ pub enum DialogOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogKind {
     Mkdir,
+    SelectMask { select: bool },
+    Rename { source: String },
+    RenamePath,
     Copy { sources: Vec<String> },
+    CopyPath,
     Move { sources: Vec<String> },
+    MovePath,
+    DeletePath,
     Delete { targets: Vec<String> },
+    EditPath,
+    FindFiles,
+    Settings,
     Error,
-    Progress { title: String },
+    Progress { title: String, collision: Option<String> },
 }
 
 /// Concrete modal dialog widget implementing Go's `dialogShell` layout, padding,
@@ -216,39 +242,136 @@ pub struct ModalDialog {
     pub prompt: Label,
     pub body: Option<TextBlock>,
     pub input: Option<TextInput>,
+    pub extra_inputs: Vec<(Label, TextInput)>,
+    pub checkboxes: Vec<Checkbox>,
     pub progress: Option<ProgressBar>,
     pub buttons: ButtonRow,
-    /// `0` = input (if present), `1` = buttons.
+    /// Focus slot index across: `[input?]`, `extra_inputs[..]`, `checkboxes[..]`, `buttons`.
     pub focus_index: usize,
     pub outcome: Option<DialogOutcome>,
     compositor: Terminal,
 }
 
 impl ModalDialog {
-    /// Creates `Make Directory` dialog matching `kabibi/ui/dialog/dialog.go::NewMkdirDialog`
-    /// and `kabibi/ui/app/snapshot/blue_panels_mkdir_dialog_w80h24.snap`.
-    pub fn mkdir(initial: &str) -> Self {
-        let mut prompt = Label::new("Create directory:");
+    fn base(
+        kind: DialogKind,
+        title: impl Into<String>,
+        min_width: usize,
+        max_width: usize,
+        prompt_text: impl Into<String>,
+        buttons: ButtonRow,
+    ) -> Self {
+        let mut prompt = Label::new(prompt_text);
         prompt.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
-        let input = TextInput::new_dialog_input(initial, !initial.is_empty());
-        let buttons = ButtonRow::new(vec![
-            Button::new("create", "Create", Some('c')),
-            Button::new("cancel", "Cancel", None),
-        ]);
         Self {
-            kind: DialogKind::Mkdir,
-            title: String::from("Make Directory"),
-            min_width: 36,
-            max_width: 60,
+            kind,
+            title: title.into(),
+            min_width,
+            max_width,
             prompt,
             body: None,
-            input: Some(input),
+            input: None,
+            extra_inputs: Vec::new(),
+            checkboxes: Vec::new(),
             progress: None,
             buttons,
             focus_index: 0,
             outcome: None,
             compositor: Terminal::new(1, 1),
         }
+    }
+
+    fn labeled_input(label_text: impl Into<String>, initial: &str) -> (Label, TextInput) {
+        let mut lbl = Label::new(label_text);
+        lbl.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
+        let inp = TextInput::new_dialog_input(initial, !initial.is_empty());
+        (lbl, inp)
+    }
+
+    /// Creates `Make Directory` dialog matching `kabibi/ui/dialog/dialog.go::NewMkdirDialog`
+    /// and `kabibi/ui/app/snapshot/blue_panels_mkdir_dialog_w80h24.snap`.
+    pub fn mkdir(initial: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("create", "Create", Some('c')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::Mkdir,
+            "Make Directory",
+            36,
+            60,
+            "Create directory:",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(initial, !initial.is_empty()));
+        d
+    }
+
+    /// Creates `Select` / `Deselect` glob mask dialog (`+` / `-` keys).
+    pub fn select_mask(select: bool) -> Self {
+        let (title, prompt, btn_id, btn_label, hotkey) = if select {
+            ("Select", "Select files matching glob:", "select", "Select", Some('s'))
+        } else {
+            (
+                "Deselect",
+                "Deselect files matching glob:",
+                "deselect",
+                "Deselect",
+                Some('d'),
+            )
+        };
+        let buttons = ButtonRow::new(vec![
+            Button::new(btn_id, btn_label, hotkey),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::SelectMask { select },
+            title,
+            36,
+            60,
+            prompt,
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input("*", true));
+        d
+    }
+
+    /// Creates `Rename` dialog for a single selected item (`F2`).
+    pub fn rename(source: String, current_name: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("rename", "Rename", Some('r')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::Rename { source },
+            "Rename",
+            44,
+            68,
+            format!("Rename {current_name} to:"),
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(current_name, !current_name.is_empty()));
+        d
+    }
+
+    /// Creates two-field `Rename` dialog when no item is selected.
+    pub fn rename_path(initial_src: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("rename", "Rename", Some('r')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::RenamePath,
+            "Rename",
+            48,
+            72,
+            "Source path:",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(initial_src, !initial_src.is_empty()));
+        d.extra_inputs
+            .push(Self::labeled_input("New path:", initial_src));
+        d
     }
 
     pub fn copy(sources: Vec<String>, dest: &str) -> Self {
@@ -257,27 +380,40 @@ impl ModalDialog {
         } else {
             format!("Copy {} items to:", sources.len())
         };
-        let mut prompt = Label::new(prompt_str);
-        prompt.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
-        let input = TextInput::new_dialog_input(dest, !dest.is_empty());
         let buttons = ButtonRow::new(vec![
             Button::new("ok", "Copy", Some('c')),
             Button::new("cancel", "Cancel", None),
         ]);
-        Self {
-            kind: DialogKind::Copy { sources },
-            title: String::from("Copy"),
-            min_width: 48,
-            max_width: 72,
-            prompt,
-            body: None,
-            input: Some(input),
-            progress: None,
+        let mut d = Self::base(
+            DialogKind::Copy { sources },
+            "Copy",
+            48,
+            72,
+            prompt_str,
             buttons,
-            focus_index: 0,
-            outcome: None,
-            compositor: Terminal::new(1, 1),
-        }
+        );
+        d.input = Some(TextInput::new_dialog_input(dest, !dest.is_empty()));
+        d
+    }
+
+    /// Two-field `Copy` dialog (`Source` + `Destination`) when no item is selected or panels hidden.
+    pub fn copy_path(src: &str, dest: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("ok", "Copy", Some('c')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::CopyPath,
+            "Copy",
+            48,
+            72,
+            "Source path:",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(src, !src.is_empty()));
+        d.extra_inputs
+            .push(Self::labeled_input("Destination path:", dest));
+        d
     }
 
     pub fn move_items(sources: Vec<String>, dest: &str) -> Self {
@@ -286,27 +422,58 @@ impl ModalDialog {
         } else {
             format!("Move {} items to:", sources.len())
         };
-        let mut prompt = Label::new(prompt_str);
-        prompt.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
-        let input = TextInput::new_dialog_input(dest, !dest.is_empty());
         let buttons = ButtonRow::new(vec![
             Button::new("ok", "Move", Some('m')),
             Button::new("cancel", "Cancel", None),
         ]);
-        Self {
-            kind: DialogKind::Move { sources },
-            title: String::from("Move / Rename"),
-            min_width: 48,
-            max_width: 72,
-            prompt,
-            body: None,
-            input: Some(input),
-            progress: None,
+        let mut d = Self::base(
+            DialogKind::Move { sources },
+            "Move / Rename",
+            48,
+            72,
+            prompt_str,
             buttons,
-            focus_index: 0,
-            outcome: None,
-            compositor: Terminal::new(1, 1),
-        }
+        );
+        d.input = Some(TextInput::new_dialog_input(dest, !dest.is_empty()));
+        d
+    }
+
+    /// Two-field `Move / Rename` dialog when no item is selected or panels hidden.
+    pub fn move_path(src: &str, dest: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("ok", "Move", Some('m')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::MovePath,
+            "Move / Rename",
+            48,
+            72,
+            "Source path:",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(src, !src.is_empty()));
+        d.extra_inputs
+            .push(Self::labeled_input("Destination path:", dest));
+        d
+    }
+
+    /// `Delete` path prompt when no item is selected or panels hidden.
+    pub fn delete_path(initial: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("continue", "Continue", Some('c')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::DeletePath,
+            "Delete",
+            44,
+            68,
+            "Path to delete:",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(initial, !initial.is_empty()));
+        d
     }
 
     pub fn delete(targets: Vec<String>) -> Self {
@@ -315,53 +482,186 @@ impl ModalDialog {
         } else {
             format!("Delete {} selected items?", targets.len())
         };
-        let mut prompt = Label::new(prompt_str);
-        prompt.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
         let mut buttons = ButtonRow::new(vec![
             Button::new("delete", "Delete", Some('d')),
             Button::new("cancel", "Cancel", Some('c')),
         ]);
         buttons.index = 1; // Default focus on Cancel (matches Go `dialog.go:1164-1215`)
-        Self {
-            kind: DialogKind::Delete { targets },
-            title: String::from("Delete"),
-            min_width: 36,
-            max_width: 60,
-            prompt,
-            body: None,
-            input: None,
-            progress: None,
+        Self::base(
+            DialogKind::Delete { targets },
+            "Delete",
+            36,
+            60,
+            prompt_str,
             buttons,
-            focus_index: 1,
-            outcome: None,
-            compositor: Terminal::new(1, 1),
-        }
+        )
+    }
+
+    /// `Edit File` path prompt (for `edit` with no args).
+    pub fn edit_path(initial: &str) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("open", "Open", Some('o')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::EditPath,
+            "Edit File",
+            44,
+            68,
+            "File path:",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input(initial, !initial.is_empty()));
+        d
+    }
+
+    /// `Find Files` 3-field dialog (`Ctrl+F` / `Alt+F7`).
+    pub fn find_files() -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("search", "Search", Some('s')),
+            Button::new("cancel", "Cancel", None),
+        ]);
+        let mut d = Self::base(
+            DialogKind::FindFiles,
+            "Find Files",
+            52,
+            76,
+            "Path pattern (glob, empty = *):",
+            buttons,
+        );
+        d.input = Some(TextInput::new_dialog_input("*", true));
+        d.extra_inputs
+            .push(Self::labeled_input("Content contains (optional):", ""));
+        d.extra_inputs
+            .push(Self::labeled_input("Max results:", "200"));
+        d
+    }
+
+    /// `Settings` checkbox dialog (`/settings`).
+    pub fn settings(show_panels: bool, show_hidden: bool, enable_ai: bool) -> Self {
+        let buttons = ButtonRow::new(vec![
+            Button::new("ok", "OK", Some('o')),
+            Button::new("cancel", "Cancel", Some('c')),
+        ]);
+        let mut d = Self::base(
+            DialogKind::Settings,
+            "Settings",
+            46,
+            66,
+            "Panel & Display settings:",
+            buttons,
+        );
+        let mut cb_panels = Checkbox::new("Show panels (p)", show_panels);
+        cb_panels.hotkey = Some('p');
+        let mut cb_hidden = Checkbox::new("Show hidden files (h)", show_hidden);
+        cb_hidden.hotkey = Some('h');
+        let mut cb_ai = Checkbox::new("Enable AI assistant (a)", enable_ai);
+        cb_ai.hotkey = Some('a');
+        d.checkboxes = vec![cb_panels, cb_hidden, cb_ai];
+        d
     }
 
     pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
-        let mut prompt = Label::new("");
-        prompt.style = make_style(COLOR_WARN_TEXT, COLOR_DLG_BG, true);
+        let buttons = ButtonRow::new(vec![Button::new("ok", "OK", Some('o'))]);
+        let mut d = Self::base(DialogKind::Error, title, 48, 80, "", buttons);
+        d.prompt.style = make_style(COLOR_WARN_TEXT, COLOR_DLG_BG, true);
         let mut body = TextBlock::new(message);
         body.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
-        let buttons = ButtonRow::new(vec![Button::new("ok", "OK", Some('o'))]);
-        Self {
-            kind: DialogKind::Error,
-            title: title.into(),
-            min_width: 48,
-            max_width: 80,
-            prompt,
-            body: Some(body),
-            input: None,
-            progress: None,
+        d.body = Some(body);
+        d
+    }
+
+    /// `Progress` dialog with optional collision prompt (`Skip`/`Overwrite`/`Skip all`/`Overwrite all`/`Cancel`).
+    pub fn progress(title: impl Into<String>, current_item: impl Into<String>, fraction: f64) -> Self {
+        let title_s = title.into();
+        let buttons = ButtonRow::new(vec![Button::new("cancel", "Cancel", Some('c'))]);
+        let mut d = Self::base(
+            DialogKind::Progress {
+                title: title_s.clone(),
+                collision: None,
+            },
+            title_s,
+            52,
+            76,
+            current_item,
             buttons,
-            focus_index: 1,
-            outcome: None,
-            compositor: Terminal::new(1, 1),
+        );
+        let mut pb = ProgressBar::default();
+        pb.done = (fraction.clamp(0.0, 1.0) * 100.0).round() as i64;
+        pb.total = 100;
+        d.progress = Some(pb);
+        d
+    }
+
+    /// Switches a `Progress` dialog into collision-resolution mode.
+    pub fn set_collision(&mut self, conflict_path: impl Into<String>) {
+        let path_s = conflict_path.into();
+        if let DialogKind::Progress { collision, .. } = &mut self.kind {
+            *collision = Some(path_s.clone());
         }
+        let mut body = TextBlock::new(format!("Target already exists:\n{path_s}"));
+        body.style = make_style(COLOR_WARN_TEXT, COLOR_DLG_BG, false);
+        self.body = Some(body);
+        self.buttons = ButtonRow::new(vec![
+            Button::new("skip", "Skip", Some('s')),
+            Button::new("overwrite", "Overwrite", Some('o')),
+            Button::new("skip_all", "Skip all", Some('k')),
+            Button::new("overwrite_all", "Overwrite all", Some('a')),
+            Button::new("cancel", "Cancel", Some('c')),
+        ]);
+        self.focus_index = self.button_slot();
     }
 
     pub fn take_outcome(&mut self) -> Option<DialogOutcome> {
         self.outcome.take()
+    }
+
+    fn primary_input_slots(&self) -> usize {
+        usize::from(self.input.is_some())
+    }
+
+    fn total_input_slots(&self) -> usize {
+        self.primary_input_slots() + self.extra_inputs.len()
+    }
+
+    fn button_slot(&self) -> usize {
+        self.total_input_slots() + self.checkboxes.len()
+    }
+
+    fn total_focus_slots(&self) -> usize {
+        self.button_slot() + 1
+    }
+
+    fn is_in_text_input(&self) -> bool {
+        self.focus_index < self.total_input_slots()
+    }
+
+    fn collect_submit_outcome(&self) -> Option<DialogOutcome> {
+        if matches!(self.kind, DialogKind::Settings) {
+            return Some(DialogOutcome::SubmitSettings {
+                show_panels: self.checkboxes.first().is_some_and(|c| c.checked),
+                show_hidden: self.checkboxes.get(1).is_some_and(|c| c.checked),
+                enable_ai: self.checkboxes.get(2).is_some_and(|c| c.checked),
+            });
+        }
+        if !self.extra_inputs.is_empty() {
+            let mut vals = Vec::with_capacity(1 + self.extra_inputs.len());
+            if let Some(inp) = &self.input {
+                vals.push(inp.value().trim().to_string());
+            }
+            for (_, inp) in &self.extra_inputs {
+                vals.push(inp.value().trim().to_string());
+            }
+            return Some(DialogOutcome::SubmitFields(vals));
+        }
+        if let Some(inp) = &self.input {
+            let trimmed = inp.value().trim().to_string();
+            if !trimmed.is_empty() || matches!(self.kind, DialogKind::FindFiles) {
+                return Some(DialogOutcome::Submit(trimmed));
+            }
+            return None;
+        }
+        Some(DialogOutcome::Confirm)
     }
 
     fn content_height(&self, inner_w: usize, max_h: usize) -> usize {
@@ -379,6 +679,8 @@ impl ModalDialog {
         if self.input.is_some() {
             h += 1;
         }
+        h += self.extra_inputs.len() * 2;
+        h += self.checkboxes.len();
         if let Some(pb) = &self.progress {
             h += pb.measure(c).h;
         }
@@ -496,9 +798,10 @@ impl Widget for ModalDialog {
             y += bh;
         }
 
+        let mut slot = 0usize;
         if let Some(input) = self.input.as_mut() {
             if y < height - 1 {
-                let in_ctx = ctx.for_child(self.focus_index == 0);
+                let in_ctx = ctx.for_child(self.focus_index == slot);
                 let ansi = input.render(
                     Rect {
                         x: 0,
@@ -524,6 +827,89 @@ impl Widget for ModalDialog {
                 }
                 y += 1;
             }
+            slot += 1;
+        }
+
+        for (lbl, inp) in &mut self.extra_inputs {
+            if y < height - 1 {
+                let ansi = lbl.render(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: inner_w as i32,
+                        h: 1,
+                    },
+                    &ctx.for_child(false),
+                );
+                ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: inner_x as i32,
+                        y: y as i32,
+                        w: inner_w as i32,
+                        h: 1,
+                    },
+                    &ansi,
+                );
+                y += 1;
+            }
+            if y < height - 1 {
+                let in_ctx = ctx.for_child(self.focus_index == slot);
+                let ansi = inp.render(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: inner_w as i32,
+                        h: 1,
+                    },
+                    &in_ctx,
+                );
+                let cur = in_ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: inner_x as i32,
+                        y: y as i32,
+                        w: inner_w as i32,
+                        h: 1,
+                    },
+                    &ansi,
+                );
+                if cur.visible {
+                    cursor = cur;
+                }
+                y += 1;
+            }
+            slot += 1;
+        }
+
+        for cb in &mut self.checkboxes {
+            if y < height - 1 {
+                let cb_ctx = ctx.for_child(self.focus_index == slot);
+                let ansi = cb.render(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: inner_w as i32,
+                        h: 1,
+                    },
+                    &cb_ctx,
+                );
+                cb_ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: inner_x as i32,
+                        y: y as i32,
+                        w: inner_w as i32,
+                        h: 1,
+                    },
+                    &ansi,
+                );
+                y += 1;
+            }
+            slot += 1;
         }
 
         if let Some(pb) = self.progress.as_mut() {
@@ -560,7 +946,7 @@ impl Widget for ModalDialog {
             y += 1;
         }
         if y < height - 1 {
-            let btn_ctx = ctx.for_child(self.focus_index == 1 || self.input.is_none());
+            let btn_ctx = ctx.for_child(self.focus_index == slot);
             let ansi = self.buttons.render(
                 Rect {
                     x: 0,
@@ -587,6 +973,11 @@ impl Widget for ModalDialog {
     }
 
     fn handle_event(&mut self, ev: &Event) -> bool {
+        let total_slots = self.total_focus_slots();
+        let primary_slots = self.primary_input_slots();
+        let input_slots = self.total_input_slots();
+        let btn_slot = self.button_slot();
+
         if let Event::Key(ke) = ev {
             if ke.code == KeyCode::Esc {
                 self.outcome = Some(DialogOutcome::Cancel);
@@ -605,66 +996,118 @@ impl Widget for ModalDialog {
                     _ => {}
                 }
             }
-        }
-
-        if self.input.is_some() && self.focus_index == 0 {
-            if let Event::Key(ke) = ev {
+            // Focus cycling with Tab / Shift+Tab / Up / Down
+            if total_slots > 1 {
                 match ke.code {
-                    KeyCode::Enter => {
-                        let val = self
-                            .input
-                            .as_ref()
-                            .map(|i| i.value().trim().to_string())
-                            .unwrap_or_default();
-                        if !val.is_empty() {
-                            self.outcome = Some(DialogOutcome::Submit(val));
-                        }
+                    KeyCode::Tab | KeyCode::Down => {
+                        self.focus_index = (self.focus_index + 1) % total_slots;
                         return true;
                     }
-                    KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
-                        self.focus_index = 1;
+                    KeyCode::BackTab | KeyCode::Up => {
+                        self.focus_index = (self.focus_index + total_slots - 1) % total_slots;
                         return true;
                     }
                     _ => {}
                 }
             }
+            // Checkbox hotkeys work from any non-text-input slot
+            if !self.is_in_text_input() {
+                if let KeyCode::Char(c) = ke.code {
+                    if !ke.mods.ctrl && !ke.mods.alt {
+                        for cb in &mut self.checkboxes {
+                            if cb.hotkey.is_some_and(|h| h.eq_ignore_ascii_case(&c)) {
+                                cb.checked = !cb.checked;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Focused on primary input
+        if self.input.is_some() && self.focus_index == 0 {
+            if let Event::Key(ke) = ev {
+                if ke.code == KeyCode::Enter {
+                    if let Some(out) = self.collect_submit_outcome() {
+                        self.outcome = Some(out);
+                    }
+                    return true;
+                }
+            }
             if let Some(input) = self.input.as_mut() {
                 input.handle_event(ev);
-                if let Some(val) = input.take_submitted() {
-                    let trimmed = val.trim().to_string();
-                    if !trimmed.is_empty() {
-                        self.outcome = Some(DialogOutcome::Submit(trimmed));
+                if input.take_submitted().is_some() {
+                    if let Some(out) = self.collect_submit_outcome() {
+                        self.outcome = Some(out);
                     }
                 }
                 return true;
             }
         }
 
-        if let Event::Key(ke) = ev {
-            if self.input.is_some()
-                && matches!(
-                    ke.code,
-                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down
-                )
-            {
-                self.focus_index = 0;
+        // Focused on one of extra_inputs
+        if self.focus_index >= primary_slots && self.focus_index < input_slots {
+            let idx = self.focus_index - primary_slots;
+            if let Event::Key(ke) = ev {
+                if ke.code == KeyCode::Enter {
+                    if let Some(out) = self.collect_submit_outcome() {
+                        self.outcome = Some(out);
+                    }
+                    return true;
+                }
+            }
+            if let Some((_, inp)) = self.extra_inputs.get_mut(idx) {
+                inp.handle_event(ev);
+                if inp.take_submitted().is_some() {
+                    if let Some(out) = self.collect_submit_outcome() {
+                        self.outcome = Some(out);
+                    }
+                }
                 return true;
             }
         }
 
+        // Focused on one of checkboxes
+        if self.focus_index >= input_slots && self.focus_index < btn_slot {
+            let idx = self.focus_index - input_slots;
+            if let Event::Key(ke) = ev {
+                if ke.code == KeyCode::Enter {
+                    if let Some(out) = self.collect_submit_outcome() {
+                        self.outcome = Some(out);
+                    }
+                    return true;
+                }
+            }
+            if let Some(cb) = self.checkboxes.get_mut(idx) {
+                if cb.handle_event(ev) {
+                    return true;
+                }
+            }
+        }
+
+        // Buttons row (or fallback hotkey)
         self.buttons.handle_event(ev);
         if let Some(btn_id) = self.buttons.take_activated() {
-            if btn_id == "cancel" {
-                self.outcome = Some(DialogOutcome::Cancel);
-            } else if let Some(input) = &self.input {
-                let trimmed = input.value().trim().to_string();
-                if !trimmed.is_empty() {
-                    self.outcome = Some(DialogOutcome::Submit(trimmed));
-                } else {
-                    self.focus_index = 0;
+            match btn_id {
+                "cancel" => self.outcome = Some(DialogOutcome::Cancel),
+                "skip" => self.outcome = Some(DialogOutcome::CollisionChoice(CollisionAction::Skip)),
+                "overwrite" => {
+                    self.outcome = Some(DialogOutcome::CollisionChoice(CollisionAction::Overwrite))
                 }
-            } else {
-                self.outcome = Some(DialogOutcome::Confirm);
+                "skip_all" => {
+                    self.outcome = Some(DialogOutcome::CollisionChoice(CollisionAction::SkipAll))
+                }
+                "overwrite_all" => {
+                    self.outcome = Some(DialogOutcome::CollisionChoice(CollisionAction::OverwriteAll))
+                }
+                _ => {
+                    if let Some(out) = self.collect_submit_outcome() {
+                        self.outcome = Some(out);
+                    } else if self.input.is_some() {
+                        self.focus_index = 0;
+                    }
+                }
             }
         }
         true

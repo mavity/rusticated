@@ -451,6 +451,10 @@ pub fn decode_events(bytes: &[u8]) -> Vec<Event> {
                 out.push(Event::Key(KeyEvent::ctrl(ch)));
                 i += 1;
             }
+            0x1D => {
+                out.push(Event::Key(KeyEvent::ctrl(']')));
+                i += 1;
+            }
             0x20..=0x7E => {
                 out.push(Event::Key(KeyEvent::char(b as char)));
                 i += 1;
@@ -537,7 +541,28 @@ fn parse_csi_event(params: &[u8], final_b: u8) -> Option<Event> {
     let mut nums = s.split(';').map(|p| p.parse::<usize>().unwrap_or(0));
     let p0 = nums.next().unwrap_or(0);
     let p1 = nums.next().unwrap_or(1);
+    let p2 = nums.next();
     let mods = parse_csi_mods(p1);
+
+    // xterm modifyOtherKeys: `\x1b[27;<mods>;<codepoint>~`
+    if final_b == b'~' && p0 == 27 {
+        if let Some(cp) = p2.and_then(|v| u32::try_from(v).ok()) {
+            let code = match cp {
+                9 => {
+                    if mods.shift {
+                        KeyCode::BackTab
+                    } else {
+                        KeyCode::Tab
+                    }
+                }
+                13 => KeyCode::Enter,
+                27 => KeyCode::Esc,
+                127 => KeyCode::Backspace,
+                _ => KeyCode::Char(char::from_u32(cp)?),
+            };
+            return Some(Event::Key(KeyEvent::with_mods(code, mods)));
+        }
+    }
 
     let code = match final_b {
         b'A' => KeyCode::Up,

@@ -2,6 +2,7 @@
 //! `kabibi/ui/app/snapshot/*.snap` fixtures.
 
 use crate::git::RepoBadgeInfo;
+use crate::ui::widget::Widget;
 use crate::ui::app_widget::AppWidget;
 use crate::ui::filepane::{PaneEntry, format_git_badge, format_mode_perm};
 use crate::ui::host::Host;
@@ -262,4 +263,109 @@ fn test_filepane_exec_glyph_and_dualpane_exact_split() {
     assert_eq!(buf.get(39, 0).grapheme, "┬");
     assert_eq!(buf.get(39, 15).grapheme, "┼");
     assert_eq!(buf.get(39, 17).grapheme, "┴");
+}
+
+#[test]
+fn test_dialogs_keybindings_select_mask_and_restore_panels() {
+    let mut app = AppWidget::new("/workspace/left", false, true, Some("፧"));
+    app.set_pane_entries(0, "/workspace/left", fixture_entries());
+    app.set_pane_entries(1, "/workspace/right", fixture_entries());
+
+    // `+` opens SelectMask dialog and selects `*.sh`
+    app.handle_event(&Event::Key(KeyEvent::char('+')));
+    assert!(app.dialog.is_some());
+    if let Some(d) = app.dialog.as_mut() {
+        if let Some(inp) = d.input.as_mut() {
+            inp.set_value("*.sh");
+        }
+    }
+    app.handle_event(&Event::Key(KeyEvent::special(KeyCode::Enter)));
+    assert!(app.dialog.is_none());
+    assert_eq!(app.panels.left.marked_names(), vec!["build.sh"]);
+
+    // `Ctrl+]` inserts right pane directory into prompt
+    app.handle_event(&Event::Key(KeyEvent::ctrl(']')));
+    assert!(app.shell.input.value().contains("/workspace/right"));
+
+    // Submitting command hides panels and sets restore_panels_after_command
+    app.handle_event(&Event::Key(KeyEvent::special(KeyCode::Enter)));
+    assert!(!app.panels_visible);
+    assert!(app.restore_panels_after_command);
+    app.on_shell_command_finished();
+    assert!(app.panels_visible);
+    assert!(!app.restore_panels_after_command);
+
+    // `F2` opens Rename dialog for selected item
+    app.panels.left.selected_idx = 1;
+    app.handle_event(&Event::Key(KeyEvent::special(KeyCode::F(2))));
+    assert!(app.dialog.is_some());
+    assert_eq!(app.dialog.as_ref().unwrap().title, "Rename");
+    app.handle_event(&Event::Key(KeyEvent::special(KeyCode::Esc)));
+    assert!(app.dialog.is_none());
+
+    // `Ctrl+F` opens Find Files dialog
+    app.handle_event(&Event::Key(KeyEvent::ctrl('f')));
+    assert_eq!(app.dialog.as_ref().unwrap().title, "Find Files");
+}
+
+#[test]
+fn test_git_navigator_and_commit_editor_render() {
+    use crate::ui::git_commit_editor::GitCommitEditor;
+    use crate::ui::git_navigator::{GitNavAction, GitNavCommit, GitNavState, GitRefChip, GitRefKind};
+
+    let commit = GitNavCommit {
+        oid_hex: String::from("0123456789abcdef0123456789abcdef01234567"),
+        short_oid: String::from("0123456"),
+        parents: vec![String::from("fedcba9876543210fedcba9876543210fedcba98")],
+        author_name: String::from("Alice"),
+        author_email: String::from("alice@example.com"),
+        author_time: String::from("1700000000"),
+        committer_name: String::from("Alice"),
+        committer_email: String::from("alice@example.com"),
+        committer_time: String::from("1700000000"),
+        subject: String::from("Initial async git commit"),
+        body: String::from("Body details"),
+        refs: vec![
+            GitRefChip { name: String::from("HEAD"), kind: GitRefKind::Head },
+            GitRefChip { name: String::from("main"), kind: GitRefKind::Branch },
+        ],
+        added: vec![String::from("src/main.rs")],
+        updated: vec![String::from("Cargo.toml")],
+        deleted: Vec::new(),
+        lane: 0,
+    };
+
+    let mut nav = GitNavState::new(String::from("/repo"), vec![commit.clone()]);
+    let buf = nav.render_buf(100, 16, true);
+    let mut text = String::new();
+    for y in 0..buf.height {
+        for x in 0..buf.width {
+            text.push_str(&buf.get(x as i32, y as i32).grapheme);
+        }
+        text.push('\n');
+    }
+    assert!(text.contains("0123456"));
+    assert!(text.contains("Initial async git commit"));
+    assert!(text.contains("src/main.rs"));
+
+    // Right focuses inspector, Enter opens file diff
+    assert!(nav.handle_key(&KeyEvent::special(KeyCode::Right)).is_none());
+    assert!(nav.inspector_focused);
+    let act = nav.handle_key(&KeyEvent::special(KeyCode::Enter));
+    assert!(matches!(act, Some(GitNavAction::OpenFileDiff { .. })));
+
+    // Commit editor renders header, HEAD badge, and fields
+    let ce = GitCommitEditor::from_commit(String::from("/repo"), &commit, true, 1);
+    let cbuf = ce.render_cellbuf(90, 20);
+    let mut ctext = String::new();
+    for y in 0..cbuf.height {
+        for x in 0..cbuf.width {
+            ctext.push_str(&cbuf.get(x as i32, y as i32).grapheme);
+        }
+        ctext.push('\n');
+    }
+    assert!(ctext.contains("Commit Editor"));
+    assert!(ctext.contains("HEAD"));
+    assert!(ctext.contains("Alice"));
+    assert!(ctext.contains("Initial async git commit"));
 }

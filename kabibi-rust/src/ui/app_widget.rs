@@ -9,6 +9,8 @@ use crate::git::RepoBadgeInfo;
 use crate::ui::dialog::{DialogKind, DialogOutcome, ModalDialog, apply_dialog_shadow};
 use crate::ui::dualpane::DualPaneWidget;
 use crate::ui::filepane::{PaneAction, PaneEntry};
+use crate::ui::git_commit_editor::{CommitEditorOutcome, GitCommitEditor};
+use crate::ui::git_navigator::GitNavAction;
 use crate::ui::shell_widget::{BlockKind, BlockStatus, ShellAction, ShellWidget};
 use crate::ui::terminal::{CellBuf, Rect, Terminal};
 use crate::ui::widget::{
@@ -26,13 +28,41 @@ pub enum AppEffect {
     EjectShellBackground,
     RequestCompletion,
     LoadPaneDir { pane: usize, dir: String },
+    RefreshBothPanes,
     OpenEditor { path: String },
+    OpenGitNav { pane: usize, dir: String },
+    OpenGitSnapshot {
+        pane: usize,
+        repo_dir: String,
+        commit_oid: String,
+        commit_summary: String,
+        sub_path: String,
+    },
+    OpenGitFileDiff {
+        repo_dir: String,
+        commit_oid: String,
+        parent_oid: Option<String>,
+        file_path: String,
+    },
+    OpenCommitEditor {
+        pane: usize,
+        repo_dir: String,
+        commit_oid: String,
+    },
+    SaveCommitEditor,
     InspectGit { dir: String },
     Mkdir { dir: String, name: String },
     Copy { sources: Vec<String>, dest: String },
     Move { sources: Vec<String>, dest: String },
     Delete { targets: Vec<String> },
+    FindFiles {
+        dir: String,
+        path_glob: String,
+        content_query: String,
+        max_results: usize,
+    },
     SaveEditor,
+    SaveAndCloseEditor,
 }
 
 /// Composite root UI coordinator implementing `ui::Widget`.
@@ -40,9 +70,12 @@ pub struct AppWidget {
     pub shell: ShellWidget,
     pub panels: DualPaneWidget,
     pub panels_visible: bool,
+    pub restore_panels_after_command: bool,
+    pub show_hidden: bool,
     pub full_screen_claimed: bool,
     pub dialog: Option<ModalDialog>,
     pub editor: Option<Editor>,
+    pub commit_editor: Option<GitCommitEditor>,
     pub disable_ai: bool,
     pub pending_effects: Vec<AppEffect>,
     compositor: Terminal,
@@ -55,9 +88,12 @@ impl AppWidget {
             shell: ShellWidget::new(cwd, disable_ai, prompt_override),
             panels: DualPaneWidget::new(cwd, cwd),
             panels_visible: false,
+            restore_panels_after_command: false,
+            show_hidden: true,
             full_screen_claimed: false,
             dialog: None,
             editor: None,
+            commit_editor: None,
             disable_ai,
             pending_effects: Vec::new(),
             compositor: Terminal::new(1, 1),
@@ -66,6 +102,19 @@ impl AppWidget {
             w.set_panels_visible(true);
         }
         w
+    }
+
+    /// Called when an active shell command finishes, restoring panels if they were open before submission.
+    pub fn on_shell_command_finished(&mut self) {
+        if self.restore_panels_after_command {
+            self.restore_panels_after_command = false;
+            self.set_panels_visible(true);
+        }
+    }
+
+    /// Displays an error modal dialog (matches Go `AppWidget.showErrorDialog`).
+    pub fn show_error(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        self.dialog = Some(ModalDialog::error(title, message));
     }
 
     /// Toggles the blue file manager panels (`Ctrl+O` / `Escape`).
@@ -158,30 +207,88 @@ impl AppWidget {
         self.dialog = Some(ModalDialog::mkdir(""));
     }
 
-    fn open_copy_dialog(&mut self) {
-        let sources = self.op_sources();
-        if sources.is_empty() {
-            return;
+    fn open_rename_dialog(&mut self) {
+        let active = self.panels.active();
+        if self.panels_visible {
+            if let Some(it) = active.selected_item() {
+                if it.name != ".." {
+                    let src = crate::file_ops::join_path(&active.dir, &it.name);
+                    self.dialog = Some(ModalDialog::rename(src, &it.name));
+                    return;
+                }
+            }
         }
+        self.dialog = Some(ModalDialog::rename_path(&active.dir));
+    }
+
+    fn open_copy_dialog(&mut self) {
+        let sources = if self.panels_visible {
+            self.op_sources()
+        } else {
+            Vec::new()
+        };
         let dest = self.panels.inactive().dir.clone();
-        self.dialog = Some(ModalDialog::copy(sources, &dest));
+        if sources.is_empty() {
+            let src = self.panels.active().dir.clone();
+            self.dialog = Some(ModalDialog::copy_path(&src, &dest));
+        } else {
+            self.dialog = Some(ModalDialog::copy(sources, &dest));
+        }
     }
 
     fn open_move_dialog(&mut self) {
-        let sources = self.op_sources();
-        if sources.is_empty() {
-            return;
-        }
+        let sources = if self.panels_visible {
+            self.op_sources()
+        } else {
+            Vec::new()
+        };
         let dest = self.panels.inactive().dir.clone();
-        self.dialog = Some(ModalDialog::move_items(sources, &dest));
+        if sources.is_empty() {
+            let src = self.panels.active().dir.clone();
+            self.dialog = Some(ModalDialog::move_path(&src, &dest));
+        } else {
+            self.dialog = Some(ModalDialog::move_items(sources, &dest));
+        }
     }
 
     fn open_delete_dialog(&mut self) {
-        let targets = self.op_sources();
+        let targets = if self.panels_visible {
+            self.op_sources()
+        } else {
+            Vec::new()
+        };
         if targets.is_empty() {
-            return;
+            self.dialog = Some(ModalDialog::delete_path(""));
+        } else {
+            self.dialog = Some(ModalDialog::delete(targets));
         }
-        self.dialog = Some(ModalDialog::delete(targets));
+    }
+
+    fn open_select_mask_dialog(&mut self, select: bool) {
+        self.dialog = Some(ModalDialog::select_mask(select));
+    }
+
+    fn open_find_files_dialog(&mut self) {
+        self.dialog = Some(ModalDialog::find_files());
+    }
+
+    fn open_settings_dialog(&mut self) {
+        self.dialog = Some(ModalDialog::settings(
+            self.panels_visible,
+            self.show_hidden,
+            !self.disable_ai,
+        ));
+    }
+
+    fn insert_into_prompt(&mut self, token: &str) {
+        let quoted = shell_quote_token(token);
+        let mut cur = self.shell.input.value();
+        if !cur.is_empty() && !cur.ends_with(' ') {
+            cur.push(' ');
+        }
+        cur.push_str(&quoted);
+        cur.push(' ');
+        self.shell.input.set_value(&cur);
     }
 
     fn open_selected_in_editor(&mut self) {
@@ -204,8 +311,21 @@ impl AppWidget {
                         self.pending_effects.push(AppEffect::Exit);
                     } else if trimmed == "/panels" {
                         self.toggle_panels();
+                    } else if trimmed == "/settings" {
+                        self.open_settings_dialog();
+                    } else if trimmed == "mkdir" {
+                        self.open_mkdir_dialog();
+                    } else if trimmed == "cp" {
+                        self.open_copy_dialog();
+                    } else if trimmed == "mv" {
+                        self.open_move_dialog();
+                    } else if trimmed == "rm" {
+                        self.open_delete_dialog();
+                    } else if trimmed == "edit" {
+                        self.dialog = Some(ModalDialog::edit_path(""));
                     } else if !trimmed.is_empty() {
                         if self.panels_visible {
+                            self.restore_panels_after_command = true;
                             self.set_panels_visible(false);
                         }
                         self.pending_effects
@@ -251,13 +371,123 @@ impl AppWidget {
                     let path = crate::file_ops::join_path(&cur_dir, &name);
                     self.pending_effects.push(AppEffect::OpenEditor { path });
                 }
+                PaneAction::ExecFile(name) => {
+                    let cmd = format!("./{}", shell_quote_token(&name));
+                    if self.panels_visible {
+                        self.restore_panels_after_command = true;
+                        self.set_panels_visible(false);
+                    }
+                    self.pending_effects.push(AppEffect::RunShellLine(cmd));
+                }
                 PaneAction::InspectGit(dir) => {
-                    self.set_panels_visible(false);
-                    self.pending_effects.push(AppEffect::InspectGit { dir });
+                    self.pending_effects.push(AppEffect::OpenGitNav {
+                        pane: active_idx,
+                        dir,
+                    });
+                }
+                PaneAction::GitNav(nav_act) => match nav_act {
+                    GitNavAction::ExitToDir => {
+                        self.pending_effects.push(AppEffect::LoadPaneDir {
+                            pane: active_idx,
+                            dir: cur_dir.clone(),
+                        });
+                    }
+                    GitNavAction::OpenSnapshot {
+                        repo_dir,
+                        commit_oid,
+                        commit_summary,
+                    } => {
+                        self.pending_effects.push(AppEffect::OpenGitSnapshot {
+                            pane: active_idx,
+                            repo_dir,
+                            commit_oid,
+                            commit_summary,
+                            sub_path: String::new(),
+                        });
+                    }
+                    GitNavAction::OpenFileDiff {
+                        repo_dir,
+                        commit_oid,
+                        parent_oid,
+                        file_path,
+                    } => {
+                        self.pending_effects.push(AppEffect::OpenGitFileDiff {
+                            repo_dir,
+                            commit_oid,
+                            parent_oid,
+                            file_path,
+                        });
+                    }
+                    GitNavAction::OpenCommitEditor {
+                        repo_dir,
+                        commit_oid,
+                    } => {
+                        self.pending_effects.push(AppEffect::OpenCommitEditor {
+                            pane: active_idx,
+                            repo_dir,
+                            commit_oid,
+                        });
+                    }
+                },
+                PaneAction::SnapshotEnterDir(name) => {
+                    if let Some(snap) = self.panels.active().git_snapshot.clone() {
+                        let next_sub = if name == ".." {
+                            match snap.sub_path.rfind('/') {
+                                Some(pos) => snap.sub_path[..pos].to_string(),
+                                None => String::new(),
+                            }
+                        } else if snap.sub_path.is_empty() {
+                            name
+                        } else {
+                            format!("{}/{}", snap.sub_path, name)
+                        };
+                        self.pending_effects.push(AppEffect::OpenGitSnapshot {
+                            pane: active_idx,
+                            repo_dir: snap.repo_dir,
+                            commit_oid: snap.commit_oid,
+                            commit_summary: snap.commit_summary,
+                            sub_path: next_sub,
+                        });
+                    }
+                }
+                PaneAction::SnapshotOpenFile(name) => {
+                    if let Some(snap) = self.panels.active().git_snapshot.clone() {
+                        let file_path = if snap.sub_path.is_empty() {
+                            name
+                        } else {
+                            format!("{}/{}", snap.sub_path, name)
+                        };
+                        self.pending_effects.push(AppEffect::OpenGitFileDiff {
+                            repo_dir: snap.repo_dir,
+                            commit_oid: snap.commit_oid,
+                            parent_oid: snap.parent_oid,
+                            file_path,
+                        });
+                    }
+                }
+                PaneAction::SnapshotExitToNav => {}
+                PaneAction::SnapshotOpenCommitEditor => {
+                    if let Some(snap) = self.panels.active().git_snapshot.clone() {
+                        self.pending_effects.push(AppEffect::OpenCommitEditor {
+                            pane: active_idx,
+                            repo_dir: snap.repo_dir,
+                            commit_oid: snap.commit_oid,
+                        });
+                    }
                 }
             }
         }
     }
+}
+
+fn shell_quote_token(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'-' | b'_' | b':'))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn parent_path(path: &str) -> String {
@@ -279,7 +509,11 @@ impl Widget for AppWidget {
     fn measure(&self, c: Constraints) -> Size {
         let max_w = if c.max_w > 0 { c.max_w } else { 80 };
         let max_h = if c.max_h > 0 { c.max_h } else { 24 };
-        if self.editor.is_some() || self.panels_visible || self.full_screen_claimed {
+        if self.editor.is_some()
+            || self.commit_editor.is_some()
+            || self.panels_visible
+            || self.full_screen_claimed
+        {
             return Size { w: max_w, h: max_h };
         }
         if let Some(dlg) = &self.dialog {
@@ -294,6 +528,9 @@ impl Widget for AppWidget {
     fn render(&mut self, r: Rect, ctx: &RenderContext) -> String {
         if let Some(ed) = self.editor.as_mut() {
             return ed.render(r, &ctx.for_child(true));
+        }
+        if let Some(ce) = self.commit_editor.as_mut() {
+            return ce.render(r, &ctx.for_child(true));
         }
 
         let w = r.w.max(1) as usize;
@@ -383,18 +620,48 @@ impl Widget for AppWidget {
 
         // 1. Full-screen Editor overlay
         if let Some(ed) = self.editor.as_mut() {
-            if let Event::Key(ke) = ev {
-                if ke.mods.ctrl && ke.code == KeyCode::Char('s') {
+            let outcome = ed.handle_ui_event(ev);
+            match outcome {
+                EditorOutcome::Continue => {}
+                EditorOutcome::Save => {
                     self.pending_effects.push(AppEffect::SaveEditor);
-                    return true;
+                }
+                EditorOutcome::SaveAndClose => {
+                    self.pending_effects.push(AppEffect::SaveAndCloseEditor);
+                }
+                EditorOutcome::Close => {
+                    let was_standalone = ed.standalone;
+                    self.editor = None;
+                    if was_standalone {
+                        self.pending_effects.push(AppEffect::Exit);
+                    }
                 }
             }
-            let outcome = ed.handle_ui_event(ev);
-            if outcome == EditorOutcome::Close {
-                let was_standalone = ed.standalone;
-                self.editor = None;
-                if was_standalone {
-                    self.pending_effects.push(AppEffect::Exit);
+            return true;
+        }
+
+        // 1b. Full-screen Git Commit Editor overlay
+        if let Some(ce) = self.commit_editor.as_mut() {
+            match ce.handle_ui_event(ev) {
+                CommitEditorOutcome::Continue => {}
+                CommitEditorOutcome::Close => {
+                    self.commit_editor = None;
+                }
+                CommitEditorOutcome::SaveRewrite => {
+                    self.pending_effects.push(AppEffect::SaveCommitEditor);
+                }
+                CommitEditorOutcome::OpenFileDiff {
+                    repo_dir,
+                    commit_oid,
+                    parent_oid,
+                    file_path,
+                } => {
+                    self.pending_effects.push(AppEffect::OpenGitFileDiff {
+                        repo_dir,
+                        commit_oid,
+                        parent_oid,
+                        file_path,
+                    });
                 }
             }
             return true;
@@ -406,24 +673,129 @@ impl Widget for AppWidget {
             if let Some(outcome) = dlg.take_outcome() {
                 let kind = dlg.kind.clone();
                 self.dialog = None;
+                let active_dir = self.panels.active().dir.clone();
                 match (kind, outcome) {
                     (_, DialogOutcome::Cancel) => {}
                     (DialogKind::Mkdir, DialogOutcome::Submit(name)) if !name.is_empty() => {
-                        let dir = self.panels.active().dir.clone();
-                        self.pending_effects.push(AppEffect::Mkdir { dir, name });
+                        self.pending_effects.push(AppEffect::Mkdir {
+                            dir: active_dir,
+                            name,
+                        });
+                    }
+                    (DialogKind::SelectMask { select }, DialogOutcome::Submit(pattern))
+                        if !pattern.is_empty() =>
+                    {
+                        self.panels.active_mut().select_by_glob(&pattern, select);
+                    }
+                    (DialogKind::Rename { source }, DialogOutcome::Submit(new_name))
+                        if !new_name.is_empty() =>
+                    {
+                        let dest = if new_name.contains('/') || new_name.contains('\\') {
+                            new_name
+                        } else {
+                            crate::file_ops::join_path(&active_dir, &new_name)
+                        };
+                        self.pending_effects.push(AppEffect::Move {
+                            sources: vec![source],
+                            dest,
+                        });
+                    }
+                    (DialogKind::RenamePath, DialogOutcome::SubmitFields(fields))
+                        if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() =>
+                    {
+                        self.pending_effects.push(AppEffect::Move {
+                            sources: vec![fields[0].clone()],
+                            dest: fields[1].clone(),
+                        });
                     }
                     (DialogKind::Copy { sources }, DialogOutcome::Submit(dest))
                         if !dest.is_empty() =>
                     {
                         self.pending_effects.push(AppEffect::Copy { sources, dest });
                     }
+                    (DialogKind::CopyPath, DialogOutcome::SubmitFields(fields))
+                        if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() =>
+                    {
+                        self.pending_effects.push(AppEffect::Copy {
+                            sources: vec![fields[0].clone()],
+                            dest: fields[1].clone(),
+                        });
+                    }
                     (DialogKind::Move { sources }, DialogOutcome::Submit(dest))
                         if !dest.is_empty() =>
                     {
                         self.pending_effects.push(AppEffect::Move { sources, dest });
                     }
+                    (DialogKind::MovePath, DialogOutcome::SubmitFields(fields))
+                        if fields.len() >= 2 && !fields[0].is_empty() && !fields[1].is_empty() =>
+                    {
+                        self.pending_effects.push(AppEffect::Move {
+                            sources: vec![fields[0].clone()],
+                            dest: fields[1].clone(),
+                        });
+                    }
+                    (DialogKind::DeletePath, DialogOutcome::Submit(path)) if !path.is_empty() => {
+                        let resolved = if path.starts_with('/')
+                            || (path.len() >= 2 && path.as_bytes()[1] == b':')
+                        {
+                            path
+                        } else {
+                            crate::file_ops::join_path(&active_dir, &path)
+                        };
+                        self.dialog = Some(ModalDialog::delete(vec![resolved]));
+                    }
                     (DialogKind::Delete { targets }, DialogOutcome::Confirm) => {
                         self.pending_effects.push(AppEffect::Delete { targets });
+                    }
+                    (DialogKind::EditPath, DialogOutcome::Submit(path)) if !path.is_empty() => {
+                        let resolved = if path.starts_with('/')
+                            || (path.len() >= 2 && path.as_bytes()[1] == b':')
+                        {
+                            path
+                        } else {
+                            crate::file_ops::join_path(&active_dir, &path)
+                        };
+                        self.pending_effects
+                            .push(AppEffect::OpenEditor { path: resolved });
+                    }
+                    (DialogKind::FindFiles, DialogOutcome::SubmitFields(fields)) => {
+                        let path_glob = fields
+                            .first()
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| String::from("*"));
+                        let content_query = fields.get(1).cloned().unwrap_or_default();
+                        let max_results = fields
+                            .get(2)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(200)
+                            .clamp(1, 5000);
+                        if self.panels_visible {
+                            self.restore_panels_after_command = true;
+                            self.set_panels_visible(false);
+                        }
+                        self.pending_effects.push(AppEffect::FindFiles {
+                            dir: active_dir,
+                            path_glob,
+                            content_query,
+                            max_results,
+                        });
+                    }
+                    (
+                        DialogKind::Settings,
+                        DialogOutcome::SubmitSettings {
+                            show_panels,
+                            show_hidden,
+                            enable_ai,
+                        },
+                    ) => {
+                        self.set_panels_visible(show_panels);
+                        self.show_hidden = show_hidden;
+                        self.panels.left.show_hidden = show_hidden;
+                        self.panels.right.show_hidden = show_hidden;
+                        self.disable_ai = !enable_ai;
+                        self.shell.disable_ai = !enable_ai;
+                        self.pending_effects.push(AppEffect::RefreshBothPanes);
                     }
                     _ => {}
                 }
@@ -431,10 +803,35 @@ impl Widget for AppWidget {
             return true;
         }
 
-        // 3. Global panels toggle (Ctrl+O)
+        // 3. Global shortcuts (Ctrl+O panels toggle, Ctrl+F / Alt+F7 Find Files, Ctrl+[/] insert pane dir, Ctrl+D exit on empty)
         if let Event::Key(ke) = ev {
             if ke.mods.ctrl && !ke.mods.alt && ke.code == KeyCode::Char('o') {
                 self.toggle_panels();
+                return true;
+            }
+            if (ke.mods.ctrl && !ke.mods.alt && ke.code == KeyCode::Char('f'))
+                || ((ke.mods.alt || ke.mods.ctrl) && ke.code == KeyCode::F(7))
+            {
+                self.open_find_files_dialog();
+                return true;
+            }
+            if ke.mods.ctrl && !ke.mods.alt && ke.code == KeyCode::Char('[') {
+                let d = self.panels.left.dir.clone();
+                self.insert_into_prompt(&d);
+                return true;
+            }
+            if ke.mods.ctrl && !ke.mods.alt && ke.code == KeyCode::Char(']') {
+                let d = self.panels.right.dir.clone();
+                self.insert_into_prompt(&d);
+                return true;
+            }
+            if ke.mods.ctrl
+                && !ke.mods.alt
+                && ke.code == KeyCode::Char('d')
+                && self.shell.input.value().is_empty()
+                && !self.shell.running
+            {
+                self.pending_effects.push(AppEffect::Exit);
                 return true;
             }
         }
@@ -443,8 +840,51 @@ impl Widget for AppWidget {
         if self.panels_visible {
             if let Event::Key(ke) = ev {
                 let has_input = !self.shell.input.value().is_empty();
+                let searching = self.panels.active().searching;
+
+                // Ctrl+Enter / Ctrl+Shift+Enter: insert selected filename or full path into prompt
+                if ke.mods.ctrl && ke.code == KeyCode::Enter {
+                    if let Some(it) = self.panels.active().selected_item() {
+                        if it.name != ".." {
+                            let tok = if ke.mods.shift {
+                                crate::file_ops::join_path(&self.panels.active().dir, &it.name)
+                            } else {
+                                it.name.clone()
+                            };
+                            self.insert_into_prompt(&tok);
+                            return true;
+                        }
+                    }
+                }
+
+                // While active pane is in GitNavMode, route all keys directly to the navigator.
+                if self.panels.active().git_nav.is_some()
+                    && self.panels.active().git_snapshot.is_none()
+                    && !has_input
+                {
+                    let consumed = self.panels.handle_event(ev);
+                    self.drain_pane_actions();
+                    return consumed;
+                }
+
+                // While pane instant-search is active, route typing/cursor keys directly to the pane.
+                if searching && !has_input {
+                    let consumed = self.panels.handle_event(ev);
+                    self.drain_pane_actions();
+                    return consumed;
+                }
+
                 match ke.code {
+                    KeyCode::F(2) => {
+                        self.open_rename_dialog();
+                        return true;
+                    }
                     KeyCode::F(4) => {
+                        if self.panels.active().git_snapshot.is_some() {
+                            let consumed = self.panels.handle_event(ev);
+                            self.drain_pane_actions();
+                            return consumed;
+                        }
                         self.open_selected_in_editor();
                         return true;
                     }
@@ -464,6 +904,18 @@ impl Widget for AppWidget {
                         self.open_delete_dialog();
                         return true;
                     }
+                    KeyCode::Delete if !has_input => {
+                        self.open_delete_dialog();
+                        return true;
+                    }
+                    KeyCode::Char('+') if !has_input && !ke.mods.ctrl && !ke.mods.alt => {
+                        self.open_select_mask_dialog(true);
+                        return true;
+                    }
+                    KeyCode::Char('-') if !has_input && !ke.mods.ctrl && !ke.mods.alt => {
+                        self.open_select_mask_dialog(false);
+                        return true;
+                    }
                     KeyCode::Esc => {
                         if has_input {
                             self.shell.input.reset();
@@ -474,31 +926,36 @@ impl Widget for AppWidget {
                         }
                         return true;
                     }
-                    KeyCode::Tab
-                    | KeyCode::Up
+                    KeyCode::Tab if !has_input => {
+                        let consumed = self.panels.handle_event(ev);
+                        let new_dir = self.panels.active().dir.clone();
+                        self.shell.set_cwd(&new_dir);
+                        self.drain_pane_actions();
+                        return consumed;
+                    }
+                    KeyCode::Up
                     | KeyCode::Down
+                    | KeyCode::Left
+                    | KeyCode::Right
                     | KeyCode::Home
                     | KeyCode::End
                     | KeyCode::PageUp
                     | KeyCode::PageDown
                     | KeyCode::Insert
+                    | KeyCode::Backspace
+                    | KeyCode::Enter
                         if !has_input =>
                     {
                         let consumed = self.panels.handle_event(ev);
                         self.drain_pane_actions();
                         return consumed;
                     }
-                    KeyCode::Left | KeyCode::Right if !has_input => {
-                        let consumed = self.panels.handle_event(ev);
-                        self.drain_pane_actions();
-                        return consumed;
-                    }
-                    KeyCode::Enter if !has_input => {
-                        let consumed = self.panels.handle_event(ev);
-                        self.drain_pane_actions();
-                        return consumed;
-                    }
-                    _ if ke.mods.alt && !has_input => {
+                    KeyCode::Char(c)
+                        if !has_input
+                            && !ke.mods.ctrl
+                            && (ke.mods.alt
+                                || crate::ui::filepane::normalize_option_glyph(c).is_some()) =>
+                    {
                         let consumed = self.panels.handle_event(ev);
                         self.drain_pane_actions();
                         return consumed;

@@ -2,6 +2,7 @@
 //! `kabibi/ui/filemanager/filepane_render.go` and `filepane_widget.go`.
 
 use crate::git::RepoBadgeInfo;
+use crate::ui::git_navigator::{GitNavAction, GitNavState, GitSnapshotState};
 use crate::ui::terminal::{
     CHAR_BOLD, Cell, CellBuf, Color, CursorPos, Rect, Style, char_display_width, str_display_width,
 };
@@ -327,7 +328,13 @@ fn pane_indicator_cell(ch: char, is_selected: bool) -> Cell {
 pub enum PaneAction {
     EnterDir(String),
     OpenFile(String),
+    ExecFile(String),
     InspectGit(String),
+    GitNav(GitNavAction),
+    SnapshotEnterDir(String),
+    SnapshotOpenFile(String),
+    SnapshotExitToNav,
+    SnapshotOpenCommitEditor,
 }
 
 /// Stateful single Commander-style file pane implementing `ui::Widget`.
@@ -338,10 +345,14 @@ pub struct FilePaneWidget {
     pub selected_idx: usize,
     pub first_visible_col: usize,
     pub stats_done: bool,
+    pub show_hidden: bool,
     pub searching: bool,
     pub search_text: String,
+    pub search_cursor: usize,
     pub last_width: usize,
     pub last_height: usize,
+    pub git_nav: Option<GitNavState>,
+    pub git_snapshot: Option<GitSnapshotState>,
     pub pending_actions: Vec<PaneAction>,
 }
 
@@ -354,12 +365,43 @@ impl FilePaneWidget {
             selected_idx: 0,
             first_visible_col: 0,
             stats_done: true,
+            show_hidden: true,
             searching: false,
             search_text: String::new(),
+            search_cursor: 0,
             last_width: 40,
             last_height: 18,
+            git_nav: None,
+            git_snapshot: None,
             pending_actions: Vec::new(),
         }
+    }
+
+    /// Enters interactive `GitNavMode` inside this pane.
+    pub fn enter_git_nav(&mut self, nav: GitNavState) {
+        self.git_snapshot = None;
+        self.git_nav = Some(nav);
+    }
+
+    /// Enters read-only `GitSnapshotMode` inside this pane.
+    pub fn enter_git_snapshot(&mut self, snap: GitSnapshotState) {
+        let banner = if snap.sub_path.is_empty() {
+            format!("@{}", snap.commit_summary)
+        } else {
+            format!("@{}/{}", snap.commit_summary, snap.sub_path)
+        };
+        self.title = banner;
+        self.items = snap.entries.clone();
+        self.selected_idx = 0;
+        self.first_visible_col = 0;
+        self.git_snapshot = Some(snap);
+    }
+
+    /// Exits `GitNavMode` / `GitSnapshotMode` back to normal directory view.
+    pub fn exit_git_modes(&mut self) {
+        self.git_nav = None;
+        self.git_snapshot = None;
+        self.title = dir_title_name(&self.dir);
     }
 
     pub fn set_entries(&mut self, dir: &str, entries: Vec<PaneEntry>) {
@@ -404,6 +446,28 @@ impl FilePaneWidget {
     pub fn close_search(&mut self) {
         self.searching = false;
         self.search_text.clear();
+        self.search_cursor = 0;
+    }
+
+    /// Selects or deselects all non-`..` entries matching a glob pattern (`*`, `?`).
+    pub fn select_by_glob(&mut self, pattern: &str, select: bool) -> usize {
+        let pat = pattern.trim();
+        if pat.is_empty() {
+            return 0;
+        }
+        let mut changed = 0usize;
+        for item in &mut self.items {
+            if item.name == ".." {
+                continue;
+            }
+            if glob_match_ci(pat, &item.name) {
+                if item.selected != select {
+                    item.selected = select;
+                    changed += 1;
+                }
+            }
+        }
+        changed
     }
 
     pub fn drain_actions(&mut self) -> Vec<PaneAction> {
@@ -414,6 +478,11 @@ impl FilePaneWidget {
     pub fn render_buf(&mut self, width: usize, height: usize, focused: bool) -> CellBuf {
         self.last_width = width;
         self.last_height = height;
+        if self.git_snapshot.is_none() {
+            if let Some(nav) = self.git_nav.as_mut() {
+                return nav.render_buf(width, height, focused);
+            }
+        }
         let mut buf = CellBuf::new(width, height);
         if width == 0 || height == 0 {
             return buf;
@@ -784,19 +853,139 @@ impl FilePaneWidget {
         }
     }
 
-    fn apply_instant_search(&mut self) {
+    fn apply_instant_search(&mut self, advance: bool) {
         let needle = self.search_text.to_lowercase();
-        if needle.is_empty() {
+        if needle.is_empty() || self.items.is_empty() {
             return;
         }
-        if let Some(idx) = self
-            .items
-            .iter()
-            .position(|it| it.name.to_lowercase().starts_with(&needle))
-        {
-            self.selected_idx = idx;
+        let n = self.items.len();
+        let start = if advance {
+            (self.selected_idx + 1) % n
+        } else {
+            self.selected_idx.min(n - 1)
+        };
+        // First pass: prefix match wrapping from `start`.
+        for off in 0..n {
+            let idx = (start + off) % n;
+            if self.items[idx].name.to_lowercase().starts_with(&needle) {
+                self.selected_idx = idx;
+                return;
+            }
+        }
+        // Second pass: subsequence match wrapping from `start` (matches Go `filepane_widget.go`).
+        for off in 0..n {
+            let idx = (start + off) % n;
+            if is_subsequence_ci(&needle, &self.items[idx].name) {
+                self.selected_idx = idx;
+                return;
+            }
         }
     }
+
+    fn search_insert_char(&mut self, ch: char) {
+        let mut chars: Vec<char> = self.search_text.chars().collect();
+        let pos = self.search_cursor.min(chars.len());
+        chars.insert(pos, ch);
+        self.search_text = chars.into_iter().collect();
+        self.search_cursor = pos + 1;
+    }
+
+    fn search_backspace(&mut self) {
+        let mut chars: Vec<char> = self.search_text.chars().collect();
+        let pos = self.search_cursor.min(chars.len());
+        if pos > 0 {
+            chars.remove(pos - 1);
+            self.search_text = chars.into_iter().collect();
+            self.search_cursor = pos - 1;
+        }
+    }
+
+    fn search_delete(&mut self) {
+        let mut chars: Vec<char> = self.search_text.chars().collect();
+        let pos = self.search_cursor.min(chars.len());
+        if pos < chars.len() {
+            chars.remove(pos);
+            self.search_text = chars.into_iter().collect();
+        }
+    }
+}
+
+/// Case-insensitive glob matcher supporting `*` and `?`.
+pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn is_subsequence_ci(needle_lower: &str, haystack: &str) -> bool {
+    let mut n_chars = needle_lower.chars();
+    let mut cur = match n_chars.next() {
+        Some(c) => c,
+        None => return true,
+    };
+    for hc in haystack.to_lowercase().chars() {
+        if hc == cur {
+            match n_chars.next() {
+                Some(next) => cur = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Normalizes macOS Option-key composed glyphs back to ASCII (matches Go `option_glyphs.go`).
+pub fn normalize_option_glyph(c: char) -> Option<char> {
+    Some(match c {
+        'å' | 'Å' => 'a',
+        '∫' => 'b',
+        'ç' | 'Ç' => 'c',
+        '∂' => 'd',
+        '´' => 'e',
+        'ƒ' => 'f',
+        '©' => 'g',
+        '˙' => 'h',
+        'ˆ' => 'i',
+        '∆' => 'j',
+        '˚' => 'k',
+        '¬' => 'l',
+        'µ' => 'm',
+        '˜' => 'n',
+        'ø' | 'Ø' => 'o',
+        'π' => 'p',
+        'œ' | 'Œ' => 'q',
+        '®' => 'r',
+        'ß' => 's',
+        '†' => 't',
+        '¨' => 'u',
+        '√' => 'v',
+        '∑' => 'w',
+        '≈' => 'x',
+        '¥' => 'y',
+        'Ω' => 'z',
+        _ => return None,
+    })
 }
 
 fn render_pane_entry(
@@ -957,13 +1146,34 @@ impl Widget for FilePaneWidget {
             return false;
         };
 
-        // Instant Alt-search mode
-        if ke.mods.alt && !ke.mods.ctrl {
-            if let KeyCode::Char(c) = ke.code {
-                self.searching = true;
-                self.search_text.push(c);
-                self.apply_instant_search();
+        // GitNavMode takes priority when active and not inside a snapshot
+        if self.git_snapshot.is_none() {
+            if let Some(nav) = self.git_nav.as_mut() {
+                if let Some(act) = nav.handle_key(ke) {
+                    if act == GitNavAction::ExitToDir {
+                        self.git_nav = None;
+                        self.title = dir_title_name(&self.dir);
+                    }
+                    self.pending_actions.push(PaneAction::GitNav(act));
+                }
                 return true;
+            }
+        }
+
+        // Instant Alt-search mode (including macOS Option-key composed glyphs)
+        if !ke.mods.ctrl {
+            if let KeyCode::Char(c) = ke.code {
+                if ke.mods.alt {
+                    self.searching = true;
+                    self.search_insert_char(c);
+                    self.apply_instant_search(false);
+                    return true;
+                } else if let Some(ascii) = normalize_option_glyph(c) {
+                    self.searching = true;
+                    self.search_insert_char(ascii);
+                    self.apply_instant_search(false);
+                    return true;
+                }
             }
         }
         if self.searching {
@@ -972,21 +1182,48 @@ impl Widget for FilePaneWidget {
                     self.close_search();
                     return true;
                 }
+                KeyCode::Left => {
+                    self.search_cursor = self.search_cursor.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Right => {
+                    let len = self.search_text.chars().count();
+                    self.search_cursor = (self.search_cursor + 1).min(len);
+                    return true;
+                }
+                KeyCode::Home => {
+                    self.search_cursor = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    self.search_cursor = self.search_text.chars().count();
+                    return true;
+                }
                 KeyCode::Backspace => {
-                    self.search_text.pop();
+                    self.search_backspace();
                     if self.search_text.is_empty() {
                         self.searching = false;
                     } else {
-                        self.apply_instant_search();
+                        self.apply_instant_search(false);
+                    }
+                    return true;
+                }
+                KeyCode::Delete => {
+                    self.search_delete();
+                    if self.search_text.is_empty() {
+                        self.searching = false;
+                    } else {
+                        self.apply_instant_search(false);
                     }
                     return true;
                 }
                 KeyCode::Char(c) if !ke.mods.ctrl => {
-                    self.search_text.push(c);
-                    self.apply_instant_search();
+                    self.search_insert_char(c);
+                    self.apply_instant_search(false);
                     return true;
                 }
                 _ => {
+                    // Close search and fall through so Enter/Up/Down act immediately.
                     self.close_search();
                 }
             }
@@ -1049,18 +1286,61 @@ impl Widget for FilePaneWidget {
                 true
             }
             KeyCode::Backspace => {
-                self.pending_actions
-                    .push(PaneAction::EnterDir(String::from("..")));
+                if let Some(snap) = &self.git_snapshot {
+                    if snap.sub_path.is_empty() {
+                        self.git_snapshot = None;
+                        self.pending_actions.push(PaneAction::SnapshotExitToNav);
+                    } else {
+                        self.pending_actions
+                            .push(PaneAction::SnapshotEnterDir(String::from("..")));
+                    }
+                } else {
+                    self.pending_actions
+                        .push(PaneAction::EnterDir(String::from("..")));
+                }
+                true
+            }
+            KeyCode::F(4) if self.git_snapshot.is_some() => {
+                if let Some(it) = self.items.get(self.selected_idx) {
+                    if it.name == ".." {
+                        self.pending_actions
+                            .push(PaneAction::SnapshotOpenCommitEditor);
+                    } else if !it.is_dir {
+                        self.pending_actions
+                            .push(PaneAction::SnapshotOpenFile(it.name.clone()));
+                    }
+                }
                 true
             }
             KeyCode::Enter => {
-                if let Some(it) = self.items.get(self.selected_idx) {
+                if let Some(snap) = &self.git_snapshot {
+                    if let Some(it) = self.items.get(self.selected_idx) {
+                        if it.name == ".." {
+                            if snap.sub_path.is_empty() {
+                                self.git_snapshot = None;
+                                self.pending_actions.push(PaneAction::SnapshotExitToNav);
+                            } else {
+                                self.pending_actions
+                                    .push(PaneAction::SnapshotEnterDir(String::from("..")));
+                            }
+                        } else if it.is_dir {
+                            self.pending_actions
+                                .push(PaneAction::SnapshotEnterDir(it.name.clone()));
+                        } else {
+                            self.pending_actions
+                                .push(PaneAction::SnapshotOpenFile(it.name.clone()));
+                        }
+                    }
+                } else if let Some(it) = self.items.get(self.selected_idx) {
                     if it.name == ".git" {
                         self.pending_actions
                             .push(PaneAction::InspectGit(self.dir.clone()));
                     } else if it.is_dir {
                         self.pending_actions
                             .push(PaneAction::EnterDir(it.name.clone()));
+                    } else if it.is_exec {
+                        self.pending_actions
+                            .push(PaneAction::ExecFile(it.name.clone()));
                     } else {
                         self.pending_actions
                             .push(PaneAction::OpenFile(it.name.clone()));

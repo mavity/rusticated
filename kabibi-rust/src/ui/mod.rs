@@ -3,7 +3,10 @@
 pub mod app_widget;
 pub mod dialog;
 pub mod dualpane;
+pub mod editor;
 pub mod filepane;
+pub mod git_commit_editor;
+pub mod git_navigator;
 pub mod host;
 pub mod shell_widget;
 #[cfg(test)]
