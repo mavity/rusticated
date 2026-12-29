@@ -496,6 +496,9 @@ pub fn build(b: *std.Build) void {
             });
             const out_bin = cmd.addOutputFileArg(spec.out_name);
             cmd.addFileArg(b.path(spec.src_rel));
+            if (!std.fs.path.isAbsolute(cg_backend)) {
+                cmd.addFileInput(b.path(b.fmt("../rustc_codegen_srk/{s}", .{cg_backend})));
+            }
 
             const install_bin = b.addInstallFile(out_bin, b.fmt("components/{s}", .{spec.out_name}));
             rust_pals_step.dependOn(&install_bin.step);

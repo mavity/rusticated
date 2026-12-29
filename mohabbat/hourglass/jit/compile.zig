@@ -1523,9 +1523,12 @@ fn emitAArch64(
                     if (host_native and (inst.op == .call or inst.op == .call_indirect)) {
                         const span = f.call_spans.items[inst.aux];
                         const arg_regs = [_]a64.Reg{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
-                        const n_args = @min(span.count, arg_regs.len);
-                        // Spill args to call_args_slot first to avoid clobbering live arg regs.
-                        for (0..n_args) |k| {
+                        const reg_count = @min(span.count, arg_regs.len);
+                        const stack_count = span.count - reg_count;
+                        const stack_bytes: u32 = if (stack_count > 0) std.mem.alignForward(u32, @as(u32, @intCast(stack_count * 8)), 16) else 0;
+                        const stack_slots: u32 = stack_bytes / 8;
+                        // Spill all args to call_args_slot first to avoid clobbering live arg regs.
+                        for (0..span.count) |k| {
                             const av = f.arg_pool.items[span.start + k];
                             const av_res = a64LoadLoc(out, arena, ra.locs[av.index()], n_locals, .x16);
                             if (av_res.isErr()) return av_res.err;
@@ -1538,8 +1541,25 @@ fn emitAArch64(
                                 if (!out.emitU32(arena, a64.encodeMovReg(1, .x16, fn_res.ok))) return .out_of_memory;
                             }
                         }
-                        for (0..n_args) |k| {
-                            if (!a64EmitLoadStackSlot(out, arena, arg_regs[k], call_args_slot + @as(u32, @intCast(k)))) return .out_of_memory;
+                        if (stack_bytes > 0) {
+                            if (stack_bytes <= 4095) {
+                                if (!out.emitU32(arena, a64.encodeSubImm(1, .sp_xzr, .sp_xzr, @intCast(stack_bytes)))) return .out_of_memory;
+                            } else {
+                                if (!a64.emitMovImm64(out, arena, .x17, stack_bytes)) return .out_of_memory;
+                                if (!out.emitU32(arena, 0xCB31_63FF)) return .out_of_memory; // `sub sp, sp, x17`
+                            }
+                            for (reg_count..span.count) |k| {
+                                if (!a64EmitLoadStackSlot(out, arena, .x17, call_args_slot + stack_slots + @as(u32, @intCast(k)))) return .out_of_memory;
+                                const out_slot: u32 = @intCast(k - reg_count);
+                                if (out_slot <= 4095) {
+                                    if (!out.emitU32(arena, a64.encodeStrUoff64(.x17, .sp_xzr, @intCast(out_slot)))) return .out_of_memory;
+                                } else {
+                                    return .jit_unsupported;
+                                }
+                            }
+                        }
+                        for (0..reg_count) |k| {
+                            if (!a64EmitLoadStackSlot(out, arena, arg_regs[k], call_args_slot + stack_slots + @as(u32, @intCast(k)))) return .out_of_memory;
                         }
                         if (inst.op == .call) {
                             const patch_off = out.len();
@@ -1551,6 +1571,14 @@ fn emitAArch64(
                             })) return .out_of_memory;
                         } else {
                             if (!out.emitU32(arena, a64.encodeBlr(.x16))) return .out_of_memory;
+                        }
+                        if (stack_bytes > 0) {
+                            if (stack_bytes <= 4095) {
+                                if (!out.emitU32(arena, a64.encodeAddImm(1, .sp_xzr, .sp_xzr, @intCast(stack_bytes)))) return .out_of_memory;
+                            } else {
+                                if (!a64.emitMovImm64(out, arena, .x17, stack_bytes)) return .out_of_memory;
+                                if (!out.emitU32(arena, 0x8B31_63FF)) return .out_of_memory; // `add sp, sp, x17`
+                            }
                         }
                         if (!inst.ty.isVoid()) {
                             const err = a64StoreLoc(out, arena, dloc, n_locals, .x0);
@@ -2994,8 +3022,11 @@ fn emitX86_64(
                         const span = f.call_spans.items[inst.aux];
                         const win_arg_regs = [_]x64.Reg{ .rcx, .rdx, .r8, .r9 };
                         const sysv_arg_regs = [_]x64.Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
-                        const n_args = @min(span.count, if (is_sysv64) sysv_arg_regs.len else win_arg_regs.len);
-                        for (0..n_args) |k| {
+                        const arg_regs: []const x64.Reg = if (is_sysv64) &sysv_arg_regs else &win_arg_regs;
+                        const reg_count = @min(span.count, arg_regs.len);
+                        const stack_count = span.count - reg_count;
+                        const total_call_bytes: u32 = std.mem.alignForward(u32, shadow_bytes + @as(u32, @intCast(stack_count * 8)), 16);
+                        for (0..span.count) |k| {
                             const av = f.arg_pool.items[span.start + k];
                             const av_res = x64LoadLoc(out, arena, ra.locs[av.index()], n_locals, .rax);
                             if (av_res.isErr()) return av_res.err;
@@ -3008,11 +3039,14 @@ fn emitX86_64(
                                 if (!x64.emitMov64(out, arena, .rax, fn_res.ok)) return .out_of_memory;
                             }
                         }
-                        for (0..n_args) |k| {
-                            const areg = if (is_sysv64) sysv_arg_regs[k] else win_arg_regs[k];
-                            if (!x64.emitLoadRspDisp32(out, arena, areg, @intCast((call_args_slot + k) * 8))) return .out_of_memory;
+                        if (total_call_bytes > 0 and !x64.emitSubRspImm32(out, arena, total_call_bytes)) return .out_of_memory;
+                        for (reg_count..span.count) |k| {
+                            if (!x64.emitLoadRspDisp32(out, arena, .r10, @intCast(total_call_bytes + (call_args_slot + k) * 8))) return .out_of_memory;
+                            if (!x64.emitStoreRspDisp32(out, arena, .r10, @intCast(shadow_bytes + (k - reg_count) * 8))) return .out_of_memory;
                         }
-                        if (shadow_bytes > 0 and !x64.emitSubRspImm32(out, arena, shadow_bytes)) return .out_of_memory;
+                        for (0..reg_count) |k| {
+                            if (!x64.emitLoadRspDisp32(out, arena, arg_regs[k], @intCast(total_call_bytes + (call_args_slot + k) * 8))) return .out_of_memory;
+                        }
                         if (inst.op == .call) {
                             const patch_off = x64.emitCallRel32(out, arena, 0) orelse return .out_of_memory;
                             if (!pic_patches.append(arena, .{
@@ -3023,7 +3057,7 @@ fn emitX86_64(
                         } else {
                             if (!x64.emitCallReg(out, arena, .rax)) return .out_of_memory;
                         }
-                        if (shadow_bytes > 0 and !x64.emitAddRspImm32(out, arena, shadow_bytes)) return .out_of_memory;
+                        if (total_call_bytes > 0 and !x64.emitAddRspImm32(out, arena, total_call_bytes)) return .out_of_memory;
                         if (!inst.ty.isVoid()) {
                             const err = x64StoreLoc(out, arena, dloc, n_locals, .rax);
                             if (err != .none) return err;
