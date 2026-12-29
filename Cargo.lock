@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "demo"
-version = "0.10.7"
+version = "0.10.8"
 
 [[package]]
 name = "der"
@@ -989,7 +989,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "kabibi-rust"
-version = "0.10.7"
+version = "0.10.8"
 
 [[package]]
 name = "kasuari"
@@ -1039,7 +1039,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "loch"
-version = "0.10.7"
+version = "0.10.8"
 dependencies = [
  "ratatui",
 ]
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "node"
-version = "0.10.7"
+version = "0.10.8"
 dependencies = [
  "aes-gcm",
  "boa_engine",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "rusticated"
-version = "0.10.7"
+version = "0.10.8"
 dependencies = [
  "ahash",
  "backtrace",
