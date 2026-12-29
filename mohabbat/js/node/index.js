@@ -1449,17 +1449,35 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     }
 
     if (handle === 0n || (h.type === 'stdio' && h.fd === 0)) {
-      // stdin — use readable event for async
+      // stdin — check already-buffered data / already-ended stream before waiting on events
       const stream = h.stream;
-      const onData = (chunk) => {
-        cleanup();
-        const n = Math.min(chunk.length, bLen);
-        const slice = chunk.slice(0, n);
+      const finishChunk = (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const n = Math.min(buf.length, bLen);
+        const slice = buf.subarray(0, n);
+        if (buf.length > n && typeof stream.unshift === 'function') {
+          stream.unshift(buf.subarray(n));
+        }
         hs.enqueue(() => {
           if (!hs.isOpActive(ovPtr, opId)) return;
           guestWrite(bPtr, slice);
           hs.completeOp(ovPtr, opId, 0, 0, n);
         });
+      };
+      if (typeof stream.read === 'function' && stream.readableLength > 0) {
+        const immediate = stream.read(Math.min(bLen, stream.readableLength)) ?? stream.read();
+        if (immediate !== null && immediate.length > 0) {
+          finishChunk(immediate);
+          return;
+        }
+      }
+      if (stream.readableEnded || stream.destroyed) {
+        hs.enqueue(() => hs.completeOp(ovPtr, opId, 0, 0, 0));
+        return;
+      }
+      const onData = (chunk) => {
+        cleanup();
+        finishChunk(chunk);
       };
       const onEnd = () => {
         cleanup();
@@ -5020,8 +5038,8 @@ function lookupExecutableNode(program, cwd, envObj, mounts) {
   }
   for (const dir of dirs) {
     if (!dir) continue;
-    if (dir.startsWith('/')) {
-      const mcand = `${dir.replace(/\/+$/, '')}/${program}`;
+    if (dir.startsWith('/') || dir.startsWith('\\')) {
+      const mcand = `${dir.replace(/\\/g, '/').replace(/\/+$/, '')}/${program}`;
       if (isMountFile(mcand)) return mcand;
     }
     const cand = path.join(dir, program);
@@ -5227,6 +5245,8 @@ export async function runHost(brainWasm, argv, ptyAddon = null, extra = {}) {
       '.mohabbat/bin/node', 'usr/bin/node', 'bin/node',
       '.mohabbat/bin/npm', 'usr/bin/npm', 'bin/npm',
       '.mohabbat/bin/npx', 'usr/bin/npx', 'bin/npx',
+      '.mohabbat/bin/sh', 'usr/bin/sh', 'bin/sh',
+      '.mohabbat/bin/bash', 'usr/bin/bash', 'bin/bash',
     ]) {
       MountTable.insertFile(nodeMount, p, nodeWasm, 0o755, 0n);
     }

@@ -157,7 +157,7 @@ func TestHourglassZeroRelocationGate(t *testing.T) {
 
 	if nodePath, err := exec.LookPath("node"); err == nil {
 		script := `const fs=require('fs');(async()=>{
-const bytes=fs.readFileSync(process.argv[1]);
+const bytes=fs.readFileSync(process.argv[process.argv.length-1]);
 const elf=new Uint8Array(256);
 elf[0]=0x7f;elf[1]=0x45;elf[2]=0x4c;elf[3]=0x46;elf[4]=2;elf[5]=1;elf[6]=1;
 const dv=new DataView(elf.buffer);
@@ -308,9 +308,119 @@ mem3=hg3.exports.memory; h3.setMem(mem3);
 let brc=-1, bt=0;
 while(brc===-1&&bt<32){brc=hg3.exports.run();if(brc===-1&&deferred3.length>0)deferred3.shift()();bt++;}
 if(brc!==0||bashOut!=='WASM_BASH_OK\n')throw new Error('bash wasm run failed: rc='+brc+' out='+JSON.stringify(bashOut));
-console.log('DDLJ_UNIFIED_OK arm64=hi/42 js_jit=55 node='+nodeOut.trim()+' bash='+bashOut.trim());
+// 6. Verify sh script.sh, piped stdin sh, and Bash <-> Node roundtrips via ddlj.wasm
+const compiledMod=await WebAssembly.compile(bytes);
+const runDdlj=async(argvList,files={},stdinText='')=>{
+  let out='',err='',memR,exitCode=-1,nextH=100n;
+  const handles=new Map();
+  let stdinBuf=Buffer.from(stdinText),stdinOff=0;
+  const done=(ov,e,ext)=>{const v=new DataView(memR.buffer);v.setUint32(ov+4,e,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ext),true);v.setUint32(ov,1,true);};
+  const doneSpawn=(ov,e,ch,inh,outh,errh)=>{const v=new DataView(memR.buffer);v.setUint32(ov+4,e,true);v.setBigUint64(ov+8,0n,true);v.setBigUint64(ov+16,BigInt(ch),true);v.setBigUint64(ov+24,BigInt(ch),true);v.setBigUint64(ov+32,0n,true);v.setBigUint64(ov+40,BigInt(inh),true);v.setBigUint64(ov+48,BigInt(outh),true);v.setBigUint64(ov+56,BigInt(errh),true);v.setUint32(ov,1,true);};
+  const pendingProcs=[];
+  const argsBytes=Buffer.from(argvList.join('\0')+'\0');
+  const envR=new Proxy({
+    get_args:(p,cap)=>{if(p&&cap>=argsBytes.length)new Uint8Array(memR.buffer,p>>>0,argsBytes.length).set(argsBytes);return BigInt(argsBytes.length);},
+    get_env:()=>0n,
+    get_cwd:(p,cap)=>{const s=Buffer.from('/');if(p&&cap>=s.length)new Uint8Array(memR.buffer,p>>>0,s.length).set(s);return BigInt(s.length);},
+    fd_isatty:()=>0,
+    path_stat:(ov,p,n,fl,outp)=>{const nm=Buffer.from(new Uint8Array(memR.buffer,p>>>0,n>>>0)).toString('utf8');if(nm in files){const v=new DataView(memR.buffer);v.setUint32(outp>>>0,1,true);v.setBigUint64((outp>>>0)+16,BigInt(files[nm].length),true);done(ov>>>0,0,0);}else done(ov>>>0,44,0);},
+    path_open:(ov,p,n)=>{const nm=Buffer.from(new Uint8Array(memR.buffer,p>>>0,n>>>0)).toString('utf8');if(nm in files){const h=nextH++;handles.set(h,{kind:'file',buf:Buffer.from(files[nm]),off:0});done(ov>>>0,0,h);}else done(ov>>>0,44,0);},
+    read:(ov,h,p,n)=>{
+      if(h===0n){const rem=stdinBuf.length-stdinOff;const k=Math.min(rem,n>>>0);if(k>0){new Uint8Array(memR.buffer,p>>>0,k).set(stdinBuf.subarray(stdinOff,stdinOff+k));stdinOff+=k;}done(ov>>>0,0,k);return;}
+      const obj=handles.get(h);
+      if(!obj){done(ov>>>0,8,0);return;}
+      if(obj.kind==='buf'&&!obj.child.ran){obj.readReq={ov:ov>>>0,p:p>>>0,n:n>>>0};return;}
+      const rem=obj.buf.length-obj.off;const k=Math.min(rem,n>>>0);
+      if(k>0){new Uint8Array(memR.buffer,p>>>0,k).set(obj.buf.subarray(obj.off,obj.off+k));obj.off+=k;}
+      done(ov>>>0,0,k);
+    },
+    write:(ov,h,p,n)=>{
+      const chunk=Buffer.from(new Uint8Array(memR.buffer,p>>>0,n>>>0));
+      if(h===1n)out+=chunk.toString('utf8');
+      else if(h===2n)err+=chunk.toString('utf8');
+      else{const obj=handles.get(h);if(obj&&obj.kind==='child_in'){obj.chunks.push(chunk);}}
+      done(ov>>>0,0,n>>>0);
+    },
+    handle_close:(h)=>{
+      const obj=handles.get(h);
+      if(obj&&obj.kind==='child_in'&&!obj.closed){
+        obj.closed=true;
+        const c=obj.child;
+        c.stdinReady=Buffer.concat(obj.chunks).toString('utf8');
+      }
+      handles.delete(h);
+    },
+    process_spawn:(ov,cfgp,cfgl)=>{
+      const raw=Buffer.from(new Uint8Array(memR.buffer,cfgp>>>0,cfgl>>>0));
+      const parts=[];let s=0;for(let i=0;i<raw.length;i++){if(raw[i]===0){parts.push(raw.subarray(s,i).toString('utf8'));s=i+1;}}
+      const prog=parts[0]||'';
+      const args=[];let i=1;for(;i<parts.length;i++){if(parts[i]==='')break;args.push(parts[i]);}
+      // Skip env & cwd sections to read stdio[0]
+      let sec=1;let stdio0='pipe';
+      for(i=i+1;i<parts.length;i++){
+        if(parts[i]===''){sec++;continue;}
+        if(sec===3){stdio0=parts[i];break;}
+      }
+      const ch=nextH++,inh=stdio0==='null'?0n:nextH++,outh=nextH++,errh=nextH++;
+      const child={argv:['ddlj.wasm',prog,...args],stdinReady:stdio0==='null'?'':null,ran:false,res:null,waitOv:null,outObj:{kind:'buf',child:null,buf:Buffer.alloc(0),off:0,readReq:null},errObj:{kind:'buf',child:null,buf:Buffer.alloc(0),off:0,readReq:null}};
+      child.outObj.child=child;child.errObj.child=child;
+      handles.set(ch,{kind:'proc',child});
+      if(inh!==0n)handles.set(inh,{kind:'child_in',child,chunks:[],closed:false});
+      handles.set(outh,child.outObj);
+      handles.set(errh,child.errObj);
+      pendingProcs.push(child);
+      doneSpawn(ov>>>0,0,ch,inh,outh,errh);
+    },
+    process_wait:(ov,h)=>{
+      const obj=handles.get(h);
+      if(!obj||obj.kind!=='proc'){done(ov>>>0,8,0);return;}
+      const c=obj.child;
+      if(c.ran){done(ov>>>0,0,c.res.rc);}else{c.waitOv=ov>>>0;}
+    },
+    process_exit:(code)=>{exitCode=code;return 0;},
+    get_time:()=>1000000000n,
+    get_random:(p,n)=>{const a=new Uint8Array(memR.buffer,p>>>0,n>>>0);for(let i=0;i<a.length;i++)a[i]=(i*17+3)&255;},
+  },{get:(t,k)=>k in t?t[k]:()=>0});
+  const inst=await WebAssembly.instantiate(compiledMod,{env:envR});
+  memR=inst.exports.memory;
+  let r=-1;
+  for(let t=0;t<64&&r===-1;t++){
+    r=inst.exports.run();
+    for(const c of pendingProcs){
+      if(!c.ran&&c.stdinReady!==null){
+        c.ran=true;
+        c.res=await runDdlj(c.argv,files,c.stdinReady);
+        c.outObj.buf=Buffer.from(c.res.out);
+        c.errObj.buf=Buffer.from(c.res.err);
+        for(const bo of [c.outObj,c.errObj]){
+          if(bo.readReq){
+            const rq=bo.readReq;bo.readReq=null;
+            const rem=bo.buf.length-bo.off;const k=Math.min(rem,rq.n);
+            if(k>0){new Uint8Array(memR.buffer,rq.p,k).set(bo.buf.subarray(bo.off,bo.off+k));bo.off+=k;}
+            done(rq.ov,0,k);
+          }
+        }
+        if(c.waitOv!==null){done(c.waitOv,0,c.res.rc);c.waitOv=null;}
+      }
+    }
+  }
+  return {rc:r,exitCode,out,err};
+};
+const rScript=await runDdlj(['ddlj.wasm','sh','/t.sh','world'],{'/t.sh':'echo "hi $1 from $0"\n'});
+if(rScript.rc!==0||rScript.out!=='hi world from /t.sh\n')throw new Error('sh script.sh failed: '+JSON.stringify(rScript));
+const rStdinSh=await runDdlj(['ddlj.wasm','sh'],{},'x=10\necho $((x+5))\n');
+if(rStdinSh.rc!==0||rStdinSh.out!=='15\n')throw new Error('sh stdin failed: '+JSON.stringify(rStdinSh));
+const rPipeNode=await runDdlj(['ddlj.wasm','sh','-c',"echo 'console.log(6*7)' | node"]);
+if(rPipeNode.rc!==0||rPipeNode.out!=='42\n')throw new Error('sh | node failed: '+JSON.stringify(rPipeNode));
+const rNodeSh=await runDdlj(['ddlj.wasm','node','-e',"console.log(require('child_process').execSync('sh -c \"echo from-bash\"').toString().trim())"]);
+if(rNodeSh.rc!==0||rNodeSh.out!=='from-bash\n')throw new Error('node -> sh failed: '+JSON.stringify(rNodeSh));
+console.log('DDLJ_UNIFIED_OK arm64=hi/42 js_jit=55 node='+nodeOut.trim()+' bash='+bashOut.trim()+' roundtrip=ok');
 })().catch(e=>{console.error(e);process.exit(1);});`
-		ncmd := exec.Command(nodePath, "-e", script, wasmPath)
+		scriptPath := filepath.Join(t.TempDir(), "verify_ddlj.js")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+			t.Fatalf("write verify script: %v", err)
+		}
+		ncmd := exec.Command(nodePath, scriptPath, wasmPath)
 		if out, err := ncmd.CombinedOutput(); err != nil {
 			t.Fatalf("node V8 ddlj.wasm verification failed: %v\n%s", err, string(out))
 		}

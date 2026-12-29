@@ -1121,7 +1121,15 @@ pub const BashRuntime = struct {
         }
         if (std.mem.eql(u8, cmd_name, "cat")) {
             if (cmd_args.len == 0) {
-                _ = stdout_buf.appendSlice(self.arena, stdin_bytes);
+                if (stdin_bytes.len > 0) {
+                    _ = stdout_buf.appendSlice(self.arena, stdin_bytes);
+                } else if (self.read_file_fn) |rf| {
+                    var fbuf: arena_mod.PalVec(u8) = .{};
+                    defer fbuf.deinit(self.arena);
+                    if (rf(self.vfs_ctx, "/dev/stdin", &fbuf)) {
+                        _ = stdout_buf.appendSlice(self.arena, fbuf.items);
+                    }
+                }
                 return 0;
             }
             var rc: i32 = 0;
@@ -1277,6 +1285,13 @@ fn appendUintBase(arena: *arena_mod.PalArena, out: *arena_mod.PalVec(u8), v_in: 
     }
 }
 
+fn hexDigitVal(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
 fn builtinPrintf(arena: *arena_mod.PalArena, args: []const []const u8, out: *arena_mod.PalVec(u8)) i32 {
     if (args.len == 0) return 0;
     const fmt = args[0];
@@ -1284,15 +1299,46 @@ fn builtinPrintf(arena: *arena_mod.PalArena, args: []const []const u8, out: *are
     var i: usize = 0;
     while (i < fmt.len) {
         if (fmt[i] == '\\' and i + 1 < fmt.len) {
-            const ch: u8 = switch (fmt[i + 1]) {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '\\' => '\\',
-                else => fmt[i + 1],
-            };
-            _ = out.append(arena, ch);
-            i += 2;
+            const nxt = fmt[i + 1];
+            if (nxt >= '0' and nxt <= '7') {
+                var val: u32 = 0;
+                var j: usize = i + 1;
+                var digits: usize = 0;
+                while (j < fmt.len and digits < 3 and fmt[j] >= '0' and fmt[j] <= '7') : ({
+                    j += 1;
+                    digits += 1;
+                }) {
+                    val = val * 8 + (fmt[j] - '0');
+                }
+                _ = out.append(arena, @truncate(val));
+                i = j;
+            } else if (nxt == 'x' and i + 2 < fmt.len and hexDigitVal(fmt[i + 2]) != null) {
+                var val: u8 = hexDigitVal(fmt[i + 2]).?;
+                var j: usize = i + 3;
+                if (j < fmt.len) {
+                    if (hexDigitVal(fmt[j])) |d2| {
+                        val = (val << 4) | d2;
+                        j += 1;
+                    }
+                }
+                _ = out.append(arena, val);
+                i = j;
+            } else {
+                const ch: u8 = switch (nxt) {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'a' => 0x07,
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'v' => 0x0b,
+                    'e', 'E' => 0x1b,
+                    '\\' => '\\',
+                    else => nxt,
+                };
+                _ = out.append(arena, ch);
+                i += 2;
+            }
         } else if (fmt[i] == '%' and i + 1 < fmt.len) {
             const spec = fmt[i + 1];
             i += 2;
@@ -1404,7 +1450,8 @@ pub const BashSession = struct {
     const HOST_SUBSHELL_POP: u16 = 11;
     const HOST_PIPE_STAGE_BEGIN: u16 = 12; // capture stdout for non-final pipeline stage
     const HOST_PIPE_STAGE_NEXT: u16 = 13;  // move captured stdout -> stage_stdin for next stage
-    const HOST_PIPE_STAGE_END: u16 = 14;   // clear stage_stdin & apply negation if arg0!=0
+    const HOST_PIPE_STAGE_END: u16 = 14; // clear stage_stdin & apply negation if arg0!=0
+    const HOST_WHILE_EXIT: u16 = 15; // restore last body exit status (0 if body never ran) unless exited/returning
 
     const OwnedScript = struct {
         src: []u8,
@@ -1453,6 +1500,7 @@ pub const BashSession = struct {
     };
 
     const OvBuiltinSlot = struct {
+        next_free: ?*OvBuiltinSlot = null,
         ov: pal_abi.Overlapped = .{},
         out_buf: [8192]u8 = undefined,
     };
@@ -1493,6 +1541,8 @@ pub const BashSession = struct {
     need_ext_wait: bool = false,
     need_ov_builtin_wait: bool = false,
     ov_builtin_slot: ?*OvBuiltinSlot = null,
+    free_ov_slots: ?*OvBuiltinSlot = null,
+    ov_slot_allocs: u32 = 0,
     pending_func_src: ?[]u8 = null,
     pending_func_args: arena_mod.PalVec([]u8) = .{},
     pending_eval_src: ?[]u8 = null,
@@ -1522,6 +1572,31 @@ pub const BashSession = struct {
         self.vfs_stat_cache.deinit(self.arena);
         self.pending_func_args.deinit(self.arena);
         self.sched.deinit(self.arena);
+        while (self.free_ov_slots) |sl| {
+            const nxt = sl.next_free;
+            self.arena.destroy(sl);
+            self.free_ov_slots = nxt;
+        }
+    }
+
+    inline fn acquireOvSlot(self: *BashSession) ?*OvBuiltinSlot {
+        const sl = self.free_ov_slots orelse blk: {
+            const created = self.arena.create(OvBuiltinSlot) orelse return null;
+            self.ov_slot_allocs +|= 1;
+            break :blk created;
+        };
+        if (self.free_ov_slots != null) {
+            self.free_ov_slots = sl.next_free;
+        }
+        // Reset only the 24-byte Overlapped header — never zero the 8 KiB `out_buf`.
+        sl.next_free = null;
+        sl.ov = .{};
+        return sl;
+    }
+
+    inline fn releaseOvSlot(self: *BashSession, sl: *OvBuiltinSlot) void {
+        sl.next_free = self.free_ov_slots;
+        self.free_ov_slots = sl;
     }
 
     pub fn clearCmdCaches(self: *BashSession) void {
@@ -1567,7 +1642,7 @@ pub const BashSession = struct {
         self.clearPendingTriggers();
         self.clearCmdCaches();
         if (self.ov_builtin_slot) |sl| {
-            self.arena.destroy(sl);
+            self.releaseOvSlot(sl);
             self.ov_builtin_slot = null;
         }
         if (self.pending_vfs_path.len > 0) {
@@ -1842,6 +1917,16 @@ pub const BashSession = struct {
                 .while_stmt => {
                     const cond = cmd.cond orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
                     const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
+                    const body_st_loc = f.local_count;
+                    f.local_count += 1;
+                    const init_z = f.emitConstI32(self.arena, cur_blk.*, 0) orelse return null;
+                    _ = f.appendInst(self.arena, cur_blk.*, .{
+                        .op = .local_set,
+                        .ty = .void,
+                        .flags = op_mod.Opcode.local_set.defaultFlags(),
+                        .arg0 = init_z,
+                        .aux = body_st_loc,
+                    }) orelse return null;
                     const b_hdr = f.createBlock(self.arena) orelse return null;
                     const b_body = f.createBlock(self.arena) orelse return null;
                     const b_exit = f.createBlock(self.arena) orelse return null;
@@ -1860,12 +1945,25 @@ pub const BashSession = struct {
 
                     var bb = b_body;
                     f.beginBlock(bb);
-                    _ = self.lowerList(f, &bb, body, b_exit, b_hdr) orelse return null;
+                    const body_st = self.lowerList(f, &bb, body, b_exit, b_hdr) orelse return null;
+                    _ = f.appendInst(self.arena, bb, .{
+                        .op = .local_set,
+                        .ty = .void,
+                        .flags = op_mod.Opcode.local_set.defaultFlags(),
+                        .arg0 = body_st,
+                        .aux = body_st_loc,
+                    }) orelse return null;
                     _ = f.emitBr(self.arena, bb, b_hdr) orelse return null;
 
                     cur_blk.* = b_exit;
                     f.beginBlock(b_exit);
-                    return f.emitCallHost(self.arena, b_exit, HOST_CHECK_STOP, .i32, &.{});
+                    const saved_st = f.appendInst(self.arena, b_exit, .{
+                        .op = .local_get,
+                        .ty = .i32,
+                        .flags = op_mod.Opcode.local_get.defaultFlags(),
+                        .aux = body_st_loc,
+                    }) orelse return null;
+                    return f.emitCallHost(self.arena, b_exit, HOST_WHILE_EXIT, .i32, &.{saved_st});
                 },
                 .for_stmt => {
                     const body = cmd.body orelse return f.emitConstI32(self.arena, cur_blk.*, 0);
@@ -2145,7 +2243,7 @@ pub const BashSession = struct {
                 const n: usize = @intCast(@min(sl.ov.result_ext, sl.out_buf.len));
                 if (n > 0) _ = stdout_buf.appendSlice(self.arena, sl.out_buf[0..n]);
                 const rc: i32 = @intCast(sl.ov.@"error");
-                self.arena.destroy(sl);
+                self.releaseOvSlot(sl);
                 self.ov_builtin_slot = null;
                 return rc;
             }
@@ -2153,21 +2251,20 @@ pub const BashSession = struct {
 
         // Check generic Overlapped-backed builtin (e.g. Rust `async fn`) first.
         if (self.host.start_overlapped_builtin_fn) |obfn| {
-            const sl = self.arena.create(OvBuiltinSlot) orelse return 1;
-            sl.* = .{};
+            const sl = self.acquireOvSlot() orelse return 1;
             if (obfn(self.host.ctx, argv, stdin_bytes, &sl.ov, &sl.out_buf, sl.out_buf.len)) {
                 if ((@atomicLoad(u32, &sl.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
                     const n: usize = @intCast(@min(sl.ov.result_ext, sl.out_buf.len));
                     if (n > 0) _ = stdout_buf.appendSlice(self.arena, sl.out_buf[0..n]);
                     const rc: i32 = @intCast(sl.ov.@"error");
-                    self.arena.destroy(sl);
+                    self.releaseOvSlot(sl);
                     return rc;
                 }
                 self.ov_builtin_slot = sl;
                 self.need_ov_builtin_wait = true;
                 return 0;
             }
-            self.arena.destroy(sl);
+            self.releaseOvSlot(sl);
         }
 
         if (self.host.start_exec_fn) |ef| {
@@ -2275,6 +2372,14 @@ pub const BashSession = struct {
                 return .completed;
             },
             HOST_CHECK_STOP => {
+                out_val.* = @as(u32, @bitCast(self.rt.env.last_status));
+                return .completed;
+            },
+            HOST_WHILE_EXIT => {
+                if (!self.rt.env.exited and !self.rt.env.returning) {
+                    const st: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                    self.rt.env.last_status = st;
+                }
                 out_val.* = @as(u32, @bitCast(self.rt.env.last_status));
                 return .completed;
             },
@@ -3465,4 +3570,109 @@ test "BashSession generic Overlapped builtin suspends via parkOnOverlapped in pi
     try std.testing.expect(!sess.hasActiveWork());
     try std.testing.expectEqual(@as(i32, 0), sess.last_exit_code);
     try std.testing.expectEqualStrings("HELLO\nv=world\ncase-ok\n", out.items);
+}
+
+test "BashSession inline Overlapped builtin reuses a single pinned OvBuiltinSlot across 1000 calls" {
+    const FastOvBash = struct {
+        count: u32 = 0,
+        fn onOvBuiltin(
+            ctx: ?*anyopaque,
+            argv: []const []const u8,
+            _: []const u8,
+            ov: *pal_abi.Overlapped,
+            _: [*]u8,
+            _: usize,
+        ) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (argv.len == 0 or !std.mem.eql(u8, argv[0], "fast_op")) return false;
+            self.count += 1;
+            ov.@"error" = 0;
+            ov.result_ext = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+            return true;
+        }
+    };
+
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+    var rt = BashRuntime.init(&arena, "/").?;
+    defer rt.deinit();
+    var host: FastOvBash = .{};
+    var sess = BashSession.init(&arena, &rt, .{
+        .ctx = &host,
+        .start_overlapped_builtin_fn = FastOvBash.onOvBuiltin,
+    });
+    defer sess.deinit();
+
+    const script =
+        \\i=0
+        \\while [ "$i" -lt 1000 ]; do
+        \\  fast_op
+        \\  i=$((i + 1))
+        \\done
+        \\[ "$i" -eq 1000 ]
+    ;
+    try std.testing.expect(sess.beginScript(script));
+    var ticks: u32 = 0;
+    while (sess.hasActiveWork() and ticks < 200) : (ticks += 1) {
+        _ = sess.step(1000);
+    }
+    try std.testing.expect(!sess.hasActiveWork());
+    try std.testing.expectEqual(@as(i32, 0), sess.last_exit_code);
+    try std.testing.expectEqual(@as(u32, 1000), host.count);
+    try std.testing.expectEqual(@as(u32, 1), sess.ov_slot_allocs);
+}
+
+test "BashSession while loop returns POSIX exit status" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+    var rt = BashRuntime.init(&arena, "/").?;
+    defer rt.deinit();
+    var sess = BashSession.init(&arena, &rt, .{});
+    defer sess.deinit();
+
+    // 1. Condition immediately false -> exit status 0
+    try std.testing.expect(sess.beginScript("while false; do echo nope; done"));
+    while (sess.hasActiveWork()) _ = sess.step(100);
+    try std.testing.expectEqual(@as(i32, 0), sess.last_exit_code);
+
+    // 2. Body runs and ends with 0 -> exit status 0 (not condition's 1)
+    try std.testing.expect(sess.beginScript("i=0; while [ $i -lt 3 ]; do i=$((i + 1)); done"));
+    while (sess.hasActiveWork()) _ = sess.step(100);
+    try std.testing.expectEqual(@as(i32, 0), sess.last_exit_code);
+
+    // 3. Body's last command fails -> exit status is last body command's status (1)
+    try std.testing.expect(sess.beginScript("i=0; while [ $i -lt 1 ]; do i=1; false; done"));
+    while (sess.hasActiveWork()) _ = sess.step(100);
+    try std.testing.expectEqual(@as(i32, 1), sess.last_exit_code);
+}
+
+test "BashSession printf octal and hex escapes for OSC-777 sentinel" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+    var rt = BashRuntime.init(&arena, "/tmp").?;
+    defer rt.deinit();
+    var out: arena_mod.PalVec(u8) = .{};
+    defer out.deinit(&arena);
+    const Flush = struct {
+        fn onFlush(ctx: ?*anyopaque, o: []const u8, _: []const u8) void {
+            const p: *struct { a: *arena_mod.PalArena, b: *arena_mod.PalVec(u8) } = @ptrCast(@alignCast(ctx.?));
+            _ = p.b.appendSlice(p.a, o);
+        }
+    };
+    var fctx = .{ .a = &arena, .b = &out };
+    var sess = BashSession.init(&arena, &rt, .{
+        .ctx = &fctx,
+        .flush_output_fn = Flush.onFlush,
+    });
+    defer sess.deinit();
+
+    const script =
+        \\printf '\033]777;kabibi;done;1;%d;%s\007\n' 0 /tmp
+        \\printf '\e\x1b\x07\0'
+    ;
+    try std.testing.expect(sess.beginScript(script));
+    while (sess.hasActiveWork()) _ = sess.step(100);
+    try std.testing.expectEqual(@as(i32, 0), sess.last_exit_code);
+    try std.testing.expectEqualStrings("\x1b]777;kabibi;done;1;0;/tmp\x07\n\x1b\x1b\x07\x00", out.items);
 }

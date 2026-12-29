@@ -5628,7 +5628,9 @@ function makeBrowserImports(hostState, fs, params = {}) {
           if (params.node && (
             resolved.program === '/.mohabbat/bin/node' || resolved.program === '/usr/bin/node' || resolved.program === '/bin/node' ||
             resolved.program === '/.mohabbat/bin/npm' || resolved.program === '/usr/bin/npm' || resolved.program === '/bin/npm' ||
-            resolved.program === '/.mohabbat/bin/npx' || resolved.program === '/usr/bin/npx' || resolved.program === '/bin/npx'
+            resolved.program === '/.mohabbat/bin/npx' || resolved.program === '/usr/bin/npx' || resolved.program === '/bin/npx' ||
+            resolved.program === '/.mohabbat/bin/sh' || resolved.program === '/usr/bin/sh' || resolved.program === '/bin/sh' ||
+            resolved.program === '/.mohabbat/bin/bash' || resolved.program === '/usr/bin/bash' || resolved.program === '/bin/bash'
           )) {
             childModule = await loadNodeModule(params);
           } else {
@@ -5759,14 +5761,16 @@ function createBuiltinNodeMount(nodeBytes) {
     '/.mohabbat/bin/node', '/usr/bin/node', '/bin/node',
     '/.mohabbat/bin/npm', '/usr/bin/npm', '/bin/npm',
     '/.mohabbat/bin/npx', '/usr/bin/npx', '/bin/npx',
+    '/.mohabbat/bin/sh', '/usr/bin/sh', '/bin/sh',
+    '/.mohabbat/bin/bash', '/usr/bin/bash', '/bin/bash',
   ]);
   const dirChildren = new Map([
     ['/', ['/.mohabbat', '/usr', '/bin']],
     ['/.mohabbat', ['/.mohabbat/bin']],
-    ['/.mohabbat/bin', ['/.mohabbat/bin/node', '/.mohabbat/bin/npm', '/.mohabbat/bin/npx']],
+    ['/.mohabbat/bin', ['/.mohabbat/bin/node', '/.mohabbat/bin/npm', '/.mohabbat/bin/npx', '/.mohabbat/bin/sh', '/.mohabbat/bin/bash']],
     ['/usr', ['/usr/bin']],
-    ['/usr/bin', ['/usr/bin/node', '/usr/bin/npm', '/usr/bin/npx']],
-    ['/bin', ['/bin/node', '/bin/npm', '/bin/npx']],
+    ['/usr/bin', ['/usr/bin/node', '/usr/bin/npm', '/usr/bin/npx', '/usr/bin/sh', '/usr/bin/bash']],
+    ['/bin', ['/bin/node', '/bin/npm', '/bin/npx', '/bin/sh', '/bin/bash']],
   ]);
   const entries = new Map();
   for (const p of filePaths) {

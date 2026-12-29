@@ -159,12 +159,14 @@ pub fn parseSpawnConfig(arena: *arena_mod.PalArena, cfg: []const u8) ?SpawnConfi
 }
 
 pub fn isBuiltinShellProgram(prog: []const u8) bool {
-    return std.mem.eql(u8, prog, "/bin/sh") or
-        std.mem.eql(u8, prog, "/bin/bash") or
-        std.mem.eql(u8, prog, "/usr/bin/sh") or
-        std.mem.eql(u8, prog, "/usr/bin/bash") or
-        std.mem.eql(u8, prog, "sh") or
-        std.mem.eql(u8, prog, "bash");
+    return std.mem.eql(u8, prog, "sh") or
+        std.mem.eql(u8, prog, "bash") or
+        pathEqlPosix(prog, "/bin/sh") or
+        pathEqlPosix(prog, "/bin/bash") or
+        pathEqlPosix(prog, "/usr/bin/sh") or
+        pathEqlPosix(prog, "/usr/bin/bash") or
+        pathEqlPosix(prog, "/.mohabbat/bin/sh") or
+        pathEqlPosix(prog, "/.mohabbat/bin/bash");
 }
 
 fn pathEqlPosix(prog: []const u8, target: []const u8) bool {
@@ -236,13 +238,17 @@ const ExternalSubproc = struct {
     cfg_buf: arena_mod.PalVec(u8) = .{},
     stdin_data: arena_mod.PalVec(u8) = .{},
     child_h: u64 = 0,
+    in_h: u64 = 0,
     out_h: u64 = 0,
     err_h: u64 = 0,
+    in_ov: pal_abi.Overlapped = .{},
     out_ov: pal_abi.Overlapped = .{},
     err_ov: pal_abi.Overlapped = .{},
     wait_ov: pal_abi.Overlapped = .{},
     out_buf: [2048]u8 = undefined,
     err_buf: [2048]u8 = undefined,
+    in_off: usize = 0,
+    in_pending: bool = false,
     out_pending: bool = false,
     err_pending: bool = false,
     wait_pending: bool = false,
@@ -262,11 +268,15 @@ const ExternalSubproc = struct {
         self.cfg_buf.items.len = 0;
         self.stdin_data.items.len = 0;
         self.child_h = 0;
+        self.in_h = 0;
         self.out_h = 0;
         self.err_h = 0;
+        self.in_ov = .{};
         self.out_ov = .{};
         self.err_ov = .{};
         self.wait_ov = .{};
+        self.in_off = 0;
+        self.in_pending = false;
         self.out_pending = false;
         self.err_pending = false;
         self.wait_pending = false;
@@ -320,11 +330,15 @@ const ChildBashProc = struct {
     in_read_h: u64 = 0,
     out_write_h: u64 = 0,
     err_write_h: u64 = 0,
+    in_pal_h: u64 = 0,
     out_pal_h: u64 = 0,
     err_pal_h: u64 = 0,
+    inherited_pal_fds: [3]u64 = .{ 0, 0, 0 },
+    deferred_close: [3]bool = .{ false, false, false },
     out_null: bool = false,
     err_null: bool = false,
     pending_writes: arena_mod.PalVec(*PendingPalWrite) = .{},
+    free_writes: ?*PendingPalWrite = null,
     interactive: bool = false,
     input_eof: bool = false,
     pending_input: arena_mod.PalVec(u8) = .{},
@@ -361,44 +375,42 @@ const ChildBashProc = struct {
 
     fn deinit(self: *ChildBashProc, arena: *arena_mod.PalArena) void {
         if (self.session_inited) self.session.deinit();
-        if (self.vfs_op.file_h != 0) self.abi.handle_close(self.vfs_op.file_h);
+        if (self.vfs_op.file_h != 0 and self.vfs_op.file_h != self.in_pal_h) self.abi.handle_close(self.vfs_op.file_h);
         self.vfs_op.deinit(arena);
         self.clearPendingExt(arena);
         self.pending_ext_argv.deinit(arena);
         self.pending_ext_stdin.deinit(arena);
         for (self.pending_writes.items) |pw| {
-            arena.freeSlice(pw.buf);
+            pw.freePayload(arena);
             arena.destroy(pw);
         }
         self.pending_writes.deinit(arena);
+        while (self.free_writes) |pw| {
+            const nxt = pw.next_free;
+            arena.destroy(pw);
+            self.free_writes = nxt;
+        }
         self.ext.deinit(arena);
         self.pending_input.deinit(arena);
         self.rt.deinit();
     }
 
     fn submitPalWrite(self: *ChildBashProc, h: u64, data: []const u8) void {
-        const pw = self.arena.create(PendingPalWrite) orelse return;
-        const copy = self.arena.allocSlice(u8, data.len) orelse {
-            self.arena.destroy(pw);
-            return;
-        };
-        @memcpy(copy, data);
-        pw.* = .{ .buf = copy };
+        const pw = PendingPalWrite.acquire(self.arena, &self.free_writes, data) orelse return;
         if (!self.pending_writes.append(self.arena, pw)) {
-            self.arena.freeSlice(copy);
-            self.arena.destroy(pw);
+            pw.release(self.arena, &self.free_writes);
             return;
         }
-        self.abi.write(&pw.ov, h, copy.ptr, copy.len);
+        self.abi.write(&pw.ov, h, pw.payloadPtr(), pw.len);
     }
 
     fn drainCompletedWrites(self: *ChildBashProc) void {
+        if (self.pending_writes.items.len == 0) return;
         var i: usize = 0;
         while (i < self.pending_writes.items.len) {
             const pw = self.pending_writes.items[i];
             if ((@atomicLoad(u32, &pw.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
-                self.arena.freeSlice(pw.buf);
-                self.arena.destroy(pw);
+                pw.release(self.arena, &self.free_writes);
                 const last = self.pending_writes.items.len - 1;
                 self.pending_writes.items[i] = self.pending_writes.items[last];
                 self.pending_writes.items.len = last;
@@ -437,6 +449,13 @@ const ChildBashProc = struct {
     ) bash_runtime.AsyncOpResult {
         const self: *ChildBashProc = @ptrCast(@alignCast(ctx.?));
         self.vfs_op.reset();
+        if (std.mem.eql(u8, path, "/dev/stdin") and self.in_pal_h != 0) {
+            self.vfs_op.file_h = self.in_pal_h;
+            self.vfs_op.kind = .read_chunk;
+            self.abi.read(&self.vfs_op.ov, self.in_pal_h, &self.vfs_op.chunk, self.vfs_op.chunk.len);
+            if (!self.pumpVfsOpSync(out_buf, ok_out, null)) return .pending;
+            return .completed;
+        }
         self.vfs_op.kind = .read_open;
         self.abi.path_open(&self.vfs_op.ov, path.ptr, path.len, 0);
         if (!self.pumpVfsOpSync(out_buf, ok_out, null)) return .pending;
@@ -502,14 +521,14 @@ const ChildBashProc = struct {
                 },
                 .read_chunk => {
                     if (self.vfs_op.ov.@"error" != 0) {
-                        self.abi.handle_close(self.vfs_op.file_h);
+                        if (self.vfs_op.file_h != 0 and self.vfs_op.file_h != self.in_pal_h) self.abi.handle_close(self.vfs_op.file_h);
                         self.vfs_op.reset();
                         if (ok_out) |p| p.* = false else self.session.resumeVfsRead(false, &.{});
                         return true;
                     }
                     const n: usize = @intCast(@min(self.vfs_op.ov.result_ext, self.vfs_op.chunk.len));
                     if (n == 0) {
-                        self.abi.handle_close(self.vfs_op.file_h);
+                        if (self.vfs_op.file_h != 0 and self.vfs_op.file_h != self.in_pal_h) self.abi.handle_close(self.vfs_op.file_h);
                         if (sync_read_out) |dst| {
                             if (self.vfs_op.data_buf.items.len > 0) _ = dst.appendSlice(self.arena, self.vfs_op.data_buf.items);
                             if (ok_out) |p| p.* = true;
@@ -637,8 +656,53 @@ const ChildEntry = union(enum) {
 };
 
 const PendingPalWrite = struct {
+    const INLINE_CAP: usize = 256;
+
+    next_free: ?*PendingPalWrite = null,
     ov: pal_abi.Overlapped = .{},
-    buf: []u8 = &.{},
+    inline_buf: [INLINE_CAP]u8 = undefined,
+    heap_buf: []u8 = &.{},
+    len: usize = 0,
+
+    fn acquire(arena: *arena_mod.PalArena, free_list: *?*PendingPalWrite, data: []const u8) ?*PendingPalWrite {
+        const pw = if (free_list.*) |f| blk: {
+            free_list.* = f.next_free;
+            break :blk f;
+        } else (arena.create(PendingPalWrite) orelse return null);
+        pw.next_free = null;
+        pw.ov = .{};
+        pw.len = data.len;
+        if (data.len <= INLINE_CAP) {
+            if (data.len > 0) @memcpy(pw.inline_buf[0..data.len], data);
+            pw.heap_buf = &.{};
+        } else {
+            const copy = arena.allocSlice(u8, data.len) orelse {
+                pw.next_free = free_list.*;
+                free_list.* = pw;
+                return null;
+            };
+            @memcpy(copy, data);
+            pw.heap_buf = copy;
+        }
+        return pw;
+    }
+
+    inline fn payloadPtr(self: *const PendingPalWrite) [*]const u8 {
+        return if (self.heap_buf.len > 0) self.heap_buf.ptr else &self.inline_buf;
+    }
+
+    inline fn freePayload(self: *PendingPalWrite, arena: *arena_mod.PalArena) void {
+        if (self.heap_buf.len > 0) {
+            arena.freeSlice(self.heap_buf);
+            self.heap_buf = &.{};
+        }
+    }
+
+    inline fn release(self: *PendingPalWrite, arena: *arena_mod.PalArena, free_list: *?*PendingPalWrite) void {
+        self.freePayload(arena);
+        self.next_free = free_list.*;
+        free_list.* = self;
+    }
 };
 
 const ChildJsProc = struct {
@@ -649,38 +713,35 @@ const ChildJsProc = struct {
     in_read_h: u64 = 0,
     out_write_h: u64 = 0,
     err_write_h: u64 = 0,
+    in_pal_h: u64 = 0,
     out_pal_h: u64 = 0,
     err_pal_h: u64 = 0,
+    inherited_pal_fds: [3]u64 = .{ 0, 0, 0 },
+    deferred_close: [3]bool = .{ false, false, false },
     out_null: bool = false,
     err_null: bool = false,
     pending_writes: arena_mod.PalVec(*PendingPalWrite) = .{},
+    free_writes: ?*PendingPalWrite = null,
     wait_ov: ?*pal_abi.Overlapped = null,
     finished_notified: bool = false,
 
     fn submitPalWrite(self: *ChildJsProc, h: u64, data: []const u8) void {
-        const pw = self.arena.create(PendingPalWrite) orelse return;
-        const copy = self.arena.allocSlice(u8, data.len) orelse {
-            self.arena.destroy(pw);
-            return;
-        };
-        @memcpy(copy, data);
-        pw.* = .{ .buf = copy };
+        const pw = PendingPalWrite.acquire(self.arena, &self.free_writes, data) orelse return;
         if (!self.pending_writes.append(self.arena, pw)) {
-            self.arena.freeSlice(copy);
-            self.arena.destroy(pw);
+            pw.release(self.arena, &self.free_writes);
             return;
         }
-        self.abi.write(&pw.ov, h, copy.ptr, copy.len);
+        self.abi.write(&pw.ov, h, pw.payloadPtr(), pw.len);
     }
 
     fn drainCompletedWrites(self: *ChildJsProc) void {
+        if (self.pending_writes.items.len == 0) return;
         var i: usize = 0;
         while (i < self.pending_writes.items.len) {
             const pw = self.pending_writes.items[i];
             const flags = @atomicLoad(u32, &pw.ov.flags, .acquire);
             if ((flags & pal_abi.FLAG_COMPLETED) != 0) {
-                self.arena.freeSlice(pw.buf);
-                self.arena.destroy(pw);
+                pw.release(self.arena, &self.free_writes);
                 const last = self.pending_writes.items.len - 1;
                 self.pending_writes.items[i] = self.pending_writes.items[last];
                 self.pending_writes.items.len = last;
@@ -720,8 +781,12 @@ const ChildJsProc = struct {
 
     fn onJsStdinRead(ctx: ?*anyopaque, ov: *pal_abi.Overlapped, out: []u8) bool {
         const self: *ChildJsProc = @ptrCast(@alignCast(ctx.?));
-        if (self.in_read_h == 0) return false;
-        return self.vio.read(self.arena, ov, self.in_read_h, out);
+        if (self.in_read_h != 0) return self.vio.read(self.arena, ov, self.in_read_h, out);
+        if (self.in_pal_h != 0) {
+            self.abi.read(ov, self.in_pal_h, out.ptr, out.len);
+            return true;
+        }
+        return false;
     }
 };
 
@@ -785,10 +850,15 @@ pub const ChildProcManager = struct {
                     },
                     .js => |j| {
                         for (j.pending_writes.items) |pw| {
-                            arena.freeSlice(pw.buf);
+                            pw.freePayload(arena);
                             arena.destroy(pw);
                         }
                         j.pending_writes.deinit(arena);
+                        while (j.free_writes) |pw| {
+                            const nxt = pw.next_free;
+                            arena.destroy(pw);
+                            j.free_writes = nxt;
+                        }
                         j.guest.deinit();
                         arena.destroy(j);
                     },
@@ -898,14 +968,37 @@ pub const ChildProcManager = struct {
             switch (entry) {
                 .linux => |c| {
                     if (c.guest.exited) continue;
+                    var matched = false;
                     for (0..3) |s_i| {
                         if (c.inherited_pal_fds[s_i] == h) {
                             c.deferred_close[s_i] = true;
-                            return true;
+                            matched = true;
                         }
                     }
+                    if (matched) return true;
                 },
-                .bash, .js => {},
+                .bash => |b| {
+                    if (b.exited and b.finished_notified) continue;
+                    var matched = false;
+                    for (0..3) |s_i| {
+                        if (b.inherited_pal_fds[s_i] == h) {
+                            b.deferred_close[s_i] = true;
+                            matched = true;
+                        }
+                    }
+                    if (matched) return true;
+                },
+                .js => |j| {
+                    if (j.guest.exited and j.finished_notified) continue;
+                    var matched = false;
+                    for (0..3) |s_i| {
+                        if (j.inherited_pal_fds[s_i] == h) {
+                            j.deferred_close[s_i] = true;
+                            matched = true;
+                        }
+                    }
+                    if (matched) return true;
+                },
             }
         }
         return false;
@@ -1103,7 +1196,8 @@ pub const ChildProcManager = struct {
                 } else if (spec.kind == .inherit) {
                     if (s_i == 1) child.out_pal_h = 1 else if (s_i == 2) child.err_pal_h = 2;
                 } else if (spec.kind == .fd) {
-                    if (s_i == 1) child.out_pal_h = spec.fd_handle else if (s_i == 2) child.err_pal_h = spec.fd_handle;
+                    child.inherited_pal_fds[s_i] = spec.fd_handle;
+                    if (s_i == 0) child.in_pal_h = spec.fd_handle else if (s_i == 1) child.out_pal_h = spec.fd_handle else if (s_i == 2) child.err_pal_h = spec.fd_handle;
                 } else if (spec.kind == .null_stream) {
                     if (s_i == 1) child.out_null = true else if (s_i == 2) child.err_null = true;
                 }
@@ -1217,6 +1311,13 @@ pub const ChildProcManager = struct {
                     guest.stdin_ctx = child;
                     guest.stdin_read_fn = ChildJsProc.onJsStdinRead;
                 },
+                .fd => {
+                    child.in_pal_h = parsed.stdio[0].fd_handle;
+                    child.inherited_pal_fds[0] = parsed.stdio[0].fd_handle;
+                    guest.stdin_is_tty = (abi.fd_isatty(@truncate(parsed.stdio[0].fd_handle)) != 0);
+                    guest.stdin_ctx = child;
+                    guest.stdin_read_fn = ChildJsProc.onJsStdinRead;
+                },
                 .null_stream => {
                     guest.stdin_is_tty = false;
                     guest.stdin_ctx = child;
@@ -1231,7 +1332,10 @@ pub const ChildProcManager = struct {
                         child.out_write_h = pp.write_h;
                     }
                 },
-                .fd => child.out_pal_h = parsed.stdio[1].fd_handle,
+                .fd => {
+                    child.out_pal_h = parsed.stdio[1].fd_handle;
+                    child.inherited_pal_fds[1] = parsed.stdio[1].fd_handle;
+                },
                 .inherit => child.out_pal_h = 1,
                 .null_stream => child.out_null = true,
                 .pty => {},
@@ -1243,7 +1347,10 @@ pub const ChildProcManager = struct {
                         child.err_write_h = pp.write_h;
                     }
                 },
-                .fd => child.err_pal_h = parsed.stdio[2].fd_handle,
+                .fd => {
+                    child.err_pal_h = parsed.stdio[2].fd_handle;
+                    child.inherited_pal_fds[2] = parsed.stdio[2].fd_handle;
+                },
                 .inherit => child.err_pal_h = 2,
                 .null_stream => child.err_null = true,
                 .pty => {},
@@ -1262,7 +1369,8 @@ pub const ChildProcManager = struct {
         const extra = @min(parsed.args.items.len, argv_buf.len - 1);
         for (0..extra) |i| argv_buf[i + 1] = parsed.args.items[i];
         guest.start(argv_buf[0 .. 1 + extra], parsed.env_vars.items);
-        if (guest.exited) {
+        child.drainCompletedWrites();
+        if (guest.exited and child.pending_writes.items.len == 0) {
             child.finished_notified = true;
             if (child.in_read_h != 0) {
                 _ = self.vio.close(arena, child.in_read_h);
@@ -1281,6 +1389,7 @@ pub const ChildProcManager = struct {
             }
         }
 
+        parent_ov.child_handle = child_h;
         parent_ov.in_handle = in_h_parent;
         parent_ov.out_handle = out_h_parent;
         parent_ov.err_handle = err_h_parent;
@@ -1549,20 +1658,28 @@ pub const ChildProcManager = struct {
                     return;
                 }
                 b.ext.child_h = if (b.ext.spawn_ov.child_handle != 0) b.ext.spawn_ov.child_handle else b.ext.spawn_ov.header.result_ext;
-                const in_h = b.ext.spawn_ov.in_handle;
+                b.ext.in_h = b.ext.spawn_ov.in_handle;
                 b.ext.out_h = b.ext.spawn_ov.out_handle;
                 b.ext.err_h = b.ext.spawn_ov.err_handle;
 
-                if (in_h != 0) {
+                if (b.ext.in_h != 0) {
                     if (b.ext.stdin_data.items.len > 0) {
-                        var w_ov: pal_abi.Overlapped = .{};
-                        if (virtual_io.isVirtualHandle(in_h)) {
-                            _ = self.vio.write(arena, &w_ov, in_h, b.ext.stdin_data.items);
+                        b.ext.in_off = 0;
+                        b.ext.in_ov = .{};
+                        if (virtual_io.isVirtualHandle(b.ext.in_h)) {
+                            b.ext.in_pending = self.vio.write(arena, &b.ext.in_ov, b.ext.in_h, b.ext.stdin_data.items);
+                            if (!b.ext.in_pending) {
+                                self.closeAnyHandle(arena, abi, b.ext.in_h);
+                                b.ext.in_h = 0;
+                            }
                         } else {
-                            abi.write(&w_ov, in_h, b.ext.stdin_data.items.ptr, b.ext.stdin_data.items.len);
+                            abi.write(&b.ext.in_ov, b.ext.in_h, b.ext.stdin_data.items.ptr, b.ext.stdin_data.items.len);
+                            b.ext.in_pending = true;
                         }
+                    } else {
+                        self.closeAnyHandle(arena, abi, b.ext.in_h);
+                        b.ext.in_h = 0;
                     }
-                    self.closeAnyHandle(arena, abi, in_h);
                 }
 
                 b.ext.out_done = (b.ext.out_h == 0);
@@ -1590,6 +1707,32 @@ pub const ChildProcManager = struct {
                 b.ext.state = .running;
             },
             .running => {
+                if (b.ext.in_pending) {
+                    const flags = @atomicLoad(u32, &b.ext.in_ov.flags, .acquire);
+                    if ((flags & pal_abi.FLAG_COMPLETED) != 0) {
+                        b.ext.in_pending = false;
+                        self.did_progress = true;
+                        const n: usize = @intCast(b.ext.in_ov.result_ext);
+                        if (b.ext.in_ov.@"error" == 0 and n > 0 and b.ext.in_off + n < b.ext.stdin_data.items.len) {
+                            b.ext.in_off += n;
+                            const rem = b.ext.stdin_data.items[b.ext.in_off..];
+                            b.ext.in_ov = .{};
+                            if (virtual_io.isVirtualHandle(b.ext.in_h)) {
+                                b.ext.in_pending = self.vio.write(arena, &b.ext.in_ov, b.ext.in_h, rem);
+                                if (!b.ext.in_pending) {
+                                    self.closeAnyHandle(arena, abi, b.ext.in_h);
+                                    b.ext.in_h = 0;
+                                }
+                            } else {
+                                abi.write(&b.ext.in_ov, b.ext.in_h, rem.ptr, rem.len);
+                                b.ext.in_pending = true;
+                            }
+                        } else if (b.ext.in_h != 0) {
+                            self.closeAnyHandle(arena, abi, b.ext.in_h);
+                            b.ext.in_h = 0;
+                        }
+                    }
+                }
                 if (b.ext.out_pending) {
                     const flags = @atomicLoad(u32, &b.ext.out_ov.flags, .acquire);
                     if ((flags & pal_abi.FLAG_COMPLETED) != 0) {
@@ -1644,7 +1787,11 @@ pub const ChildProcManager = struct {
                         b.ext.wait_done = true;
                     }
                 }
-                if (b.ext.out_done and b.ext.err_done and b.ext.wait_done) {
+                if (b.ext.out_done and b.ext.err_done and b.ext.wait_done and !b.ext.in_pending) {
+                    if (b.ext.in_h != 0) {
+                        self.closeAnyHandle(arena, abi, b.ext.in_h);
+                        b.ext.in_h = 0;
+                    }
                     self.closeAnyHandle(arena, abi, b.ext.child_h);
                     b.ext.child_h = 0;
                     const ec = b.ext.exit_code;
@@ -1673,6 +1820,7 @@ pub const ChildProcManager = struct {
                             const f = @atomicLoad(u32, &b.ext.spawn_ov.header.flags, .acquire);
                             if ((f & pal_abi.FLAG_COMPLETED) != 0) return true;
                         } else if (b.ext.state == .running) {
+                            if (b.ext.in_pending and (@atomicLoad(u32, &b.ext.in_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
                             if (b.ext.out_pending and (@atomicLoad(u32, &b.ext.out_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
                             if (b.ext.err_pending and (@atomicLoad(u32, &b.ext.err_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
                             if (b.ext.wait_pending and (@atomicLoad(u32, &b.ext.wait_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) return true;
@@ -1919,13 +2067,18 @@ pub const ChildProcManager = struct {
                         if (b.ext.state == .none and b.vfs_op.kind == .none and !b.session.hasActiveWork() and !b.exited) {
                             // Pump stdin pipe for interactive sessions.
                             if (b.interactive and !b.input_eof) {
-                                if (b.in_read_h == 0) {
+                                if (b.in_read_h == 0 and b.in_pal_h == 0) {
                                     b.input_eof = true;
                                 } else {
                                     if (!b.read_pending) {
                                         b.read_ov = .{};
-                                        b.read_pending = self.vio.read(arena, &b.read_ov, b.in_read_h, &b.read_chunk);
-                                        if (!b.read_pending) b.input_eof = true;
+                                        if (b.in_read_h != 0) {
+                                            b.read_pending = self.vio.read(arena, &b.read_ov, b.in_read_h, &b.read_chunk);
+                                            if (!b.read_pending) b.input_eof = true;
+                                        } else {
+                                            abi.read(&b.read_ov, b.in_pal_h, &b.read_chunk, b.read_chunk.len);
+                                            b.read_pending = true;
+                                        }
                                     }
                                     if (b.read_pending) {
                                         const rflags = @atomicLoad(u32, &b.read_ov.flags, .acquire);
@@ -2006,14 +2159,20 @@ pub const ChildProcManager = struct {
                                     b.exited = true;
                                     b.exit_code = b.rt.env.last_status;
                                     self.did_progress = true;
-                                } else if (b.interactive and !b.input_eof and !b.read_pending and b.in_read_h != 0) {
+                                } else if (b.interactive and !b.input_eof and !b.read_pending and (b.in_read_h != 0 or b.in_pal_h != 0)) {
                                     b.read_ov = .{};
-                                    b.read_pending = self.vio.read(arena, &b.read_ov, b.in_read_h, &b.read_chunk);
+                                    if (b.in_read_h != 0) {
+                                        b.read_pending = self.vio.read(arena, &b.read_ov, b.in_read_h, &b.read_chunk);
+                                    } else {
+                                        abi.read(&b.read_ov, b.in_pal_h, &b.read_chunk, b.read_chunk.len);
+                                        b.read_pending = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    if (b.exited and !b.finished_notified) {
+                    b.drainCompletedWrites();
+                    if (b.exited and !b.finished_notified and b.pending_writes.items.len == 0) {
                         b.finished_notified = true;
                         if (b.in_read_h != 0) {
                             _ = self.vio.close(arena, b.in_read_h);
@@ -2029,6 +2188,25 @@ pub const ChildProcManager = struct {
                                 _ = self.vio.close(arena, b.err_write_h);
                             }
                             b.err_write_h = 0;
+                        }
+                        for (0..3) |s_i| {
+                            if (b.deferred_close[s_i] and b.inherited_pal_fds[s_i] >= 3) {
+                                const h_close = b.inherited_pal_fds[s_i];
+                                b.deferred_close[s_i] = false;
+                                b.inherited_pal_fds[s_i] = 0;
+                                var dup_earlier = false;
+                                for (0..s_i) |prev_i| {
+                                    if (b.inherited_pal_fds[prev_i] == h_close) dup_earlier = true;
+                                }
+                                // Clear any duplicate slots so we only close `h_close` once.
+                                for (s_i + 1..3) |nxt_i| {
+                                    if (b.inherited_pal_fds[nxt_i] == h_close) {
+                                        b.deferred_close[nxt_i] = false;
+                                        b.inherited_pal_fds[nxt_i] = 0;
+                                    }
+                                }
+                                if (!dup_earlier) abi.handle_close(h_close);
+                            }
                         }
                         if (b.wait_ov) |wov| {
                             b.wait_ov = null;
@@ -2064,6 +2242,20 @@ pub const ChildProcManager = struct {
                                 _ = self.vio.close(arena, j.err_write_h);
                             }
                             j.err_write_h = 0;
+                        }
+                        for (0..3) |s_i| {
+                            if (j.deferred_close[s_i] and j.inherited_pal_fds[s_i] >= 3) {
+                                const h_close = j.inherited_pal_fds[s_i];
+                                j.deferred_close[s_i] = false;
+                                j.inherited_pal_fds[s_i] = 0;
+                                for (s_i + 1..3) |nxt_i| {
+                                    if (j.inherited_pal_fds[nxt_i] == h_close) {
+                                        j.deferred_close[nxt_i] = false;
+                                        j.inherited_pal_fds[nxt_i] = 0;
+                                    }
+                                }
+                                abi.handle_close(h_close);
+                            }
                         }
                         if (j.wait_ov) |wov| {
                             j.wait_ov = null;

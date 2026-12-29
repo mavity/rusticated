@@ -220,6 +220,54 @@
     return out;
   };
 
+  Promise.all = function all(items) {
+    return new Promise((resolve, reject) => {
+      const list = Array.from(items || []);
+      const total = list.length;
+      if (total === 0) {
+        resolve([]);
+        return;
+      }
+      const results = new Array(total);
+      let remaining = total;
+      let done = false;
+      function attach(idx, item) {
+        const isProm = item != null && (
+          Object.prototype.toString.call(item) === '[object Promise]' ||
+          typeof item.then === 'function'
+        );
+        if (isProm) {
+          item.then(
+            (val) => {
+              if (done) return;
+              results[idx] = val;
+              remaining--;
+              if (remaining === 0) {
+                done = true;
+                resolve(results);
+              }
+            },
+            (err) => {
+              if (done) return;
+              done = true;
+              reject(err);
+            }
+          );
+        } else {
+          results[idx] = item;
+          remaining--;
+          if (remaining === 0) {
+            done = true;
+            resolve(results);
+          }
+        }
+      }
+      for (let i = 0; i < total; i++) {
+        attach(i, list[i]);
+      }
+    });
+  };
+
   globalThis.__mohabbatStringReplaceFn = function (str, search, fn, isAll) {
     const s = String(str);
     if (search instanceof RegExp) {

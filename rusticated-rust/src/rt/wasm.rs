@@ -225,6 +225,7 @@ static COMPLETION_REGISTRY_STORAGE: CompletionRegistryStorage =
     CompletionRegistryStorage(UnsafeCell::new(None));
 static MAIN_FUTURE_STORAGE: MainFutureStorage = MainFutureStorage(UnsafeCell::new(None));
 static TASK_QUEUE_STORAGE: TaskQueueStorage = TaskQueueStorage(UnsafeCell::new(None));
+static TASK_SCRATCH_STORAGE: TaskQueueStorage = TaskQueueStorage(UnsafeCell::new(None));
 #[cfg(not(test))]
 static INITIALIZED_STORAGE: InitializedStorage =
     InitializedStorage(UnsafeCell::new(OnceCell::new()));
@@ -256,6 +257,54 @@ fn task_queue() -> &'static RefCell<Vec<OverlappedTask>> {
             *storage = Some(RefCell::new(Vec::new()));
         }
         storage.as_ref().unwrap_unchecked()
+    }
+}
+
+fn task_scratch() -> &'static RefCell<Vec<OverlappedTask>> {
+    unsafe {
+        let storage = &mut *TASK_SCRATCH_STORAGE.0.get();
+        if storage.is_none() {
+            *storage = Some(RefCell::new(Vec::new()));
+        }
+        storage.as_ref().unwrap_unchecked()
+    }
+}
+
+/// Complete a caller-owned `Overlapped` inline with zero `Box::pin` or task-queue overhead.
+///
+/// # Safety
+/// `ov` must be valid and aligned for `Overlapped`.
+#[inline]
+pub unsafe fn complete_overlapped_inline(ov: *mut Overlapped, result: Result<u64, u32>) {
+    match result {
+        Ok(val) => unsafe { complete_overlapped_raw(ov, 0, val) },
+        Err(err) => unsafe { complete_overlapped_raw(ov, err, 0) },
+    }
+}
+
+/// Complete a caller-owned byte-returning `Overlapped` inline with zero `Box::pin`
+/// or task-queue overhead.
+///
+/// # Safety
+/// `ov` and `out_ptr[0..out_cap]` must be valid for writes.
+#[inline]
+pub unsafe fn complete_overlapped_bytes_inline(
+    ov: *mut Overlapped,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    result: Result<&[u8], u32>,
+) {
+    match result {
+        Ok(bytes) => {
+            let n = core::cmp::min(bytes.len(), out_cap);
+            if n > 0 && !out_ptr.is_null() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+                }
+            }
+            unsafe { complete_overlapped_raw(ov, 0, n as u64) };
+        }
+        Err(err) => unsafe { complete_overlapped_raw(ov, err, 0) },
     }
 }
 
@@ -345,34 +394,42 @@ fn tick() -> bool {
     {
         let mut reg = completion_registry().borrow_mut();
         let mut i = 0;
-        // let mut completed = 0;
         while i < reg.len() {
             if reg[i].0.is_complete() {
-                let (_state, waker) = reg.remove(i);
+                let (_state, waker) = reg.swap_remove(i);
                 waker.wake();
-                // completed += 1;
             } else {
                 i += 1;
             }
         }
-        // if completed > 0 {
-        //     unsafe { imports::rusticated_debug(completed as i32); }
-        // }
     }
 
-    // Poll all Overlapped-backed spawned tasks (e.g. JS/Bash builtins backed by Rust `async fn`s).
+    // Poll all Overlapped-backed spawned tasks using a persistent scratch Vec
+    // (zero per-tick allocation and safe if a polled future calls `spawn_overlapped`).
     {
-        let mut tasks = core::mem::take(&mut *task_queue().borrow_mut());
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        let mut remaining = Vec::new();
-        for mut t in tasks.drain(..) {
-            if !t.poll_once(&mut cx) {
-                remaining.push(t);
+        let has_tasks = !task_queue().borrow().is_empty();
+        if has_tasks {
+            let mut scratch = task_scratch().borrow_mut();
+            scratch.clear();
+            core::mem::swap(&mut *scratch, &mut *task_queue().borrow_mut());
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut i = 0;
+            while i < scratch.len() {
+                if scratch[i].poll_once(&mut cx) {
+                    scratch.swap_remove(i);
+                } else {
+                    i += 1;
+                }
             }
-        }
-        if !remaining.is_empty() {
-            task_queue().borrow_mut().extend(remaining);
+            if !scratch.is_empty() {
+                let mut q = task_queue().borrow_mut();
+                if q.is_empty() {
+                    core::mem::swap(&mut *q, &mut *scratch);
+                } else {
+                    q.append(&mut *scratch);
+                }
+            }
         }
     }
 

@@ -4616,7 +4616,33 @@
     spawn(command, args, opts) {
       const parsed = parseCommandArgs(command, args, opts);
       const cp = new ChildProcess();
-      R.process.childSpawn(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd).then(async (info) => {
+      const stdioOpt = parsed.opts.stdio;
+      const stdinPiped = stdioOpt === 'pipe' || (Array.isArray(stdioOpt) && stdioOpt[0] === 'pipe');
+      const spawnPromise = R.process.childSpawn(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd, stdioOpt);
+      if (stdinPiped) {
+        cp.stdin = new Writable({
+          write(chunk, encoding, cb) {
+            const bytes = chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), encoding || 'utf8');
+            spawnPromise.then(
+              (info) => {
+                if (!info.hasIn) { cb(); return; }
+                R.process.childWriteStream(info.id, bytes).then(() => cb(), cb);
+              },
+              cb
+            );
+          },
+          final(cb) {
+            spawnPromise.then(
+              (info) => {
+                if (info.hasIn) R.process.childCloseStdin(info.id);
+                cb();
+              },
+              cb
+            );
+          },
+        });
+      }
+      spawnPromise.then(async (info) => {
         cp.pid = info.id;
         cp.emit('spawn');
         const pump = async (isErr, stream) => {
@@ -4644,7 +4670,7 @@
     spawnSync(command, args, opts) {
       const parsed = parseCommandArgs(command, args, opts);
       try {
-        const res = R.process.childSpawnSync(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd);
+        const res = R.process.childSpawnSync(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd, parsed.opts.stdio);
         const enc = parsed.opts.encoding;
         const outBuf = new Buffer(res.stdout);
         const errBuf = new Buffer(res.stderr);

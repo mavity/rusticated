@@ -23,6 +23,8 @@ const BuiltinMohabbatKind = enum(u8) {
     file_node = 3,
     file_npm = 4,
     file_npx = 5,
+    file_sh = 6,
+    file_bash = 7,
 };
 
 fn pathEqlNormalized(path: []const u8, target: []const u8) bool {
@@ -46,6 +48,8 @@ fn classifyBuiltinMohabbat(path: []const u8) BuiltinMohabbatKind {
     if (pathEqlNormalized(trimmed, "/.mohabbat/bin/node")) return .file_node;
     if (pathEqlNormalized(trimmed, "/.mohabbat/bin/npm")) return .file_npm;
     if (pathEqlNormalized(trimmed, "/.mohabbat/bin/npx")) return .file_npx;
+    if (pathEqlNormalized(trimmed, "/.mohabbat/bin/sh")) return .file_sh;
+    if (pathEqlNormalized(trimmed, "/.mohabbat/bin/bash")) return .file_bash;
     return .none;
 }
 
@@ -342,6 +346,8 @@ pub const UserMountTable = struct {
                         pal_abi.STAT_KIND_FILE, 'n', 'o', 'd', 'e', 0,
                         pal_abi.STAT_KIND_FILE, 'n', 'p', 'm', 0,
                         pal_abi.STAT_KIND_FILE, 'n', 'p', 'x', 0,
+                        pal_abi.STAT_KIND_FILE, 's', 'h', 0,
+                        pal_abi.STAT_KIND_FILE, 'b', 'a', 's', 'h', 0,
                     };
                 const h = self.next_synth_handle;
                 self.next_synth_handle += 1;
@@ -358,7 +364,7 @@ pub const UserMountTable = struct {
                 completeOv(ov, 0, 0, h);
                 return true;
             },
-            .file_node, .file_npm, .file_npx => {
+            .file_node, .file_npm, .file_npx, .file_sh, .file_bash => {
                 const h = self.next_builtin_handle;
                 self.next_builtin_handle += 1;
                 if (!self.builtin_files.append(arena, .{ .handle = h, .off = 0 })) {

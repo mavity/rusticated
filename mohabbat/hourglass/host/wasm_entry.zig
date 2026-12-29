@@ -218,8 +218,11 @@ const RunnerState = enum(u8) {
     reading_interp = 4,
     running_arm64 = 5,
     running_node = 6,
-    running_bash = 7,
-    exited = 8,
+    opening_bash_script = 7,
+    reading_bash_script = 8,
+    reading_bash_stdin = 9,
+    running_bash = 10,
+    exited = 11,
 };
 
 var g_state: RunnerState = .uninit;
@@ -228,6 +231,10 @@ var g_arm64_guest: ?*hg.linux_abi.LinuxGuest = null;
 var g_node_guest: ?*hg.js_node_host.NodeGuest = null;
 var g_bash_rt: ?*hg.bash_runtime.BashRuntime = null;
 var g_bash_session: ?*hg.bash_runtime.BashSession = null;
+var g_bash_script_buf: hg.arena.PalVec(u8) = .{};
+var g_bash_stdin_buf: hg.arena.PalVec(u8) = .{};
+var g_bash_stdin_mode: bool = false;
+var g_bash_stdin_eof: bool = false;
 
 const WasmVfsKind = enum(u8) { none = 0, read_open, read_chunk, write_open, write_chunk, stat_op };
 const WasmBashVfs = struct {
@@ -271,14 +278,14 @@ const WasmBashVfs = struct {
                 },
                 .read_chunk => {
                     if (self.ov.@"error" != 0) {
-                        wasm_pal.env.handle_close(self.file_h);
+                        if (self.file_h != 0) wasm_pal.env.handle_close(self.file_h);
                         self.reset();
                         if (ok_out) |p| p.* = false else if (g_bash_session) |s| s.resumeVfsRead(false, &.{});
                         return true;
                     }
                     const n: usize = @intCast(@min(self.ov.result_ext, self.chunk.len));
                     if (n == 0) {
-                        wasm_pal.env.handle_close(self.file_h);
+                        if (self.file_h != 0) wasm_pal.env.handle_close(self.file_h);
                         if (sync_read_out) |dst| {
                             if (self.data_buf.items.len > 0) _ = dst.appendSlice(&g_arena, self.data_buf.items);
                             if (ok_out) |p| p.* = true;
@@ -355,13 +362,17 @@ const WasmBashExt = struct {
     cfg_buf: hg.arena.PalVec(u8) = .{},
     stdin_buf: hg.arena.PalVec(u8) = .{},
     child_h: u64 = 0,
+    in_h: u64 = 0,
     out_h: u64 = 0,
     err_h: u64 = 0,
+    in_ov: pal_abi.Overlapped = .{},
     out_ov: pal_abi.Overlapped = .{},
     err_ov: pal_abi.Overlapped = .{},
     wait_ov: pal_abi.Overlapped = .{},
     out_buf: [4096]u8 = undefined,
     err_buf: [4096]u8 = undefined,
+    in_off: usize = 0,
+    in_pending: bool = false,
     out_pending: bool = false,
     err_pending: bool = false,
     wait_pending: bool = false,
@@ -376,8 +387,12 @@ const WasmBashExt = struct {
         self.cfg_buf.items.len = 0;
         self.stdin_buf.items.len = 0;
         self.child_h = 0;
+        self.in_h = 0;
         self.out_h = 0;
         self.err_h = 0;
+        self.in_ov = .{};
+        self.in_off = 0;
+        self.in_pending = false;
         self.out_pending = false;
         self.err_pending = false;
         self.wait_pending = false;
@@ -397,14 +412,19 @@ const WasmBashExt = struct {
                 return true;
             }
             self.child_h = self.spawn_ov.child_handle;
+            self.in_h = self.spawn_ov.in_handle;
             self.out_h = self.spawn_ov.out_handle;
             self.err_h = self.spawn_ov.err_handle;
-            if (self.spawn_ov.in_handle != 0) {
+            if (self.in_h != 0) {
                 if (self.stdin_buf.items.len > 0) {
-                    var wov: pal_abi.Overlapped = .{};
-                    wasm_pal.env.write(&wov, self.spawn_ov.in_handle, self.stdin_buf.items.ptr, @truncate(self.stdin_buf.items.len));
+                    self.in_off = 0;
+                    self.in_ov = .{};
+                    wasm_pal.env.write(&self.in_ov, self.in_h, self.stdin_buf.items.ptr, @truncate(self.stdin_buf.items.len));
+                    self.in_pending = true;
+                } else {
+                    wasm_pal.env.handle_close(self.in_h);
+                    self.in_h = 0;
                 }
-                wasm_pal.env.handle_close(self.spawn_ov.in_handle);
             }
             if (self.out_h != 0) {
                 self.out_ov = .{};
@@ -425,6 +445,23 @@ const WasmBashExt = struct {
             return true;
         }
         var progressed = false;
+        if (self.in_pending and (@atomicLoad(u32, &self.in_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
+            self.in_pending = false;
+            progressed = true;
+            const n: usize = @intCast(self.in_ov.result_ext);
+            if (self.in_ov.@"error" == 0 and n > 0 and self.in_off + n < self.stdin_buf.items.len) {
+                self.in_off += n;
+                const rem = self.stdin_buf.items[self.in_off..];
+                self.in_ov = .{};
+                wasm_pal.env.write(&self.in_ov, self.in_h, rem.ptr, @truncate(rem.len));
+                self.in_pending = true;
+            } else {
+                if (self.in_h != 0) {
+                    wasm_pal.env.handle_close(self.in_h);
+                    self.in_h = 0;
+                }
+            }
+        }
         if (self.out_pending and (@atomicLoad(u32, &self.out_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
             self.out_pending = false;
             progressed = true;
@@ -464,7 +501,8 @@ const WasmBashExt = struct {
             self.exit_code = if (high != 0 or low == 0) high else low;
             self.wait_done = true;
         }
-        if (self.out_done and self.err_done and self.wait_done) {
+        if (self.out_done and self.err_done and self.wait_done and !self.in_pending) {
+            if (self.in_h != 0) wasm_pal.env.handle_close(self.in_h);
             if (self.child_h != 0) wasm_pal.env.handle_close(self.child_h);
             const ec = self.exit_code;
             self.reset();
@@ -611,12 +649,8 @@ fn startArm64Guest() i32 {
 }
 
 fn isShellCommandName(prog: []const u8) bool {
-    return std.mem.eql(u8, prog, "sh") or
-        std.mem.eql(u8, prog, "bash") or
-        std.mem.eql(u8, prog, "/bin/sh") or
-        std.mem.eql(u8, prog, "/bin/bash") or
-        std.mem.eql(u8, prog, "/usr/bin/sh") or
-        std.mem.eql(u8, prog, "/usr/bin/bash");
+    const b = pathBasename(prog);
+    return std.mem.eql(u8, b, "sh") or std.mem.eql(u8, b, "bash");
 }
 
 fn onWasmBashFlush(_: ?*anyopaque, out_bytes: []const u8, err_bytes: []const u8) void {
@@ -632,6 +666,12 @@ fn onWasmBashFlush(_: ?*anyopaque, out_bytes: []const u8, err_bytes: []const u8)
 
 fn onWasmBashStartRead(_: ?*anyopaque, path: []const u8, out_buf: *hg.arena.PalVec(u8), ok_out: *bool) hg.bash_runtime.AsyncOpResult {
     g_bash_vfs.reset();
+    if (std.mem.eql(u8, path, "/dev/stdin")) {
+        g_bash_vfs.file_h = 0;
+        g_bash_vfs.kind = .read_chunk;
+        wasm_pal.env.read(&g_bash_vfs.ov, 0, &g_bash_vfs.chunk, g_bash_vfs.chunk.len);
+        return if (g_bash_vfs.pump(out_buf, ok_out, null)) .completed else .pending;
+    }
     g_bash_vfs.kind = .read_open;
     wasm_pal.env.path_open(&g_bash_vfs.ov, path.ptr, @truncate(path.len), 0);
     return if (g_bash_vfs.pump(out_buf, ok_out, null)) .completed else .pending;
@@ -657,7 +697,7 @@ fn onWasmBashStartStat(_: ?*anyopaque, path: []const u8, out_stat: *hg.bash_runt
 fn onWasmBashStartExec(_: ?*anyopaque, argv: []const []const u8, stdin_bytes: []const u8) bool {
     if (argv.len == 0) return false;
     g_bash_ext.reset();
-    // Serialize PAL ProcessSpawn config: program\0 + args\0...\0 + env\0 + cwd\0 + pipe\0pipe\0pipe\0
+    // Serialize PAL ProcessSpawn config: program\0 + args\0...\0 + env\0...\0 + cwd\0 + pipe\0pipe\0pipe\0
     _ = g_bash_ext.cfg_buf.appendSlice(&g_arena, argv[0]);
     _ = g_bash_ext.cfg_buf.append(&g_arena, 0);
     for (argv[1..]) |a| {
@@ -665,8 +705,23 @@ fn onWasmBashStartExec(_: ?*anyopaque, argv: []const []const u8, stdin_bytes: []
         _ = g_bash_ext.cfg_buf.append(&g_arena, 0);
     }
     _ = g_bash_ext.cfg_buf.append(&g_arena, 0); // end args
+    if (g_bash_rt) |rt| {
+        for (rt.env.vars.items) |v| {
+            if (!v.exported) continue;
+            _ = g_bash_ext.cfg_buf.appendSlice(&g_arena, v.name);
+            _ = g_bash_ext.cfg_buf.append(&g_arena, '=');
+            _ = g_bash_ext.cfg_buf.appendSlice(&g_arena, v.val);
+            _ = g_bash_ext.cfg_buf.append(&g_arena, 0);
+        }
+    }
     _ = g_bash_ext.cfg_buf.append(&g_arena, 0); // end env
-    _ = g_bash_ext.cfg_buf.append(&g_arena, 0); // empty cwd
+    if (g_bash_rt) |rt| {
+        if (rt.env.cwd.len > 0) {
+            _ = g_bash_ext.cfg_buf.appendSlice(&g_arena, rt.env.cwd);
+        }
+    }
+    _ = g_bash_ext.cfg_buf.append(&g_arena, 0); // cwd
+    _ = g_bash_ext.cfg_buf.append(&g_arena, 0); // end cwd section
     _ = g_bash_ext.cfg_buf.appendSlice(&g_arena, "pipe\x00pipe\x00pipe\x00");
     if (stdin_bytes.len > 0) _ = g_bash_ext.stdin_buf.appendSlice(&g_arena, stdin_bytes);
     g_bash_ext.state = .spawning;
@@ -675,8 +730,12 @@ fn onWasmBashStartExec(_: ?*anyopaque, argv: []const []const u8, stdin_bytes: []
 }
 
 fn startBashGuest() i32 {
+    var cwd_buf: [1024]u8 = undefined;
+    const cwd_raw = wasm_pal.env.get_cwd(&cwd_buf, cwd_buf.len);
+    const cwd_n: usize = @intCast(@as(u64, @bitCast(cwd_raw)) & 0xFFFF_FFFF);
+    const init_cwd: []const u8 = if (cwd_n > 0) cwd_buf[0..@min(cwd_n, cwd_buf.len)] else "/";
     const rt_ptr = g_arena.create(hg.bash_runtime.BashRuntime) orelse return finishAndExit(126);
-    rt_ptr.* = hg.bash_runtime.BashRuntime.init(&g_arena, "/") orelse return finishAndExit(126);
+    rt_ptr.* = hg.bash_runtime.BashRuntime.init(&g_arena, init_cwd) orelse return finishAndExit(126);
     for (g_envp[0..g_envp_len]) |ev| {
         if (std.mem.indexOfScalar(u8, ev, '=')) |eq| {
             _ = rt_ptr.env.setVar(&g_arena, ev[0..eq], ev[eq + 1 ..], true);
@@ -684,13 +743,19 @@ fn startBashGuest() i32 {
     }
     var arg_i: usize = 1;
     var has_c = false;
+    var force_stdin = false;
     while (arg_i < g_argv_len) : (arg_i += 1) {
         const a = g_argv[arg_i];
+        if (std.mem.eql(u8, a, "--")) {
+            arg_i += 1;
+            break;
+        }
         if (a.len >= 2 and a[0] == '-' and a[1] != '-') {
             for (a[1..]) |fl| {
                 if (fl == 'c') has_c = true;
                 if (fl == 'e') rt_ptr.env.errexit = true;
                 if (fl == 'u') rt_ptr.env.nounset = true;
+                if (fl == 's') force_stdin = true;
             }
             if (has_c) {
                 arg_i += 1;
@@ -712,6 +777,12 @@ fn startBashGuest() i32 {
     g_bash_rt = rt_ptr;
     g_bash_session = sess_ptr;
     if (has_c and arg_i < g_argv_len) {
+        if (arg_i + 1 < g_argv_len) {
+            if (hg.bash_env.ShellEnv.dupBytes(&g_arena, g_argv[arg_i + 1])) |dup0| {
+                g_arena.freeSlice(rt_ptr.env.arg0);
+                rt_ptr.env.arg0 = dup0;
+            }
+        }
         if (arg_i + 2 < g_argv_len) {
             _ = rt_ptr.env.setPosArgs(&g_arena, g_argv[arg_i + 2 .. g_argv_len]);
         }
@@ -722,7 +793,31 @@ fn startBashGuest() i32 {
         g_state = .running_bash;
         return -1;
     }
-    return finishAndExit(0);
+    if (!force_stdin and arg_i < g_argv_len) {
+        const script_path = g_argv[arg_i];
+        if (hg.bash_env.ShellEnv.dupBytes(&g_arena, script_path)) |dup0| {
+            g_arena.freeSlice(rt_ptr.env.arg0);
+            rt_ptr.env.arg0 = dup0;
+        }
+        if (arg_i + 1 < g_argv_len) {
+            _ = rt_ptr.env.setPosArgs(&g_arena, g_argv[arg_i + 1 .. g_argv_len]);
+        }
+        g_bash_script_buf.items.len = 0;
+        g_ov = .{};
+        g_state = .opening_bash_script;
+        wasm_pal.env.path_open(&g_ov, script_path.ptr, @truncate(script_path.len), 0);
+        return -1;
+    }
+    if (arg_i < g_argv_len) {
+        _ = rt_ptr.env.setPosArgs(&g_arena, g_argv[arg_i..g_argv_len]);
+    }
+    g_bash_stdin_mode = true;
+    g_bash_stdin_eof = false;
+    g_bash_stdin_buf.items.len = 0;
+    g_ov = .{};
+    g_state = .reading_bash_stdin;
+    wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+    return -1;
 }
 
 fn startNodeGuest() i32 {
@@ -742,18 +837,22 @@ export fn run() i32 {
     if (g_state == .uninit) {
         g_arena = hg.arena.PalArena.init(wasm_pal.WasmLinearAlloc.vtable());
 
-        // Dynamically size args and env buffers (no fixed 8 KiB truncation).
-        const need_a = wasm_pal.env.get_args(null, 0);
-        const cap_a: usize = if (need_a > 0) @intCast(need_a + 16) else 8192;
+        // Dynamically size args and env buffers (low 32 bits = byte length; high 32 bits = count).
+        const need_a_raw = wasm_pal.env.get_args(null, 0);
+        const need_a: usize = @intCast(@as(u64, @bitCast(need_a_raw)) & 0xFFFF_FFFF);
+        const cap_a: usize = if (need_a > 0) need_a + 16 else 8192;
         g_args_buf = g_arena.allocSlice(u8, cap_a) orelse return finishAndExit(126);
-        const an = wasm_pal.env.get_args(g_args_buf.ptr, @truncate(g_args_buf.len));
-        const args_len: usize = if (an > 0) @min(@as(usize, @intCast(an)), g_args_buf.len) else 0;
+        const an_raw = wasm_pal.env.get_args(g_args_buf.ptr, @truncate(g_args_buf.len));
+        const an: usize = @intCast(@as(u64, @bitCast(an_raw)) & 0xFFFF_FFFF);
+        const args_len: usize = @min(an, g_args_buf.len);
 
-        const need_e = wasm_pal.env.get_env(null, 0);
-        const cap_e: usize = if (need_e > 0) @intCast(need_e + 16) else 8192;
+        const need_e_raw = wasm_pal.env.get_env(null, 0);
+        const need_e: usize = @intCast(@as(u64, @bitCast(need_e_raw)) & 0xFFFF_FFFF);
+        const cap_e: usize = if (need_e > 0) need_e + 16 else 8192;
         g_env_buf = g_arena.allocSlice(u8, cap_e) orelse return finishAndExit(126);
-        const en = wasm_pal.env.get_env(g_env_buf.ptr, @truncate(g_env_buf.len));
-        const env_len: usize = if (en > 0) @min(@as(usize, @intCast(en)), g_env_buf.len) else 0;
+        const en_raw = wasm_pal.env.get_env(g_env_buf.ptr, @truncate(g_env_buf.len));
+        const en: usize = @intCast(@as(u64, @bitCast(en_raw)) & 0xFFFF_FFFF);
+        const env_len: usize = @min(en, g_env_buf.len);
 
         var raw_argv: [128][]const u8 = undefined;
         const raw_argc = parseNulList(g_args_buf[0..args_len], &raw_argv);
@@ -769,7 +868,8 @@ export fn run() i32 {
 
         const prog = g_argv[0];
         if (isShellCommandName(prog)) {
-            return startBashGuest();
+            const rc = startBashGuest();
+            if (rc >= 0) return rc;
         } else if (isNodeCommandName(prog)) {
             const rc = startNodeGuest();
             if (rc >= 0) return rc;
@@ -871,6 +971,87 @@ export fn run() i32 {
                     .trapped => return finishAndExit(1),
                 }
             },
+            .opening_bash_script => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                if (g_ov.@"error" != 0) {
+                    onWasmBashFlush(null, &.{}, "sh: cannot open script\n");
+                    return finishAndExit(127);
+                }
+                g_file_h = g_ov.result_ext;
+                g_ov = .{};
+                g_state = .reading_bash_script;
+                wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
+            },
+            .reading_bash_script => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                if (g_ov.@"error" != 0) {
+                    wasm_pal.env.handle_close(g_file_h);
+                    return finishAndExit(126);
+                }
+                const n: usize = @intCast(@min(g_ov.result_ext, g_chunk.len));
+                if (n > 0) {
+                    _ = g_bash_script_buf.appendSlice(&g_arena, g_chunk[0..n]);
+                    g_ov = .{};
+                    wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
+                } else {
+                    wasm_pal.env.handle_close(g_file_h);
+                    const sess = g_bash_session orelse return finishAndExit(126);
+                    if (!sess.beginScript(g_bash_script_buf.items)) {
+                        onWasmBashFlush(null, &.{}, "sh: syntax error\n");
+                        return finishAndExit(2);
+                    }
+                    g_state = .running_bash;
+                }
+            },
+            .reading_bash_stdin => {
+                if ((@atomicLoad(u32, &g_ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) == 0) return -1;
+                const sess = g_bash_session orelse return finishAndExit(126);
+                const n: usize = if (g_ov.@"error" == 0) @intCast(@min(g_ov.result_ext, g_chunk.len)) else 0;
+                if (n == 0) {
+                    g_bash_stdin_eof = true;
+                    const trimmed = std.mem.trim(u8, g_bash_stdin_buf.items, " \t\r\n");
+                    if (trimmed.len == 0) {
+                        return finishAndExit(sess.last_exit_code);
+                    }
+                    g_bash_script_buf.items.len = 0;
+                    _ = g_bash_script_buf.appendSlice(&g_arena, g_bash_stdin_buf.items);
+                    g_bash_stdin_buf.items.len = 0;
+                    if (!sess.beginScript(g_bash_script_buf.items)) {
+                        onWasmBashFlush(null, &.{}, "sh: syntax error\n");
+                        return finishAndExit(2);
+                    }
+                    g_state = .running_bash;
+                } else {
+                    _ = g_bash_stdin_buf.appendSlice(&g_arena, g_chunk[0..n]);
+                    if (std.mem.lastIndexOfScalar(u8, g_bash_stdin_buf.items, '\n')) |nl| {
+                        const ready = g_bash_stdin_buf.items[0 .. nl + 1];
+                        const trimmed = std.mem.trim(u8, ready, " \t\r\n");
+                        if (trimmed.len == 0) {
+                            const rem_len = g_bash_stdin_buf.items.len - (nl + 1);
+                            if (rem_len > 0) std.mem.copyForwards(u8, g_bash_stdin_buf.items[0..rem_len], g_bash_stdin_buf.items[nl + 1 ..]);
+                            g_bash_stdin_buf.items.len = rem_len;
+                            g_ov = .{};
+                            wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                        } else {
+                            g_bash_script_buf.items.len = 0;
+                            _ = g_bash_script_buf.appendSlice(&g_arena, ready);
+                            if (sess.beginScript(g_bash_script_buf.items)) {
+                                const rem_len = g_bash_stdin_buf.items.len - (nl + 1);
+                                if (rem_len > 0) std.mem.copyForwards(u8, g_bash_stdin_buf.items[0..rem_len], g_bash_stdin_buf.items[nl + 1 ..]);
+                                g_bash_stdin_buf.items.len = rem_len;
+                                g_state = .running_bash;
+                            } else {
+                                // Incomplete multi-line construct: keep buffering until more lines or EOF.
+                                g_ov = .{};
+                                wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                            }
+                        }
+                    } else {
+                        g_ov = .{};
+                        wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                    }
+                }
+            },
             .running_bash => {
                 const sess = g_bash_session orelse return finishAndExit(126);
                 if (g_bash_ext.state != .none) {
@@ -884,8 +1065,19 @@ export fn run() i32 {
                 const st = sess.step(64);
                 switch (st) {
                     .has_runnable => {},
-                    .quiescent_parked => return -1,
-                    .all_done => return finishAndExit(sess.last_exit_code),
+                    .quiescent_parked => {
+                        if (g_bash_ext.state != .none or g_bash_vfs.kind != .none) continue;
+                        return -1;
+                    },
+                    .all_done => {
+                        if (g_bash_stdin_mode and !g_bash_stdin_eof and !(g_bash_rt != null and g_bash_rt.?.env.exited)) {
+                            g_ov = .{};
+                            g_state = .reading_bash_stdin;
+                            wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                        } else {
+                            return finishAndExit(sess.last_exit_code);
+                        }
+                    },
                     .trapped => return finishAndExit(1),
                 }
             },

@@ -87,6 +87,7 @@ const OverlappedBuiltinEntry = struct {
 };
 
 const OverlappedWait = struct {
+    next_free: ?*OverlappedWait = null,
     ov: pal_abi.Overlapped = .{},
     out_buf: [8192]u8 = undefined,
     result_kind: OverlappedResultKind = .utf8_string,
@@ -95,6 +96,7 @@ const OverlappedWait = struct {
 };
 
 const PendingTimer = struct {
+    next_free: ?*PendingTimer = null,
     id: u32,
     callback: DynVal,
     args_arr: DynVal = DynVal.null_val,
@@ -146,6 +148,7 @@ const ChildSlot = struct {
     in_h: u64 = 0,
     out_h: u64 = 0,
     err_h: u64 = 0,
+    exited: bool = false,
 };
 
 const PendingIo = struct {
@@ -192,6 +195,7 @@ const AsyncOpKind = enum(u8) {
     child_spawn,
     child_wait,
     child_read,
+    child_write,
     tls_tcp_connect,
     tls_hs_write,
     tls_hs_read,
@@ -205,6 +209,7 @@ const AsyncOpKind = enum(u8) {
 };
 
 const PendingAsyncOp = struct {
+    next_free: ?*PendingAsyncOp = null,
     kind: AsyncOpKind,
     promise_ref: GcRef,
     ov: pal_abi.Overlapped = .{},
@@ -230,6 +235,7 @@ const GuestPhase = enum(u8) {
     draining_timers = 4,
     exited = 5,
     repl_reading = 6,
+    reading_stdin_script = 7,
 };
 
 const ESM_BOOTSTRAP_JS =
@@ -590,6 +596,10 @@ pub const NodeGuest = struct {
     // Generic Overlapped-backed builtins (per-fiber waits, zero custom state machines)
     ov_builtins: arena_mod.PalVec(OverlappedBuiltinEntry) = .{},
     ov_waits: arena_mod.PalVec(*OverlappedWait) = .{},
+    free_ov_waits: ?*OverlappedWait = null,
+    ov_wait_allocs: u32 = 0,
+    free_async_ops: ?*PendingAsyncOp = null,
+    free_timers: ?*PendingTimer = null,
 
     // Pending async script-file read
     script_ov: pal_abi.Overlapped = .{},
@@ -644,6 +654,8 @@ pub const NodeGuest = struct {
     const NID_PROC_CHILD_SPAWN: u32 = 126;
     const NID_PROC_CHILD_WAIT: u32 = 127;
     const NID_PROC_CHILD_READ: u32 = 128;
+    const NID_PROC_CHILD_WRITE: u32 = 129;
+    const NID_PROC_CHILD_CLOSE_IN: u32 = 136;
 
     const NID_TIME_SCHEDULE_TIMER: u32 = 130;
     const NID_TIME_CLEAR_TIMER: u32 = 131;
@@ -788,7 +800,69 @@ pub const NodeGuest = struct {
         return false;
     }
 
+    inline fn acquireOvWait(self: *NodeGuest) ?*OverlappedWait {
+        const w = self.free_ov_waits orelse blk: {
+            const created = self.arena.create(OverlappedWait) orelse return null;
+            self.ov_wait_allocs +|= 1;
+            break :blk created;
+        };
+        if (self.free_ov_waits != null) {
+            self.free_ov_waits = w.next_free;
+        }
+        // Reset only the 24-byte Overlapped header + metadata — never zero the 8 KiB `out_buf`.
+        w.next_free = null;
+        w.ov = .{};
+        w.result_kind = .utf8_string;
+        w.promise_ref = GcRef.null_ref;
+        w.async_state_id = null;
+        return w;
+    }
+
+    inline fn releaseOvWait(self: *NodeGuest, w: *OverlappedWait) void {
+        w.next_free = self.free_ov_waits;
+        self.free_ov_waits = w;
+    }
+
+    inline fn acquireTimer(
+        self: *NodeGuest,
+        id: u32,
+        callback: DynVal,
+        args_arr: DynVal,
+        delay_ms: u32,
+        repeating: bool,
+        is_immediate: bool,
+    ) ?*PendingTimer {
+        const t = self.free_timers orelse (self.arena.create(PendingTimer) orelse return null);
+        if (self.free_timers != null) {
+            self.free_timers = t.next_free;
+        }
+        t.* = .{
+            .id = id,
+            .callback = callback,
+            .args_arr = args_arr,
+            .delay_ms = delay_ms,
+            .repeating = repeating,
+            .is_immediate = is_immediate,
+        };
+        return t;
+    }
+
+    inline fn releaseTimer(self: *NodeGuest, t: *PendingTimer) void {
+        t.next_free = self.free_timers;
+        self.free_timers = t;
+    }
+
+    inline fn releaseAsyncOp(self: *NodeGuest, op: *PendingAsyncOp) void {
+        op.path_buf.clearRetainingCapacity();
+        op.path2_buf.clearRetainingCapacity();
+        op.data_buf.clearRetainingCapacity();
+        op.cancelled = false;
+        op.next_free = self.free_async_ops;
+        self.free_async_ops = op;
+    }
+
     fn pollOverlappedWaits(self: *NodeGuest) bool {
+        if (self.ov_waits.items.len == 0) return false;
         var any = false;
         var i: usize = 0;
         while (i < self.ov_waits.items.len) {
@@ -810,7 +884,7 @@ pub const NodeGuest = struct {
                 self.decodeOverlappedResult(w);
             const pref = w.promise_ref;
             const aid_opt = w.async_state_id;
-            self.arena.destroy(w);
+            self.releaseOvWait(w);
 
             if (!pref.isNull()) {
                 self.settlePromise(pref, !failed, val);
@@ -884,6 +958,24 @@ pub const NodeGuest = struct {
         self.async_ops.deinit(self.arena);
         for (self.ov_waits.items) |w| self.arena.destroy(w);
         self.ov_waits.deinit(self.arena);
+        while (self.free_ov_waits) |w| {
+            const nxt = w.next_free;
+            self.arena.destroy(w);
+            self.free_ov_waits = nxt;
+        }
+        while (self.free_async_ops) |op| {
+            const nxt = op.next_free;
+            op.path_buf.deinit(self.arena);
+            op.path2_buf.deinit(self.arena);
+            op.data_buf.deinit(self.arena);
+            self.arena.destroy(op);
+            self.free_async_ops = nxt;
+        }
+        while (self.free_timers) |t| {
+            const nxt = t.next_free;
+            self.arena.destroy(t);
+            self.free_timers = nxt;
+        }
         self.ov_builtins.deinit(self.arena);
         for (&self.tls_conns) |*slot| {
             if (slot.*) |tc| {
@@ -1405,7 +1497,7 @@ pub const NodeGuest = struct {
         _ = self.rt.setPropStr(root, "fs", DynVal.fromGcRef(fs_obj));
 
         // __rusticated.process
-        const proc_obj = JsObject.alloc(&self.rt.heap, 28) orelse return false;
+        const proc_obj = JsObject.alloc(&self.rt.heap, 32) orelse return false;
         const argv_arr = JsArray.alloc(&self.rt.heap, @intCast(@max(argv.len, 4))) orelse return false;
         for (argv) |a| {
             _ = JsArray.push(&self.rt.heap, self.arena, argv_arr, self.rt.makeString(a));
@@ -1447,6 +1539,8 @@ pub const NodeGuest = struct {
         _ = self.rt.setPropStr(proc_obj, "childSpawn", self.rt.makeNativeFn(NID_PROC_CHILD_SPAWN));
         _ = self.rt.setPropStr(proc_obj, "childWait", self.rt.makeNativeFn(NID_PROC_CHILD_WAIT));
         _ = self.rt.setPropStr(proc_obj, "childReadStream", self.rt.makeNativeFn(NID_PROC_CHILD_READ));
+        _ = self.rt.setPropStr(proc_obj, "childWriteStream", self.rt.makeNativeFn(NID_PROC_CHILD_WRITE));
+        _ = self.rt.setPropStr(proc_obj, "childCloseStdin", self.rt.makeNativeFn(NID_PROC_CHILD_CLOSE_IN));
         _ = self.rt.setPropStr(proc_obj, "inspectPromiseState", self.rt.makeNativeFn(NID_PROC_INSPECT_PROMISE));
         _ = self.rt.setPropStr(root, "process", DynVal.fromGcRef(proc_obj));
 
@@ -1667,8 +1761,11 @@ pub const NodeGuest = struct {
             self.startStdinRead(&self.script_ov, &self.script_chunk);
             return;
         }
-        self.writeStream(false, VERSION_STR);
-        self.finishExit(0);
+        // Non-TTY piped stdin (e.g. `echo 'console.log(1)' | node`): read script until EOF.
+        self.script_src.clearRetainingCapacity();
+        self.script_ov = .{};
+        self.phase = .reading_stdin_script;
+        self.startStdinRead(&self.script_ov, &self.script_chunk);
     }
 
     fn beginEvalSource(self: *NodeGuest, src: []const u8) void {
@@ -1784,8 +1881,55 @@ pub const NodeGuest = struct {
             if (out_cfg.items.len > before) _ = out_cfg.append(self.arena, 0);
         }
         _ = out_cfg.append(self.arena, 0);
-        // stdio: stdin=null, stdout=pipe, stderr=pipe
-        _ = out_cfg.appendSlice(self.arena, "null\x00pipe\x00pipe\x00\x00");
+        // stdio specs: honor optional 5th arg (`'inherit'`, `'pipe'`, `'ignore'`, or 3-element array);
+        // default to `null, pipe, pipe`.
+        var s0: []const u8 = "null";
+        var s1: []const u8 = "pipe";
+        var s2: []const u8 = "pipe";
+        if (args.len >= 5 and args[4].bits != DynVal.null_val.bits and args[4].bits != DynVal.undefined_val.bits) {
+            if (args[4].asGcRef()) |sr| {
+                if (JsArray.isArray(&rt.heap, sr)) {
+                    const n = JsArray.length(&rt.heap, sr);
+                    var tmp: arena_mod.PalVec(u8) = .{};
+                    defer tmp.deinit(self.arena);
+                    const slots = [_]*[]const u8{ &s0, &s1, &s2 };
+                    for (0..@min(n, 3)) |si| {
+                        tmp.clearRetainingCapacity();
+                        rt.formatValue(JsArray.getElem(&rt.heap, sr, @intCast(si)), &tmp);
+                        if (std.mem.eql(u8, tmp.items, "inherit")) {
+                            slots[si].* = "inherit";
+                        } else if (std.mem.eql(u8, tmp.items, "pipe")) {
+                            slots[si].* = "pipe";
+                        } else if (std.mem.eql(u8, tmp.items, "ignore") or std.mem.eql(u8, tmp.items, "null")) {
+                            slots[si].* = "null";
+                        }
+                    }
+                } else {
+                    var tmp: arena_mod.PalVec(u8) = .{};
+                    defer tmp.deinit(self.arena);
+                    rt.formatValue(args[4], &tmp);
+                    if (std.mem.eql(u8, tmp.items, "inherit")) {
+                        s0 = "inherit";
+                        s1 = "inherit";
+                        s2 = "inherit";
+                    } else if (std.mem.eql(u8, tmp.items, "pipe")) {
+                        s0 = "pipe";
+                        s1 = "pipe";
+                        s2 = "pipe";
+                    } else if (std.mem.eql(u8, tmp.items, "ignore")) {
+                        s0 = "null";
+                        s1 = "null";
+                        s2 = "null";
+                    }
+                }
+            }
+        }
+        _ = out_cfg.appendSlice(self.arena, s0);
+        _ = out_cfg.append(self.arena, 0);
+        _ = out_cfg.appendSlice(self.arena, s1);
+        _ = out_cfg.append(self.arena, 0);
+        _ = out_cfg.appendSlice(self.arena, s2);
+        _ = out_cfg.appendSlice(self.arena, "\x00\x00");
     }
 
     fn pollPendingIo(self: *NodeGuest) bool {
@@ -2084,15 +2228,13 @@ pub const NodeGuest = struct {
     }
 
     fn pollAsyncOps(self: *NodeGuest) bool {
+        if (self.async_ops.items.len == 0) return false;
         var any_progressed = false;
         var i: usize = 0;
         while (i < self.async_ops.items.len) {
             const op = self.async_ops.items[i];
             if (op.cancelled) {
-                op.path_buf.deinit(self.arena);
-                op.path2_buf.deinit(self.arena);
-                op.data_buf.deinit(self.arena);
-                self.arena.destroy(op);
+                self.releaseAsyncOp(op);
                 self.async_ops.items[i] = self.async_ops.items[self.async_ops.items.len - 1];
                 self.async_ops.items.len -= 1;
                 continue;
@@ -2302,7 +2444,7 @@ pub const NodeGuest = struct {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(op.spawn_ov.header.@"error", "spawn", ""));
                     } else {
                         var cid: usize = 1;
-                        while (cid < self.children.len and self.children[cid].child_h != 0) : (cid += 1) {}
+                        while (cid < self.children.len and (self.children[cid].child_h != 0 or self.children[cid].out_h != 0 or self.children[cid].err_h != 0)) : (cid += 1) {}
                         if (cid >= self.children.len) {
                             self.abi.handle_close(op.spawn_ov.child_handle);
                             self.settlePromise(op.promise_ref, false, self.makePlainError("too many child processes"));
@@ -2312,6 +2454,7 @@ pub const NodeGuest = struct {
                                 .in_h = op.spawn_ov.in_handle,
                                 .out_h = op.spawn_ov.out_handle,
                                 .err_h = op.spawn_ov.err_handle,
+                                .exited = false,
                             };
                             const info = JsObject.alloc(&self.rt.heap, 4) orelse GcRef.null_ref;
                             _ = self.rt.setPropStr(info, "id", DynVal.fromInt32(@intCast(cid)));
@@ -2326,17 +2469,55 @@ pub const NodeGuest = struct {
                     const status: i32 = @bitCast(@as(u32, @truncate(op.ov.result_ext)));
                     if (op.sock_id > 0 and op.sock_id < self.children.len) {
                         const c = &self.children[op.sock_id];
-                        if (c.child_h != 0) self.abi.handle_close(c.child_h);
-                        if (c.in_h != 0) self.abi.handle_close(c.in_h);
-                        if (c.out_h != 0) self.abi.handle_close(c.out_h);
-                        if (c.err_h != 0) self.abi.handle_close(c.err_h);
-                        c.* = .{};
+                        if (c.child_h != 0) {
+                            self.abi.handle_close(c.child_h);
+                            c.child_h = 0;
+                        }
+                        if (c.in_h != 0) {
+                            self.abi.handle_close(c.in_h);
+                            c.in_h = 0;
+                        }
+                        c.exited = true;
+                        if (c.out_h == 0 and c.err_h == 0) c.* = .{};
                     }
                     self.settlePromise(op.promise_ref, true, DynVal.fromInt32(status));
                 },
                 .child_read => {
                     const n: usize = if (op.ov.@"error" == 0) @intCast(@min(op.ov.result_ext, op.chunk.len)) else 0;
+                    if (n == 0 and op.sock_id > 0 and op.sock_id < self.children.len) {
+                        const c = &self.children[op.sock_id];
+                        if (op.with_types) {
+                            if (c.err_h != 0) {
+                                self.abi.handle_close(c.err_h);
+                                c.err_h = 0;
+                            }
+                        } else {
+                            if (c.out_h != 0) {
+                                self.abi.handle_close(c.out_h);
+                                c.out_h = 0;
+                            }
+                        }
+                        if (c.exited and c.out_h == 0 and c.err_h == 0) c.* = .{};
+                    }
                     self.settlePromise(op.promise_ref, true, self.makeUint8Array(op.chunk[0..n]));
+                },
+                .child_write => {
+                    if (op.ov.@"error" != 0) {
+                        self.settlePromise(op.promise_ref, false, self.makeSystemError(op.ov.@"error", "write", ""));
+                    } else {
+                        const n: usize = @intCast(op.ov.result_ext);
+                        op.write_off += n;
+                        if (n > 0 and op.write_off < op.data_buf.items.len and
+                            op.sock_id > 0 and op.sock_id < self.children.len and self.children[op.sock_id].in_h != 0)
+                        {
+                            const rem = op.data_buf.items[op.write_off..];
+                            op.ov = .{};
+                            self.abi.write(&op.ov, self.children[op.sock_id].in_h, rem.ptr, rem.len);
+                            done = false;
+                        } else {
+                            self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(op.write_off)));
+                        }
+                    }
                 },
                 .tls_tcp_connect => {
                     const tid = op.sock_id;
@@ -2519,10 +2700,7 @@ pub const NodeGuest = struct {
                 },
             }
             if (done) {
-                op.path_buf.deinit(self.arena);
-                op.path2_buf.deinit(self.arena);
-                op.data_buf.deinit(self.arena);
-                self.arena.destroy(op);
+                self.releaseAsyncOp(op);
                 self.async_ops.items[i] = self.async_ops.items[self.async_ops.items.len - 1];
                 self.async_ops.items.len -= 1;
             } else {
@@ -2534,10 +2712,34 @@ pub const NodeGuest = struct {
 
     fn allocAsyncOp(self: *NodeGuest, kind: AsyncOpKind) ?*PendingAsyncOp {
         const p_ref = JsPromise.alloc(&self.rt.heap) orelse return null;
-        const op = self.arena.create(PendingAsyncOp) orelse return null;
-        op.* = .{ .kind = kind, .promise_ref = p_ref };
+        const op = if (self.free_async_ops) |f| blk: {
+            self.free_async_ops = f.next_free;
+            break :blk f;
+        } else blk: {
+            const created = self.arena.create(PendingAsyncOp) orelse return null;
+            created.path_buf = .{};
+            created.path2_buf = .{};
+            created.data_buf = .{};
+            break :blk created;
+        };
+        // Reset only headers and metadata — never zero the 16 KiB `chunk` or free `PalVec` capacity.
+        op.next_free = null;
+        op.kind = kind;
+        op.promise_ref = p_ref;
+        op.ov = .{};
+        op.spawn_ov = std.mem.zeroes(pal_abi.ProcessSpawnOverlapped);
+        op.file_h = 0;
+        op.path_buf.clearRetainingCapacity();
+        op.path2_buf.clearRetainingCapacity();
+        op.data_buf.clearRetainingCapacity();
+        op.stat_out = .{};
+        op.write_off = 0;
+        op.with_types = false;
+        op.is_mkdtemp = false;
+        op.sock_id = 0;
+        op.cancelled = false;
         if (!self.async_ops.append(self.arena, op)) {
-            self.arena.destroy(op);
+            self.releaseAsyncOp(op);
             return null;
         }
         return op;
@@ -2607,24 +2809,23 @@ pub const NodeGuest = struct {
             const idx = nid - NID_OVERLAPPED_BASE;
             if (idx >= self.ov_builtins.items.len) return .trap;
             const entry = self.ov_builtins.items[idx];
-            const w = self.arena.create(OverlappedWait) orelse return .trap;
-            w.* = .{};
+            const w = self.acquireOvWait() orelse return .trap;
             entry.call_fn(entry.ctx, rt, entry.op_id, args, &w.ov, &w.out_buf, w.out_buf.len, &w.result_kind);
 
             if (entry.is_async) {
                 const pref = JsPromise.alloc(&rt.heap) orelse {
-                    self.arena.destroy(w);
+                    self.releaseOvWait(w);
                     return .trap;
                 };
                 if ((@atomicLoad(u32, &w.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
                     const failed = (w.ov.@"error" != 0);
                     const val = if (failed) self.makeSystemError(w.ov.@"error", "overlapped", "") else self.decodeOverlappedResult(w);
-                    self.arena.destroy(w);
+                    self.releaseOvWait(w);
                     self.settlePromise(pref, !failed, val);
                 } else {
                     w.promise_ref = pref;
                     if (!self.ov_waits.append(self.arena, w)) {
-                        self.arena.destroy(w);
+                        self.releaseOvWait(w);
                         return .trap;
                     }
                 }
@@ -2635,7 +2836,7 @@ pub const NodeGuest = struct {
             if ((@atomicLoad(u32, &w.ov.flags, .acquire) & pal_abi.FLAG_COMPLETED) != 0) {
                 const failed = (w.ov.@"error" != 0);
                 const val = if (failed) self.makeSystemError(w.ov.@"error", "overlapped", "") else self.decodeOverlappedResult(w);
-                self.arena.destroy(w);
+                self.releaseOvWait(w);
                 if (failed) return rt.throwException(val);
                 out_val.* = val;
                 return .completed;
@@ -2643,7 +2844,7 @@ pub const NodeGuest = struct {
 
             w.async_state_id = rt.activeAsyncId();
             if (!self.ov_waits.append(self.arena, w)) {
-                self.arena.destroy(w);
+                self.releaseOvWait(w);
                 return .trap;
             }
             return .suspend_fiber;
@@ -3355,6 +3556,8 @@ pub const NodeGuest = struct {
                 const cid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const is_err = (args.len >= 2 and rt.isTruthy(args[1]));
                 const op = self.allocAsyncOp(.child_read) orelse return .trap;
+                op.sock_id = @intCast(cid);
+                op.with_types = is_err;
                 if (cid == 0 or cid >= self.children.len) {
                     op.ov.result_ext = 0;
                     op.ov.flags = pal_abi.FLAG_COMPLETED;
@@ -3368,6 +3571,40 @@ pub const NodeGuest = struct {
                     }
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
+                return .completed;
+            },
+            NID_PROC_CHILD_WRITE => {
+                const cid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
+                const op = self.allocAsyncOp(.child_write) orelse return .trap;
+                op.sock_id = @intCast(cid);
+                op.write_off = 0;
+                if (cid == 0 or cid >= self.children.len or self.children[cid].in_h == 0) {
+                    op.ov.@"error" = pal_abi.ERROR_BADF;
+                    op.ov.flags = pal_abi.FLAG_COMPLETED;
+                } else {
+                    if (args.len >= 2) {
+                        const b = crypto_host.bytesOf(rt, args[1], &op.data_buf);
+                        if (op.data_buf.items.len == 0 and b.len > 0) _ = op.data_buf.appendSlice(self.arena, b);
+                    }
+                    if (op.data_buf.items.len == 0) {
+                        op.ov.result_ext = 0;
+                        op.ov.flags = pal_abi.FLAG_COMPLETED;
+                    } else {
+                        self.abi.write(&op.ov, self.children[cid].in_h, op.data_buf.items.ptr, op.data_buf.items.len);
+                    }
+                }
+                out_val.* = DynVal.fromGcRef(op.promise_ref);
+                return .completed;
+            },
+            NID_PROC_CHILD_CLOSE_IN => {
+                const cid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
+                if (cid > 0 and cid < self.children.len and self.children[cid].in_h != 0) {
+                    self.abi.handle_close(self.children[cid].in_h);
+                    self.children[cid].in_h = 0;
+                    out_val.* = DynVal.true_val;
+                } else {
+                    out_val.* = DynVal.false_val;
+                }
                 return .completed;
             },
 
@@ -3387,12 +3624,11 @@ pub const NodeGuest = struct {
                         extra_arr = DynVal.fromGcRef(a);
                     }
                 }
-                const t = self.arena.create(PendingTimer) orelse return .trap;
                 const tid = self.next_timer_id;
                 self.next_timer_id += 1;
-                t.* = .{ .id = tid, .callback = args[0], .args_arr = extra_arr, .delay_ms = delay_ms, .repeating = repeating };
+                const t = self.acquireTimer(tid, args[0], extra_arr, delay_ms, repeating, false) orelse return .trap;
                 if (!self.timers.append(self.arena, t)) {
-                    self.arena.destroy(t);
+                    self.releaseTimer(t);
                     return .trap;
                 }
                 self.abi.timer_set(&t.ov, delay_ms);
@@ -3427,12 +3663,11 @@ pub const NodeGuest = struct {
                         extra_arr = DynVal.fromGcRef(a);
                     }
                 }
-                const t = self.arena.create(PendingTimer) orelse return .trap;
                 const tid = self.next_timer_id;
                 self.next_timer_id += 1;
-                t.* = .{ .id = tid, .callback = args[0], .args_arr = extra_arr, .is_immediate = true };
+                const t = self.acquireTimer(tid, args[0], extra_arr, 0, false, true) orelse return .trap;
                 if (!self.immediates.append(self.arena, t)) {
-                    self.arena.destroy(t);
+                    self.releaseTimer(t);
                     return .trap;
                 }
                 out_val.* = DynVal.fromInt32(@intCast(tid));
@@ -4066,7 +4301,7 @@ pub const NodeGuest = struct {
                     const cb = t.callback;
                     const aa = t.args_arr;
                     const was_cancelled = t.cancelled;
-                    self.arena.destroy(t);
+                    self.releaseTimer(t);
                     if (was_cancelled) continue;
                     self.invokeWithArgsArr(cb, aa);
                     if (self.exited) return .exited;
@@ -4078,7 +4313,7 @@ pub const NodeGuest = struct {
                 while (i < self.timers.items.len) {
                     const t = self.timers.items[i];
                     if (t.cancelled) {
-                        self.arena.destroy(t);
+                        self.releaseTimer(t);
                         self.timers.items[i] = self.timers.items[self.timers.items.len - 1];
                         self.timers.items.len -= 1;
                         continue;
@@ -4091,7 +4326,7 @@ pub const NodeGuest = struct {
                             t.ov = .{};
                             self.abi.timer_set(&t.ov, t.delay_ms);
                         } else {
-                            self.arena.destroy(t);
+                            self.releaseTimer(t);
                             self.timers.items[i] = self.timers.items[self.timers.items.len - 1];
                             self.timers.items.len -= 1;
                         }
@@ -4329,6 +4564,27 @@ pub const NodeGuest = struct {
                 self.script_ov = .{};
                 self.startStdinRead(&self.script_ov, &self.script_chunk);
                 return .suspended;
+            },
+            .reading_stdin_script => {
+                const flags = @atomicLoad(u32, &self.script_ov.flags, .acquire);
+                if ((flags & pal_abi.FLAG_COMPLETED) == 0) return .suspended;
+                const n: usize = if (self.script_ov.@"error" == 0) @intCast(@min(self.script_ov.result_ext, self.script_chunk.len)) else 0;
+                if (n > 0) {
+                    _ = self.script_src.appendSlice(self.arena, self.script_chunk[0..n]);
+                    self.script_ov = .{};
+                    self.startStdinRead(&self.script_ov, &self.script_chunk);
+                    return .yielded;
+                }
+                var body = self.script_src.items;
+                if (body.len == 0) {
+                    self.finishExit(0);
+                    return .exited;
+                }
+                if (body.len >= 2 and body[0] == '#' and body[1] == '!') {
+                    if (std.mem.indexOfScalar(u8, body, '\n')) |nl| body = body[nl + 1 ..];
+                }
+                self.beginEvalSource(body);
+                return if (self.exited) .exited else .yielded;
             },
             .uninit, .exited => return .exited,
         }
@@ -4976,4 +5232,246 @@ test "NodeGuest multi-tick async resumability across nested JS calls, eval, time
     try std.testing.expect(std.mem.indexOf(u8, ov_out, "ca=OV:A\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, ov_out, "cb=OV:B\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, ov_out, "prom=OV:P\n") != null);
+
+    // 3. Inline fast-path pool reuse: 5,000 inline-completed generic Overlapped calls
+    // must allocate exactly ONE pinned `OverlappedWait` slot!
+    const InlineOvHost = struct {
+        fn onCall(
+            _: ?*anyopaque,
+            rt: *js_runtime.JsRuntime,
+            _: u32,
+            args: []const DynVal,
+            ov: *pal_abi.Overlapped,
+            _: [*]u8,
+            _: usize,
+            out_kind: *OverlappedResultKind,
+        ) void {
+            const x: i32 = if (args.len >= 1) @intFromFloat(rt.toNumber(args[0])) else 0;
+            out_kind.* = .i32_val;
+            ov.@"error" = 0;
+            ov.result_ext = @as(u32, @bitCast(x + 1));
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+    };
+    SlowPal.out_len = 0;
+    SlowPal.err_len = 0;
+    const guest_fast = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 4 * 1024 * 1024).?;
+    defer guest_fast.deinit();
+    try std.testing.expect(guest_fast.registerOverlappedSync("__incInline", 1, null, InlineOvHost.onCall));
+    const fast_js =
+        \\let s = 0;
+        \\for (let i = 0; i < 5000; i++) s = __incInline(s);
+        \\console.log('fast=' + s);
+    ;
+    const fast_argv = [_][]const u8{ "node", "-e", fast_js };
+    guest_fast.start(&fast_argv, &.{});
+    var fast_steps: u32 = 0;
+    while (!guest_fast.exited and fast_steps < 500) : (fast_steps += 1) {
+        _ = guest_fast.step(100_000);
+    }
+    try std.testing.expectEqual(@as(i32, 0), guest_fast.exit_code);
+    try std.testing.expectEqualStrings("fast=5000\n", SlowPal.out_buf[0..SlowPal.out_len]);
+    try std.testing.expectEqual(@as(u32, 1), guest_fast.ov_wait_allocs);
+
+    // 4. Piped non-TTY stdin script execution (`echo 'console.log(6*7)' | node`)
+    const StdinFeed = struct {
+        data: []const u8 = "console.log('piped=' + (6 * 7));\n",
+        off: usize = 0,
+        fn read(ctx: ?*anyopaque, ov: *pal_abi.Overlapped, buf: []u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const rem = self.data.len - self.off;
+            const n = @min(rem, buf.len);
+            if (n > 0) {
+                @memcpy(buf[0..n], self.data[self.off .. self.off + n]);
+                self.off += n;
+            }
+            ov.@"error" = 0;
+            ov.result_ext = n;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+            return true;
+        }
+    };
+    SlowPal.out_len = 0;
+    SlowPal.err_len = 0;
+    const guest_stdin = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 4 * 1024 * 1024).?;
+    defer guest_stdin.deinit();
+    var feed: StdinFeed = .{};
+    guest_stdin.stdin_ctx = &feed;
+    guest_stdin.stdin_read_fn = StdinFeed.read;
+    guest_stdin.stdin_is_tty = false;
+    const bare_argv = [_][]const u8{"node"};
+    guest_stdin.start(&bare_argv, &.{});
+    var s_steps: u32 = 0;
+    while (!guest_stdin.exited and s_steps < 500) : (s_steps += 1) {
+        _ = guest_stdin.step(100_000);
+    }
+    try std.testing.expectEqual(@as(i32, 0), guest_stdin.exit_code);
+    try std.testing.expectEqualStrings("piped=42\n", SlowPal.out_buf[0..SlowPal.out_len]);
+
+    // 5. Writable `cp.stdin` (`NID_PROC_CHILD_WRITE` + `NID_PROC_CHILD_CLOSE_IN`)
+    const ChildEchoPal = struct {
+        var out_buf: [4096]u8 = undefined;
+        var out_len: usize = 0;
+        var err_buf: [4096]u8 = undefined;
+        var err_len: usize = 0;
+
+        var pipe_buf: [1024]u8 = undefined;
+        var pipe_w: usize = 0;
+        var pipe_r: usize = 0;
+        var stdin_closed: bool = false;
+        var pending_read_ov: ?*pal_abi.Overlapped = null;
+        var pending_read_ptr: [*]u8 = undefined;
+        var pending_read_cap: usize = 0;
+        var pending_wait_ov: ?*pal_abi.Overlapped = null;
+
+        fn reset() void {
+            out_len = 0;
+            err_len = 0;
+            pipe_w = 0;
+            pipe_r = 0;
+            stdin_closed = false;
+            pending_read_ov = null;
+            pending_wait_ov = null;
+        }
+
+        fn completeOv(ov: *pal_abi.Overlapped, err_code: u32, res_ext: u64) void {
+            ov.@"error" = err_code;
+            ov.result_ext = res_ext;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+
+        fn flushPending() void {
+            if (pending_read_ov) |ov| {
+                const avail = pipe_w - pipe_r;
+                if (avail > 0) {
+                    const n = @min(avail, pending_read_cap);
+                    @memcpy(pending_read_ptr[0..n], pipe_buf[pipe_r .. pipe_r + n]);
+                    pipe_r += n;
+                    pending_read_ov = null;
+                    completeOv(ov, 0, n);
+                } else if (stdin_closed) {
+                    pending_read_ov = null;
+                    completeOv(ov, 0, 0);
+                }
+            }
+            if (stdin_closed) {
+                if (pending_wait_ov) |wov| {
+                    pending_wait_ov = null;
+                    completeOv(wov, 0, 0);
+                }
+            }
+        }
+
+        fn spawn(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize) callconv(pal_abi.pal_cc) void {
+            const sov: *pal_abi.ProcessSpawnOverlapped = @fieldParentPtr("header", ov);
+            sov.child_handle = 300;
+            sov.pty_handle = 0;
+            sov.in_handle = 301;
+            sov.out_handle = 302;
+            sov.err_handle = 303;
+            completeOv(ov, 0, 300);
+        }
+
+        fn write(ov: *pal_abi.Overlapped, h: u64, ptr: [*]const u8, len: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 1) {
+                const n = @min(len, out_buf.len - out_len);
+                @memcpy(out_buf[out_len .. out_len + n], ptr[0..n]);
+                out_len += n;
+                completeOv(ov, 0, n);
+                return;
+            }
+            if (h == 2) {
+                const n = @min(len, err_buf.len - err_len);
+                @memcpy(err_buf[err_len .. err_len + n], ptr[0..n]);
+                err_len += n;
+                completeOv(ov, 0, n);
+                return;
+            }
+            if (h == 301) {
+                const n = @min(len, pipe_buf.len - pipe_w);
+                @memcpy(pipe_buf[pipe_w .. pipe_w + n], ptr[0..n]);
+                pipe_w += n;
+                completeOv(ov, 0, n);
+                flushPending();
+                return;
+            }
+            completeOv(ov, pal_abi.ERROR_BADF, 0);
+        }
+
+        fn read(ov: *pal_abi.Overlapped, h: u64, ptr: [*]u8, len: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 303) {
+                completeOv(ov, 0, 0);
+                return;
+            }
+            if (h == 302) {
+                const avail = pipe_w - pipe_r;
+                if (avail > 0) {
+                    const n = @min(avail, len);
+                    @memcpy(ptr[0..n], pipe_buf[pipe_r .. pipe_r + n]);
+                    pipe_r += n;
+                    completeOv(ov, 0, n);
+                    return;
+                }
+                if (stdin_closed) {
+                    completeOv(ov, 0, 0);
+                    return;
+                }
+                pending_read_ov = ov;
+                pending_read_ptr = ptr;
+                pending_read_cap = len;
+                return;
+            }
+            completeOv(ov, pal_abi.ERROR_BADF, 0);
+        }
+
+        fn wait(ov: *pal_abi.Overlapped, h: u64) callconv(pal_abi.pal_cc) void {
+            if (h == 300) {
+                if (stdin_closed) {
+                    completeOv(ov, 0, 0);
+                } else {
+                    pending_wait_ov = ov;
+                }
+                return;
+            }
+            completeOv(ov, pal_abi.ERROR_BADF, 0);
+        }
+
+        fn close(h: u64) callconv(pal_abi.pal_cc) void {
+            if (h == 301) {
+                stdin_closed = true;
+                flushPending();
+            }
+        }
+    };
+
+    ChildEchoPal.reset();
+    var child_abi = abi;
+    child_abi.process_spawn = ChildEchoPal.spawn;
+    child_abi.write = ChildEchoPal.write;
+    child_abi.read = ChildEchoPal.read;
+    child_abi.process_wait = ChildEchoPal.wait;
+    child_abi.handle_close = ChildEchoPal.close;
+
+    const guest_cp = NodeGuest.init(&arena, &child_abi, arena_mod.TestBacking.vtable(), 4 * 1024 * 1024).?;
+    defer guest_cp.deinit();
+
+    const cp_js =
+        \\const { spawn } = require('child_process');
+        \\const cp = spawn('/bin/sh', ['-c', 'cat'], { stdio: ['pipe', 'pipe', 'pipe'] });
+        \\let got = '';
+        \\cp.stdout.on('data', (c) => { got += c.toString('utf8'); });
+        \\cp.on('close', (code) => { console.log('got=' + got.trim() + ':code=' + code); });
+        \\cp.stdin.write('hello-');
+        \\cp.stdin.end('from-cp-stdin\n');
+    ;
+    const cp_argv = [_][]const u8{ "node", "-e", cp_js };
+    guest_cp.start(&cp_argv, &.{});
+    var cp_steps: u32 = 0;
+    while (!guest_cp.exited and cp_steps < 500) : (cp_steps += 1) {
+        _ = guest_cp.step(100_000);
+        ChildEchoPal.flushPending();
+    }
+    try std.testing.expectEqual(@as(i32, 0), guest_cp.exit_code);
+    try std.testing.expectEqualStrings("got=hello-from-cp-stdin:code=0\n", ChildEchoPal.out_buf[0..ChildEchoPal.out_len]);
+    try std.testing.expect(ChildEchoPal.stdin_closed);
 }
