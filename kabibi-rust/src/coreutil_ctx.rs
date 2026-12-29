@@ -1,229 +1,97 @@
-//! Isolated, strictly async execution context for in-process coreutils rewritten
-//! by `mohabbat/rustast` (`&CoreutilCtx` + typed `CoreutilExit`).
-//!
-//! Uses interior mutability (`RefCell`) so callers pass a shared `&CoreutilCtx`
-//! reference without borrow-checker conflicts on nested calls (`f(ctx, g(ctx))`).
-//! Never hold a `Ref` / `RefMut` borrow across an `.await` point.
+//! Live in-process coreutils execution bridge backed by `rustast`-rewritten
+//! `kabibi-coreutils` (`&CoreutilCtx` + typed `CoreutilExit`).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::fmt;
-use std::io::{self, AsyncRead, AsyncWrite};
-use std::path::PathBuf;
+#[allow(unused_imports)]
+pub use kabibi_coreutils::{CoreutilCtx, CoreutilExit, SUPPORTED_COMMANDS, dispatch};
 
-/// Typed exit signal produced by `rustast`-rewritten `std::process::exit(code)` sites.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CoreutilExit(pub i32);
-
-impl CoreutilExit {
-    /// Returns the numeric process exit code.
-    pub const fn code(self) -> i32 {
-        self.0
+/// Executes a `rustast`-coloured in-process coreutil against `ctx`, catching typed
+/// `CoreutilExit(code)` returns without terminating the host process.
+pub async fn run_in_process(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> Option<i32> {
+    match dispatch(ctx, name, argv).await {
+        Ok(code) => code,
+        Err(CoreutilExit(code)) => Some(code),
     }
 }
 
-impl fmt::Display for CoreutilExit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "coreutil exited with code {}", self.0)
+/// If `cmd` is a simple, shell-metacharacter-free invocation of a supported in-process
+/// coreutil, returns `(cmd_name, args)`. Otherwise returns `None` so Hourglass `/bin/sh`
+/// handles pipelines, redirections, quoting, and variable expansion.
+pub fn parse_simple_coreutil(cmd: &str) -> Option<(String, Vec<String>)> {
+    if cmd.contains(['|', '>', '<', ';', '&', '$', '`', '"', '\'', '\\', '(', ')', '*', '?']) {
+        return None;
     }
+    let mut parts = cmd.split_whitespace();
+    let name = parts.next()?;
+    if !SUPPORTED_COMMANDS.contains(&name) {
+        return None;
+    }
+    let args: Vec<String> = parts.map(ToString::to_string).collect();
+    Some((name.to_string(), args))
 }
 
-/// Environment lookup error returned by [`CoreutilCtx::var`], mirroring `std::env::VarError`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VarError {
-    /// The variable was not present in this context's environment map.
-    NotPresent,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
 
-impl fmt::Display for VarError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotPresent => f.write_str("environment variable not found"),
-        }
-    }
-}
+    #[test]
+    fn test_coreutils_double_invocation_subshell_isolation_and_typed_exit() {
+        std::spawn!(async {
+            let mut env = HashMap::new();
+            env.insert(String::from("GREETING"), String::from("hello"));
+            let parent = CoreutilCtx::new(Vec::new(), "/workspace", env);
 
-/// Asynchronous handle to a [`CoreutilCtx`]'s isolated stdin stream.
-pub struct CtxStdin<'a>(&'a CoreutilCtx);
+            // Double invocation: echo twice with distinct args must not leak state.
+            let c1 = run_in_process(&parent, "echo", &[String::from("alpha"), String::from("beta")]).await;
+            assert_eq!(c1, Some(0));
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "alpha beta\n");
 
-/// Asynchronous handle to a [`CoreutilCtx`]'s isolated stdout stream.
-pub struct CtxStdout<'a>(&'a CoreutilCtx);
+            let c2 = run_in_process(&parent, "echo", &[String::from("-n"), String::from("gamma")]).await;
+            assert_eq!(c2, Some(0));
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "gamma");
 
-/// Asynchronous handle to a [`CoreutilCtx`]'s isolated stderr stream.
-pub struct CtxStderr<'a>(&'a CoreutilCtx);
+            // Subshell isolation: child mutates cwd & env without touching parent.
+            let child = parent.fork_snapshot(Vec::new());
+            let _ = child.set_current_dir("/workspace/sub");
+            child.set_var("GREETING", "subshell");
 
-impl AsyncRead for CtxStdin<'_> {
-    async fn read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        let mut src = self.0.stdin_buf.borrow_mut();
-        if src.is_empty() {
-            return (Ok(0), buf);
-        }
-        let n = src.len();
-        buf.extend_from_slice(&src);
-        src.clear();
-        (Ok(n), buf)
-    }
-}
+            assert_eq!(run_in_process(&child, "pwd", &[]).await, Some(0));
+            assert_eq!(String::from_utf8_lossy(&child.take_stdout()), "/workspace/sub\n");
 
-impl AsyncWrite for CtxStdout<'_> {
-    async fn write(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        let n = buf.len();
-        self.0.stdout_buf.borrow_mut().extend_from_slice(&buf);
-        (Ok(n), buf)
-    }
+            assert_eq!(run_in_process(&parent, "pwd", &[]).await, Some(0));
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "/workspace\n");
 
-    async fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+            assert_eq!(run_in_process(&child, "env", &[String::from("GREETING")]).await, Some(0));
+            assert_eq!(String::from_utf8_lossy(&child.take_stdout()), "subshell\n");
 
-impl AsyncWrite for CtxStderr<'_> {
-    async fn write(&mut self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        let n = buf.len();
-        self.0.stderr_buf.borrow_mut().extend_from_slice(&buf);
-        (Ok(n), buf)
-    }
+            assert_eq!(run_in_process(&parent, "env", &[String::from("GREETING")]).await, Some(0));
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "hello\n");
 
-    async fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+            // Typed CoreutilExit: `std::process::exit(1)` inside `env MISSING` returns `Some(1)`
+            // cleanly without aborting the process.
+            assert_eq!(
+                run_in_process(&parent, "env", &[String::from("NO_SUCH_VAR")]).await,
+                Some(1)
+            );
 
-/// Captured environment, working directory, arguments, and stdio streams for a single
-/// concurrent coreutil or subshell invocation.
-#[derive(Debug, Default)]
-pub struct CoreutilCtx {
-    args: Vec<String>,
-    cwd: RefCell<PathBuf>,
-    env: RefCell<HashMap<String, String>>,
-    stdin_buf: RefCell<Vec<u8>>,
-    stdout_buf: RefCell<Vec<u8>>,
-    stderr_buf: RefCell<Vec<u8>>,
-}
+            // Pure string utilities rewritten via rustast.
+            assert_eq!(
+                run_in_process(&parent, "tr", &[String::from("abc"), String::from("XYZ"), String::from("cab")]).await,
+                Some(0)
+            );
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "ZXY\n");
 
-impl CoreutilCtx {
-    /// Creates a new isolated context with explicit `args`, `cwd`, and `env`.
-    pub fn new(args: Vec<String>, cwd: impl Into<PathBuf>, env: HashMap<String, String>) -> Self {
-        Self {
-            args,
-            cwd: RefCell::new(cwd.into()),
-            env: RefCell::new(env),
-            stdin_buf: RefCell::new(Vec::new()),
-            stdout_buf: RefCell::new(Vec::new()),
-            stderr_buf: RefCell::new(Vec::new()),
-        }
-    }
+            assert_eq!(
+                run_in_process(&parent, "basename", &[String::from("/a/b/file.rs"), String::from(".rs")]).await,
+                Some(0)
+            );
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "file\n");
 
-    /// Creates an isolated child/subshell clone with independent mutable state.
-    pub fn fork_snapshot(&self, new_args: Vec<String>) -> Self {
-        Self {
-            args: new_args,
-            cwd: RefCell::new(self.cwd.borrow().clone()),
-            env: RefCell::new(self.env.borrow().clone()),
-            stdin_buf: RefCell::new(Vec::new()),
-            stdout_buf: RefCell::new(Vec::new()),
-            stderr_buf: RefCell::new(Vec::new()),
-        }
-    }
-
-    /// Returns an `AsyncRead` handle to this context's isolated stdin stream.
-    pub const fn stdin(&self) -> CtxStdin<'_> {
-        CtxStdin(self)
-    }
-
-    /// Returns an `AsyncWrite` handle to this context's isolated stdout stream.
-    pub const fn stdout(&self) -> CtxStdout<'_> {
-        CtxStdout(self)
-    }
-
-    /// Returns an `AsyncWrite` handle to this context's isolated stderr stream.
-    pub const fn stderr(&self) -> CtxStderr<'_> {
-        CtxStderr(self)
-    }
-
-    /// Replaces the buffered stdin bytes for this invocation.
-    pub fn set_stdin(&self, bytes: Vec<u8>) {
-        *self.stdin_buf.borrow_mut() = bytes;
-    }
-
-    /// Takes the accumulated stdout bytes produced by this invocation.
-    pub fn take_stdout(&self) -> Vec<u8> {
-        core::mem::take(&mut *self.stdout_buf.borrow_mut())
-    }
-
-    /// Takes the accumulated stderr bytes produced by this invocation.
-    pub fn take_stderr(&self) -> Vec<u8> {
-        core::mem::take(&mut *self.stderr_buf.borrow_mut())
-    }
-
-    /// Returns an owned iterator over this invocation's CLI arguments.
-    pub fn args(&self) -> std::vec::IntoIter<String> {
-        self.args.clone().into_iter()
-    }
-
-    /// Looks up an environment variable in this context's isolated map.
-    pub fn var(&self, key: &str) -> Result<String, VarError> {
-        self.env.borrow().get(key).cloned().ok_or(VarError::NotPresent)
-    }
-
-    /// Looks up an environment variable returning `Option<String>`.
-    pub fn var_os(&self, key: &str) -> Option<String> {
-        self.env.borrow().get(key).cloned()
-    }
-
-    /// Returns a snapshot of all environment variables in this context.
-    pub fn vars(&self) -> std::vec::IntoIter<(String, String)> {
-        let items: Vec<(String, String)> = self
-            .env
-            .borrow()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        items.into_iter()
-    }
-
-    /// Sets an environment variable in this context without mutating global state.
-    pub fn set_var(&self, key: impl Into<String>, value: impl Into<String>) {
-        self.env.borrow_mut().insert(key.into(), value.into());
-    }
-
-    /// Removes an environment variable from this context.
-    pub fn remove_var(&self, key: &str) {
-        self.env.borrow_mut().remove(key);
-    }
-
-    /// Returns this context's isolated current working directory as a `PathBuf`.
-    pub fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.cwd.borrow().clone())
-    }
-
-    /// Updates this context's isolated current working directory.
-    pub fn set_current_dir(&self, path: impl Into<PathBuf>) -> io::Result<()> {
-        *self.cwd.borrow_mut() = path.into();
-        Ok(())
-    }
-
-    /// Writes formatted text to this context's stdout buffer asynchronously.
-    pub async fn print(&self, args: fmt::Arguments<'_>) {
-        let text = format!("{args}");
-        self.stdout_buf.borrow_mut().extend_from_slice(text.as_bytes());
-    }
-
-    /// Writes formatted text followed by a newline to this context's stdout buffer.
-    pub async fn println(&self, args: fmt::Arguments<'_>) {
-        let text = format!("{args}\n");
-        self.stdout_buf.borrow_mut().extend_from_slice(text.as_bytes());
-    }
-
-    /// Writes formatted text to this context's stderr buffer asynchronously.
-    pub async fn eprint(&self, args: fmt::Arguments<'_>) {
-        let text = format!("{args}");
-        self.stderr_buf.borrow_mut().extend_from_slice(text.as_bytes());
-    }
-
-    /// Writes formatted text followed by a newline to this context's stderr buffer.
-    pub async fn eprintln(&self, args: fmt::Arguments<'_>) {
-        let text = format!("{args}\n");
-        self.stderr_buf.borrow_mut().extend_from_slice(text.as_bytes());
+            assert_eq!(
+                run_in_process(&parent, "dirname", &[String::from("/a/b/file.rs")]).await,
+                Some(0)
+            );
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "/a/b\n");
+        });
     }
 }

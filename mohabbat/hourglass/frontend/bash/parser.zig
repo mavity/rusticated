@@ -26,6 +26,8 @@ pub const RedirKind = enum(u8) {
     err_trunc = 3, // 2>
     err_append = 4, // 2>>
     err_to_out = 5, // 2>&1
+    heredoc = 6, // <<EOF (expand vars)
+    heredoc_literal = 7, // <<'EOF' (no expansion)
 };
 
 pub const Redir = struct {
@@ -57,6 +59,22 @@ pub const CmdKind = enum(u8) {
     for_stmt = 3,
     subshell = 4,
     group = 5,
+    func_def = 6,
+    case_stmt = 7,
+    arith_cmd = 8,
+};
+
+pub const CaseArm = struct {
+    patterns: arena_mod.PalVec([]const u8) = .{},
+    body: ?*List = null,
+
+    pub fn deinit(self: *CaseArm, arena: *arena_mod.PalArena) void {
+        self.patterns.deinit(arena);
+        if (self.body) |b| {
+            b.deinit(arena);
+            arena.destroy(b);
+        }
+    }
 };
 
 pub const Command = struct {
@@ -69,10 +87,17 @@ pub const Command = struct {
     for_var: []const u8 = &.{},
     for_words: arena_mod.PalVec([]const u8) = .{},
     is_until: bool = false,
+    func_name: []const u8 = &.{},
+    func_body_src: []const u8 = &.{},
+    case_word: []const u8 = &.{},
+    case_arms: arena_mod.PalVec(CaseArm) = .{},
+    arith_expr: []const u8 = &.{},
 
     pub fn deinit(self: *Command, arena: *arena_mod.PalArena) void {
         self.simple.deinit(arena);
         self.for_words.deinit(arena);
+        for (self.case_arms.items) |*arm| arm.deinit(arena);
+        self.case_arms.deinit(arena);
         if (self.cond) |l| {
             l.deinit(arena);
             arena.destroy(l);
@@ -146,6 +171,7 @@ pub const Parser = struct {
     cur: Token,
     incomplete_hit: bool = false,
     syntax_err: bool = false,
+    heredoc_resume_pos: ?usize = null,
 
     pub fn init(arena: *arena_mod.PalArena, src: []const u8) Parser {
         var l = lex_mod.Lexer.init(src);
@@ -155,6 +181,12 @@ pub const Parser = struct {
 
     fn advance(self: *Parser) Token {
         const prev = self.cur;
+        if (prev.kind == .newline) {
+            if (self.heredoc_resume_pos) |rpos| {
+                self.lex.pos = rpos;
+                self.heredoc_resume_pos = null;
+            }
+        }
         self.cur = self.lex.next();
         if (self.cur.kind == .unterminated) self.incomplete_hit = true;
         return prev;
@@ -169,7 +201,7 @@ pub const Parser = struct {
     }
 
     fn isListTerminator(self: *const Parser) bool {
-        if (self.cur.kind == .eof or self.cur.kind == .rparen or self.cur.kind == .unterminated) return true;
+        if (self.cur.kind == .eof or self.cur.kind == .rparen or self.cur.kind == .dsemi or self.cur.kind == .unterminated) return true;
         if (self.cur.kind == .word) {
             return std.mem.eql(u8, self.cur.text, "then") or
                 std.mem.eql(u8, self.cur.text, "elif") or
@@ -177,6 +209,7 @@ pub const Parser = struct {
                 std.mem.eql(u8, self.cur.text, "fi") or
                 std.mem.eql(u8, self.cur.text, "do") or
                 std.mem.eql(u8, self.cur.text, "done") or
+                std.mem.eql(u8, self.cur.text, "esac") or
                 std.mem.eql(u8, self.cur.text, "}");
         }
         return false;
@@ -293,12 +326,216 @@ pub const Parser = struct {
             self.incomplete_hit = true;
             return null;
         }
-        if (self.cur.kind == .lparen) return self.parseSubshell();
+        if (self.cur.kind == .lparen) {
+            // Distinguish `(( arith ))` from `( subshell )` when the second `(` immediately follows.
+            if (self.lex.pos < self.lex.src.len and self.lex.src[self.lex.pos] == '(') {
+                return self.parseArithCmd();
+            }
+            return self.parseSubshell();
+        }
         if (self.isWord("{")) return self.parseGroup();
         if (self.isWord("if")) return self.parseIf();
         if (self.isWord("while")) return self.parseWhile(false);
         if (self.isWord("until")) return self.parseWhile(true);
         if (self.isWord("for")) return self.parseFor();
+        if (self.isWord("case")) return self.parseCase();
+        if (self.isWord("function")) return self.parseFuncKeyword();
+        return self.parseSimpleOrFunc();
+    }
+
+    fn parseArithCmd(self: *Parser) ?*Command {
+        // Consume first `(` (already in `self.cur`), then second `(` in `self.lex`.
+        const start = self.lex.pos + 1;
+        var pos = start;
+        var depth: usize = 0;
+        while (pos + 1 < self.lex.src.len) : (pos += 1) {
+            if (self.lex.src[pos] == '(') {
+                depth += 1;
+            } else if (self.lex.src[pos] == ')') {
+                if (depth == 0 and self.lex.src[pos + 1] == ')') {
+                    const expr = self.lex.src[start..pos];
+                    self.lex.pos = pos + 2;
+                    self.cur = self.lex.next();
+                    const cmd = self.arena.create(Command) orelse return null;
+                    cmd.* = .{ .kind = .arith_cmd, .arith_expr = expr };
+                    return cmd;
+                }
+                if (depth > 0) depth -= 1;
+            }
+        }
+        self.incomplete_hit = true;
+        return null;
+    }
+
+    fn parseCase(self: *Parser) ?*Command {
+        _ = self.advance(); // 'case'
+        if (self.cur.kind != .word) {
+            if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+            return null;
+        }
+        const word = self.advance().text;
+        self.skipNewlines();
+        if (!self.isWord("in")) {
+            if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+            return null;
+        }
+        _ = self.advance(); // 'in'
+        self.skipNewlines();
+
+        var arms: arena_mod.PalVec(CaseArm) = .{};
+        while (!self.isWord("esac")) {
+            if (self.cur.kind == .eof or self.cur.kind == .unterminated) {
+                self.incomplete_hit = true;
+                for (arms.items) |*a| a.deinit(self.arena);
+                arms.deinit(self.arena);
+                return null;
+            }
+            if (self.cur.kind == .lparen) _ = self.advance(); // optional leading '('
+            var arm: CaseArm = .{};
+            while (true) {
+                if (self.cur.kind != .word) {
+                    self.syntax_err = true;
+                    arm.deinit(self.arena);
+                    for (arms.items) |*a| a.deinit(self.arena);
+                    arms.deinit(self.arena);
+                    return null;
+                }
+                if (!arm.patterns.append(self.arena, self.advance().text)) {
+                    arm.deinit(self.arena);
+                    for (arms.items) |*a| a.deinit(self.arena);
+                    arms.deinit(self.arena);
+                    return null;
+                }
+                if (self.cur.kind == .pipe) {
+                    _ = self.advance();
+                    continue;
+                }
+                break;
+            }
+            if (self.cur.kind != .rparen) {
+                if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+                arm.deinit(self.arena);
+                for (arms.items) |*a| a.deinit(self.arena);
+                arms.deinit(self.arena);
+                return null;
+            }
+            _ = self.advance(); // ')'
+            self.skipNewlines();
+            const body_list = self.parseList() orelse {
+                arm.deinit(self.arena);
+                for (arms.items) |*a| a.deinit(self.arena);
+                arms.deinit(self.arena);
+                return null;
+            };
+            const body_ptr = self.arena.create(List) orelse {
+                var tb = body_list;
+                tb.deinit(self.arena);
+                arm.deinit(self.arena);
+                for (arms.items) |*a| a.deinit(self.arena);
+                arms.deinit(self.arena);
+                return null;
+            };
+            body_ptr.* = body_list;
+            arm.body = body_ptr;
+            if (!arms.append(self.arena, arm)) {
+                arm.deinit(self.arena);
+                for (arms.items) |*a| a.deinit(self.arena);
+                arms.deinit(self.arena);
+                return null;
+            }
+            if (self.cur.kind == .dsemi) _ = self.advance();
+            self.skipNewlines();
+        }
+        _ = self.advance(); // 'esac'
+
+        const cmd = self.arena.create(Command) orelse {
+            for (arms.items) |*a| a.deinit(self.arena);
+            arms.deinit(self.arena);
+            return null;
+        };
+        cmd.* = .{ .kind = .case_stmt, .case_word = word, .case_arms = arms };
+        return cmd;
+    }
+
+    fn parseFuncKeyword(self: *Parser) ?*Command {
+        _ = self.advance(); // 'function'
+        if (self.cur.kind != .word) {
+            if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+            return null;
+        }
+        const name = self.advance().text;
+        if (self.cur.kind == .lparen) {
+            _ = self.advance();
+            if (self.cur.kind != .rparen) {
+                self.syntax_err = true;
+                return null;
+            }
+            _ = self.advance();
+        }
+        return self.parseFuncBody(name);
+    }
+
+    fn parseFuncBody(self: *Parser, name: []const u8) ?*Command {
+        self.skipNewlines();
+        if (!self.isWord("{")) {
+            if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+            return null;
+        }
+        // Capture the raw source slice inside `{ ... }` so the function body can be
+        // stored in `ShellEnv.funcs` and re-parsed on invocation with zero AST cloning.
+        const body_start = self.lex.pos;
+        var depth: usize = 1;
+        _ = self.advance(); // consume '{'
+        var body_end = body_start;
+        while (depth > 0) {
+            if (self.cur.kind == .eof or self.cur.kind == .unterminated) {
+                self.incomplete_hit = true;
+                return null;
+            }
+            if (self.isWord("{")) {
+                depth += 1;
+                _ = self.advance();
+            } else if (self.isWord("}")) {
+                depth -= 1;
+                if (depth == 0) {
+                    body_end = @intFromPtr(self.cur.text.ptr) - @intFromPtr(self.lex.src.ptr);
+                    _ = self.advance();
+                    break;
+                }
+                _ = self.advance();
+            } else {
+                _ = self.advance();
+            }
+        }
+        const body_src = if (body_end >= body_start and body_end <= self.lex.src.len)
+            self.lex.src[body_start..body_end]
+        else
+            &.{};
+        const cmd = self.arena.create(Command) orelse return null;
+        cmd.* = .{
+            .kind = .func_def,
+            .func_name = name,
+            .func_body_src = body_src,
+        };
+        return cmd;
+    }
+
+    fn parseSimpleOrFunc(self: *Parser) ?*Command {
+        if (self.cur.kind == .word and !self.isListTerminator()) {
+            // Peek ahead for `name()` without disturbing state if not a function definition.
+            const saved_lex = self.lex;
+            const saved_cur = self.cur;
+            const maybe_name = self.advance().text;
+            if (self.cur.kind == .lparen) {
+                _ = self.advance();
+                if (self.cur.kind == .rparen) {
+                    _ = self.advance();
+                    return self.parseFuncBody(maybe_name);
+                }
+            }
+            self.lex = saved_lex;
+            self.cur = saved_cur;
+        }
         return self.parseSimple();
     }
 
@@ -516,6 +753,71 @@ pub const Parser = struct {
                     const target = self.advance().text;
                     saw_any = true;
                     if (!cmd.simple.redirs.append(self.arena, .{ .kind = rk, .target = target })) {
+                        cmd.deinit(self.arena);
+                        self.arena.destroy(cmd);
+                        return null;
+                    }
+                },
+                .redir_heredoc, .redir_heredoc_strip => {
+                    const strip_tabs = self.cur.kind == .redir_heredoc_strip;
+                    _ = self.advance();
+                    if (self.cur.kind != .word) {
+                        if (self.cur.kind == .eof) self.incomplete_hit = true else self.syntax_err = true;
+                        cmd.deinit(self.arena);
+                        self.arena.destroy(cmd);
+                        return null;
+                    }
+                    const delim_raw = self.advance().text;
+                    const quoted = (delim_raw.len >= 2 and
+                        ((delim_raw[0] == '\'' and delim_raw[delim_raw.len - 1] == '\'') or
+                            (delim_raw[0] == '"' and delim_raw[delim_raw.len - 1] == '"')));
+                    const delim = if (quoted) delim_raw[1 .. delim_raw.len - 1] else delim_raw;
+
+                    // Locate the body starting after the next newline (or after a prior heredoc on this line).
+                    const scan_from = if (self.heredoc_resume_pos) |rp|
+                        rp
+                    else if (self.cur.kind == .newline)
+                        self.lex.pos
+                    else blk: {
+                        const nl_rel = std.mem.indexOfScalar(u8, self.lex.src[self.lex.pos..], '\n') orelse {
+                            self.incomplete_hit = true;
+                            cmd.deinit(self.arena);
+                            self.arena.destroy(cmd);
+                            return null;
+                        };
+                        break :blk self.lex.pos + nl_rel + 1;
+                    };
+
+                    var line_start = scan_from;
+                    var body_end: ?usize = null;
+                    var next_resume: usize = self.lex.src.len;
+                    while (line_start <= self.lex.src.len) {
+                        const rem = self.lex.src[line_start..];
+                        const nl_idx = std.mem.indexOfScalar(u8, rem, '\n');
+                        const raw_line = if (nl_idx) |idx| rem[0..idx] else rem;
+                        const clean_line = std.mem.trimEnd(u8, raw_line, "\r");
+                        const cmp_line = if (strip_tabs) std.mem.trimStart(u8, clean_line, "\t") else clean_line;
+                        if (std.mem.eql(u8, cmp_line, delim)) {
+                            body_end = line_start;
+                            next_resume = if (nl_idx) |idx| line_start + idx + 1 else self.lex.src.len;
+                            break;
+                        }
+                        if (nl_idx) |idx| {
+                            line_start += idx + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    const end_pos = body_end orelse {
+                        self.incomplete_hit = true;
+                        cmd.deinit(self.arena);
+                        self.arena.destroy(cmd);
+                        return null;
+                    };
+                    self.heredoc_resume_pos = next_resume;
+                    saw_any = true;
+                    const rk: RedirKind = if (quoted) .heredoc_literal else .heredoc;
+                    if (!cmd.simple.redirs.append(self.arena, .{ .kind = rk, .target = self.lex.src[scan_from..end_pos] })) {
                         cmd.deinit(self.arena);
                         self.arena.destroy(cmd);
                         return null;

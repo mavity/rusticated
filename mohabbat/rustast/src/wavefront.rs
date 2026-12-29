@@ -242,6 +242,11 @@ fn run_wavefront_attached(
     let mut file_text_cache: HashMap<FileId, String> = HashMap::new();
     // Tail expressions to wrap in `Ok(...)` after all call-site `.await`/`?` edits are placed.
     let mut ok_wrap_tails: Vec<(FileId, usize, usize)> = Vec::new();
+    // Closures already lifted (IIFE or Result/Option combinators) so we emit their edits once.
+    let mut lifted_closures: HashSet<(FileId, usize)> = HashSet::new();
+    // Accumulated `(match ` prefix insertions per (file, offset) so chained combinators
+    // sharing the same start offset do not collapse during SpanEdit deduplication.
+    let mut match_prefix_counts: BTreeMap<(FileId, usize), usize> = BTreeMap::new();
 
     let mut frontier: VecDeque<WaveItem> = VecDeque::new();
     for anchor in resolved_anchors {
@@ -353,60 +358,14 @@ fn run_wavefront_attached(
                         continue;
                     };
                     let enclosing = find_enclosing_callable(&probe_node);
-                    let site_uncolourable = match &enclosing {
-                        EnclosingCallable::Closure(closure) => {
-                            !(item.colors.is_async
-                                && closure.async_token().is_some()
-                                && !item.colors.needs_ctx
-                                && !item.colors.needs_exit)
-                        }
-                        EnclosingCallable::ConstOrStatic(_) => true,
-                        EnclosingCallable::Fn(ast_fn) => {
-                            let existing_colors = detect_existing_fn_colors(
-                                db,
-                                caller_fn_opt(&sema, ast_fn),
-                                ast_fn,
-                                config,
-                            );
-                            let missing = item.colors.difference(existing_colors);
-                            if missing.is_empty() {
-                                false
-                            } else if ast_fn.const_token().is_some() || ast_fn.abi().is_some() {
-                                true
-                            } else if let Some(caller_fn) = sema.to_def(ast_fn) {
-                                if let Some(AssocItemContainer::Impl(imp)) =
-                                    caller_fn.as_assoc_item(db).map(|ai| ai.container(db))
-                                {
-                                    if let Some(tr) = imp.trait_(db) {
-                                        let tr_name = tr.name(db).as_str().to_string();
-                                        let fn_name = ast_fn
-                                            .name()
-                                            .map(|n| n.text().to_string())
-                                            .unwrap_or_default();
-                                        let is_drop = tr_name == "Drop" && fn_name == "drop";
-                                        let trait_owned = tr
-                                            .source(db)
-                                            .map(|src| {
-                                                session.is_workspace_file(
-                                                    src.file_id.original_file(db).file_id(db),
-                                                )
-                                            })
-                                            .unwrap_or(false);
-                                        is_drop
-                                            || (!trait_owned
-                                                && !config.trait_migration_map.contains_key(&tr_name))
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                        EnclosingCallable::None => false,
-                    };
+                    let site_uncolourable = is_enclosing_callable_uncolourable(
+                        &sema,
+                        db,
+                        session,
+                        config,
+                        &enclosing,
+                        item.colors,
+                    );
 
                     // Determine the call or macro-call node and apply call-site edits
                     // only when the enclosing callable is colourable (or already coloured).
@@ -589,32 +548,63 @@ fn run_wavefront_attached(
                         }
                     }
 
-                    // Walk up from the call site to determine the enclosing callable.
-                    match enclosing {
-                        EnclosingCallable::Closure(closure) => {
-                            if item.colors.is_async && closure.async_token().is_some()
-                                && !item.colors.needs_ctx
-                                && !item.colors.needs_exit
-                            {
-                                report.stopped_at_existing_colour += 1;
-                            } else {
-                                let offset = usize::from(closure.syntax().text_range().start());
-                                let (line, col) = line_col(&text, offset);
-                                diagnostics.push(Diagnostic {
-                                    kind: BoundaryKind::SyncClosure,
-                                    file: path.clone(),
-                                    line,
-                                    col,
-                                    symbol: String::from("<closure>"),
-                                    provenance: item.provenance.clone(),
-                                    message: format!(
-                                        "call to `{}` [{}] inside closure cannot be coloured automatically",
-                                        item.label,
-                                        item.colors.label()
-                                    ),
-                                });
+                    // Walk up from the call site to determine the enclosing callable,
+                    // lifting IIFE closures and Result/Option combinators along the way.
+                    let mut enclosing = enclosing;
+                    let mut hit_unliftable_closure = false;
+                    while let EnclosingCallable::Closure(ref closure) = enclosing {
+                        if item.colors.is_async
+                            && closure.async_token().is_some()
+                            && !item.colors.needs_ctx
+                            && !item.colors.needs_exit
+                        {
+                            report.stopped_at_existing_colour += 1;
+                            hit_unliftable_closure = true;
+                            break;
+                        }
+                        if !item.colors.needs_exit {
+                            if let Some(lifted) = classify_liftable_closure(&sema, db, closure) {
+                                if !site_uncolourable {
+                                    let closure_start =
+                                        usize::from(closure.syntax().text_range().start());
+                                    if lifted_closures.insert((real_file_id, closure_start)) {
+                                        emit_liftable_closure_edits(
+                                            real_file_id,
+                                            &lifted,
+                                            &mut pending_edits,
+                                            &mut match_prefix_counts,
+                                        );
+                                    }
+                                }
+                                let next_enclosing = find_enclosing_callable(lifted.outer_node());
+                                enclosing = next_enclosing;
+                                continue;
                             }
                         }
+                        let offset = usize::from(closure.syntax().text_range().start());
+                        let (line, col) = line_col(&text, offset);
+                        diagnostics.push(Diagnostic {
+                            kind: BoundaryKind::SyncClosure,
+                            file: path.clone(),
+                            line,
+                            col,
+                            symbol: String::from("<closure>"),
+                            provenance: item.provenance.clone(),
+                            message: format!(
+                                "call to `{}` [{}] inside closure cannot be coloured automatically",
+                                item.label,
+                                item.colors.label()
+                            ),
+                        });
+                        hit_unliftable_closure = true;
+                        break;
+                    }
+                    if hit_unliftable_closure {
+                        continue;
+                    }
+
+                    match enclosing {
+                        EnclosingCallable::Closure(_) => unreachable!(),
                         EnclosingCallable::ConstOrStatic(node) => {
                             let offset = usize::from(node.text_range().start());
                             let (line, col) = line_col(&text, offset);
@@ -737,9 +727,37 @@ fn run_wavefront_attached(
                                             })
                                             .unwrap_or(false);
 
-                                        if !trait_owned
-                                            && !config.trait_migration_map.contains_key(&tr_name)
-                                        {
+                                        if !trait_owned {
+                                            if let Some(new_tr) =
+                                                config.trait_migration_map.get(&tr_name)
+                                            {
+                                                // External mapped trait (e.g. `Iterator=AsyncIterator`):
+                                                // migrate ONLY this concrete impl block and propagate
+                                                // from `caller_fn`, never globally from `core::iter::Iterator::next`.
+                                                migrate_single_external_trait_impl(
+                                                    db,
+                                                    real_file_id,
+                                                    &path,
+                                                    &text,
+                                                    &ast_fn,
+                                                    caller_fn,
+                                                    imp,
+                                                    &tr_name,
+                                                    new_tr,
+                                                    &fn_name,
+                                                    missing_colors,
+                                                    &next_prov,
+                                                    config,
+                                                    &mut coloured_decls,
+                                                    &mut expanded_colors,
+                                                    &mut frontier,
+                                                    &mut pending_edits,
+                                                    &mut ok_wrap_tails,
+                                                    &mut diagnostics,
+                                                );
+                                                report.trait_impls_migrated += 1;
+                                                continue;
+                                            }
                                             diagnostics.push(Diagnostic {
                                                 kind: BoundaryKind::ExternalTraitImpl,
                                                 file: path.clone(),
@@ -863,6 +881,25 @@ fn run_wavefront_attached(
         }
     }
 
+    // Emit coalesced `(match ` prefixes for lifted Result/Option combinator chains.
+    for ((file_id, start), count) in match_prefix_counts {
+        let prefix = "(match ".repeat(count);
+        let edits = pending_edits.entry(file_id).or_default();
+        if let Some(existing) = edits
+            .iter_mut()
+            .find(|e| e.start == start && e.end == start)
+        {
+            existing.replacement.insert_str(0, &prefix);
+        } else {
+            edits.push(SpanEdit {
+                start,
+                end: start,
+                replacement: prefix,
+                reason: String::from("desugar combinator into async-friendly match"),
+            });
+        }
+    }
+
     // Apply `Ok(...)` tail-expression wrappers, coalescing with any `.await`/`?` suffix
     // inserted at the exact same end offset so postfix operators stay inside `Ok(...)`.
     let mut seen_tails: HashSet<(FileId, usize, usize)> = HashSet::new();
@@ -871,12 +908,19 @@ fn run_wavefront_attached(
             continue;
         }
         let edits = pending_edits.entry(file_id).or_default();
-        edits.push(SpanEdit {
-            start,
-            end: start,
-            replacement: String::from("Ok("),
-            reason: String::from("wrap tail expression in Ok(...)"),
-        });
+        if let Some(existing) = edits
+            .iter_mut()
+            .find(|e| e.start == start && e.end == start)
+        {
+            existing.replacement.insert_str(0, "Ok(");
+        } else {
+            edits.push(SpanEdit {
+                start,
+                end: start,
+                replacement: String::from("Ok("),
+                reason: String::from("wrap tail expression in Ok(...)"),
+            });
+        }
         if let Some(existing) = edits
             .iter_mut()
             .find(|e| e.start == end && e.end == end && (e.replacement.starts_with('.') || e.replacement.starts_with('?')))
@@ -1378,6 +1422,79 @@ fn colour_plain_fn(
             colors: exp_add,
             call_rewrite: None,
             label: fn_name.to_string(),
+            provenance: provenance.to_vec(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn migrate_single_external_trait_impl(
+    db: &RootDatabase,
+    file_id: FileId,
+    path: &PathBuf,
+    text: &str,
+    ast_fn: &ast::Fn,
+    impl_fn: Function,
+    imp: hir::Impl,
+    old_trait: &str,
+    new_trait: &str,
+    method_name: &str,
+    incoming_colors: ColorSet,
+    provenance: &[String],
+    config: &MigrationConfig,
+    coloured_decls: &mut HashMap<Function, ColorSet>,
+    expanded_colors: &mut HashMap<ResolvedAnchorTarget, ColorSet>,
+    frontier: &mut VecDeque<WaveItem>,
+    pending_edits: &mut BTreeMap<FileId, Vec<SpanEdit>>,
+    ok_wrap_tails: &mut Vec<(FileId, usize, usize)>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let prev_decl = coloured_decls.get(&impl_fn).copied().unwrap_or_default();
+    let decl_add = incoming_colors.difference(prev_decl);
+    if !decl_add.is_empty() {
+        coloured_decls.insert(impl_fn, prev_decl.union(decl_add));
+        emit_fn_decl_edits(
+            db,
+            Some(impl_fn),
+            file_id,
+            path,
+            text,
+            ast_fn,
+            method_name,
+            decl_add,
+            provenance,
+            config,
+            pending_edits,
+            ok_wrap_tails,
+            diagnostics,
+        );
+        if let Some(imp_src) = imp.source(db) {
+            if !imp_src.file_id.is_macro() {
+                if let Some(trait_ty) = imp_src.value.trait_() {
+                    let r = trait_ty.syntax().text_range();
+                    pending_edits.entry(file_id).or_default().push(SpanEdit {
+                        start: usize::from(r.start()),
+                        end: usize::from(r.end()),
+                        replacement: new_trait.to_string(),
+                        reason: format!(
+                            "migrate external trait impl `{old_trait}` -> `{new_trait}` for `{method_name}`"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let impl_target = ResolvedAnchorTarget::Function(impl_fn);
+    let prev_exp = expanded_colors.get(&impl_target).copied().unwrap_or_default();
+    let exp_add = incoming_colors.difference(prev_exp);
+    if !exp_add.is_empty() {
+        expanded_colors.insert(impl_target, prev_exp.union(exp_add));
+        frontier.push_back(WaveItem {
+            target: impl_target,
+            colors: exp_add,
+            call_rewrite: None,
+            label: format!("<impl {new_trait}>::{method_name}"),
             provenance: provenance.to_vec(),
         });
     }
@@ -1931,6 +2048,310 @@ enum EnclosingCallable {
     Closure(ast::ClosureExpr),
     ConstOrStatic(SyntaxNode),
     None,
+}
+
+#[derive(Clone, Copy)]
+enum CombinatorContainer {
+    Result,
+    Option,
+}
+
+#[derive(Clone, Copy)]
+enum CombinatorKind {
+    AndThen,
+    Map,
+    OrElse,
+    UnwrapOrElse,
+}
+
+enum LiftableClosure {
+    /// Immediately-invoked closure expression: `(|| -> T { ... })()` -> `(async || -> T { ... })().await`.
+    Iife {
+        closure: ast::ClosureExpr,
+        call_expr: ast::CallExpr,
+    },
+    /// `Result`/`Option` combinator method call desugared to a non-overlapping `match`.
+    Combinator {
+        method_call: ast::MethodCallExpr,
+        receiver: ast::Expr,
+        body: ast::Expr,
+        container: CombinatorContainer,
+        kind: CombinatorKind,
+        pat_text: String,
+        body_has_return: bool,
+    },
+}
+
+impl LiftableClosure {
+    fn outer_node(&self) -> &SyntaxNode {
+        match self {
+            Self::Iife { call_expr, .. } => call_expr.syntax(),
+            Self::Combinator { method_call, .. } => method_call.syntax(),
+        }
+    }
+}
+
+fn classify_liftable_closure(
+    sema: &Semantics<'_, RootDatabase>,
+    db: &RootDatabase,
+    closure: &ast::ClosureExpr,
+) -> Option<LiftableClosure> {
+    // Pattern A: IIFE — `(|| ... { ... })(...)` or `(move || ... { ... })(...)`.
+    if let Some(parent) = closure.syntax().parent() {
+        let maybe_call = if parent.kind() == SyntaxKind::PAREN_EXPR {
+            parent.parent().and_then(ast::CallExpr::cast)
+        } else {
+            ast::CallExpr::cast(parent.clone())
+        };
+        if let Some(call_expr) = maybe_call {
+            if let Some(callee) = call_expr.expr() {
+                let callee_contains_closure = callee.syntax().text_range()
+                    == closure.syntax().text_range()
+                    || callee.syntax().text_range() == parent.text_range();
+                if callee_contains_closure {
+                    return Some(LiftableClosure::Iife {
+                        closure: closure.clone(),
+                        call_expr,
+                    });
+                }
+            }
+        }
+    }
+
+    // Pattern B: `Result`/`Option` combinator — `recv.{and_then,map,or_else,unwrap_or_else}(|pat| body)`.
+    let arg_list = closure.syntax().parent().and_then(ast::ArgList::cast)?;
+    if arg_list.args().count() != 1 {
+        return None;
+    }
+    let method_call = arg_list.syntax().parent().and_then(ast::MethodCallExpr::cast)?;
+    let method_name = method_call.name_ref()?.text().to_string();
+    let kind = match method_name.as_str() {
+        "and_then" => CombinatorKind::AndThen,
+        "map" => CombinatorKind::Map,
+        "or_else" => CombinatorKind::OrElse,
+        "unwrap_or_else" => CombinatorKind::UnwrapOrElse,
+        _ => return None,
+    };
+    let receiver = method_call.receiver()?;
+    let recv_ty = sema.type_of_expr(&receiver)?.original;
+    let adt = recv_ty.as_adt()?;
+    let container = match adt.name(db).as_str() {
+        "Result" => CombinatorContainer::Result,
+        "Option" => CombinatorContainer::Option,
+        _ => return None,
+    };
+    let body = closure.body()?;
+    let params: Vec<ast::Param> = closure
+        .param_list()
+        .map(|pl| pl.params().collect())
+        .unwrap_or_default();
+    if params.len() > 1 {
+        return None;
+    }
+    let pat_text = params
+        .first()
+        .and_then(|p| p.pat())
+        .map(|p| p.syntax().text().to_string())
+        .unwrap_or_else(|| String::from("_"));
+    let body_has_return = closure_body_has_return(body.syntax());
+
+    Some(LiftableClosure::Combinator {
+        method_call,
+        receiver,
+        body,
+        container,
+        kind,
+        pat_text,
+        body_has_return,
+    })
+}
+
+fn closure_body_has_return(node: &SyntaxNode) -> bool {
+    let mut stack = vec![node.clone()];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == SyntaxKind::RETURN_EXPR {
+            return true;
+        }
+        for child in cur.children() {
+            if child.kind() == SyntaxKind::CLOSURE_EXPR || child.kind() == SyntaxKind::FN {
+                continue;
+            }
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn emit_liftable_closure_edits(
+    file_id: FileId,
+    lifted: &LiftableClosure,
+    pending_edits: &mut BTreeMap<FileId, Vec<SpanEdit>>,
+    match_prefix_counts: &mut BTreeMap<(FileId, usize), usize>,
+) {
+    match lifted {
+        LiftableClosure::Iife { closure, call_expr } => {
+            let edits = pending_edits.entry(file_id).or_default();
+            if closure.async_token().is_none() {
+                let start = usize::from(closure.syntax().text_range().start());
+                edits.push(SpanEdit {
+                    start,
+                    end: start,
+                    replacement: String::from("async "),
+                    reason: String::from("lift IIFE closure to async closure"),
+                });
+            }
+            let call_end = usize::from(call_expr.syntax().text_range().end());
+            edits.push(SpanEdit {
+                start: call_end,
+                end: call_end,
+                replacement: String::from(".await"),
+                reason: String::from("await lifted async IIFE closure"),
+            });
+        }
+        LiftableClosure::Combinator {
+            method_call,
+            receiver,
+            body,
+            container,
+            kind,
+            pat_text,
+            body_has_return,
+        } => {
+            let mc_start = usize::from(method_call.syntax().text_range().start());
+            let recv_end = usize::from(receiver.syntax().text_range().end());
+            let body_start = usize::from(body.syntax().text_range().start());
+            let body_end = usize::from(body.syntax().text_range().end());
+            let mc_end = usize::from(method_call.syntax().text_range().end());
+
+            *match_prefix_counts.entry((file_id, mc_start)).or_insert(0) += 1;
+
+            let (mut middle, mut suffix) = match (container, kind) {
+                (CombinatorContainer::Result, CombinatorKind::AndThen) => (
+                    format!(" {{ Ok({pat_text}) => "),
+                    String::from(", Err(e) => Err(e) })"),
+                ),
+                (CombinatorContainer::Result, CombinatorKind::Map) => (
+                    format!(" {{ Ok({pat_text}) => Ok("),
+                    String::from("), Err(e) => Err(e) })"),
+                ),
+                (CombinatorContainer::Result, CombinatorKind::OrElse) => (
+                    format!(" {{ Ok(v) => Ok(v), Err({pat_text}) => "),
+                    String::from(" })"),
+                ),
+                (CombinatorContainer::Result, CombinatorKind::UnwrapOrElse) => (
+                    format!(" {{ Ok(v) => v, Err({pat_text}) => "),
+                    String::from(" })"),
+                ),
+                (CombinatorContainer::Option, CombinatorKind::AndThen) => (
+                    format!(" {{ Some({pat_text}) => "),
+                    String::from(", None => None })"),
+                ),
+                (CombinatorContainer::Option, CombinatorKind::Map) => (
+                    format!(" {{ Some({pat_text}) => Some("),
+                    String::from("), None => None })"),
+                ),
+                (CombinatorContainer::Option, CombinatorKind::OrElse) => (
+                    String::from(" { Some(v) => Some(v), None => "),
+                    String::from(" })"),
+                ),
+                (CombinatorContainer::Option, CombinatorKind::UnwrapOrElse) => (
+                    String::from(" { Some(v) => v, None => "),
+                    String::from(" })"),
+                ),
+            };
+
+            if *body_has_return {
+                middle.push_str("(async || ");
+                suffix.insert_str(0, ")().await");
+            }
+
+            let edits = pending_edits.entry(file_id).or_default();
+            edits.push(SpanEdit {
+                start: recv_end,
+                end: body_start,
+                replacement: middle,
+                reason: String::from("desugar combinator arm header"),
+            });
+            edits.push(SpanEdit {
+                start: body_end,
+                end: mc_end,
+                replacement: suffix,
+                reason: String::from("desugar combinator closing arms"),
+            });
+        }
+    }
+}
+
+fn is_enclosing_callable_uncolourable(
+    sema: &Semantics<'_, RootDatabase>,
+    db: &RootDatabase,
+    session: &WorkspaceSession,
+    config: &MigrationConfig,
+    enclosing: &EnclosingCallable,
+    colors: ColorSet,
+) -> bool {
+    match enclosing {
+        EnclosingCallable::Closure(closure) => {
+            if colors.is_async
+                && closure.async_token().is_some()
+                && !colors.needs_ctx
+                && !colors.needs_exit
+            {
+                return false;
+            }
+            if !colors.needs_exit {
+                if let Some(lifted) = classify_liftable_closure(sema, db, closure) {
+                    let outer = find_enclosing_callable(lifted.outer_node());
+                    return is_enclosing_callable_uncolourable(
+                        sema, db, session, config, &outer, colors,
+                    );
+                }
+            }
+            true
+        }
+        EnclosingCallable::ConstOrStatic(_) => true,
+        EnclosingCallable::Fn(ast_fn) => {
+            let existing_colors =
+                detect_existing_fn_colors(db, caller_fn_opt(sema, ast_fn), ast_fn, config);
+            let missing = colors.difference(existing_colors);
+            if missing.is_empty() {
+                false
+            } else if ast_fn.const_token().is_some() || ast_fn.abi().is_some() {
+                true
+            } else if let Some(caller_fn) = sema.to_def(ast_fn) {
+                if let Some(AssocItemContainer::Impl(imp)) =
+                    caller_fn.as_assoc_item(db).map(|ai| ai.container(db))
+                {
+                    if let Some(tr) = imp.trait_(db) {
+                        let tr_name = tr.name(db).as_str().to_string();
+                        let fn_name = ast_fn
+                            .name()
+                            .map(|n| n.text().to_string())
+                            .unwrap_or_default();
+                        let is_drop = tr_name == "Drop" && fn_name == "drop";
+                        let trait_owned = tr
+                            .source(db)
+                            .map(|src| {
+                                session.is_workspace_file(
+                                    src.file_id.original_file(db).file_id(db),
+                                )
+                            })
+                            .unwrap_or(false);
+                        is_drop
+                            || (!trait_owned
+                                && !config.trait_migration_map.contains_key(&tr_name))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        EnclosingCallable::None => false,
+    }
 }
 
 fn find_enclosing_callable(node: &SyntaxNode) -> EnclosingCallable {

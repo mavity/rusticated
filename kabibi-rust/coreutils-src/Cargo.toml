@@ -1,0 +1,6 @@
+[package]
+name = "kabibi-coreutils"
+version = "0.10.5"
+edition = "2024"
+
+[workspace]

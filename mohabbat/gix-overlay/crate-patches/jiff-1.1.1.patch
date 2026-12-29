@@ -1,0 +1,117 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f08a20bb..019cd796 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -79,12 +79,9 @@ arbitrary = [
+     "std",
+ ]
+ default = [
+-    "std",
+-    "tz-system",
++    "alloc",
+     "tz-fat",
+-    "tzdb-bundle-platform",
+-    "tzdb-zoneinfo",
+-    "tzdb-concatenated",
++    "tzdb-bundle-always",
+     "perf-inline",
+ ]
+ defmt = [
+diff --git a/src/fmt/mod.rs b/src/fmt/mod.rs
+index e36fc256..f93c18ee 100644
+--- a/src/fmt/mod.rs
++++ b/src/fmt/mod.rs
+@@ -418,7 +418,7 @@ impl Write for &mut dyn Write {
+ #[derive(Clone, Debug)]
+ pub struct StdIoWrite<W>(pub W);
+ 
+-#[cfg(feature = "std")]
++#[cfg(all(feature = "std", not(target_family = "rusticated")))]
+ impl<W: std::io::Write> Write for StdIoWrite<W> {
+     #[inline]
+     fn write_str(&mut self, string: &str) -> Result<(), Error> {
+diff --git a/src/tz/concatenated.rs b/src/tz/concatenated.rs
+index b918d206..510a48f9 100644
+--- a/src/tz/concatenated.rs
++++ b/src/tz/concatenated.rs
+@@ -384,7 +384,7 @@ impl Read for std::fs::File {
+     }
+ }
+ 
+-#[cfg(all(feature = "std", all(not(unix), not(windows))))]
++#[cfg(all(feature = "std", all(not(unix), not(windows), not(target_family = "rusticated"))))]
+ impl Read for std::fs::File {
+     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
+         use std::io::{Read as _, Seek as _, SeekFrom};
+diff --git a/src/tz/db/concatenated/mod.rs b/src/tz/db/concatenated/mod.rs
+index f6c7eba3..698bf0a7 100644
+--- a/src/tz/db/concatenated/mod.rs
++++ b/src/tz/db/concatenated/mod.rs
+@@ -1,8 +1,8 @@
+ pub(crate) use self::inner::*;
+ 
+-#[cfg(not(feature = "tzdb-concatenated"))]
++#[cfg(any(not(feature = "tzdb-concatenated"), target_family = "rusticated"))]
+ #[path = "disabled.rs"]
+ mod inner;
+-#[cfg(feature = "tzdb-concatenated")]
++#[cfg(all(feature = "tzdb-concatenated", not(target_family = "rusticated")))]
+ #[path = "enabled.rs"]
+ mod inner;
+diff --git a/src/tz/db/zoneinfo/mod.rs b/src/tz/db/zoneinfo/mod.rs
+index 6189db46..35688735 100644
+--- a/src/tz/db/zoneinfo/mod.rs
++++ b/src/tz/db/zoneinfo/mod.rs
+@@ -1,8 +1,8 @@
+ pub(crate) use self::inner::*;
+ 
+-#[cfg(not(feature = "tzdb-zoneinfo"))]
++#[cfg(any(not(feature = "tzdb-zoneinfo"), target_family = "rusticated"))]
+ #[path = "disabled.rs"]
+ mod inner;
+-#[cfg(feature = "tzdb-zoneinfo")]
++#[cfg(all(feature = "tzdb-zoneinfo", not(target_family = "rusticated")))]
+ #[path = "enabled.rs"]
+ mod inner;
+diff --git a/src/tz/system/mod.rs b/src/tz/system/mod.rs
+index 310ec0b3..de34e126 100644
+--- a/src/tz/system/mod.rs
++++ b/src/tz/system/mod.rs
+@@ -341,10 +341,18 @@ fn get_env_tz(
+ /// perhaps have no other way to get a time zone name, we choose to support
+ /// that use case. Although I cannot actually name such a platform...
+ fn read_unnamed_tzif_file(path: &str) -> Result<TimeZone, Error> {
+-    let data = std::fs::read(path)
+-        .map_err(Error::io)
+-        .context(E::FailedUnnamedTzifRead)?;
+-    let tz =
+-        TimeZone::tzif_system(&data).context(E::FailedUnnamedTzifInvalid)?;
+-    Ok(tz)
++    #[cfg(target_family = "rusticated")]
++    {
++        let _ = path;
++        Err(Error::from(E::FailedUnnamedTzifRead))
++    }
++    #[cfg(not(target_family = "rusticated"))]
++    {
++        let data = std::fs::read(path)
++            .map_err(Error::io)
++            .context(E::FailedUnnamedTzifRead)?;
++        let tz =
++            TimeZone::tzif_system(&data).context(E::FailedUnnamedTzifInvalid)?;
++        Ok(tz)
++    }
+ }
+diff --git a/src/util/mod.rs b/src/util/mod.rs
+index c0d1ee96..5cf9e014 100644
+--- a/src/util/mod.rs
++++ b/src/util/mod.rs
+@@ -8,7 +8,7 @@ pub(crate) mod borrow;
+ pub(crate) mod cache;
+ pub(crate) mod constant;
+ pub(crate) mod escape;
+-#[cfg(feature = "std")]
++#[cfg(all(feature = "std", not(target_family = "rusticated")))]
+ pub(crate) mod fs;
+ #[cfg(not(feature = "std"))]
+ pub(crate) mod libm;

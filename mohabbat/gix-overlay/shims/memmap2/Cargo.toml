@@ -1,0 +1,6 @@
+[package]
+name = "memmap2"
+version = "0.9.12"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Async in-memory rusticated shim for memmap2"

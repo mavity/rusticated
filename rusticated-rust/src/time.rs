@@ -90,7 +90,7 @@ pub mod chrono {
 
 /// A measurement of the system clock.
 #[cfg(not(target_family = "wasm"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SystemTime(Duration);
 
 #[cfg(not(target_family = "wasm"))]
@@ -451,6 +451,25 @@ impl Instant {
     pub fn elapsed(&self) -> Duration {
         Self::now().duration_since(*self)
     }
+
+    /// Returns `Some(t)` where `t` is the time `self + duration` if `t` can be represented.
+    #[must_use]
+    pub fn checked_add(&self, duration: Duration) -> Option<Self> {
+        self.0.checked_add(duration.as_millis() as u64).map(Self)
+    }
+
+    /// Returns `Some(t)` where `t` is the time `self - duration` if `t` can be represented.
+    #[must_use]
+    pub fn checked_sub(&self, duration: Duration) -> Option<Self> {
+        self.0.checked_sub(duration.as_millis() as u64).map(Self)
+    }
+
+    /// Returns the amount of time elapsed from another instant to this one,
+    /// or `None` if that instant is later than this one.
+    #[must_use]
+    pub fn checked_duration_since(&self, earlier: Self) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration::from_millis)
+    }
 }
 
 #[cfg(target_family = "wasm")]
@@ -471,7 +490,7 @@ impl core::ops::Sub for Instant {
 
 /// Wall-clock timestamp (nanoseconds since Unix epoch).
 #[cfg(target_family = "wasm")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SystemTime(pub u64);
 
 /// The UNIX epoch (January 1, 1970 00:00:00 UTC).

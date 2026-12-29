@@ -708,3 +708,101 @@ impl Work for B {
         "expected MacroExpandedCallSite diagnostic for macro-generated impl"
     );
 }
+
+#[test]
+fn test_liftable_iife_and_result_option_combinators() {
+    let tc = TempCrate::new(
+        "closure_lift_demo",
+        &[(
+            "src/lib.rs",
+            r#"pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+impl<T, E> Result<T, E> {
+    pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, f: F) -> Result<U, E> {
+        match self { Result::Ok(v) => f(v), Result::Err(e) => Result::Err(e) }
+    }
+    pub fn or_else<F: FnOnce(E) -> Result<T, E>>(self, f: F) -> Result<T, E> {
+        match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => f(e) }
+    }
+}
+
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+impl<T> Option<T> {
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Option<U> {
+        match self { Option::Some(v) => Option::Some(f(v)), Option::None => Option::None }
+    }
+    pub fn unwrap_or_else<F: FnOnce() -> T>(self, f: F) -> T {
+        match self { Option::Some(v) => v, Option::None => f() }
+    }
+}
+
+pub mod io {
+    use super::Result;
+    pub fn open() -> Result<i32, i32> { Result::Ok(1) }
+    pub fn read(fd: i32) -> Result<i32, i32> { Result::Ok(fd + 1) }
+    pub fn recover(err: i32) -> Result<i32, i32> { Result::Ok(err) }
+    pub fn compute(x: i32) -> i32 { x + 1 }
+}
+
+pub fn via_iife() -> Result<i32, i32> {
+    (|| -> Result<i32, i32> {
+        let fd = match io::open() { Result::Ok(v) => v, Result::Err(e) => return Result::Err(e) };
+        io::read(fd)
+    })()
+}
+
+pub fn via_chained_result() -> Result<i32, i32> {
+    io::open()
+        .and_then(|fd| io::read(fd))
+        .or_else(|err| {
+            if err == 0 {
+                return Result::Ok(0);
+            }
+            io::recover(err)
+        })
+}
+
+pub fn via_option_combinators(opt: Option<i32>) -> i32 {
+    opt.map(|x| io::compute(x))
+        .unwrap_or_else(|| io::compute(0))
+}
+"#,
+        )],
+    );
+
+    let session = load_no_sysroot(&tc.manifest());
+    let config = MigrationConfig {
+        anchors: vec![
+            AnchorSpec::new("closure_lift_demo::io::open"),
+            AnchorSpec::new("closure_lift_demo::io::read"),
+            AnchorSpec::new("closure_lift_demo::io::recover"),
+            AnchorSpec::new("closure_lift_demo::io::compute"),
+        ],
+        rewrite_main: false,
+        ..MigrationConfig::default()
+    };
+
+    let plan = run_wavefront(&session, &config).expect("run wavefront");
+    let lib_path = tc.file("src/lib.rs");
+    let out = &plan.files.get(&lib_path).expect("src/lib.rs modified").rewritten;
+
+    assert!(
+        plan.diagnostics.is_empty(),
+        "expected zero SyncClosure diagnostics, got: {:?}",
+        plan.diagnostics
+    );
+    assert!(out.contains("pub async fn via_iife()"), "{out}");
+    assert!(out.contains("(async || -> Result<i32, i32>"), "{out}");
+    assert!(out.contains(")().await"), "{out}");
+    assert!(out.contains("pub async fn via_chained_result()"), "{out}");
+    assert!(out.contains("(match (match io::open().await { Ok(fd) => io::read(fd).await, Err(e) => Err(e) })"), "{out}");
+    // Closure with early `return` must wrap arm body in `(async || ...)().await`.
+    assert!(out.contains("Err(err) => (async || {"), "{out}");
+    assert!(out.contains("pub async fn via_option_combinators("), "{out}");
+    assert!(out.contains("(match (match opt { Some(x) => Some(io::compute(x).await), None => None }) { Some(v) => v, None => io::compute(0).await })"), "{out}");
+}

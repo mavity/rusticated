@@ -1068,9 +1068,16 @@ impl ChildExitStatus {
     }
 }
 
+#[cfg(target_family = "wasm")]
+impl core::fmt::Display for ChildExitStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "exit status: {}", self.exit_code)
+    }
+}
+
 /// I/O configuration for a WASM child process.
 #[cfg(target_family = "wasm")]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum Stdio {
     /// Inherit the parent's handle.
     Inherit,
@@ -1106,6 +1113,7 @@ impl Stdio {
 
 /// Builder for spawning WASM child processes.
 #[cfg(target_family = "wasm")]
+#[derive(Debug)]
 pub struct Command {
     program: String,
     args: Vec<String>,
@@ -1118,6 +1126,17 @@ pub struct Command {
 
 #[cfg(target_family = "wasm")]
 impl Command {
+    /// Returns the path to the program that was given to [`Command::new`].
+    pub fn get_program(&self) -> &crate::ffi::OsStr {
+        crate::ffi::OsStr::new(&self.program)
+    }
+
+    /// Removes an environment variable mapping for the child process.
+    pub fn env_remove<K: AsRef<str>>(&mut self, key: K) -> &mut Self {
+        let k = key.as_ref();
+        self.env.retain(|(ek, _)| ek != k);
+        self
+    }
     /// Create a new command.
     pub fn new<S: Into<String>>(program: S) -> Self {
         Self {

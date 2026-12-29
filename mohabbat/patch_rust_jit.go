@@ -155,6 +155,45 @@ func ApplyRustastOverlay(ws string, spec RustastOverlaySpec, verbose bool) error
 	return nil
 }
 
+// ApplyWorkspaceRustastOverlays scans `[workspace] members` in `<ws>/Cargo.toml`
+// and applies any `[[package.metadata.mohabbat.rustast]]` overlays declared by
+// workspace member crates before `cargo` inspects the workspace manifest.
+func ApplyWorkspaceRustastOverlays(ws string, verbose bool) error {
+	rootToml := filepath.Join(ws, "Cargo.toml")
+	data, err := os.ReadFile(rootToml)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read workspace %s: %w", rootToml, err)
+	}
+	inWorkspace := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inWorkspace = line == "[workspace]"
+			continue
+		}
+		if !inWorkspace {
+			continue
+		}
+		if strings.HasPrefix(line, "members") {
+			if eq := strings.IndexByte(line, '='); eq > 0 {
+				for _, member := range parseTomlStringList(line[eq+1:]) {
+					memberDir := filepath.Join(ws, filepath.FromSlash(member))
+					if err := ApplyProjectRustastOverlays(ws, memberDir, verbose); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ApplyProjectRustastOverlays reads optional `[[package.metadata.mohabbat.rustast]]`
 // overlay declarations from `<absProjectDir>/Cargo.toml` and applies each via `ApplyRustastOverlay`.
 func ApplyProjectRustastOverlays(ws, absProjectDir string, verbose bool) error {

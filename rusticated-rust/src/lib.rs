@@ -551,6 +551,10 @@ pub mod any {
 pub mod array {
     pub use core::array::*;
 }
+/// ASCII character utilities.
+pub mod ascii {
+    pub use core::ascii::*;
+}
 /// Borrow utilities (`ToOwned`, `Cow`).
 pub mod borrow {
     pub use alloc_crate::borrow::*;
@@ -566,6 +570,14 @@ pub mod cell {
 /// Character utilities.
 pub mod char {
     pub use core::char::*;
+}
+/// Cloning utilities (`Clone`).
+pub mod clone {
+    pub use core::clone::*;
+}
+/// Default value utilities (`Default`).
+pub mod default {
+    pub use core::default::*;
 }
 /// Option types (`Option`, `Some`, `None`).
 pub mod option {

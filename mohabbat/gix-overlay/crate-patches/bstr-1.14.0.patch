@@ -1,0 +1,56 @@
+diff --git a/src/ext_slice.rs b/src/ext_slice.rs
+index 504f824f..77d8b8bd 100644
+--- a/src/ext_slice.rs
++++ b/src/ext_slice.rs
+@@ -565,7 +565,14 @@ pub trait ByteSlice: private::Sealed {
+     #[cfg(feature = "std")]
+     #[inline]
+     fn to_path(&self) -> Result<&Path, Utf8Error> {
+-        self.to_os_str().map(Path::new)
++        #[cfg(target_family = "rusticated")]
++        {
++            self.to_str().map(Path::new)
++        }
++        #[cfg(not(target_family = "rusticated"))]
++        {
++            self.to_os_str().map(Path::new)
++        }
+     }
+ 
+     /// Lossily create a path slice from this byte string.
+@@ -594,9 +601,19 @@ pub trait ByteSlice: private::Sealed {
+     fn to_path_lossy(&self) -> Cow<'_, Path> {
+         use std::path::PathBuf;
+ 
+-        match self.to_os_str_lossy() {
+-            Cow::Borrowed(x) => Cow::Borrowed(Path::new(x)),
+-            Cow::Owned(x) => Cow::Owned(PathBuf::from(x)),
++        #[cfg(target_family = "rusticated")]
++        {
++            match self.to_str_lossy() {
++                Cow::Borrowed(x) => Cow::Borrowed(Path::new(x)),
++                Cow::Owned(x) => Cow::Owned(PathBuf::from(x)),
++            }
++        }
++        #[cfg(not(target_family = "rusticated"))]
++        {
++            match self.to_os_str_lossy() {
++                Cow::Borrowed(x) => Cow::Borrowed(Path::new(x)),
++                Cow::Owned(x) => Cow::Owned(PathBuf::from(x)),
++            }
+         }
+     }
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 497d00e0..39fde74d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -433,7 +433,7 @@ mod ext_slice;
+ #[cfg(feature = "alloc")]
+ mod ext_vec;
+ mod impls;
+-#[cfg(feature = "std")]
++#[cfg(all(feature = "std", not(target_family = "rusticated")))]
+ pub mod io;
+ #[cfg(all(test, feature = "std"))]
+ mod tests;

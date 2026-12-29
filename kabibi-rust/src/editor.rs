@@ -1,29 +1,55 @@
-use crate::ui;
+//! Full-screen Text, Hex, and Unified Diff editor implementing `ui::Widget`,
+//! aligned with Go `kabibi/ui/editor/`.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditorPrompt {
-    None,
-    Find(String),
-    ConfirmQuit,
-}
+use crate::ui;
+use crate::ui::dialog::{COLOR_DLG_BG, COLOR_DLG_BORDER, COLOR_DLG_TEXT, apply_dialog_shadow};
+use crate::ui::terminal::{
+    CHAR_BOLD, Cell, CellBuf, Color, CursorPos, Rect, Style, Terminal, char_display_width,
+};
+use crate::ui::widget::{Constraints, Event, KeyCode, RenderContext, Size, Widget, ansi_frame};
+use crate::ui::widgets::{Button, ButtonRow, TextInput};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorOutcome {
     Continue,
     Close,
+    SaveAndClose,
+}
+
+pub enum EditorPrompt {
+    None,
+    Find {
+        input: TextInput,
+        buttons: ButtonRow,
+        focus: usize,
+    },
+    Replace {
+        find: TextInput,
+        replace: TextInput,
+        buttons: ButtonRow,
+        focus: usize,
+    },
+    ConfirmQuit {
+        buttons: ButtonRow,
+    },
 }
 
 pub struct Editor {
     pub path: String,
     pub lines: Vec<String>,
+    pub original_lines: Vec<String>,
     pub cursor_row: usize,
-    pub cursor_col: usize, // char index within lines[cursor_row]
+    pub cursor_col: usize,
     pub scroll_y: usize,
     pub dirty: bool,
     pub status: String,
     pub prompt: EditorPrompt,
     pub last_search: String,
     pub standalone: bool,
+    pub hex_mode: bool,
+    pub diff_mode: bool,
+    pub viewport_height: usize,
+    compositor: Terminal,
 }
 
 impl Editor {
@@ -37,14 +63,15 @@ impl Editor {
                 if ls.is_empty() {
                     ls.push(String::new());
                 }
-                (ls, format!("Opened {}", path))
+                (ls, format!("Opened {path}"))
             }
-            Err(_) => (vec![String::new()], format!("New file {}", path)),
+            Err(_) => (vec![String::new()], format!("New file {path}")),
         };
-
+        let original_lines = lines.clone();
         Self {
             path,
             lines,
+            original_lines,
             cursor_row: 0,
             cursor_col: 0,
             scroll_y: 0,
@@ -53,6 +80,10 @@ impl Editor {
             prompt: EditorPrompt::None,
             last_search: String::new(),
             standalone,
+            hex_mode: false,
+            diff_mode: false,
+            viewport_height: 22,
+            compositor: Terminal::new(1, 1),
         }
     }
 
@@ -65,99 +96,326 @@ impl Editor {
                 true
             }
             Err(e) => {
-                self.status = format!("Save failed: {:?}", e);
+                self.status = format!("Save failed: {e:?}");
                 false
             }
         }
     }
 
-    pub async fn handle_input(&mut self, bytes: &[u8], viewport_height: usize) -> EditorOutcome {
-        if bytes.is_empty() {
-            return EditorOutcome::Continue;
+    pub fn language_label(&self) -> &'static str {
+        let lower = self.path.to_lowercase();
+        if lower.ends_with(".rs") {
+            "Rust"
+        } else if lower.ends_with(".go") {
+            "Go"
+        } else if lower.ends_with(".zig") {
+            "Zig"
+        } else if lower.ends_with(".js") || lower.ends_with(".ts") {
+            "JS"
+        } else if lower.ends_with(".py") {
+            "Python"
+        } else if lower.ends_with(".sh") || lower.ends_with(".bash") {
+            "Shell"
+        } else {
+            "Text"
         }
+    }
 
-        match self.prompt.clone() {
-            EditorPrompt::ConfirmQuit => {
-                match bytes[0] {
-                    b'y' | b'Y' => {
-                        if self.save().await {
+    pub fn find_next(&mut self, query: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let n = self.lines.len();
+        for offset in 0..n {
+            let r = (self.cursor_row + offset) % n;
+            let start_char = if offset == 0 { self.cursor_col + 1 } else { 0 };
+            let line = &self.lines[r];
+            let byte_start = char_to_byte(line, start_char);
+            if let Some(rel) = line[byte_start..].find(query) {
+                self.cursor_row = r;
+                self.cursor_col = line[..byte_start + rel].chars().count();
+                self.status = format!("Found '{query}' at line {}", r + 1);
+                return true;
+            }
+        }
+        self.status = format!("Not found: '{query}'");
+        false
+    }
+
+    pub fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for line in &mut self.lines {
+            let matches = line.matches(query).count();
+            if matches > 0 {
+                *line = line.replace(query, replacement);
+                total += matches;
+            }
+        }
+        if total > 0 {
+            self.dirty = true;
+        }
+        total
+    }
+
+    fn ensure_cursor_visible(&mut self, viewport_h: usize) {
+        let vh = viewport_h.max(1);
+        if self.cursor_row < self.scroll_y {
+            self.scroll_y = self.cursor_row;
+        } else if self.cursor_row >= self.scroll_y + vh {
+            self.scroll_y = self.cursor_row + 1 - vh;
+        }
+    }
+
+    fn clamp_cursor_col(&mut self) {
+        let len = self
+            .lines
+            .get(self.cursor_row)
+            .map(|l| l.chars().count())
+            .unwrap_or(0);
+        if self.cursor_col > len {
+            self.cursor_col = len;
+        }
+    }
+
+    /// Handles canonical `ui::Event`s for the editor and its active prompts.
+    pub fn handle_ui_event(&mut self, ev: &Event) -> EditorOutcome {
+        let vh = self.viewport_height;
+
+        // Handle active modal prompts first.
+        match core::mem::replace(&mut self.prompt, EditorPrompt::None) {
+            EditorPrompt::ConfirmQuit { mut buttons } => {
+                if let Event::Key(ke) = ev {
+                    match ke.code {
+                        KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('C') => {
+                            return EditorOutcome::Continue;
+                        }
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            return EditorOutcome::SaveAndClose;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => {
                             return EditorOutcome::Close;
                         }
-                        self.prompt = EditorPrompt::None;
+                        _ => {}
                     }
-                    b'n' | b'N' => return EditorOutcome::Close,
-                    b'c' | b'C' | 0x1b => {
-                        self.prompt = EditorPrompt::None;
-                        self.status = String::from("Cancelled");
-                    }
-                    _ => {}
                 }
+                buttons.handle_event(ev);
+                if let Some(id) = buttons.take_activated() {
+                    return match id {
+                        "save" => EditorOutcome::SaveAndClose,
+                        "discard" => EditorOutcome::Close,
+                        _ => EditorOutcome::Continue,
+                    };
+                }
+                self.prompt = EditorPrompt::ConfirmQuit { buttons };
                 return EditorOutcome::Continue;
             }
-            EditorPrompt::Find(mut query) => {
-                match bytes {
-                    b"\x1b" => {
-                        self.prompt = EditorPrompt::None;
+            EditorPrompt::Find {
+                mut input,
+                mut buttons,
+                mut focus,
+            } => {
+                if let Event::Key(ke) = ev {
+                    if ke.code == KeyCode::Esc {
+                        return EditorOutcome::Continue;
                     }
-                    b"\r" | b"\n" => {
-                        self.last_search = query.clone();
-                        self.prompt = EditorPrompt::None;
-                        self.find_next(&query);
-                    }
-                    b"\x08" | b"\x7f" => {
-                        query.pop();
-                        self.prompt = EditorPrompt::Find(query);
-                    }
-                    _ => {
-                        for &b in bytes {
-                            if b.is_ascii_graphic() || b == b' ' {
-                                query.push(b as char);
-                            }
-                        }
-                        self.prompt = EditorPrompt::Find(query);
+                    if ke.code == KeyCode::Tab {
+                        focus = 1 - focus;
+                        self.prompt = EditorPrompt::Find {
+                            input,
+                            buttons,
+                            focus,
+                        };
+                        return EditorOutcome::Continue;
                     }
                 }
-                self.ensure_cursor_visible(viewport_height);
+                if focus == 0 {
+                    input.handle_event(ev);
+                    if let Some(q) = input.take_submitted() {
+                        self.last_search = q.clone();
+                        self.find_next(&q);
+                        self.ensure_cursor_visible(vh);
+                        return EditorOutcome::Continue;
+                    }
+                } else {
+                    buttons.handle_event(ev);
+                    if let Some(id) = buttons.take_activated() {
+                        if id == "find" {
+                            let q = input.value();
+                            self.last_search = q.clone();
+                            self.find_next(&q);
+                            self.ensure_cursor_visible(vh);
+                        }
+                        return EditorOutcome::Continue;
+                    }
+                }
+                self.prompt = EditorPrompt::Find {
+                    input,
+                    buttons,
+                    focus,
+                };
+                return EditorOutcome::Continue;
+            }
+            EditorPrompt::Replace {
+                mut find,
+                mut replace,
+                mut buttons,
+                mut focus,
+            } => {
+                if let Event::Key(ke) = ev {
+                    if ke.code == KeyCode::Esc {
+                        return EditorOutcome::Continue;
+                    }
+                    if ke.code == KeyCode::Tab {
+                        focus = (focus + 1) % 3;
+                        self.prompt = EditorPrompt::Replace {
+                            find,
+                            replace,
+                            buttons,
+                            focus,
+                        };
+                        return EditorOutcome::Continue;
+                    }
+                }
+                if focus == 0 {
+                    find.handle_event(ev);
+                    if find.take_submitted().is_some() {
+                        focus = 1;
+                    }
+                } else if focus == 1 {
+                    replace.handle_event(ev);
+                    if let Some(r) = replace.take_submitted() {
+                        let q = find.value();
+                        self.last_search = q.clone();
+                        let count = self.replace_all(&q, &r);
+                        self.status = format!("Replaced {count} occurrence(s)");
+                        return EditorOutcome::Continue;
+                    }
+                } else {
+                    buttons.handle_event(ev);
+                    if let Some(id) = buttons.take_activated() {
+                        if id == "replace" {
+                            let q = find.value();
+                            let r = replace.value();
+                            self.last_search = q.clone();
+                            let count = self.replace_all(&q, &r);
+                            self.status = format!("Replaced {count} occurrence(s)");
+                        }
+                        return EditorOutcome::Continue;
+                    }
+                }
+                self.prompt = EditorPrompt::Replace {
+                    find,
+                    replace,
+                    buttons,
+                    focus,
+                };
                 return EditorOutcome::Continue;
             }
             EditorPrompt::None => {}
         }
 
-        match bytes {
-            b"\x11" | b"\x1b" | b"\x03" => {
-                // Ctrl+Q / Esc / Ctrl+C
-                if self.dirty {
-                    self.prompt = EditorPrompt::ConfirmQuit;
-                } else {
+        let Event::Key(ke) = ev else {
+            return EditorOutcome::Continue;
+        };
+
+        if ke.mods.ctrl && !ke.mods.alt {
+            match ke.code {
+                KeyCode::Char('q') | KeyCode::Char('c') => {
+                    if self.dirty {
+                        self.prompt = EditorPrompt::ConfirmQuit {
+                            buttons: ButtonRow::new(vec![
+                                Button::new("save", "Save", Some('y')),
+                                Button::new("discard", "Discard", Some('n')),
+                                Button::new("cancel", "Cancel", Some('c')),
+                            ]),
+                        };
+                        return EditorOutcome::Continue;
+                    }
                     return EditorOutcome::Close;
                 }
-            }
-            b"\x13" => {
-                // Ctrl+S
-                let _ = self.save().await;
-            }
-            b"\x06" => {
-                // Ctrl+F
-                self.prompt = EditorPrompt::Find(self.last_search.clone());
-            }
-            b"\x07" => {
-                // Ctrl+G: repeat last search
-                if !self.last_search.is_empty() {
+                KeyCode::Char('f') => {
+                    let mut input = TextInput::new_dialog_input(&self.last_search, true);
+                    input.prompt_text = String::from("> ");
+                    self.prompt = EditorPrompt::Find {
+                        input,
+                        buttons: ButtonRow::new(vec![
+                            Button::new("find", "Find", Some('f')),
+                            Button::new("cancel", "Cancel", None),
+                        ]),
+                        focus: 0,
+                    };
+                    return EditorOutcome::Continue;
+                }
+                KeyCode::Char('r') => {
+                    let mut find = TextInput::new_dialog_input(&self.last_search, true);
+                    find.prompt_text = String::from("Find: ");
+                    let mut replace = TextInput::new_dialog_input("", false);
+                    replace.prompt_text = String::from("With: ");
+                    self.prompt = EditorPrompt::Replace {
+                        find,
+                        replace,
+                        buttons: ButtonRow::new(vec![
+                            Button::new("replace", "Replace All", Some('r')),
+                            Button::new("cancel", "Cancel", None),
+                        ]),
+                        focus: 0,
+                    };
+                    return EditorOutcome::Continue;
+                }
+                KeyCode::Char('g') => {
                     let q = self.last_search.clone();
                     self.find_next(&q);
+                    self.ensure_cursor_visible(vh);
+                    return EditorOutcome::Continue;
                 }
+                KeyCode::Char('x') => {
+                    self.hex_mode = !self.hex_mode;
+                    if self.hex_mode {
+                        self.diff_mode = false;
+                    }
+                    self.scroll_y = 0;
+                    return EditorOutcome::Continue;
+                }
+                KeyCode::Char('d') => {
+                    self.diff_mode = !self.diff_mode;
+                    if self.diff_mode {
+                        self.hex_mode = false;
+                    }
+                    self.scroll_y = 0;
+                    return EditorOutcome::Continue;
+                }
+                _ => return EditorOutcome::Continue,
             }
-            b"\x1b[A" => {
+        }
+
+        match ke.code {
+            KeyCode::Esc => {
+                if self.dirty {
+                    self.prompt = EditorPrompt::ConfirmQuit {
+                        buttons: ButtonRow::new(vec![
+                            Button::new("save", "Save", Some('y')),
+                            Button::new("discard", "Discard", Some('n')),
+                            Button::new("cancel", "Cancel", Some('c')),
+                        ]),
+                    };
+                    return EditorOutcome::Continue;
+                }
+                return EditorOutcome::Close;
+            }
+            KeyCode::Up => {
                 self.cursor_row = self.cursor_row.saturating_sub(1);
-                self.clamp_col();
+                self.clamp_cursor_col();
             }
-            b"\x1b[B" => {
+            KeyCode::Down => {
                 if self.cursor_row + 1 < self.lines.len() {
                     self.cursor_row += 1;
-                    self.clamp_col();
+                    self.clamp_cursor_col();
                 }
             }
-            b"\x1b[D" => {
+            KeyCode::Left => {
                 if self.cursor_col > 0 {
                     self.cursor_col -= 1;
                 } else if self.cursor_row > 0 {
@@ -165,7 +423,7 @@ impl Editor {
                     self.cursor_col = self.lines[self.cursor_row].chars().count();
                 }
             }
-            b"\x1b[C" => {
+            KeyCode::Right => {
                 let len = self.lines[self.cursor_row].chars().count();
                 if self.cursor_col < len {
                     self.cursor_col += 1;
@@ -174,260 +432,792 @@ impl Editor {
                     self.cursor_col = 0;
                 }
             }
-            b"\x1b[H" | b"\x1b[1~" | b"\x01" => {
+            KeyCode::Home => self.cursor_col = 0,
+            KeyCode::End => self.cursor_col = self.lines[self.cursor_row].chars().count(),
+            KeyCode::PageUp => {
+                self.cursor_row = self.cursor_row.saturating_sub(vh);
+                self.clamp_cursor_col();
+            }
+            KeyCode::PageDown => {
+                self.cursor_row = (self.cursor_row + vh).min(self.lines.len().saturating_sub(1));
+                self.clamp_cursor_col();
+            }
+            KeyCode::Enter if !self.hex_mode && !self.diff_mode => {
+                let byte_idx = char_to_byte(&self.lines[self.cursor_row], self.cursor_col);
+                let tail = self.lines[self.cursor_row].split_off(byte_idx);
+                self.cursor_row += 1;
+                self.lines.insert(self.cursor_row, tail);
                 self.cursor_col = 0;
+                self.dirty = true;
             }
-            b"\x1b[F" | b"\x1b[4~" | b"\x05" => {
-                self.cursor_col = self.lines[self.cursor_row].chars().count();
-            }
-            b"\x1b[5~" => {
-                let step = viewport_height.max(1);
-                self.cursor_row = self.cursor_row.saturating_sub(step);
-                self.clamp_col();
-            }
-            b"\x1b[6~" => {
-                let step = viewport_height.max(1);
-                self.cursor_row = (self.cursor_row + step).min(self.lines.len().saturating_sub(1));
-                self.clamp_col();
-            }
-            b"\x08" | b"\x7f" => {
-                self.backspace();
-            }
-            b"\x1b[3~" => {
-                self.delete_char();
-            }
-            b"\r" | b"\n" => {
-                self.insert_newline();
-            }
-            b"\t" => {
-                for _ in 0..4 {
-                    self.insert_char(' ');
+            KeyCode::Backspace if !self.hex_mode && !self.diff_mode => {
+                if self.cursor_col > 0 {
+                    let start = char_to_byte(&self.lines[self.cursor_row], self.cursor_col - 1);
+                    let end = char_to_byte(&self.lines[self.cursor_row], self.cursor_col);
+                    self.lines[self.cursor_row].replace_range(start..end, "");
+                    self.cursor_col -= 1;
+                    self.dirty = true;
+                } else if self.cursor_row > 0 {
+                    let cur = self.lines.remove(self.cursor_row);
+                    self.cursor_row -= 1;
+                    self.cursor_col = self.lines[self.cursor_row].chars().count();
+                    self.lines[self.cursor_row].push_str(&cur);
+                    self.dirty = true;
                 }
             }
-            _ => {
-                for &b in bytes {
-                    if b.is_ascii_graphic() || b == b' ' {
-                        self.insert_char(b as char);
-                    }
-                }
+            KeyCode::Char(c) if !ke.mods.alt && !self.hex_mode && !self.diff_mode => {
+                let byte_idx = char_to_byte(&self.lines[self.cursor_row], self.cursor_col);
+                self.lines[self.cursor_row].insert(byte_idx, c);
+                self.cursor_col += 1;
+                self.dirty = true;
             }
+            _ => {}
         }
 
-        self.ensure_cursor_visible(viewport_height);
+        self.ensure_cursor_visible(vh);
         EditorOutcome::Continue
     }
 
-    fn clamp_col(&mut self) {
-        let len = self.lines[self.cursor_row].chars().count();
-        self.cursor_col = self.cursor_col.min(len);
-    }
-
-    fn byte_idx_at_col(line: &str, col: usize) -> usize {
-        line.char_indices()
-            .nth(col)
-            .map(|(i, _)| i)
-            .unwrap_or(line.len())
-    }
-
-    fn insert_char(&mut self, ch: char) {
-        let line = &mut self.lines[self.cursor_row];
-        let idx = Self::byte_idx_at_col(line, self.cursor_col);
-        line.insert(idx, ch);
-        self.cursor_col += 1;
-        self.dirty = true;
-    }
-
-    fn insert_newline(&mut self) {
-        let line = &mut self.lines[self.cursor_row];
-        let idx = Self::byte_idx_at_col(line, self.cursor_col);
-        let tail = line.split_off(idx);
-        self.cursor_row += 1;
-        self.lines.insert(self.cursor_row, tail);
-        self.cursor_col = 0;
-        self.dirty = true;
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor_col > 0 {
-            let line = &mut self.lines[self.cursor_row];
-            let idx = Self::byte_idx_at_col(line, self.cursor_col - 1);
-            line.remove(idx);
-            self.cursor_col -= 1;
-            self.dirty = true;
-        } else if self.cursor_row > 0 {
-            let current = self.lines.remove(self.cursor_row);
-            self.cursor_row -= 1;
-            let prev = &mut self.lines[self.cursor_row];
-            self.cursor_col = prev.chars().count();
-            prev.push_str(&current);
-            self.dirty = true;
+    /// Renders the full-screen editor (gold header, navy body, syntax/hex/diff, footer, modal)
+    /// into a `CellBuf` + `CursorPos`.
+    pub fn render_cellbuf(&mut self, width: usize, height: usize) -> (CellBuf, CursorPos) {
+        let editor_bg = Color(0x000078);
+        let gutter_bg = Color(0x00004E);
+        let body_style = Style::new(Color(0xE6EDF7), editor_bg, 0);
+        let mut buf = CellBuf::filled(width, height, body_style);
+        if height < 2 || width < 4 {
+            return (buf, CursorPos::default());
         }
-    }
+        self.viewport_height = height.saturating_sub(2);
 
-    fn delete_char(&mut self) {
-        let line_len = self.lines[self.cursor_row].chars().count();
-        if self.cursor_col < line_len {
-            let line = &mut self.lines[self.cursor_row];
-            let idx = Self::byte_idx_at_col(line, self.cursor_col);
-            line.remove(idx);
-            self.dirty = true;
-        } else if self.cursor_row + 1 < self.lines.len() {
-            let next = self.lines.remove(self.cursor_row + 1);
-            self.lines[self.cursor_row].push_str(&next);
-            self.dirty = true;
-        }
-    }
-
-    fn find_next(&mut self, query: &str) {
-        if query.is_empty() {
-            return;
-        }
-        let total = self.lines.len();
-        for offset in 0..total {
-            let row = (self.cursor_row + offset) % total;
-            let line = &self.lines[row];
-            let search_start_byte = if offset == 0 {
-                Self::byte_idx_at_col(line, self.cursor_col.saturating_add(1))
-            } else {
-                0
-            };
-            if search_start_byte <= line.len() {
-                if let Some(found) = line[search_start_byte..].find(query) {
-                    let abs_byte = search_start_byte + found;
-                    self.cursor_row = row;
-                    self.cursor_col = line[..abs_byte].chars().count();
-                    self.status = format!("Found '{}' at {}:{}", query, row + 1, self.cursor_col + 1);
-                    return;
-                }
-            }
-        }
-        self.status = format!("Not found: '{}'", query);
-    }
-
-    fn ensure_cursor_visible(&mut self, viewport_height: usize) {
-        let vh = viewport_height.max(1);
-        if self.cursor_row < self.scroll_y {
-            self.scroll_y = self.cursor_row;
-        } else if self.cursor_row >= self.scroll_y + vh {
-            self.scroll_y = self.cursor_row + 1 - vh;
-        }
-    }
-
-    pub fn render_cellbuf(&self, width: usize, height: usize) -> (ui::CellBuf, ui::CursorPos) {
-        let mut buf = ui::CellBuf::filled(
-            width,
-            height,
-            ui::Style {
-                fg: ui::Color::Rgb(0xe5, 0xe5, 0xe5),
-                bg: ui::Color::Rgb(0x00, 0x00, 0x00),
-                flags: 0,
+        // Non-bold gold header bar with navy text (matches Go `ui/editor/render.go:71-127`).
+        let header_style = Style::new(Color(0x000080), Color(0xFFD700), 0);
+        buf.fill(
+            Rect {
+                x: 0,
+                y: 0,
+                w: width as i32,
+                h: 1,
+            },
+            &Cell {
+                grapheme: String::from(" "),
+                style: header_style,
             },
         );
-        if height < 2 || width < 4 {
-            return (buf, ui::CursorPos::default());
-        }
-
-        let header_style = ui::Style {
-            fg: ui::Color::Rgb(0xff, 0xff, 0xff),
-            bg: ui::Color::Rgb(0x00, 0x44, 0xaa),
-            flags: ui::cellbuf::STYLE_BOLD,
-        };
         let dirty_mark = if self.dirty { " *" } else { "" };
-        let header = format!(
-            " EDIT: {}{}  |  Ln {}, Col {} ",
-            self.path,
-            dirty_mark,
-            self.cursor_row + 1,
-            self.cursor_col + 1
-        );
-        buf.fill_rect(0, 0, width, 1, header_style);
-        buf.write_str(0, 0, &header, header_style);
+        let title_name = if self.path.is_empty() {
+            "[untitled]"
+        } else {
+            &self.path
+        };
+        let left_header = format!(" {title_name}{dirty_mark} ");
+        let right_badge = format!(" {} ", self.language_label());
+        buf.write_str(0, 0, &left_header, header_style);
+        let badge_w = right_badge.chars().count();
+        if width > badge_w {
+            buf.write_str(width - badge_w, 0, &right_badge, header_style);
+        }
 
         let body_h = height.saturating_sub(2);
-        let body_style = ui::Style {
-            fg: ui::Color::Rgb(0xff, 0xff, 0xff),
-            bg: ui::Color::Rgb(0x00, 0x00, 0x00),
-            flags: 0,
-        };
-        let gutter_style = ui::Style {
-            fg: ui::Color::Rgb(0x8a, 0x95, 0xa5),
-            bg: ui::Color::Rgb(0x00, 0x00, 0x00),
-            flags: 0,
-        };
-        let gutter_width = 7usize; // "1234 │ "
-        for row_offset in 0..body_h {
-            let y = 1 + row_offset;
-            let line_idx = self.scroll_y + row_offset;
-            if line_idx < self.lines.len() {
-                let gutter = format!("{:>4} │ ", line_idx + 1);
-                buf.write_str(0, y, &gutter, gutter_style);
-                buf.write_str(gutter_width, y, &self.lines[line_idx], body_style);
-            } else {
-                buf.write_str(0, y, "     │ ~", gutter_style);
+        let gutter_style = Style::new(Color(0x94A3B8), gutter_bg, 0);
+        let active_gutter_style = Style::new(Color(0xFFD700), gutter_bg, CHAR_BOLD);
+        let digits = self.lines.len().max(1).to_string().len();
+        let gutter_width = (digits + 1).max(4);
+        let lang = self.language_label();
+
+        if self.hex_mode {
+            let joined = self.lines.join("\n");
+            let raw = joined.as_bytes();
+            let total_rows = raw.len().div_ceil(16).max(1);
+            for row_offset in 0..body_h {
+                let y = 1 + row_offset;
+                let row_idx = self.scroll_y + row_offset;
+                if row_idx < total_rows {
+                    let start = row_idx * 16;
+                    let end = (start + 16).min(raw.len());
+                    let slice = &raw[start..end];
+                    let off_str = format!("{start:08X}: ");
+                    buf.write_str(0, y, &off_str, gutter_style);
+                    let mut hex_part = String::new();
+                    let mut ascii_part = String::new();
+                    for i in 0..16 {
+                        if i == 8 {
+                            hex_part.push_str("│ ");
+                        }
+                        if let Some(&b) = slice.get(i) {
+                            hex_part.push_str(&format!("{b:02X} "));
+                            ascii_part.push(if b.is_ascii_graphic() || b == b' ' {
+                                b as char
+                            } else {
+                                '.'
+                            });
+                        } else {
+                            hex_part.push_str("   ");
+                            ascii_part.push(' ');
+                        }
+                    }
+                    let line = format!("{hex_part} {ascii_part}");
+                    buf.write_str(off_str.len(), y, &line, body_style);
+                }
+            }
+        } else if self.diff_mode {
+            let diff_lines = compute_unified_diff(&self.original_lines, &self.lines);
+            let add_style = Style::new(Color(0x9ECE6A), Color(0x0E3A2A), 0);
+            let del_style = Style::new(Color(0xF7768E), Color(0x3E1620), 0);
+            let hdr_style = Style::new(Color(0x7DCFFF), Color(0x102A3A), CHAR_BOLD);
+            for row_offset in 0..body_h {
+                let y = 1 + row_offset;
+                let idx = self.scroll_y + row_offset;
+                if let Some(dl) = diff_lines.get(idx) {
+                    let style = if dl.starts_with('+') {
+                        add_style
+                    } else if dl.starts_with('-') {
+                        del_style
+                    } else if dl.starts_with("@@") {
+                        hdr_style
+                    } else {
+                        body_style
+                    };
+                    buf.fill(
+                        Rect {
+                            x: 0,
+                            y: y as i32,
+                            w: width as i32,
+                            h: 1,
+                        },
+                        &Cell {
+                            grapheme: String::from(" "),
+                            style,
+                        },
+                    );
+                    buf.write_str(0, y, dl, style);
+                }
+            }
+        } else {
+            let content_w = width.saturating_sub(gutter_width + 1);
+            let num_w = gutter_width - 1;
+            for row_offset in 0..body_h {
+                let y = 1 + row_offset;
+                let line_idx = self.scroll_y + row_offset;
+                buf.fill(
+                    Rect {
+                        x: 0,
+                        y: y as i32,
+                        w: gutter_width as i32,
+                        h: 1,
+                    },
+                    &Cell {
+                        grapheme: String::from(" "),
+                        style: gutter_style,
+                    },
+                );
+                if line_idx < self.lines.len() {
+                    let g_style = if line_idx == self.cursor_row {
+                        active_gutter_style
+                    } else {
+                        gutter_style
+                    };
+                    let gutter = format!("{:>num_w$} ", line_idx + 1);
+                    buf.write_str(0, y, &gutter, g_style);
+                    write_highlighted_line(
+                        &mut buf,
+                        gutter_width,
+                        y,
+                        content_w,
+                        &self.lines[line_idx],
+                        lang,
+                        editor_bg,
+                    );
+                }
+                let thumb_row = if self.lines.len() <= body_h {
+                    0
+                } else {
+                    (self.scroll_y * body_h) / self.lines.len().max(1)
+                };
+                let bar_ch = if row_offset == thumb_row || self.lines.len() <= body_h {
+                    "█"
+                } else {
+                    "│"
+                };
+                buf.write_str(width - 1, y, bar_ch, Style::new(Color(0x94A3B8), editor_bg, 0));
             }
         }
 
-        let footer_style = ui::Style {
-            fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
-            bg: ui::Color::Rgb(0x2a, 0x2f, 0x36),
-            flags: 0,
-        };
-        let footer = match &self.prompt {
+        // Go status bar colors (`render.go:17-23, 270-377`): `#3A3A3A` bg, `#E5E5E5` fg.
+        let footer_style = Style::new(Color(0xE5E5E5), Color(0x3A3A3A), 0);
+        buf.fill(
+            Rect {
+                x: 0,
+                y: (height - 1) as i32,
+                w: width as i32,
+                h: 1,
+            },
+            &Cell {
+                grapheme: String::from(" "),
+                style: footer_style,
+            },
+        );
+        let left_footer = match &self.prompt {
             EditorPrompt::None => format!(
-                " ^S Save  ^F Find  ^G Next  ^Q/Esc Quit  |  {}",
+                " {}:{}  {}",
+                self.cursor_row + 1,
+                self.cursor_col + 1,
                 self.status
             ),
-            EditorPrompt::Find(q) => format!(" Find: {}  (Enter to search, Esc to cancel)", q),
-            EditorPrompt::ConfirmQuit => {
-                String::from(" Unsaved changes! Save before closing? [Y]es / [N]o / [C]ancel ")
+            EditorPrompt::Find { .. } => {
+                String::from(" Find: Enter search, Tab switch focus, Esc cancel ")
+            }
+            EditorPrompt::Replace { .. } => {
+                String::from(" Replace: Tab switch fields, Enter apply, Esc cancel ")
+            }
+            EditorPrompt::ConfirmQuit { .. } => {
+                String::from(" Unsaved changes! [Y] Save  [N] Discard  [C/Esc] Cancel ")
             }
         };
-        buf.fill_rect(0, height - 1, width, 1, footer_style);
-        buf.write_str(0, height - 1, &footer, footer_style);
-
-        if matches!(self.prompt, EditorPrompt::ConfirmQuit) && width >= 44 && height >= 7 {
-            let pw = 42usize;
-            let ph = 5usize;
-            let px = (width.saturating_sub(pw)) / 2;
-            let py = (height.saturating_sub(ph)) / 2;
-            let modal_style = ui::Style {
-                fg: ui::Color::Rgb(0xff, 0xd7, 0x00),
-                bg: ui::Color::Rgb(0x1a, 0x1f, 0x26),
-                flags: 0,
-            };
-            buf.fill_rect(px, py, pw, ph, modal_style);
-            let title = "─ Unsaved Changes ";
-            let top = format!("┌{}{}┐", title, "─".repeat(pw.saturating_sub(2 + title.chars().count())));
-            let bot = format!("└{}┘", "─".repeat(pw.saturating_sub(2)));
-            buf.write_str(px, py, &top, modal_style);
-            for ry in 1..ph - 1 {
-                buf.write_str(px, py + ry, "│", modal_style);
-                buf.write_str(px + pw - 1, py + ry, "│", modal_style);
-            }
-            buf.write_str(px, py + ph - 1, &bot, modal_style);
-            buf.write_str(px + 2, py + 1, "Save changes before closing?", modal_style);
-            buf.write_str(px + 2, py + 2, "[Y]es   [N]o   [C]ancel", modal_style);
+        buf.write_str(0, height - 1, &left_footer, footer_style);
+        let right_footer = format!(
+            " {}UTF-8 · {} ",
+            if self.hex_mode { "HEX · " } else if self.diff_mode { "DIFF · " } else { "" },
+            lang
+        );
+        let rfw = right_footer.chars().count();
+        if width > rfw + 2 {
+            buf.write_str(width - rfw, height - 1, &right_footer, footer_style);
         }
 
         let cursor_y = (1 + self.cursor_row.saturating_sub(self.scroll_y)).min(height - 2);
-        let cursor_x = (gutter_width + self.cursor_col).min(width.saturating_sub(1));
-        let cursor = match &self.prompt {
-            EditorPrompt::None => ui::CursorPos {
-                x: cursor_x,
-                y: cursor_y,
-                visible: true,
-            },
-            EditorPrompt::Find(q) => ui::CursorPos {
-                x: (" Find: ".len() + q.chars().count()).min(width.saturating_sub(1)),
-                y: height - 1,
-                visible: true,
-            },
-            EditorPrompt::ConfirmQuit => ui::CursorPos {
-                x: 0,
-                y: 0,
-                visible: false,
-            },
+        let visual_col: usize = self
+            .lines
+            .get(self.cursor_row)
+            .map(|l| l.chars().take(self.cursor_col).map(char_display_width).sum())
+            .unwrap_or(0);
+        let cursor_x = (gutter_width + visual_col).min(width.saturating_sub(1));
+        let mut cursor = CursorPos {
+            x: cursor_x,
+            y: cursor_y,
+            visible: true,
         };
+
+        // Composite active editor prompt dialog with feathered shadow.
+        let ctx = RenderContext::default();
+        match &mut self.prompt {
+            EditorPrompt::None => {}
+            EditorPrompt::Find {
+                input,
+                buttons,
+                focus,
+            } if width >= 24 && height >= 6 => {
+                let mw = ui::stable_dialog_width(width, 28, 56).clamp(20, width);
+                let mh = 7usize.min(height);
+                let mx = width.saturating_sub(mw) / 2;
+                let my = height.saturating_sub(mh) / 2;
+                let dlg_rect = Rect {
+                    x: mx as i32,
+                    y: my as i32,
+                    w: mw as i32,
+                    h: mh as i32,
+                };
+                apply_dialog_shadow(&mut buf, dlg_rect, ctx.theme);
+                draw_simple_box(&mut buf, dlg_rect, "Find (^F)");
+                let in_rect = Rect {
+                    x: (mx + 2) as i32,
+                    y: (my + 2) as i32,
+                    w: mw.saturating_sub(4) as i32,
+                    h: 1,
+                };
+                let in_ctx = ctx.for_child(*focus == 0);
+                let in_ansi = input.render(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: in_rect.w,
+                        h: 1,
+                    },
+                    &in_ctx,
+                );
+                cursor = in_ctx.composite_ansi(&mut buf, &mut self.compositor, in_rect, &in_ansi);
+                let btn_rect = Rect {
+                    x: (mx + 2) as i32,
+                    y: (my + 4) as i32,
+                    w: mw.saturating_sub(4) as i32,
+                    h: 1,
+                };
+                let btn_ctx = ctx.for_child(*focus == 1);
+                let btn_ansi = buttons.render(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: btn_rect.w,
+                        h: 1,
+                    },
+                    &btn_ctx,
+                );
+                btn_ctx.composite_ansi(&mut buf, &mut self.compositor, btn_rect, &btn_ansi);
+            }
+            EditorPrompt::Replace {
+                find,
+                replace,
+                buttons,
+                focus,
+            } if width >= 28 && height >= 8 => {
+                let mw = ui::stable_dialog_width(width, 32, 58).clamp(24, width);
+                let mh = 8usize.min(height);
+                let mx = width.saturating_sub(mw) / 2;
+                let my = height.saturating_sub(mh) / 2;
+                let dlg_rect = Rect {
+                    x: mx as i32,
+                    y: my as i32,
+                    w: mw as i32,
+                    h: mh as i32,
+                };
+                apply_dialog_shadow(&mut buf, dlg_rect, ctx.theme);
+                draw_simple_box(&mut buf, dlg_rect, "Replace (^R)");
+                let iw = mw.saturating_sub(4) as i32;
+                let f_ctx = ctx.for_child(*focus == 0);
+                let f_ansi = find.render(Rect { x: 0, y: 0, w: iw, h: 1 }, &f_ctx);
+                let c0 = f_ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: (mx + 2) as i32,
+                        y: (my + 2) as i32,
+                        w: iw,
+                        h: 1,
+                    },
+                    &f_ansi,
+                );
+                let r_ctx = ctx.for_child(*focus == 1);
+                let r_ansi = replace.render(Rect { x: 0, y: 0, w: iw, h: 1 }, &r_ctx);
+                let c1 = r_ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: (mx + 2) as i32,
+                        y: (my + 3) as i32,
+                        w: iw,
+                        h: 1,
+                    },
+                    &r_ansi,
+                );
+                let b_ctx = ctx.for_child(*focus == 2);
+                let b_ansi = buttons.render(Rect { x: 0, y: 0, w: iw, h: 1 }, &b_ctx);
+                b_ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: (mx + 2) as i32,
+                        y: (my + 5) as i32,
+                        w: iw,
+                        h: 1,
+                    },
+                    &b_ansi,
+                );
+                cursor = if *focus == 0 {
+                    c0
+                } else if *focus == 1 {
+                    c1
+                } else {
+                    CursorPos::default()
+                };
+            }
+            EditorPrompt::ConfirmQuit { buttons } if width >= 28 && height >= 6 => {
+                let mw = ui::stable_dialog_width(width, 34, 52).clamp(24, width);
+                let mh = 6usize.min(height);
+                let mx = width.saturating_sub(mw) / 2;
+                let my = height.saturating_sub(mh) / 2;
+                let dlg_rect = Rect {
+                    x: mx as i32,
+                    y: my as i32,
+                    w: mw as i32,
+                    h: mh as i32,
+                };
+                apply_dialog_shadow(&mut buf, dlg_rect, ctx.theme);
+                draw_simple_box(&mut buf, dlg_rect, "Unsaved Changes");
+                let text_st = Style::new(COLOR_DLG_TEXT, COLOR_DLG_BG, 0);
+                buf.write_str(mx + 2, my + 2, "Save changes before closing?", text_st);
+                let iw = mw.saturating_sub(4) as i32;
+                let b_ctx = ctx.for_child(true);
+                let b_ansi = buttons.render(Rect { x: 0, y: 0, w: iw, h: 1 }, &b_ctx);
+                b_ctx.composite_ansi(
+                    &mut buf,
+                    &mut self.compositor,
+                    Rect {
+                        x: (mx + 2) as i32,
+                        y: (my + 4) as i32,
+                        w: iw,
+                        h: 1,
+                    },
+                    &b_ansi,
+                );
+                cursor = CursorPos::default();
+            }
+            _ => cursor = CursorPos::default(),
+        }
+
         (buf, cursor)
+    }
+}
+
+impl Widget for Editor {
+    fn measure(&self, c: Constraints) -> Size {
+        Size {
+            w: c.max_w,
+            h: c.max_h,
+        }
+    }
+
+    fn render(&mut self, r: Rect, _ctx: &RenderContext) -> String {
+        let (buf, cur) = self.render_cellbuf(r.w.max(0) as usize, r.h.max(0) as usize);
+        ansi_frame(&buf, cur)
+    }
+
+    fn handle_event(&mut self, ev: &Event) -> bool {
+        self.handle_ui_event(ev);
+        true
+    }
+}
+
+fn draw_simple_box(buf: &mut CellBuf, r: Rect, title: &str) {
+    let fill = Cell {
+        grapheme: String::from(" "),
+        style: Style::new(COLOR_DLG_TEXT, COLOR_DLG_BG, 0),
+    };
+    buf.fill(r, &fill);
+    let border = Style::new(COLOR_DLG_BORDER, COLOR_DLG_BG, 0);
+    for x in (r.x + 1)..(r.x + r.w - 1) {
+        buf.set(
+            x,
+            r.y,
+            Cell {
+                grapheme: String::from("─"),
+                style: border,
+            },
+        );
+        buf.set(
+            x,
+            r.y + r.h - 1,
+            Cell {
+                grapheme: String::from("─"),
+                style: border,
+            },
+        );
+    }
+    for y in (r.y + 1)..(r.y + r.h - 1) {
+        buf.set(
+            r.x,
+            y,
+            Cell {
+                grapheme: String::from("│"),
+                style: border,
+            },
+        );
+        buf.set(
+            r.x + r.w - 1,
+            y,
+            Cell {
+                grapheme: String::from("│"),
+                style: border,
+            },
+        );
+    }
+    buf.set(
+        r.x,
+        r.y,
+        Cell {
+            grapheme: String::from("╭"),
+            style: border,
+        },
+    );
+    buf.set(
+        r.x + r.w - 1,
+        r.y,
+        Cell {
+            grapheme: String::from("╮"),
+            style: border,
+        },
+    );
+    buf.set(
+        r.x,
+        r.y + r.h - 1,
+        Cell {
+            grapheme: String::from("╰"),
+            style: border,
+        },
+    );
+    buf.set(
+        r.x + r.w - 1,
+        r.y + r.h - 1,
+        Cell {
+            grapheme: String::from("╯"),
+            style: border,
+        },
+    );
+    let label = format!(" {title} ");
+    let tx = (r.x as usize) + (r.w as usize).saturating_sub(label.chars().count()) / 2;
+    let title_st = Style::new(Color(0x1A1F26), COLOR_DLG_BORDER, CHAR_BOLD);
+    buf.write_str(tx, r.y as usize, &label, title_st);
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn compute_unified_diff(orig: &[String], curr: &[String]) -> Vec<String> {
+    if orig == curr {
+        return vec![String::from("(no changes from saved file)")];
+    }
+    let mut out = vec![format!("@@ -1,{} +1,{} @@", orig.len(), curr.len())];
+    let max_len = orig.len().max(curr.len());
+    for i in 0..max_len {
+        let a = orig.get(i).map(|s| s.as_str());
+        let b = curr.get(i).map(|s| s.as_str());
+        if a == b {
+            if let Some(same) = a {
+                out.push(format!(" {same}"));
+            }
+        } else {
+            if let Some(old) = a {
+                out.push(format!("-{old}"));
+            }
+            if let Some(new) = b {
+                out.push(format!("+{new}"));
+            }
+        }
+    }
+    out
+}
+
+fn is_keyword(lang: &str, word: &str) -> bool {
+    match lang {
+        "Rust" => matches!(
+            word,
+            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for"
+                | "in" | "while" | "loop" | "if" | "else" | "match" | "return" | "use"
+                | "mod" | "async" | "await" | "const" | "static" | "type" | "where"
+                | "true" | "false" | "self" | "Self" | "break" | "continue"
+        ),
+        "Go" => matches!(
+            word,
+            "package" | "import" | "func" | "var" | "const" | "type" | "struct"
+                | "interface" | "return" | "if" | "else" | "for" | "range" | "switch"
+                | "case" | "default" | "go" | "defer" | "select" | "chan" | "map"
+                | "true" | "false" | "nil" | "break" | "continue"
+        ),
+        "Zig" => matches!(
+            word,
+            "const" | "var" | "fn" | "pub" | "struct" | "enum" | "union" | "return"
+                | "if" | "else" | "while" | "for" | "switch" | "try" | "catch" | "defer"
+                | "errdefer" | "comptime" | "inline" | "true" | "false" | "null"
+                | "undefined" | "break" | "continue"
+        ),
+        "JS" => matches!(
+            word,
+            "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for"
+                | "while" | "switch" | "case" | "default" | "class" | "import" | "export"
+                | "from" | "async" | "await" | "new" | "try" | "catch" | "finally"
+                | "throw" | "true" | "false" | "null" | "undefined"
+        ),
+        "Python" => matches!(
+            word,
+            "def" | "class" | "return" | "if" | "elif" | "else" | "for" | "in" | "while"
+                | "import" | "from" | "as" | "with" | "try" | "except" | "finally"
+                | "raise" | "async" | "await" | "pass" | "break" | "continue" | "lambda"
+                | "True" | "False" | "None" | "and" | "or" | "not"
+        ),
+        "Shell" => matches!(
+            word,
+            "if" | "then" | "else" | "elif" | "fi" | "for" | "in" | "do" | "done"
+                | "while" | "until" | "case" | "esac" | "function" | "return" | "local"
+                | "export" | "unset" | "shift" | "break" | "continue"
+        ),
+        _ => false,
+    }
+}
+
+fn write_highlighted_line(
+    buf: &mut CellBuf,
+    x: usize,
+    y: usize,
+    max_w: usize,
+    line: &str,
+    lang: &str,
+    bg: Color,
+) {
+    let default_style = Style::new(Color(0xE6EDF7), bg, 0);
+    let keyword_style = Style::new(Color(0xD2A8FF), bg, 0);
+    let string_style = Style::new(Color(0x9ECE6A), bg, 0);
+    let comment_style = Style::new(Color(0x8FA3BF), bg, crate::ui::CHAR_ITALIC);
+    let number_style = Style::new(Color(0xFFAB70), bg, 0);
+
+    if lang == "Text" || max_w == 0 {
+        let clipped: String = line.chars().take(max_w).collect();
+        buf.write_str(x, y, &clipped, default_style);
+        return;
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let mut col = 0usize;
+    let hash_comments = matches!(lang, "Python" | "Shell");
+    let slash_comments = matches!(lang, "Rust" | "Go" | "Zig" | "JS");
+
+    while i < chars.len() && col < max_w {
+        let ch = chars[i];
+        if (hash_comments && ch == '#')
+            || (slash_comments && ch == '/' && chars.get(i + 1) == Some(&'/'))
+        {
+            let rest: String = chars[i..].iter().take(max_w - col).collect();
+            buf.write_str(x + col, y, &rest, comment_style);
+            break;
+        }
+        if ch == '"' || ch == '\'' || (lang == "Go" && ch == '`') {
+            let quote = ch;
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < chars.len() {
+                let c = chars[i];
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && quote != '`' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                }
+            }
+            let seg: String = chars[start..i].iter().take(max_w - col).collect();
+            let seg_w = seg.chars().count();
+            buf.write_str(x + col, y, &seg, string_style);
+            col += seg_w;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let style = if is_keyword(lang, &word) {
+                keyword_style
+            } else {
+                default_style
+            };
+            let seg: String = word.chars().take(max_w - col).collect();
+            let seg_w = seg.chars().count();
+            buf.write_str(x + col, y, &seg, style);
+            col += seg_w;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+            {
+                i += 1;
+            }
+            let seg: String = chars[start..i].iter().take(max_w - col).collect();
+            let seg_w = seg.chars().count();
+            buf.write_str(x + col, y, &seg, number_style);
+            col += seg_w;
+            continue;
+        }
+        let s = ch.to_string();
+        let w = char_display_width(ch).max(1);
+        buf.write_str(x + col, y, &s, default_style);
+        col += w;
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_editor(path: &str, lines: Vec<&str>) -> Editor {
+        let ls: Vec<String> = lines.into_iter().map(String::from).collect();
+        Editor {
+            path: String::from(path),
+            original_lines: ls.clone(),
+            lines: ls,
+            cursor_row: 0,
+            cursor_col: 0,
+            scroll_y: 0,
+            dirty: false,
+            status: String::new(),
+            prompt: EditorPrompt::None,
+            last_search: String::new(),
+            standalone: false,
+            hex_mode: false,
+            diff_mode: false,
+            viewport_height: 10,
+            compositor: Terminal::new(1, 1),
+        }
+    }
+
+    #[test]
+    fn test_editor_syntax_highlighting_and_header() {
+        let mut ed = test_editor(
+            "demo.rs",
+            vec!["fn main() { let x = 42; // hi", "    let s = \"ok\";"],
+        );
+        let (buf, _) = ed.render_cellbuf(60, 6);
+        assert_eq!(buf.get(0, 0).style.background(), Color(0xFFD700));
+        assert_eq!(buf.get(0, 0).style.foreground(), Color(0x000080));
+        assert!(!buf.get(0, 0).style.has_attribute(CHAR_BOLD));
+        // Dynamic gutter is 4 chars (`  1 `), so `fn` starts at x=4, y=1.
+        assert_eq!(buf.get(0, 1).style.background(), Color(0x00004E));
+        assert_eq!(buf.get(4, 1).grapheme, "f");
+        assert_eq!(buf.get(4, 1).style.foreground(), Color(0xD2A8FF));
+        assert_eq!(buf.get(24, 1).grapheme, "4");
+        assert_eq!(buf.get(24, 1).style.foreground(), Color(0xFFAB70));
+        assert_eq!(buf.get(28, 1).grapheme, "/");
+        assert_eq!(buf.get(28, 1).style.foreground(), Color(0x8FA3BF));
+        assert_eq!(buf.get(16, 2).grapheme, "\"");
+        assert_eq!(buf.get(16, 2).style.foreground(), Color(0x9ECE6A));
+    }
+
+    #[test]
+    fn test_editor_hex_mode_render() {
+        let mut ed = test_editor("bin.dat", vec!["AB"]);
+        ed.hex_mode = true;
+        let (buf, _) = ed.render_cellbuf(80, 5);
+        let row1: String = (0..80).map(|x| buf.get(x, 1).grapheme).collect();
+        assert!(row1.contains("00000000:"), "expected uppercase hex offset with colon, got: {row1}");
+        assert!(row1.contains("41 42"), "expected hex bytes for AB, got: {row1}");
+        assert!(row1.contains("│"), "expected hex group divider, got: {row1}");
+        assert!(row1.contains("AB"), "expected ascii preview, got: {row1}");
+    }
+
+    #[test]
+    fn test_editor_unified_diff_view() {
+        let mut ed = test_editor("demo.rs", vec!["let a = 1;", "let b = 2;"]);
+        ed.lines[1] = String::from("let b = 3;");
+        ed.diff_mode = true;
+        let (buf, _) = ed.render_cellbuf(60, 6);
+        assert_eq!(buf.get(0, 1).grapheme, "@");
+        assert_eq!(buf.get(0, 1).style.background(), Color(0x102A3A));
+        assert_eq!(buf.get(0, 3).grapheme, "-");
+        assert_eq!(buf.get(0, 3).style.background(), Color(0x3E1620));
+        assert_eq!(buf.get(0, 4).grapheme, "+");
+        assert_eq!(buf.get(0, 4).style.background(), Color(0x0E3A2A));
+    }
+
+    #[test]
+    fn test_editor_replace_all_and_wide_char_cursor() {
+        let mut ed = test_editor("demo.rs", vec!["// 日本語 foo", "let foo = 1;"]);
+        ed.cursor_row = 0;
+        ed.cursor_col = 6;
+        let (_, cur) = ed.render_cellbuf(60, 6);
+        assert_eq!(cur.x, 4 + 9);
+
+        let n = ed.replace_all("foo", "bar");
+        assert_eq!(n, 2);
+        assert!(ed.dirty);
+        assert_eq!(ed.lines[0], "// 日本語 bar");
+        assert_eq!(ed.lines[1], "let bar = 1;");
     }
 }

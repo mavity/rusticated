@@ -35,7 +35,7 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 		"--config", "unstable.json-target-spec=true",
 		"--target", target,
 		"-Z", "unstable-options"}
-	if verbose {
+	if verbose && rustProjectHasFeature(absProjectDir, "verbose") {
 		args = append(args, "--features", "verbose")
 	}
 	cmd := rustCommand("cargo", args...)
@@ -67,6 +67,33 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 		return fmt.Errorf("write wasm %s: %w", outputWasm, err)
 	}
 	return nil
+}
+
+func rustProjectHasFeature(absProjectDir, feature string) bool {
+	data, err := os.ReadFile(filepath.Join(absProjectDir, "Cargo.toml"))
+	if err != nil {
+		return false
+	}
+	inFeatures := false
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inFeatures = line == "[features]"
+			continue
+		}
+		if !inFeatures {
+			continue
+		}
+		if eq := strings.IndexByte(line, '='); eq > 0 {
+			if strings.TrimSpace(line[:eq]) == feature {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isStaleSysrootCacheError(output string) bool {

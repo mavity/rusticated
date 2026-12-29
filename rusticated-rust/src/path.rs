@@ -61,6 +61,11 @@ impl Path {
     pub fn to_owned(&self) -> PathBuf {
         PathBuf::from(self.0.to_string())
     }
+
+    /// Yields the underlying [`OsStr`] slice.
+    pub fn as_os_str(&self) -> &OsStr {
+        OsStr::new(&self.0)
+    }
 }
 
 impl AsRef<Path> for String {
@@ -324,6 +329,7 @@ impl core::fmt::Display for Path {
 }
 
 /// Helper returned by [`Path::display`].
+#[derive(Debug)]
 pub struct PathDisplay<'a>(&'a Path);
 
 impl core::fmt::Display for PathDisplay<'_> {
@@ -521,6 +527,53 @@ impl<'a> Component<'a> {
             Component::Normal(s) => s,
         }
     }
+
+    /// Returns the component as an [`OsStr`] slice.
+    #[must_use]
+    pub fn as_os_str(&self) -> &'a OsStr {
+        OsStr::new(self.as_str())
+    }
+}
+
+impl AsRef<Path> for Component<'_> {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+impl<'a> DoubleEndedIterator for Components<'a> {
+    fn next_back(&mut self) -> Option<Component<'a>> {
+        let trimmed = self.remaining.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            if !self.prefix_done
+                && (self.remaining.starts_with('/') || self.remaining.starts_with('\\'))
+            {
+                self.prefix_done = true;
+                self.remaining = "";
+                return Some(Component::RootDir);
+            }
+            self.remaining = "";
+            return None;
+        }
+        if let Some(idx) = trimmed.rfind(['/', '\\']) {
+            let part = &trimmed[idx + 1..];
+            self.remaining = &trimmed[..idx + 1];
+            Some(match part {
+                ".." => Component::ParentDir,
+                "." => Component::CurDir,
+                other => Component::Normal(other),
+            })
+        } else {
+            let part = trimmed;
+            self.remaining = "";
+            self.prefix_done = true;
+            Some(match part {
+                ".." => Component::ParentDir,
+                "." => Component::CurDir,
+                other => Component::Normal(other),
+            })
+        }
+    }
 }
 
 /// Iterator over the [`Component`]s of a [`Path`].
@@ -593,17 +646,42 @@ fn rfind_sep(s: &str) -> Option<usize> {
 pub struct PathBuf(String);
 
 impl PathBuf {
+    /// Consumes the `PathBuf`, yielding its internal [`crate::ffi::OsString`] storage.
+    pub fn into_os_string(self) -> crate::ffi::OsString {
+        crate::ffi::OsString::from(self.0)
+    }
     /// Creates a new, empty `PathBuf`.
     pub fn new() -> Self {
         Self(String::new())
     }
 
+    /// Creates a new, empty `PathBuf` with at least the specified capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(String::with_capacity(capacity))
+    }
+
     /// Extends the path with a component.
-    pub fn push(&mut self, component: &str) {
+    pub fn push<P: AsRef<Path>>(&mut self, component: P) {
+        let comp = component.as_ref().as_str();
+        if comp.starts_with('/') || comp.starts_with('\\') {
+            self.0.clear();
+            self.0.push_str(comp);
+            return;
+        }
         if !self.0.is_empty() && !matches!(self.0.as_bytes().last(), Some(b'/' | b'\\')) {
             self.0.push('/');
         }
-        self.0.push_str(component);
+        self.0.push_str(comp);
+    }
+
+    /// Truncates `self` to its parent directory, returning `false` if there is no parent.
+    pub fn pop(&mut self) -> bool {
+        let Some(parent) = self.as_path().parent() else {
+            return false;
+        };
+        let parent_len = parent.as_str().len();
+        self.0.truncate(parent_len);
+        true
     }
 
     /// Returns the path as a `str`.
@@ -686,6 +764,15 @@ impl From<&Path> for PathBuf {
     }
 }
 
+impl From<crate::ffi::OsString> for PathBuf {
+    fn from(s: crate::ffi::OsString) -> Self {
+        match s.into_string() {
+            Ok(utf8) => Self(utf8),
+            Err(orig) => Self(orig.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+}
+
 impl<'a> From<&'a Path> for Cow<'a, Path> {
     fn from(p: &'a Path) -> Self {
         Cow::Borrowed(p)
@@ -695,6 +782,34 @@ impl<'a> From<&'a Path> for Cow<'a, Path> {
 impl From<PathBuf> for Cow<'_, Path> {
     fn from(p: PathBuf) -> Self {
         Cow::Owned(p)
+    }
+}
+
+impl PartialEq<&Path> for PathBuf {
+    fn eq(&self, other: &&Path) -> bool {
+        self.as_path() == *other
+    }
+}
+
+impl<P: AsRef<Path>> core::iter::FromIterator<P> for PathBuf {
+    fn from_iter<I: IntoIterator<Item = P>>(iter: I) -> Self {
+        let mut buf = PathBuf::new();
+        for p in iter {
+            buf.push(p);
+        }
+        buf
+    }
+}
+
+/// Returns `true` if `c` is a path separator (`/` or `\`).
+#[must_use]
+pub const fn is_separator(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+impl AsRef<str> for Path {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 

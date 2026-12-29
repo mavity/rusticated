@@ -26,6 +26,9 @@ pub mod consts {
         "unknown"
     };
 
+    /// The file extension, if any, used for executable binaries on this platform.
+    pub const EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
+
     /// The target operating system.
     pub const OS: &str = if cfg!(any(target_os = "linux", rusticated_linux)) {
         "linux"
@@ -526,6 +529,12 @@ pub fn args() -> impl Iterator<Item = crate::string::String> {
 /// Returns an iterator over environment variables as `(key, value)` string pairs.
 pub fn vars_os() -> impl Iterator<Item = (crate::string::String, crate::string::String)> {
     get_env().into_iter()
+}
+
+/// Fetches the environment variable `key` from the current process as an [`crate::ffi::OsString`].
+pub fn var_os<K: AsRef<crate::ffi::OsStr>>(key: K) -> Option<crate::ffi::OsString> {
+    let key_str = key.as_ref().to_str()?;
+    var(key_str).ok().map(crate::ffi::OsString::from)
 }
 
 #[cfg(target_family = "wasm")]
