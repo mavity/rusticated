@@ -10,11 +10,14 @@ const op_mod = @import("opcode.zig");
 const types = @import("types.zig");
 
 pub const MAGIC = [4]u8{ 'S', 'R', 'K', 'W' };
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
+const V3_VERSION: u16 = 3;
 const PREVIOUS_VERSION: u16 = 2;
 const LEGACY_VERSION: u16 = 1;
+pub const NO_ENTRY: u32 = 0xFFFF_FFFF;
 
 pub const FLAG_DATA_SLAB_IN_LINEAR_MEM: u16 = 1 << 0;
+pub const FLAG_HOST_NATIVE_PIC: u16 = 1 << 1;
 
 pub const SymbolKind = enum(u8) {
     fn_def = 0,
@@ -36,6 +39,8 @@ pub const WireHeader = extern struct {
     symbol_count: u32 = 0,
     host_import_count: u32 = 0,
     link_fixup_count: u32 = 0,
+    entry_func_id: u32 = NO_ENTRY,
+    data_slab_base_offset: u32 = 0,
 };
 
 pub const WireFuncHeader = extern struct {
@@ -57,7 +62,7 @@ pub const WireFuncHeader = extern struct {
 };
 
 comptime {
-    if (@sizeOf(WireHeader) != 36) @compileError("WireHeader must be 36 bytes");
+    if (@sizeOf(WireHeader) != 44) @compileError("WireHeader must be 44 bytes");
     if (@sizeOf(WireFuncHeader) != 52) @compileError("WireFuncHeader must be 52 bytes");
     if (@sizeOf(op_mod.SrkInst) != 16) @compileError("SrkInst must be 16 bytes");
     if (@sizeOf(func_mod.SrkBlock) != 24) @compileError("SrkBlock must be 24 bytes");
@@ -111,6 +116,8 @@ pub const LinkFixup = struct {
 pub const SrkModule = struct {
     flags: u16 = FLAG_DATA_SLAB_IN_LINEAR_MEM,
     data_slab_align: u32 = 8,
+    entry_func_id: u32 = NO_ENTRY,
+    data_slab_base_offset: u32 = 0,
     data_slab: arena_mod.PalVec(u8) = .{},
     func_table: arena_mod.PalVec(u32) = .{},
     host_imports: arena_mod.PalVec(HostImport) = .{},
@@ -256,6 +263,8 @@ pub fn encode(mod: *const SrkModule, arena: *arena_mod.PalArena, out: *arena_mod
     if (!appendU32(out, arena, @intCast(mod.symbols.items.len))) return .out_of_memory;
     if (!appendU32(out, arena, @intCast(mod.host_imports.items.len))) return .out_of_memory;
     if (!appendU32(out, arena, @intCast(mod.link_fixups.items.len))) return .out_of_memory;
+    if (!appendU32(out, arena, mod.entry_func_id)) return .out_of_memory;
+    if (!appendU32(out, arena, mod.data_slab_base_offset)) return .out_of_memory;
 
     // 1. data_slab
     if (mod.data_slab.items.len > 0) {
@@ -415,7 +424,7 @@ pub fn decode(bytes: []const u8, arena: *arena_mod.PalArena, out: *SrkModule) er
     const magic = r.take(4) orelse return .invalid_srk;
     if (!std.mem.eql(u8, magic, &MAGIC)) return .invalid_srk;
     const version = r.readU16() orelse return .invalid_srk;
-    if (version != VERSION and version != PREVIOUS_VERSION and version != LEGACY_VERSION) return .invalid_srk;
+    if (version != VERSION and version != V3_VERSION and version != PREVIOUS_VERSION and version != LEGACY_VERSION) return .invalid_srk;
     const flags = r.readU16() orelse return .invalid_srk;
     const func_count = r.readU32() orelse return .invalid_srk;
     const func_table_len = r.readU32() orelse return .invalid_srk;
@@ -427,6 +436,14 @@ pub fn decode(bytes: []const u8, arena: *arena_mod.PalArena, out: *SrkModule) er
         r.readU32() orelse return .invalid_srk
     else
         0;
+    const entry_func_id: u32 = if (version >= VERSION)
+        r.readU32() orelse return .invalid_srk
+    else
+        NO_ENTRY;
+    const data_slab_base_offset: u32 = if (version >= VERSION)
+        r.readU32() orelse return .invalid_srk
+    else
+        0;
 
     if (data_slab_align == 0 or (data_slab_align & (data_slab_align - 1)) != 0) {
         return .invalid_srk;
@@ -435,6 +452,8 @@ pub fn decode(bytes: []const u8, arena: *arena_mod.PalArena, out: *SrkModule) er
     var mod: SrkModule = .{
         .flags = flags,
         .data_slab_align = data_slab_align,
+        .entry_func_id = entry_func_id,
+        .data_slab_base_offset = data_slab_base_offset,
     };
     errdefer mod.deinit(arena);
 
@@ -485,7 +504,7 @@ pub fn decode(bytes: []const u8, arena: *arena_mod.PalArena, out: *SrkModule) er
     i = 0;
     while (i < fixup_count) : (i += 1) {
         var fixup: LinkFixup = undefined;
-        if (version >= VERSION) {
+        if (version >= V3_VERSION) {
             const source_raw = r.readU8() orelse return .invalid_srk;
             if (source_raw > @backingInt(LinkFixupSource.function_const_u64)) return .invalid_srk;
             const width = r.readU8() orelse return .invalid_srk;
@@ -904,15 +923,24 @@ test "SRKW v3 matches the shared Rust/Zig fixture" {
 
     var encoded: arena_mod.PalVec(u8) = .{};
     defer encoded.deinit(&arena);
+    mod.entry_func_id = 0;
+    mod.data_slab_base_offset = 16;
     try std.testing.expectEqual(errors.VmError.none, encode(&mod, &arena, &encoded));
+    var decoded_v4: SrkModule = .{};
+    defer decoded_v4.deinit(&arena);
+    try std.testing.expectEqual(errors.VmError.none, decode(encoded.items, &arena, &decoded_v4));
+    try std.testing.expectEqual(@as(u32, 0), decoded_v4.entry_func_id);
+    try std.testing.expectEqual(@as(u32, 16), decoded_v4.data_slab_base_offset);
+
     var fixture: arena_mod.PalVec(u8) = .{};
     defer fixture.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, appendSharedV3Fixture(&arena, &fixture));
-    try std.testing.expectEqualSlices(u8, fixture.items, encoded.items);
 
     var decoded: SrkModule = .{};
     defer decoded.deinit(&arena);
     try std.testing.expectEqual(errors.VmError.none, decode(fixture.items, &arena, &decoded));
     try std.testing.expectEqual(@as(usize, 1), decoded.link_fixups.items.len);
     try std.testing.expectEqual(@as(u32, 3), decoded.link_fixups.items[0].target_idx);
+    try std.testing.expectEqual(NO_ENTRY, decoded.entry_func_id);
+    try std.testing.expectEqual(@as(u32, 0), decoded.data_slab_base_offset);
 }

@@ -5,12 +5,19 @@
 pub const MAGIC: [u8; 4] = *b"SRKW";
 
 /// Wire format version number.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
+const V3_VERSION: u16 = 3;
 const PREVIOUS_VERSION: u16 = 2;
 const LEGACY_VERSION: u16 = 1;
 
+/// Sentinel indicating no explicit entry function is set in the module header.
+pub const NO_ENTRY: u32 = u32::MAX;
+
 /// Module flag indicating the data slab lives at offset 0 of linear memory.
 pub const FLAG_DATA_SLAB_IN_LINEAR_MEM: u16 = 1 << 0;
+
+/// Module flag indicating an unboxed, host-native flat-PIC module (PAL / bare-metal).
+pub const FLAG_HOST_NATIVE_PIC: u16 = 1 << 1;
 
 /// Closed optional type lattice matching `mohabbat/hourglass/srk/types.zig`.
 #[repr(u8)]
@@ -162,6 +169,25 @@ pub enum Opcode {
     Trap = 199,
     SafepointPoll = 200,
     CallHost = 201,
+
+    HostLoad = 208,
+    HostLoad8S = 209,
+    HostLoad8U = 210,
+    HostLoad16S = 211,
+    HostLoad16U = 212,
+    HostLoad32S = 213,
+    HostLoad32U = 214,
+    HostStore = 215,
+    HostStore8 = 216,
+    HostStore16 = 217,
+    HostStore32 = 218,
+    HostAtomicRmw = 219,
+    HostAtomicCmpxchg = 220,
+    BlobOrigin = 221,
+    BlobDataAddr = 222,
+    HostSyscall = 223,
+    HostBarrier = 224,
+    HostStackAddr = 225,
 }
 
 /// Bit-packed `InstFlags` byte matching `mohabbat/hourglass/srk/opcode.zig`.
@@ -284,6 +310,9 @@ impl Default for ValueFact {
         }
     }
 }
+
+/// Symbol flag indicating weak / linkonce-ODR deduplication during module merge.
+pub const SYM_FLAG_WEAK: u8 = 1 << 0;
 
 /// Symbol entry kind matching `wire.zig`.
 #[repr(u8)]
@@ -470,6 +499,8 @@ impl SrkFunc {
 pub struct SrkModule {
     pub flags: u16,
     pub data_slab_align: u32,
+    pub entry_func_id: u32,
+    pub data_slab_base_offset: u32,
     pub data_slab: Vec<u8>,
     pub func_table: Vec<u32>,
     pub host_imports: Vec<HostImport>,
@@ -483,6 +514,8 @@ impl Default for SrkModule {
         Self {
             flags: FLAG_DATA_SLAB_IN_LINEAR_MEM,
             data_slab_align: 8,
+            entry_func_id: NO_ENTRY,
+            data_slab_base_offset: 0,
             data_slab: Vec::new(),
             func_table: Vec::new(),
             host_imports: Vec::new(),
@@ -551,6 +584,8 @@ pub fn encode(module: &SrkModule) -> Result<Vec<u8>, WireError> {
     out.extend_from_slice(&symbol_count.to_le_bytes());
     out.extend_from_slice(&host_import_count.to_le_bytes());
     out.extend_from_slice(&fixup_count.to_le_bytes());
+    out.extend_from_slice(&module.entry_func_id.to_le_bytes());
+    out.extend_from_slice(&module.data_slab_base_offset.to_le_bytes());
 
     out.extend_from_slice(&module.data_slab);
 
@@ -736,7 +771,11 @@ pub fn decode(bytes: &[u8]) -> Result<SrkModule, WireError> {
         return Err(WireError::BadMagic);
     }
     let version = r.read_u16()?;
-    if version != VERSION && version != PREVIOUS_VERSION && version != LEGACY_VERSION {
+    if version != VERSION
+        && version != V3_VERSION
+        && version != PREVIOUS_VERSION
+        && version != LEGACY_VERSION
+    {
         return Err(WireError::UnsupportedVersion(version));
     }
     let flags = r.read_u16()?;
@@ -750,6 +789,11 @@ pub fn decode(bytes: &[u8]) -> Result<SrkModule, WireError> {
         r.read_u32()?
     } else {
         0
+    };
+    let (entry_func_id, data_slab_base_offset) = if version >= VERSION {
+        (r.read_u32()?, r.read_u32()?)
+    } else {
+        (NO_ENTRY, 0)
     };
 
     if data_slab_align == 0 || !data_slab_align.is_power_of_two() {
@@ -789,7 +833,7 @@ pub fn decode(bytes: &[u8]) -> Result<SrkModule, WireError> {
 
     let mut link_fixups = Vec::with_capacity(fixup_count as usize);
     for _ in 0..fixup_count {
-        let fixup = if version >= VERSION {
+        let fixup = if version >= V3_VERSION {
             let source = LinkFixupSource::from_u8(r.read_u8()?)?;
             let width = r.read_u8()?;
             let target = LinkFixupTarget::from_u8(r.read_u8()?)?;
@@ -969,6 +1013,8 @@ pub fn decode(bytes: &[u8]) -> Result<SrkModule, WireError> {
     let module = SrkModule {
         flags,
         data_slab_align,
+        entry_func_id,
+        data_slab_base_offset,
         data_slab,
         func_table,
         host_imports,
@@ -1054,6 +1100,15 @@ fn validate_link_fixups(module: &SrkModule) -> Result<(), WireError> {
     Ok(())
 }
 
+fn canonical_link_name(name: &str) -> &str {
+    if name.starts_with("_RNvCs") {
+        if let Some(idx) = name.find("_7___rustc") {
+            return &name[idx..];
+        }
+    }
+    name
+}
+
 /// Merges multiple `SrkModule`s into a single relocation-free module by
 /// concatenating data slabs, rebasing `func_table` indices, `func.id`s,
 /// `call_spans.target_id`s, and symbol targets.
@@ -1097,7 +1152,7 @@ pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
             .ok_or(WireError::CountOverflow)?;
     }
 
-    let mut fn_exports = HashMap::<String, u32>::new();
+    let mut fn_exports = HashMap::<String, (u32, bool)>::new();
     let mut data_exports = HashMap::<String, (u32, u32, u32)>::new();
     for (module_idx, module) in modules.iter().enumerate() {
         for symbol in &module.symbols {
@@ -1113,11 +1168,22 @@ pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
                             u32::try_from(local_idx).map_err(|_| WireError::CountOverflow)?,
                         )
                         .ok_or(WireError::CountOverflow)?;
-                    if fn_exports.insert(symbol.name.clone(), target).is_some() {
-                        return Err(WireError::DuplicateExport {
-                            kind: SymbolKind::FnExport,
-                            name: symbol.name.clone(),
-                        });
+                    let key = canonical_link_name(&symbol.name).to_owned();
+                    let is_weak = (symbol.flags & SYM_FLAG_WEAK) != 0;
+                    if let Some(&(prev_target, prev_weak)) = fn_exports.get(&key) {
+                        if !prev_weak && !is_weak {
+                            return Err(WireError::DuplicateExport {
+                                kind: SymbolKind::FnExport,
+                                name: symbol.name.clone(),
+                            });
+                        }
+                        if prev_weak && !is_weak {
+                            fn_exports.insert(key, (target, false));
+                        } else {
+                            let _ = prev_target;
+                        }
+                    } else {
+                        fn_exports.insert(key, (target, is_weak));
                     }
                 }
                 SymbolKind::DataExport => {
@@ -1173,9 +1239,9 @@ pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
         }
         for symbol in &module.symbols {
             if symbol.kind == SymbolKind::FnImport {
-                let target =
+                let (target, _) =
                     *fn_exports
-                        .get(&symbol.name)
+                        .get(canonical_link_name(&symbol.name))
                         .ok_or_else(|| WireError::UnresolvedSymbol {
                             kind: SymbolKind::FnImport,
                             name: symbol.name.clone(),
@@ -1212,15 +1278,14 @@ pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
                 .copied()
                 .ok_or(WireError::InvalidFunctionReference(f.id))?;
             rebased.id = new_id;
-            for sp in &mut rebased.call_spans {
-                let target = fn_map
-                    .get(&(sp.target_id as u32))
-                    .copied()
-                    .ok_or(WireError::InvalidFunctionReference(sp.target_id as u32))?;
-                sp.target_id = u16::try_from(target).map_err(|_| WireError::CountOverflow)?;
-            }
+            let mut non_direct_call_spans = std::collections::HashSet::new();
             for inst in &mut rebased.insts {
-                if inst.op == Opcode::FuncAddr as u16 {
+                if inst.op == Opcode::CallHost as u16
+                    || inst.op == Opcode::CallIndirect as u16
+                    || inst.op == Opcode::HostSyscall as u16
+                {
+                    non_direct_call_spans.insert(inst.aux as usize);
+                } else if inst.op == Opcode::FuncAddr as u16 {
                     if inst.aux as usize >= module.func_table.len() {
                         return Err(WireError::InvalidSlabFixup);
                     }
@@ -1229,7 +1294,23 @@ pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
                         .ok_or(WireError::CountOverflow)?;
                 }
             }
+            for (span_idx, sp) in rebased.call_spans.iter_mut().enumerate() {
+                if non_direct_call_spans.contains(&span_idx) {
+                    continue;
+                }
+                let target = fn_map
+                    .get(&(sp.target_id as u32))
+                    .copied()
+                    .ok_or(WireError::InvalidFunctionReference(sp.target_id as u32))?;
+                sp.target_id = u16::try_from(target).map_err(|_| WireError::CountOverflow)?;
+            }
             merged.funcs.push(rebased);
+        }
+
+        if merged.entry_func_id == NO_ENTRY && module.entry_func_id != NO_ENTRY {
+            if let Some(&mapped_entry) = fn_map.get(&module.entry_func_id) {
+                merged.entry_func_id = mapped_entry;
+            }
         }
 
         for sym in &module.symbols {
@@ -1366,11 +1447,523 @@ pub fn merge_modules(modules: &[SrkModule]) -> Result<SrkModule, WireError> {
                         .get_mut(fixup.source_idx as usize)
                         .ok_or(WireError::InvalidSlabFixup)?;
                     *value = resolved;
+                    if (merged.flags & FLAG_HOST_NATIVE_PIC) != 0
+                        && matches!(
+                            fixup.target,
+                            LinkFixupTarget::SlabOffset | LinkFixupTarget::DataSymbol
+                        )
+                    {
+                        let slab_off =
+                            u32::try_from(resolved).map_err(|_| WireError::InvalidSlabFixup)?;
+                        for inst in &mut func.insts {
+                            if inst.op == Opcode::ConstI64 as u16 && inst.aux == fixup.source_idx {
+                                inst.op = Opcode::BlobDataAddr as u16;
+                                inst.ty = SrkType::RawPtr;
+                                inst.aux = slab_off;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     Ok(merged)
+}
+
+/// Links dependency `.rlib` modules (`deps`) with the root crate module (`root`),
+/// garbage-collecting unreachable functions from upstream libraries (such as
+/// `core::ffi::CStr::from_ptr -> strlen`) before strictly rejecting any
+/// unresolved import that remains reachable from `root`'s exports or entry.
+pub fn link_modules(deps: &[SrkModule], root: &SrkModule) -> Result<SrkModule, WireError> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut modules: Vec<&SrkModule> = Vec::with_capacity(deps.len() + 1);
+    modules.extend(deps.iter());
+    modules.push(root);
+    let root_idx = deps.len();
+
+    let mut fn_bases = Vec::with_capacity(modules.len());
+    let mut func_table_bases = Vec::with_capacity(modules.len());
+    let mut data_bases = Vec::with_capacity(modules.len());
+    let mut total_funcs = 0u32;
+    let mut total_func_table = 0u32;
+    let mut data_len = 0usize;
+    let mut max_align = 8u32;
+
+    for module in &modules {
+        validate_link_fixups(module)?;
+        if module.data_slab_align == 0 || !module.data_slab_align.is_power_of_two() {
+            return Err(WireError::BadAlignment(module.data_slab_align));
+        }
+        max_align = max_align.max(module.data_slab_align);
+        let alignment = module.data_slab_align as usize;
+        let padding = (alignment - data_len % alignment) % alignment;
+        data_len = data_len
+            .checked_add(padding)
+            .ok_or(WireError::CountOverflow)?;
+        data_bases.push(u32::try_from(data_len).map_err(|_| WireError::CountOverflow)?);
+        data_len = data_len
+            .checked_add(module.data_slab.len())
+            .ok_or(WireError::CountOverflow)?;
+        u32::try_from(data_len).map_err(|_| WireError::CountOverflow)?;
+
+        fn_bases.push(total_funcs);
+        total_funcs = total_funcs
+            .checked_add(u32::try_from(module.funcs.len()).map_err(|_| WireError::CountOverflow)?)
+            .ok_or(WireError::CountOverflow)?;
+        func_table_bases.push(total_func_table);
+        total_func_table = total_func_table
+            .checked_add(
+                u32::try_from(module.func_table.len()).map_err(|_| WireError::CountOverflow)?,
+            )
+            .ok_or(WireError::CountOverflow)?;
+    }
+
+    let mut fn_exports = HashMap::<String, (u32, bool)>::new();
+    let mut data_exports = HashMap::<String, (u32, u32, u32)>::new();
+    for (module_idx, module) in modules.iter().enumerate() {
+        for symbol in &module.symbols {
+            match symbol.kind {
+                SymbolKind::FnExport => {
+                    let local_idx = module
+                        .funcs
+                        .iter()
+                        .position(|func| func.id == symbol.target_idx)
+                        .ok_or(WireError::InvalidFunctionReference(symbol.target_idx))?;
+                    let target = fn_bases[module_idx]
+                        .checked_add(
+                            u32::try_from(local_idx).map_err(|_| WireError::CountOverflow)?,
+                        )
+                        .ok_or(WireError::CountOverflow)?;
+                    let key = canonical_link_name(&symbol.name).to_owned();
+                    let is_weak = (symbol.flags & SYM_FLAG_WEAK) != 0;
+                    if let Some(&(_, prev_weak)) = fn_exports.get(&key) {
+                        if !prev_weak && !is_weak {
+                            return Err(WireError::DuplicateExport {
+                                kind: SymbolKind::FnExport,
+                                name: symbol.name.clone(),
+                            });
+                        }
+                        if prev_weak && !is_weak {
+                            fn_exports.insert(key, (target, false));
+                        }
+                    } else {
+                        fn_exports.insert(key, (target, is_weak));
+                    }
+                }
+                SymbolKind::DataExport => {
+                    if symbol.target_idx as usize > module.data_slab.len() {
+                        return Err(WireError::InvalidSlabFixup);
+                    }
+                    let target = data_bases[module_idx]
+                        .checked_add(symbol.target_idx)
+                        .ok_or(WireError::CountOverflow)?;
+                    let end = data_bases[module_idx]
+                        .checked_add(
+                            u32::try_from(module.data_slab.len())
+                                .map_err(|_| WireError::CountOverflow)?,
+                        )
+                        .ok_or(WireError::CountOverflow)?;
+                    if data_exports
+                        .insert(symbol.name.clone(), (target, data_bases[module_idx], end))
+                        .is_some()
+                    {
+                        return Err(WireError::DuplicateExport {
+                            kind: SymbolKind::DataExport,
+                            name: symbol.name.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut next_unresolved_fn_id = total_funcs;
+    let mut unresolved_fn_names = HashMap::<u32, String>::new();
+    let mut merged = SrkModule::default();
+    merged.flags = modules.iter().fold(0, |flags, module| flags | module.flags);
+    merged.data_slab_align = max_align;
+    merged.data_slab.reserve(data_len);
+
+    let mut root_export_fn_ids = Vec::<u32>::new();
+    let mut root_func_table_range = (0usize, 0usize);
+
+    for (module_idx, module) in modules.iter().enumerate() {
+        let data_base = data_bases[module_idx];
+        let fn_base = fn_bases[module_idx];
+        let func_table_base = func_table_bases[module_idx];
+        let mut fn_map = HashMap::<u32, u32>::new();
+        for (local_idx, function) in module.funcs.iter().enumerate() {
+            let local_idx = u32::try_from(local_idx).map_err(|_| WireError::CountOverflow)?;
+            fn_map.insert(
+                function.id,
+                fn_base
+                    .checked_add(local_idx)
+                    .ok_or(WireError::CountOverflow)?,
+            );
+        }
+        for symbol in &module.symbols {
+            if symbol.kind == SymbolKind::FnImport {
+                let target = if let Some(&(t, _)) = fn_exports.get(canonical_link_name(&symbol.name))
+                {
+                    t
+                } else {
+                    let uid = next_unresolved_fn_id;
+                    next_unresolved_fn_id = uid.checked_add(1).ok_or(WireError::CountOverflow)?;
+                    unresolved_fn_names.insert(uid, symbol.name.clone());
+                    uid
+                };
+                fn_map.insert(symbol.target_idx, target);
+            }
+        }
+
+        let ft_start = merged.func_table.len();
+        for &fn_idx in &module.func_table {
+            let target = fn_map
+                .get(&fn_idx)
+                .copied()
+                .ok_or(WireError::InvalidFunctionReference(fn_idx))?;
+            merged.func_table.push(target);
+        }
+        if module_idx == root_idx {
+            root_func_table_range = (ft_start, merged.func_table.len());
+        }
+
+        for imp in &module.host_imports {
+            if !merged
+                .host_imports
+                .iter()
+                .any(|e| e.host_id == imp.host_id && e.name == imp.name)
+            {
+                merged.host_imports.push(imp.clone());
+            }
+        }
+
+        for f in &module.funcs {
+            let mut rebased = f.clone();
+            let new_id = fn_map
+                .get(&f.id)
+                .copied()
+                .ok_or(WireError::InvalidFunctionReference(f.id))?;
+            rebased.id = new_id;
+            let mut non_direct_call_spans = HashSet::new();
+            for inst in &mut rebased.insts {
+                if inst.op == Opcode::CallHost as u16
+                    || inst.op == Opcode::CallIndirect as u16
+                    || inst.op == Opcode::HostSyscall as u16
+                {
+                    non_direct_call_spans.insert(inst.aux as usize);
+                } else if inst.op == Opcode::FuncAddr as u16 {
+                    if inst.aux as usize >= module.func_table.len() {
+                        return Err(WireError::InvalidSlabFixup);
+                    }
+                    inst.aux = func_table_base
+                        .checked_add(inst.aux)
+                        .ok_or(WireError::CountOverflow)?;
+                }
+            }
+            for (span_idx, sp) in rebased.call_spans.iter_mut().enumerate() {
+                if non_direct_call_spans.contains(&span_idx) {
+                    continue;
+                }
+                let target = fn_map
+                    .get(&(sp.target_id as u32))
+                    .copied()
+                    .ok_or(WireError::InvalidFunctionReference(sp.target_id as u32))?;
+                sp.target_id = u16::try_from(target).map_err(|_| WireError::CountOverflow)?;
+            }
+            merged.funcs.push(rebased);
+        }
+
+        if module_idx == root_idx && module.entry_func_id != NO_ENTRY {
+            if let Some(&mapped_entry) = fn_map.get(&module.entry_func_id) {
+                merged.entry_func_id = mapped_entry;
+            }
+        }
+
+        for sym in &module.symbols {
+            let target_idx = match sym.kind {
+                SymbolKind::FnDef | SymbolKind::FnExport => {
+                    let mapped = fn_map
+                        .get(&sym.target_idx)
+                        .copied()
+                        .ok_or(WireError::InvalidFunctionReference(sym.target_idx))?;
+                    if module_idx == root_idx && sym.kind == SymbolKind::FnExport {
+                        root_export_fn_ids.push(mapped);
+                    }
+                    mapped
+                }
+                SymbolKind::DataDef | SymbolKind::DataExport => sym
+                    .target_idx
+                    .checked_add(data_base)
+                    .ok_or(WireError::CountOverflow)?,
+                SymbolKind::FnImport | SymbolKind::DataImport => continue,
+            };
+            merged.symbols.push(Symbol {
+                kind: if module_idx == root_idx {
+                    sym.kind
+                } else if sym.kind == SymbolKind::FnExport {
+                    SymbolKind::FnDef
+                } else {
+                    sym.kind
+                },
+                flags: sym.flags,
+                target_idx,
+                name: sym.name.clone(),
+            });
+        }
+
+        merged.data_slab.resize(data_base as usize, 0);
+        merged.data_slab.extend_from_slice(&module.data_slab);
+    }
+
+    // Apply all data-slab and function-constant fixups across modules.
+    for (module_idx, module) in modules.iter().enumerate() {
+        let data_base = data_bases[module_idx];
+        let func_table_base = func_table_bases[module_idx];
+        let fn_base = fn_bases[module_idx];
+        for fixup in &module.link_fixups {
+            let resolved = match fixup.target {
+                LinkFixupTarget::SlabOffset => {
+                    let local = (fixup.target_idx as i64)
+                        .checked_add(fixup.addend)
+                        .filter(|value| *value >= 0 && *value <= module.data_slab.len() as i64)
+                        .ok_or(WireError::InvalidSlabFixup)?;
+                    (data_base as i64)
+                        .checked_add(local)
+                        .ok_or(WireError::CountOverflow)? as u64
+                }
+                LinkFixupTarget::DataSymbol => {
+                    let symbol = module
+                        .symbols
+                        .get(fixup.target_idx as usize)
+                        .ok_or(WireError::InvalidSlabFixup)?;
+                    let (target, owner_start, owner_end) = match symbol.kind {
+                        SymbolKind::DataDef | SymbolKind::DataExport => {
+                            let target = data_base
+                                .checked_add(symbol.target_idx)
+                                .ok_or(WireError::CountOverflow)?;
+                            let end = data_base
+                                .checked_add(
+                                    u32::try_from(module.data_slab.len())
+                                        .map_err(|_| WireError::CountOverflow)?,
+                                )
+                                .ok_or(WireError::CountOverflow)?;
+                            (target, data_base, end)
+                        }
+                        SymbolKind::DataImport => {
+                            *data_exports.get(&symbol.name).ok_or_else(|| {
+                                WireError::UnresolvedSymbol {
+                                    kind: SymbolKind::DataImport,
+                                    name: symbol.name.clone(),
+                                }
+                            })?
+                        }
+                        _ => return Err(WireError::InvalidSlabFixup),
+                    };
+                    let adjusted = (target as i64)
+                        .checked_add(fixup.addend)
+                        .filter(|value| *value >= owner_start as i64 && *value <= owner_end as i64)
+                        .ok_or(WireError::InvalidSlabFixup)?;
+                    adjusted as u64
+                }
+                LinkFixupTarget::FuncTableSlot => {
+                    let local = (fixup.target_idx as i64)
+                        .checked_add(fixup.addend)
+                        .filter(|value| *value >= 0 && *value < module.func_table.len() as i64)
+                        .ok_or(WireError::InvalidSlabFixup)?;
+                    u64::from(
+                        func_table_base
+                            .checked_add(local as u32)
+                            .ok_or(WireError::CountOverflow)?,
+                    )
+                }
+            };
+            match fixup.source {
+                LinkFixupSource::DataSlab => {
+                    let source = (data_base as usize)
+                        .checked_add(fixup.source_idx as usize)
+                        .ok_or(WireError::CountOverflow)?;
+                    match fixup.width {
+                        4 => {
+                            let value =
+                                u32::try_from(resolved).map_err(|_| WireError::InvalidSlabFixup)?;
+                            merged.data_slab[source..source + 4]
+                                .copy_from_slice(&value.to_le_bytes());
+                        }
+                        8 => merged.data_slab[source..source + 8]
+                            .copy_from_slice(&resolved.to_le_bytes()),
+                        _ => return Err(WireError::InvalidSlabFixup),
+                    }
+                }
+                LinkFixupSource::FunctionConstU64 => {
+                    let global_id = fn_base
+                        .checked_add(
+                            u32::try_from(
+                                module
+                                    .funcs
+                                    .iter()
+                                    .position(|func| func.id == fixup.source_func_id)
+                                    .ok_or(WireError::InvalidSlabFixup)?,
+                            )
+                            .map_err(|_| WireError::CountOverflow)?,
+                        )
+                        .ok_or(WireError::CountOverflow)?;
+                    let func = merged
+                        .funcs
+                        .get_mut(global_id as usize)
+                        .ok_or(WireError::InvalidSlabFixup)?;
+                    let value = func
+                        .const_u64
+                        .get_mut(fixup.source_idx as usize)
+                        .ok_or(WireError::InvalidSlabFixup)?;
+                    *value = resolved;
+                    if (merged.flags & FLAG_HOST_NATIVE_PIC) != 0
+                        && matches!(
+                            fixup.target,
+                            LinkFixupTarget::SlabOffset | LinkFixupTarget::DataSymbol
+                        )
+                    {
+                        let slab_off =
+                            u32::try_from(resolved).map_err(|_| WireError::InvalidSlabFixup)?;
+                        for inst in &mut func.insts {
+                            if inst.op == Opcode::ConstI64 as u16 && inst.aux == fixup.source_idx {
+                                inst.op = Opcode::BlobDataAddr as u16;
+                                inst.ty = SrkType::RawPtr;
+                                inst.aux = slab_off;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reachability GC starting from root crate exports, entry, and root func_table slots.
+    let mut reachable = vec![false; merged.funcs.len()];
+    let mut queue = VecDeque::new();
+    for &fid in &root_export_fn_ids {
+        if (fid as usize) < reachable.len() && !reachable[fid as usize] {
+            reachable[fid as usize] = true;
+            queue.push_back(fid as usize);
+        }
+    }
+    if merged.entry_func_id != NO_ENTRY
+        && (merged.entry_func_id as usize) < reachable.len()
+        && !reachable[merged.entry_func_id as usize]
+    {
+        reachable[merged.entry_func_id as usize] = true;
+        queue.push_back(merged.entry_func_id as usize);
+    }
+    for &ft_fn in &merged.func_table[root_func_table_range.0..root_func_table_range.1] {
+        if (ft_fn as usize) < reachable.len() && !reachable[ft_fn as usize] {
+            reachable[ft_fn as usize] = true;
+            queue.push_back(ft_fn as usize);
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        let f = &merged.funcs[cur];
+        for inst in &f.insts {
+            if inst.op == Opcode::Call as u16 {
+                if let Some(sp) = f.call_spans.get(inst.aux as usize) {
+                    let tid = sp.target_id as u32;
+                    if let Some(missing_name) = unresolved_fn_names.get(&tid) {
+                        return Err(WireError::UnresolvedSymbol {
+                            kind: SymbolKind::FnImport,
+                            name: missing_name.clone(),
+                        });
+                    }
+                    if (tid as usize) < reachable.len() && !reachable[tid as usize] {
+                        reachable[tid as usize] = true;
+                        queue.push_back(tid as usize);
+                    }
+                }
+            } else if inst.op == Opcode::FuncAddr as u16 {
+                if let Some(&tid) = merged.func_table.get(inst.aux as usize) {
+                    if let Some(missing_name) = unresolved_fn_names.get(&tid) {
+                        return Err(WireError::UnresolvedSymbol {
+                            kind: SymbolKind::FnImport,
+                            name: missing_name.clone(),
+                        });
+                    }
+                    if (tid as usize) < reachable.len() && !reachable[tid as usize] {
+                        reachable[tid as usize] = true;
+                        queue.push_back(tid as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    // Compact reachable functions and remap all references; unreachable func_table slots point to 0.
+    let mut remap = HashMap::<u32, u32>::new();
+    let mut new_funcs = Vec::new();
+    for (old_idx, f) in merged.funcs.into_iter().enumerate() {
+        if reachable[old_idx] {
+            let new_id = u32::try_from(new_funcs.len()).map_err(|_| WireError::CountOverflow)?;
+            remap.insert(f.id, new_id);
+            let mut copy = f;
+            copy.id = new_id;
+            new_funcs.push(copy);
+        }
+    }
+    for f in &mut new_funcs {
+        let mut non_direct = HashSet::new();
+        for inst in &f.insts {
+            if inst.op == Opcode::CallHost as u16
+                || inst.op == Opcode::CallIndirect as u16
+                || inst.op == Opcode::HostSyscall as u16
+            {
+                non_direct.insert(inst.aux as usize);
+            }
+        }
+        for (idx, sp) in f.call_spans.iter_mut().enumerate() {
+            if non_direct.contains(&idx) {
+                continue;
+            }
+            if let Some(&new_id) = remap.get(&(sp.target_id as u32)) {
+                sp.target_id = u16::try_from(new_id).map_err(|_| WireError::CountOverflow)?;
+            }
+        }
+    }
+    let fallback_fn = if new_funcs.is_empty() { 0 } else { 0 };
+    let new_func_table: Vec<u32> = merged
+        .func_table
+        .into_iter()
+        .map(|old| remap.get(&old).copied().unwrap_or(fallback_fn))
+        .collect();
+    let new_symbols: Vec<Symbol> = merged
+        .symbols
+        .into_iter()
+        .filter_map(|mut sym| match sym.kind {
+            SymbolKind::FnDef | SymbolKind::FnExport => {
+                let &new_id = remap.get(&sym.target_idx)?;
+                sym.target_idx = new_id;
+                Some(sym)
+            }
+            _ => Some(sym),
+        })
+        .collect();
+    let entry_func_id = if merged.entry_func_id != NO_ENTRY {
+        remap.get(&merged.entry_func_id).copied().unwrap_or(NO_ENTRY)
+    } else {
+        NO_ENTRY
+    };
+
+    Ok(SrkModule {
+        flags: merged.flags,
+        data_slab_align: merged.data_slab_align,
+        entry_func_id,
+        data_slab_base_offset: merged.data_slab_base_offset,
+        data_slab: merged.data_slab,
+        func_table: new_func_table,
+        host_imports: merged.host_imports,
+        symbols: new_symbols,
+        link_fixups: Vec::new(),
+        funcs: new_funcs,
+    })
 }
 
 /// Removes `FnDef` functions that are not reachable from any `FnExport` symbol
@@ -1478,6 +2071,12 @@ pub fn dead_strip_unreachable(module: &SrkModule) -> Result<SrkModule, WireError
         }
     }
 
+    let entry_func_id = if module.entry_func_id != NO_ENTRY {
+        remap.get(&module.entry_func_id).copied().unwrap_or(NO_ENTRY)
+    } else {
+        NO_ENTRY
+    };
+
     let mut new_fixups = Vec::new();
     for fixup in &module.link_fixups {
         let mut fixup = fixup.clone();
@@ -1502,6 +2101,8 @@ pub fn dead_strip_unreachable(module: &SrkModule) -> Result<SrkModule, WireError
     Ok(SrkModule {
         flags: module.flags,
         data_slab_align: module.data_slab_align,
+        entry_func_id,
+        data_slab_base_offset: module.data_slab_base_offset,
         data_slab: module.data_slab.clone(),
         func_table: new_func_table,
         host_imports: module.host_imports.clone(),
@@ -1600,7 +2201,7 @@ mod tests {
     #[test]
     fn rejects_bad_magic_and_alignment() {
         assert_eq!(decode(b"NOPE"), Err(WireError::BadMagic));
-        let mut bad = [0u8; 36];
+        let mut bad = [0u8; 44];
         bad[0..4].copy_from_slice(&MAGIC);
         bad[4..6].copy_from_slice(&VERSION.to_le_bytes());
         bad[20..24].copy_from_slice(&3u32.to_le_bytes());
@@ -1646,8 +2247,9 @@ mod tests {
             addend: 0,
         });
         let fixture = shared_v3_fixture();
-        assert_eq!(encode(&module).expect("encode"), fixture);
-        assert_eq!(decode(&fixture).expect("decode"), module);
+        assert_eq!(decode(&fixture).expect("decode legacy v3 fixture"), module);
+        let v4 = encode(&module).expect("encode v4");
+        assert_eq!(decode(&v4).expect("decode v4"), module);
     }
 
     #[test]

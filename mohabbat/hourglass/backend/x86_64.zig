@@ -521,6 +521,117 @@ pub fn emitLockCmpxchg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64:
         buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
 }
 
+/// `movd/movq xmm, gpr` (66 [REX.W] 0F 6E /r)
+pub fn emitMovGprToXmm(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_double: bool, xmm: u3, src: Reg) bool {
+    if (!buf.emitU8(arena, 0x66)) return false;
+    const r = rex(if (is_double) 1 else 0, .rax, src);
+    if (is_double or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x6E) and
+        buf.emitU8(arena, modrm(0b11, xmm, @truncate(src.low3())));
+}
+
+/// `movd/movq gpr, xmm` (66 [REX.W] 0F 7E /r)
+pub fn emitMovXmmToGpr(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_double: bool, dst: Reg, xmm: u3) bool {
+    if (!buf.emitU8(arena, 0x66)) return false;
+    const r = rex(if (is_double) 1 else 0, .rax, dst);
+    if (is_double or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x7E) and
+        buf.emitU8(arena, modrm(0b11, xmm, @truncate(dst.low3())));
+}
+
+/// `movsd dst, src` (F2 0F 10 /r) — register-to-register 64-bit XMM copy (preserves f32/f64 bits).
+pub fn emitMovsdReg(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: u3, src: u3) bool {
+    if (dst == src) return true;
+    return buf.emitU8(arena, 0xF2) and buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x10) and
+        buf.emitU8(arena, modrm(0b11, dst, src));
+}
+
+/// Scalar SSE2 binary op (`F3` for f32, `F2` for f64): `0x58`=add, `0x5C`=sub, `0x59`=mul, `0x5E`=div, `0x5D`=min, `0x5F`=max, `0x51`=sqrt.
+pub fn emitSseScalar(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_double: bool, op: u8, dst: u3, src: u3) bool {
+    return buf.emitU8(arena, if (is_double) 0xF2 else 0xF3) and
+        buf.emitU8(arena, 0x0F) and buf.emitU8(arena, op) and
+        buf.emitU8(arena, modrm(0b11, dst, src));
+}
+
+/// `ucomiss` / `ucomisd` (`0F 2E` / `66 0F 2E`).
+pub fn emitUcomis(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_double: bool, lhs: u3, rhs: u3) bool {
+    if (is_double and !buf.emitU8(arena, 0x66)) return false;
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x2E) and
+        buf.emitU8(arena, modrm(0b11, lhs, rhs));
+}
+
+/// `xchg [base], src` (implicitly locked atomic exchange; `base != rsp/rbp/r12/r13`)
+pub fn emitXchgBase0(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64: bool, base: Reg, src: Reg) bool {
+    const r = rex(if (is_64) 1 else 0, src, base);
+    if (is_64 or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x87) and
+        buf.emitU8(arena, modrm(0b00, @truncate(src.low3()), @truncate(base.low3())));
+}
+
+/// `cvtss2sd` (`F3 0F 5A`, `to_double=true`) or `cvtsd2ss` (`F2 0F 5A`, `to_double=false`).
+pub fn emitCvtFloat(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, to_double: bool, dst: u3, src: u3) bool {
+    return buf.emitU8(arena, if (to_double) 0xF3 else 0xF2) and
+        buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x5A) and
+        buf.emitU8(arena, modrm(0b11, dst, src));
+}
+
+/// `cvtsi2ss/sd xmm, gpr`.
+pub fn emitCvtsi2s(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64_int: bool, is_double: bool, dst: u3, src: Reg) bool {
+    if (!buf.emitU8(arena, if (is_double) 0xF2 else 0xF3)) return false;
+    const r = rex(if (is_64_int) 1 else 0, .rax, src);
+    if (is_64_int or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x2A) and
+        buf.emitU8(arena, modrm(0b11, dst, @truncate(src.low3())));
+}
+
+/// `cvttss/sd2si gpr, xmm`.
+pub fn emitCvtts2si(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, is_64_int: bool, is_double: bool, dst: Reg, src: u3) bool {
+    if (!buf.emitU8(arena, if (is_double) 0xF2 else 0xF3)) return false;
+    const r = rex(if (is_64_int) 1 else 0, dst, .rax);
+    if (is_64_int or r != 0x40) {
+        if (!buf.emitU8(arena, r)) return false;
+    }
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x2C) and
+        buf.emitU8(arena, modrm(0b11, @truncate(dst.low3()), src));
+}
+
+/// `lea dst, [rip + disp32]` (REX.W 8D ModRM(00, dst, 101) disp32). Returns patch offset of `disp32`.
+pub fn emitLeaRipRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, dst: Reg, disp32: i32) ?u32 {
+    const r = rex(1, dst, .rax);
+    if (!buf.emitU8(arena, r)) return null;
+    if (!buf.emitU8(arena, 0x8D)) return null;
+    if (!buf.emitU8(arena, modrm(0b00, @truncate(dst.low3()), 0b101))) return null;
+    const patch_off = buf.len();
+    if (!buf.emitU32(arena, @bitCast(disp32))) return null;
+    return patch_off;
+}
+
+/// `call rel32` (E8 disp32). Returns patch offset of `disp32`.
+pub fn emitCallRel32(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena, disp32: i32) ?u32 {
+    if (!buf.emitU8(arena, 0xE8)) return null;
+    const patch_off = buf.len();
+    if (!buf.emitU32(arena, @bitCast(disp32))) return null;
+    return patch_off;
+}
+
+/// `syscall` (0F 05).
+pub fn emitSyscall(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) bool {
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0x05);
+}
+
+/// `mfence` (0F AE F0).
+pub fn emitMfence(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) bool {
+    return buf.emitU8(arena, 0x0F) and buf.emitU8(arena, 0xAE) and buf.emitU8(arena, 0xF0);
+}
+
 /// `ret`
 pub fn emitRet(buf: *codebuf.CodeBuf, arena: *arena_mod.PalArena) bool {
     return buf.emitU8(arena, 0xC3);

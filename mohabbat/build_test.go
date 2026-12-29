@@ -219,3 +219,66 @@ func TestGenerateGoOverlayIncludesABIUserHomeTempOverride(t *testing.T) {
 		t.Fatalf("overlay missing Rusticated os.open replacement %q; got %s", openOverlayPath, jsonText)
 	}
 }
+
+func TestPrebuiltSrkaAndWasmPayloadPackaging(t *testing.T) {
+	dir := t.TempDir()
+	srkaPath := filepath.Join(dir, "guest.srka")
+	wasmPath := filepath.Join(dir, "guest.wasm")
+	badPath := filepath.Join(dir, "guest.txt")
+
+	srkaData := append([]byte{'S', 'R', 'K', 'A', 2, 0, 0, 0}, make([]byte, 40)...)
+	wasmData := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+	if err := os.WriteFile(srkaPath, srkaData, 0o644); err != nil {
+		t.Fatalf("write srka: %v", err)
+	}
+	if err := os.WriteFile(wasmPath, wasmData, 0o644); err != nil {
+		t.Fatalf("write wasm: %v", err)
+	}
+	if err := os.WriteFile(badPath, []byte("plain"), 0o644); err != nil {
+		t.Fatalf("write bad: %v", err)
+	}
+
+	if !isPrebuiltPayload(srkaPath) {
+		t.Fatalf("expected isPrebuiltPayload(%s) = true", srkaPath)
+	}
+	if !isPrebuiltPayload(wasmPath) {
+		t.Fatalf("expected isPrebuiltPayload(%s) = true", wasmPath)
+	}
+	if isPrebuiltPayload(badPath) {
+		t.Fatalf("expected isPrebuiltPayload(%s) = false", badPath)
+	}
+
+	// Verify assembleVegetable packages a `.srka` payload cleanly.
+	buildDir := t.TempDir()
+	for _, s := range slots {
+		brot := []byte("brot-" + s.name)
+		if s.name == "node" {
+			brot = append([]byte(jsStarterTemplate), 0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)
+		}
+		if err := os.WriteFile(brotPath(buildDir, s), brot, 0o644); err != nil {
+			t.Fatalf("write brot %s: %v", s.name, err)
+		}
+		if err := os.WriteFile(washmhostPath(buildDir, s), []byte("wh-"+s.name), 0o644); err != nil {
+			t.Fatalf("write washmhost %s: %v", s.name, err)
+		}
+	}
+	for _, f := range []string{
+		"nodepty-linux-x64.node",
+		"nodepty-linux-arm64.node",
+		"nodepty-darwin-arm64.node",
+		"nodepty-win32-x64.node",
+		"nodepty-win32-arm64.node",
+	} {
+		if err := os.WriteFile(filepath.Join(buildDir, f), []byte("pty"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	outBat := filepath.Join(dir, "guest.bat")
+	if err := assembleVegetable(dir, srkaPath, buildDir, outBat); err != nil {
+		t.Fatalf("assembleVegetable(.srka) failed: %v", err)
+	}
+	info, err := os.Stat(outBat)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty vegetable %s (err=%v)", outBat, err)
+	}
+}

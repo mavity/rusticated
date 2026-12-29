@@ -69,14 +69,23 @@ func ModePackage(ws, projectDir, outputPath string, verbose bool) error {
 		projectName = filepath.Base(ws)
 	}
 
-	if strings.HasSuffix(outputPath, ".wasm") {
-		vlogf(verbose, "🍆  Output is .wasm, skipping vegetable assembly: %s\n", outputPath)
+	if strings.HasSuffix(outputPath, ".wasm") || strings.HasSuffix(outputPath, ".srka") {
+		vlogf(verbose, "🍆  Output is raw payload, skipping vegetable assembly: %s\n", outputPath)
 		absOutput, _ := filepath.Abs(outputPath)
+		if isPrebuiltPayload(absProject) {
+			data, err := os.ReadFile(absProject)
+			if err != nil {
+				return fmt.Errorf("read prebuilt payload %s: %w", absProject, err)
+			}
+			return writeFileIfChanged(absOutput, data)
+		}
 		return buildProjectToWasm(ws, absProject, absOutput, verbose)
 	}
-	wasmPath := filepath.Join(ws, "target", projectName+".wasm")
+	payloadPath := filepath.Join(ws, "target", projectName+".wasm")
 	vlogf(verbose, "🍆  Packaging %s -> %s\n", projectDir, outputPath)
-	if err := buildProjectToWasm(ws, projectDir, wasmPath, verbose); err != nil {
+	if isPrebuiltPayload(absProject) {
+		payloadPath = absProject
+	} else if err := buildProjectToWasm(ws, projectDir, payloadPath, verbose); err != nil {
 		return err
 	}
 	vlogf(verbose, "🍆  Building brotli-wasm base...\n")
@@ -91,7 +100,7 @@ func ModePackage(ws, projectDir, outputPath string, verbose bool) error {
 	if err := buildNodeSlot(ws, buildDir, verbose); err != nil {
 		return err
 	}
-	return assembleVegetable(ws, wasmPath, buildDir, outputPath)
+	return assembleVegetable(ws, payloadPath, buildDir, outputPath)
 }
 
 // ModeDevRun is Mode 4: build a project to WASM and run it under washmhost.
@@ -109,6 +118,9 @@ func ModeDevRun(ws, projectDir string, extraArgs []string, platform string, verb
 		projectName = filepath.Base(ws)
 	}
 
+	if isPrebuiltPayload(absProject) {
+		return runUnderWashmhost(ws, absProject, extraArgs, platform, verbose, "", 0)
+	}
 	wasmPath := filepath.Join(ws, "target", projectName+".wasm")
 	vlogf(verbose, "🍆  Dev-run: building %s\n", absProject)
 	if err := buildProjectToWasm(ws, absProject, wasmPath, verbose); err != nil {
@@ -215,6 +227,29 @@ func findGoMod(dir string) string {
 		}
 		dir = parent
 	}
+}
+
+// isPrebuiltPayload reports whether path is an existing `.srka` or `.wasm`
+// artifact produced directly by `rustc_codegen_srk` or another AOT emitter.
+func isPrebuiltPayload(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	lower := strings.ToLower(path)
+	if !strings.HasSuffix(lower, ".srka") && !strings.HasSuffix(lower, ".wasm") {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := f.Read(magic[:]); err != nil {
+		return false
+	}
+	return string(magic[:]) == "SRKA" || (magic[0] == 0x00 && magic[1] == 0x61 && magic[2] == 0x73 && magic[3] == 0x6d)
 }
 
 // BuildProjectToWasm auto-detects a Go or Rust project and compiles it to a

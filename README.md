@@ -48,19 +48,6 @@ go run . --runner [-o <out.exe>]               # Build the payload-free Windows 
 go run ./release                               # Rebuild all vegetables into release/dist/
 ```
 
-<<<<<<< HEAD
-This dumps a built 🍆vegetable into the **dist** directory.
-
-```bash
-go run ./release
-```
-
-This rebuilds all the 🍆vegetables into the **dist** directory.
-
-Those are 3-20Mb in size.
-
-=======
->>>>>>> 88cfd308 (Docs and iourgin changes.)
 ## Node.js fallback
 
 Every 🍆vegetable also contains a fallback to run on less supported platforms — if Node.js ≥ 18 is found, it is used as a host to run WASM, and Rusticated ABI is then implemented in JavaScript against node APIs.

@@ -64,6 +64,15 @@ pub const LivenessInfo = struct {
                         })) return false;
                         count += 1;
                     },
+                    .fp_reg => {
+                        if (!self.locs.append(arena, .{
+                            .slot_idx = @intCast(v),
+                            .kind = .vec_reg,
+                            .is_gc_traced = gc_tag,
+                            .location = rl.reg,
+                        })) return false;
+                        count += 1;
+                    },
                     .spill => {
                         if (!self.locs.append(arena, .{
                             .slot_idx = @intCast(v),
@@ -101,12 +110,12 @@ pub fn analyzeLiveness(arena: *arena_mod.PalArena, f: *const func_mod.SrkFunc) ?
             const u = inst.arg1.index();
             if (u < n and idx > last_use[u]) last_use[u] = idx;
         }
-        if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
+        if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill or inst.op == .lin_atomic_cmpxchg) and inst.aux != 0) {
             const cond_v: op_mod.ValueId = @enumFromInt(inst.aux);
             const u = cond_v.index();
             if (u < n and idx > last_use[u]) last_use[u] = idx;
         }
-        if (inst.op == .call or inst.op == .call_host or inst.op == .call_indirect) {
+        if (inst.op == .call or inst.op == .call_host or inst.op == .call_indirect or inst.op == .host_syscall) {
             if (inst.aux < f.call_spans.items.len) {
                 const span = f.call_spans.items[inst.aux];
                 for (f.arg_pool.items[span.start .. span.start + span.count]) |av| {

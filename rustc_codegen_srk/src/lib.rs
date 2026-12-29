@@ -16,6 +16,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_target;
 
+pub mod aot;
 pub mod backend;
 pub mod data_slab;
 pub mod mir_lower;

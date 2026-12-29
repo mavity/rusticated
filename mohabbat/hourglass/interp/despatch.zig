@@ -570,7 +570,7 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
         switch (inst.op) {
             .nop, .block_param => {},
 
-            .const_i32, .const_f32 => {
+            .const_i32, .const_f32, .func_addr => {
                 frame.slots[idx] = @as(u64, inst.aux);
             },
             .const_i64, .const_f64, .const_dyn => {

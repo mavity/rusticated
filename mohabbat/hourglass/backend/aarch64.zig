@@ -341,6 +341,92 @@ pub inline fn encodeDmbIsh() u32 {
     return 0xD503_3BBF;
 }
 
+/// Scalar FP <-> GPR moves (`is_double=false`: `s`/`w`, `is_double=true`: `d`/`x`).
+pub inline fn encodeFmovGprToFp(is_double: bool, vd: u5, rn: Reg) u32 {
+    const base: u32 = if (is_double) 0x9E67_0000 else 0x1E27_0000;
+    return base | (@as(u32, @intFromEnum(rn)) << 5) | vd;
+}
+
+pub inline fn encodeFmovFpToGpr(is_double: bool, rd: Reg, vn: u5) u32 {
+    const base: u32 = if (is_double) 0x9E66_0000 else 0x1E26_0000;
+    return base | (@as(u32, vn) << 5) | @as(u32, @intFromEnum(rd));
+}
+
+/// Scalar FP binary ops (`fadd`, `fsub`, `fmul`, `fdiv`, `fmax`, `fmin`).
+pub inline fn encodeFpBin(is_double: bool, op_bits: u32, vd: u5, vn: u5, vm: u5) u32 {
+    const typ: u32 = if (is_double) (1 << 22) else 0;
+    return 0x1E20_0800 | typ | (@as(u32, vm) << 16) | (op_bits << 12) | (@as(u32, vn) << 5) | vd;
+}
+
+pub inline fn encodeFpUnary(is_double: bool, op_bits: u32, vd: u5, vn: u5) u32 {
+    const typ: u32 = if (is_double) (1 << 22) else 0;
+    return 0x1E20_4000 | typ | (op_bits << 15) | (@as(u32, vn) << 5) | vd;
+}
+
+/// `fcmp vn, vm` (sets NZCV flags for conds eq/ne/lt/le/gt/ge).
+pub inline fn encodeFcmp(is_double: bool, vn: u5, vm: u5) u32 {
+    const typ: u32 = if (is_double) (1 << 22) else 0;
+    return 0x1E20_2000 | typ | (@as(u32, vm) << 16) | (@as(u32, vn) << 5);
+}
+
+/// `fcvt` single <-> double.
+pub inline fn encodeFcvtFloat(to_double: bool, vd: u5, vn: u5) u32 {
+    return if (to_double)
+        0x1E22_C000 | (@as(u32, vn) << 5) | vd
+    else
+        0x1E62_4000 | (@as(u32, vn) << 5) | vd;
+}
+
+pub inline fn encodeScvtf(is_64_int: bool, is_double: bool, vd: u5, rn: Reg) u32 {
+    return (@as(u32, @intFromBool(is_64_int)) << 31) | (@as(u32, @intFromBool(is_double)) << 22) | 0x1E22_0000 | (@as(u32, @intFromEnum(rn)) << 5) | vd;
+}
+
+pub inline fn encodeUcvtf(is_64_int: bool, is_double: bool, vd: u5, rn: Reg) u32 {
+    return (@as(u32, @intFromBool(is_64_int)) << 31) | (@as(u32, @intFromBool(is_double)) << 22) | 0x1E23_0000 | (@as(u32, @intFromEnum(rn)) << 5) | vd;
+}
+
+pub inline fn encodeFcvtzs(is_64_int: bool, is_double: bool, rd: Reg, vn: u5) u32 {
+    return (@as(u32, @intFromBool(is_64_int)) << 31) | (@as(u32, @intFromBool(is_double)) << 22) | 0x1E38_0000 | (@as(u32, vn) << 5) | @as(u32, @intFromEnum(rd));
+}
+
+pub inline fn encodeFcvtzu(is_64_int: bool, is_double: bool, rd: Reg, vn: u5) u32 {
+    return (@as(u32, @intFromBool(is_64_int)) << 31) | (@as(u32, @intFromBool(is_double)) << 22) | 0x1E39_0000 | (@as(u32, vn) << 5) | @as(u32, @intFromEnum(rd));
+}
+
+/// `adr rd, #imm21` (PC-relative byte offset in [-1 MiB, +1 MiB - 1]).
+pub inline fn encodeAdr(rd: Reg, byte_delta: i21) u32 {
+    const u: u21 = @bitCast(byte_delta);
+    const immlo: u32 = u & 0x3;
+    const immhi: u32 = (u >> 2) & 0x7_FFFF;
+    return (immlo << 29) | (0b10000 << 24) | (immhi << 5) | @as(u32, @intFromEnum(rd));
+}
+
+/// `bl #imm26` (PC-relative call; `inst_delta` is signed 4-byte instruction offset).
+pub inline fn encodeBl(inst_delta: i26) u32 {
+    const u: u26 = @bitCast(inst_delta);
+    return 0x9400_0000 | @as(u32, u);
+}
+
+/// `svc #imm16` (supervisor call / Linux & Darwin syscall).
+pub inline fn encodeSvc(imm16: u16) u32 {
+    return 0xD400_0001 | (@as(u32, imm16) << 5);
+}
+
+/// `isb` (instruction synchronization barrier).
+pub inline fn encodeIsb() u32 {
+    return 0xD503_3FDF;
+}
+
+/// `dsb ish` (data synchronization barrier, inner shareable).
+pub inline fn encodeDsbIsh() u32 {
+    return 0xD503_3B9F;
+}
+
+/// `ic ivau, xt` (invalidate instruction cache by VA to PoU).
+pub inline fn encodeIcIvau(rt: Reg) u32 {
+    return 0xD50B_7520 | @as(u32, @intFromEnum(rt));
+}
+
 pub inline fn encodeRet() u32 {
     return 0xD65F_03C0;
 }

@@ -133,6 +133,8 @@ pub const WasmEnvAdapter = struct {
     child_mgr: spawn_despatch.ChildProcManager = .{},
     /// Maps WASM imported func index -> `EnvImportId`.
     import_map: []EnvImportId = &.{},
+    /// When true, guest pointers/lengths in `"env"` calls use full 64-bit linear offsets.
+    is_64bit_guest: bool = false,
     exited: bool = false,
     exit_code: i32 = 0,
     last_debug_code: i32 = 0,
@@ -173,6 +175,28 @@ pub const WasmEnvAdapter = struct {
         };
     }
 
+    /// Binds canonical 1:1 `EnvImportId` table for native `SRKA` guests whose
+    /// `CallHost` target IDs directly encode `EnvImportId`.
+    pub fn bindSrkImports(
+        arena: *arena_mod.PalArena,
+        abi_ptr: ?*const pal_abi.PalAbiTable,
+        slab: ?*linear_slab.LinearSlab,
+    ) errors.Result(WasmEnvAdapter) {
+        const map = arena.allocSlice(EnvImportId, EnvImportId.count) orelse return .{ .err = .out_of_memory };
+        for (0..EnvImportId.count) |i| {
+            map[i] = @enumFromInt(@as(u8, @intCast(i)));
+        }
+        return .{
+            .ok = .{
+                .arena = arena,
+                .abi = abi_ptr,
+                .linear_mem = slab,
+                .import_map = map,
+                .is_64bit_guest = true,
+            },
+        };
+    }
+
     pub fn deinit(self: *WasmEnvAdapter, arena: *arena_mod.PalArena) void {
         self.child_mgr.deinit(arena);
         self.user_mounts.deinit(arena);
@@ -189,6 +213,9 @@ pub const WasmEnvAdapter = struct {
 
     fn guestSlice(self: *const WasmEnvAdapter, ptr_u64: u64, len_u64: u64) ?[]u8 {
         const slab = self.linear_mem orelse return null;
+        if (self.is_64bit_guest) {
+            return slab.slice(ptr_u64, len_u64);
+        }
         const ptr_i32: i32 = @bitCast(@as(u32, @truncate(ptr_u64)));
         const len_i32: i32 = @bitCast(@as(u32, @truncate(len_u64)));
         if (ptr_i32 < 0 or len_i32 < 0) return null;

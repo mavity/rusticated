@@ -19,6 +19,10 @@ const EntryKind = enum(u8) {
 };
 
 const RootGuest = struct {
+    is_srka: bool = false,
+    srka_code_ptr: ?[*]u8 = null,
+    srka_code_len: usize = 0,
+    srka_entry_func_id: u32 = 0,
     mod: hg.wasm_decoder.WasmModule = .{},
     inst: hg.wasm_translate.WasmInstance = .{},
     env_adapter: hg.wasm_env_adapter.WasmEnvAdapter = .{},
@@ -314,6 +318,91 @@ fn selectEntry(mod: *const hg.wasm_decoder.WasmModule) struct { kind: EntryKind,
     return .{ .kind = .none, .local_idx = 0 };
 }
 
+fn bootSrkaGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest, payload: []const u8) void {
+    const a = hg.context.abi();
+    const parsed_res = hg.srk_aot.parseFlatModule(payload);
+    if (parsed_res.isErr()) panicMsg(parsed_res.err.message());
+    const srka = parsed_res.ok;
+
+    const host_arch: u8 = switch (builtin.cpu.arch) {
+        .aarch64 => 0,
+        .x86_64 => 1,
+        else => panicMsg("hourglass: SRKA unsupported host arch"),
+    };
+    if (srka.header.arch != host_arch) panicMsg("hourglass: SRKA arch mismatch");
+    if (srka.header.entry_func_id >= srka.header.func_count) panicMsg("hourglass: SRKA missing entry");
+
+    // Reserve RW linear memory covering data_slab + 1 MiB linear stack.
+    const stack_bytes: usize = 1024 * 1024;
+    const min_bytes = std.mem.alignForward(usize, srka.data_slab.len + stack_bytes, hg.linear_slab.WASM_PAGE_SIZE);
+    const init_pages: u32 = @intCast(@max(min_bytes / hg.linear_slab.WASM_PAGE_SIZE, 16));
+    var slab = hg.linear_slab.LinearSlab.init(makePalSlabBacking(), init_pages, 65536) orelse
+        panicMsg("hourglass: SRKA LinearSlab OOM");
+    if (srka.data_slab.len > 0) {
+        const dst = slab.slice(0, srka.data_slab.len) orelse panicMsg("hourglass: SRKA data_slab OOB");
+        @memcpy(dst, srka.data_slab);
+    }
+    guest.inst.linear_mem = slab;
+
+    // Initialize mutable globals with SP_GLOBAL_ID (0) pointing to top of linear stack.
+    const globals = g.arena.allocSlice(u64, 16) orelse panicMsg("hourglass: SRKA globals OOM");
+    @memset(globals, 0);
+    globals[0] = @as(u64, @intCast(min_bytes & ~@as(usize, 15)));
+    guest.inst.globals = globals;
+
+    // Map code strictly W^X: allocate RW, copy machine code, flip RX, flush icache.
+    const code_alloc_len = std.mem.alignForward(usize, @max(srka.code.len, 1), 4096);
+    const code_ptr = palJitAllocRw(null, code_alloc_len) orelse panicMsg("hourglass: SRKA code alloc OOM");
+    if (srka.code.len > 0) {
+        @memcpy(code_ptr[0..srka.code.len], srka.code);
+    }
+    if (!palJitProtectRx(null, code_ptr, code_alloc_len)) panicMsg("hourglass: SRKA RX protect failed");
+    palJitFlushIcache(null, code_ptr, code_alloc_len);
+    guest.srka_code_ptr = code_ptr;
+    guest.srka_code_len = code_alloc_len;
+
+    const jit_entries = g.arena.allocSlice(usize, srka.header.func_count) orelse panicMsg("hourglass: SRKA jit_entries OOM");
+    const code_base = @intFromPtr(code_ptr);
+    for (0..srka.header.func_count) |i| {
+        const rel = srka.fnOffset(@intCast(i));
+        if (rel >= srka.code.len) panicMsg("hourglass: SRKA fn_offset OOB");
+        jit_entries[i] = code_base + rel;
+    }
+    guest.inst.jit_entries = jit_entries;
+
+    const ftab = g.arena.allocSlice(u32, srka.header.func_table_len) orelse panicMsg("hourglass: SRKA func_table OOM");
+    for (0..srka.header.func_table_len) |i| {
+        ftab[i] = srka.funcTableEntry(@intCast(i));
+    }
+    guest.inst.func_table = ftab;
+
+    const slab_ptr: *hg.linear_slab.LinearSlab = &guest.inst.linear_mem.?;
+    const env_res = hg.wasm_env_adapter.WasmEnvAdapter.bindSrkImports(&g.arena, a, slab_ptr);
+    if (env_res.isErr()) panicMsg(env_res.err.message());
+    guest.env_adapter = env_res.ok;
+    guest.child_abi = a.*;
+    guest.child_abi.path_open = &mountAwarePathOpen;
+    guest.child_abi.read = &mountAwareRead;
+    guest.child_abi.dir_read = &mountAwareDirRead;
+    guest.child_abi.path_stat = &mountAwarePathStat;
+    guest.child_abi.path_readlink = &mountAwarePathReadlink;
+    guest.child_abi.seek = &mountAwareSeek;
+    guest.child_abi.write = &mountAwareWrite;
+    guest.child_abi.handle_truncate = &mountAwareHandleTruncate;
+    guest.child_abi.path_mkdir = &mountAwarePathMkdir;
+    guest.child_abi.path_remove = &mountAwarePathRemove;
+    guest.child_abi.path_rename = &mountAwarePathRename;
+    guest.child_abi.handle_close = &mountAwareHandleClose;
+    guest.env_adapter.child_abi = &guest.child_abi;
+    guest.jit_cache = hg.jit_code_cache.JitCodeCache.init(makePalJitBacking());
+    guest.env_adapter.child_mgr.jit_cache = &guest.jit_cache;
+
+    guest.is_srka = true;
+    guest.srka_entry_func_id = srka.header.entry_func_id;
+    guest.entry_kind = .run;
+    g.root_guest = guest;
+}
+
 fn bootRootGuest(g: *hg.context.RuntimeGlobals) void {
     const a = hg.context.abi();
     const wasm_ptr = a.wasm_bytes orelse panicMsg("hourglass: wasm_bytes is null");
@@ -322,6 +411,11 @@ fn bootRootGuest(g: *hg.context.RuntimeGlobals) void {
 
     const guest = g.arena.create(RootGuest) orelse panicMsg("hourglass: OOM RootGuest");
     guest.* = .{};
+
+    if (wasm_len >= 4 and std.mem.eql(u8, wasm_ptr[0..4], "SRKA")) {
+        bootSrkaGuest(g, guest, wasm_ptr[0..wasm_len]);
+        return;
+    }
 
     const dec_err = hg.wasm_decoder.decodeModule(&g.arena, wasm_ptr[0..wasm_len], &guest.mod);
     if (dec_err != .none) panicMsg(dec_err.message());
@@ -369,6 +463,37 @@ fn stepRootGuest(g: *hg.context.RuntimeGlobals, guest: *RootGuest) void {
     if (guest.entry_kind == .none) return;
     if (guest.entry_kind != .run and guest.started) return;
     guest.started = true;
+
+    if (guest.is_srka) {
+        const slab_ptr: ?*hg.linear_slab.LinearSlab = if (guest.inst.linear_mem != null)
+            &guest.inst.linear_mem.?
+        else
+            null;
+        var env: hg.despatch.InterpEnv = .{
+            .arena = &g.arena,
+            .globals = guest.inst.globals,
+            .func_table = guest.inst.func_table,
+            .linear_mem = slab_ptr,
+            .host = guest.env_adapter.hostBridge(),
+            .jit_entries = guest.inst.jit_entries,
+            .active_fiber = &guest.fiber,
+        };
+        var vm_ctx: hg.context.VmCtx = undefined;
+        hg.despatch.buildVmCtx(&env, &vm_ctx);
+        const SrkaEntryFn = *const fn (*hg.context.VmCtx, [*]const u64) callconv(pal_abi.pal_cc) u64;
+        const entry_fn: SrkaEntryFn = @ptrFromInt(guest.inst.jit_entries[guest.srka_entry_func_id]);
+        var empty_args = [_]u64{0};
+        const raw = entry_fn(&vm_ctx, &empty_args);
+        if (vm_ctx.trap_code != 0) {
+            const trap_err: hg.errors.VmError = std.enums.fromInt(hg.errors.VmError, @as(u16, @truncate(vm_ctx.trap_code))) orelse .unreachable_trap;
+            if (trap_err != .suspended) panicMsg(trap_err.message());
+            return;
+        }
+        guest.exited = true;
+        const ret_i32: i32 = @bitCast(@as(u32, @truncate(raw)));
+        _ = hg.context.abi().process_exit(ret_i32, null);
+        while (true) {}
+    }
 
     const entry_fn = guest.inst.ensureTranslated(guest.entry_local_idx) orelse panicMsg("hourglass: failed to translate entry");
 

@@ -166,7 +166,7 @@ pub fn promoteLocals(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc) PromoteSt
         for (f.insts.items) |*inst| {
             if (!inst.arg0.isNone()) inst.arg0 = remap[inst.arg0.index()];
             if (!inst.arg1.isNone()) inst.arg1 = remap[inst.arg1.index()];
-            if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
+            if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill or inst.op == .lin_atomic_cmpxchg) and inst.aux != 0) {
                 const cv: ValueId = @enumFromInt(inst.aux);
                 inst.aux = @intFromEnum(remap[cv.index()]);
             }
@@ -211,11 +211,11 @@ pub fn eliminateDeadCode(arena: *arena_mod.PalArena, f: *func_mod.SrkFunc) u32 {
         if (inst.op == .nop) continue;
         if (!inst.arg0.isNone() and inst.arg0.index() < n) uses[inst.arg0.index()] += 1;
         if (!inst.arg1.isNone() and inst.arg1.index() < n) uses[inst.arg1.index()] += 1;
-        if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill) and inst.aux != 0) {
+        if ((inst.op == .select or inst.op == .lin_memory_copy or inst.op == .lin_memory_fill or inst.op == .lin_atomic_cmpxchg) and inst.aux != 0) {
             const cv: ValueId = @enumFromInt(inst.aux);
             if (cv.index() < n) uses[cv.index()] += 1;
         }
-        if (inst.op == .call or inst.op == .call_indirect or inst.op == .call_host) {
+        if (inst.op == .call or inst.op == .call_indirect or inst.op == .call_host or inst.op == .host_syscall) {
             if (inst.aux < f.call_spans.items.len) {
                 const span = f.call_spans.items[inst.aux];
                 for (f.arg_pool.items[span.start .. span.start + span.count]) |av| {

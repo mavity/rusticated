@@ -15,6 +15,42 @@ use rustc_session::config::{CrateType, OutputFilenames, OutputType};
 
 pub struct SrkCodegenBackend;
 
+fn flat_pic_override(sess: &Session) -> Option<Option<crate::aot::AotTarget>> {
+    for arg in sess
+        .opts
+        .cg
+        .llvm_args
+        .iter()
+        .chain(sess.opts.cg.link_args.iter())
+    {
+        if arg == "--emit-flat-pic" {
+            return Some(None);
+        }
+        if let Some(spec) = arg.strip_prefix("--emit-flat-pic=") {
+            let target = match spec {
+                "aarch64" => crate::aot::AotTarget::FlatPicAarch64,
+                "x86_64-sysv" | "x86_64-linux" | "x86_64-darwin" => {
+                    crate::aot::AotTarget::FlatPicX86_64 {
+                        host_abi: crate::aot::HostAbi::SysV64,
+                    }
+                }
+                "x86_64-win64" | "x86_64-windows" => crate::aot::AotTarget::FlatPicX86_64 {
+                    host_abi: crate::aot::HostAbi::Win64,
+                },
+                other => sess.dcx().fatal(format!(
+                    "unknown --emit-flat-pic target `{other}` (expected aarch64, x86_64-sysv, or x86_64-win64)"
+                )),
+            };
+            return Some(Some(target));
+        }
+    }
+    None
+}
+
+fn is_host_native_pic_session(sess: &Session) -> bool {
+    flat_pic_override(sess).is_some()
+}
+
 struct OngoingSrkCodegen {
     crate_name: String,
     encoded_srkw: Vec<u8>,
@@ -111,7 +147,8 @@ impl CodegenBackend for SrkCodegenBackend {
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
-        let module = crate::mir_lower::lower_crate(tcx);
+        let host_native_pic = is_host_native_pic_session(tcx.sess);
+        let module = crate::mir_lower::lower_crate_with_options(tcx, host_native_pic);
         let encoded_srkw = crate::wire::encode(&module).expect("encode SRK module");
 
         Box::new(OngoingSrkCodegen {
@@ -254,27 +291,74 @@ impl CodegenBackend for SrkCodegenBackend {
                             }
                         }
                     }
-                    all_modules.extend(loaded.iter().cloned());
-                    let merged = crate::wire::merge_modules(&all_modules).unwrap_or_else(|e| {
-                        sess.dcx()
-                            .fatal(format!("failed to merge SRK modules: {e:?}"));
-                    });
-                    let stripped =
-                        crate::wire::dead_strip_unreachable(&merged).unwrap_or_else(|e| {
+                    let root_mod = if loaded.len() == 1 {
+                        loaded[0].clone()
+                    } else {
+                        crate::wire::merge_modules(&loaded).unwrap_or_else(|e| {
                             sess.dcx()
-                                .fatal(format!("failed to dead-strip SRK module: {e:?}"));
+                                .fatal(format!("failed to merge local SRK CGUs: {e:?}"));
+                        })
+                    };
+                    let stripped =
+                        crate::wire::link_modules(&all_modules, &root_mod).unwrap_or_else(|e| {
+                            sess.dcx()
+                                .fatal(format!("failed to link SRK modules: {e:?}"));
                         });
-                    let encoded = crate::wire::encode(&stripped).unwrap_or_else(|e| {
+                    let encoded_srkw = crate::wire::encode(&stripped).unwrap_or_else(|e| {
                         sess.dcx()
                             .fatal(format!("failed to encode merged SRK module: {e:?}"));
                     });
-                    let out_path = outputs.path(OutputType::Exe).as_path().to_path_buf();
+                    let flat_override = flat_pic_override(sess);
+                    let is_flat_pic = (stripped.flags & crate::wire::FLAG_HOST_NATIVE_PIC) != 0
+                        || flat_override.is_some();
+                    let aot_target = if let Some(Some(explicit)) = flat_override {
+                        explicit
+                    } else {
+                        match sess.target.arch {
+                            rustc_target::spec::Arch::Wasm32 => crate::aot::AotTarget::Wasm32,
+                            rustc_target::spec::Arch::AArch64 => {
+                                if is_flat_pic {
+                                    crate::aot::AotTarget::FlatPicAarch64
+                                } else {
+                                    crate::aot::AotTarget::Aarch64
+                                }
+                            }
+                            rustc_target::spec::Arch::X86_64 => {
+                                let host_abi = if sess.target.os == rustc_target::spec::Os::Windows {
+                                    crate::aot::HostAbi::Win64
+                                } else {
+                                    crate::aot::HostAbi::SysV64
+                                };
+                                if is_flat_pic {
+                                    crate::aot::AotTarget::FlatPicX86_64 { host_abi }
+                                } else {
+                                    crate::aot::AotTarget::X86_64 { host_abi }
+                                }
+                            }
+                            ref other => sess.dcx().fatal(format!(
+                                "SRK AOT backend supports wasm32, aarch64, and x86_64 (got `{other:?}`)"
+                            )),
+                        }
+                    };
+                    let artifact = crate::aot::compile_srkw_to_target(&encoded_srkw, aot_target)
+                        .unwrap_or_else(|code| {
+                            sess.dcx().fatal(format!(
+                                "SRK AOT compilation failed for target {aot_target:?} (VmError code {code})"
+                            ));
+                        });
+                    let out_path = rustc_session::output::out_filename(
+                        sess,
+                        crate_type,
+                        outputs,
+                        crate_info.local_crate_name,
+                    );
+                    let out_path = out_path.as_path().to_path_buf();
                     if let Some(parent) = out_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    fs::write(&out_path, &encoded).unwrap_or_else(|e| {
+                    fs::write(&out_path, &artifact).unwrap_or_else(|e| {
                         sess.dcx().fatal(format!(
-                            "failed to write linked SRK output {}: {e}",
+                            "failed to write linked SRK AOT output {}: {e}",
                             out_path.display()
                         ));
                     });

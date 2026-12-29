@@ -33,6 +33,7 @@ pub const ExecFormat = enum(u8) {
     arm64_elf = 1,
     wasm_module = 2,
     bash_script = 3,
+    srka_module = 4,
 };
 
 pub const SpawnConfig = struct {
@@ -51,6 +52,9 @@ pub const SpawnConfig = struct {
 };
 
 pub fn classifyHeader(hdr: []const u8) ExecFormat {
+    if (hdr.len >= 4 and std.mem.eql(u8, hdr[0..4], "SRKA")) {
+        return .srka_module;
+    }
     if (hdr.len >= 8 and std.mem.eql(u8, hdr[0..8], "\x00asm\x01\x00\x00\x00")) {
         return .wasm_module;
     }

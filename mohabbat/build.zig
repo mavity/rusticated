@@ -379,5 +379,114 @@ pub fn build(b: *std.Build) void {
         const install_hg_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/hourglass-wasm32.wasm");
         hourglass_step.dependOn(&install_hg_wasm.step);
         b.getInstallStep().dependOn(&install_hg_wasm.step);
+
+        // Host-native static C-ABI library exposing `srk_aot_compile` / `srk_aot_free`
+        // for in-process AOT linking inside `rustc_codegen_srk`.
+        const srk_aot_lib_step = b.step("srk-aot-lib", "Build host C-ABI static library for rustc_codegen_srk AOT linking");
+        const srk_aot_target = b.standardTargetOptions(.{});
+        const srk_aot_cabi_mod = b.createModule(.{
+            .root_source_file = b.path("hourglass/backend/srk_aot_cabi.zig"),
+            .target = srk_aot_target,
+            .optimize = .ReleaseFast,
+            .pic = true,
+        });
+        srk_aot_cabi_mod.addImport("pal_abi", pal_abi_x86);
+        srk_aot_cabi_mod.addImport("hourglass", hg_mod);
+        const srk_aot_lib = b.addLibrary(.{
+            .name = "srk_aot",
+            .linkage = .static,
+            .root_module = srk_aot_cabi_mod,
+        });
+        const install_srk_aot = b.addInstallArtifact(srk_aot_lib, .{});
+        srk_aot_lib_step.dependOn(&install_srk_aot.step);
+    }
+
+    // Relocation-free `no_std` Rust PALs compiled via `rustc_codegen_srk --emit-flat-pic`.
+    {
+        const rust_pals_step = b.step(
+            "rust-pals",
+            "Build all 6 relocation-free Rust PAL flat-PIC binaries via rustc_codegen_srk",
+        );
+        const default_cg_name = switch (b.graph.host.result.os.tag) {
+            .windows => "rustc_codegen_srk.dll",
+            .macos => "librustc_codegen_srk.dylib",
+            else => "librustc_codegen_srk.so",
+        };
+        const cg_backend = b.option(
+            []const u8,
+            "codegen-backend",
+            "Path to compiled rustc_codegen_srk dynamic library",
+        ) orelse b.fmt("target/release/{s}", .{default_cg_name});
+
+        const RustPalSpec = struct {
+            out_name: []const u8,
+            src_rel: []const u8,
+            flat_pic_target: []const u8,
+            is_x86_64: bool,
+        };
+        const rust_pal_specs = [_]RustPalSpec{
+            .{
+                .out_name = "platform-linux-aarch64.bin",
+                .src_rel = "pal/rust_linux/src/lib.rs",
+                .flat_pic_target = "aarch64",
+                .is_x86_64 = false,
+            },
+            .{
+                .out_name = "platform-linux-x86_64.bin",
+                .src_rel = "pal/rust_linux/src/lib.rs",
+                .flat_pic_target = "x86_64-sysv",
+                .is_x86_64 = true,
+            },
+            .{
+                .out_name = "platform-windows-aarch64.bin",
+                .src_rel = "pal/rust_windows/src/lib.rs",
+                .flat_pic_target = "aarch64",
+                .is_x86_64 = false,
+            },
+            .{
+                .out_name = "platform-windows-x86_64.bin",
+                .src_rel = "pal/rust_windows/src/lib.rs",
+                .flat_pic_target = "x86_64-win64",
+                .is_x86_64 = true,
+            },
+            .{
+                .out_name = "platform-darwin-aarch64.bin",
+                .src_rel = "pal/rust_darwin/src/lib.rs",
+                .flat_pic_target = "aarch64",
+                .is_x86_64 = false,
+            },
+            .{
+                .out_name = "platform-darwin-x86_64.bin",
+                .src_rel = "pal/rust_darwin/src/lib.rs",
+                .flat_pic_target = "x86_64-sysv",
+                .is_x86_64 = true,
+            },
+        };
+
+        for (rust_pal_specs) |spec| {
+            const cmd = b.addSystemCommand(&.{"rustc"});
+            cmd.setCwd(b.path("../rustc_codegen_srk"));
+            if (spec.is_x86_64) {
+                cmd.addArgs(&.{ "--cfg", "srk_arch=\"x86_64\"" });
+            }
+            cmd.addArgs(&.{
+                "-Z",
+                b.fmt("codegen-backend={s}", .{cg_backend}),
+                "--crate-type=bin",
+                "--edition=2024",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "panic=abort",
+                "-C",
+                b.fmt("llvm-args=--emit-flat-pic={s}", .{spec.flat_pic_target}),
+                "-o",
+            });
+            const out_bin = cmd.addOutputFileArg(spec.out_name);
+            cmd.addFileArg(b.path(spec.src_rel));
+
+            const install_bin = b.addInstallFile(out_bin, b.fmt("components/{s}", .{spec.out_name}));
+            rust_pals_step.dependOn(&install_bin.step);
+        }
     }
 }

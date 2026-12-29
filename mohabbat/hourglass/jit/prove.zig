@@ -63,7 +63,7 @@ fn hasSingleUse(f: *const func_mod.SrkFunc, target: ValueId) bool {
         if (ins.arg0 == target) uses += 1;
         if (ins.arg1 == target) uses += 1;
         if (uses > 1) return false;
-        if ((ins.op == .select or ins.op == .lin_memory_copy or ins.op == .lin_memory_fill) and ins.aux == @intFromEnum(target)) {
+        if ((ins.op == .select or ins.op == .lin_memory_copy or ins.op == .lin_memory_fill or ins.op == .lin_atomic_cmpxchg) and ins.aux == @intFromEnum(target)) {
             uses += 1;
             if (uses > 1) return false;
         }
