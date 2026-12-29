@@ -36,6 +36,7 @@ pub const LazyResolveFn = *const fn (?*anyopaque, u32) ?*const func_mod.SrkFunc;
 pub const TlbFillFn = *const fn (?*anyopaque, u64, soft_tlb_mod.AccessKind) ?u64;
 pub const IcGetPropFn = *const fn (?*anyopaque, u64, u32) u64;
 pub const IcSetPropFn = *const fn (?*anyopaque, u64, u32, u64) bool;
+pub const WasmJitCompileFn = *const fn (*const func_mod.SrkFunc) usize;
 
 pub const InterpEnv = struct {
     arena: *arena_mod.PalArena,
@@ -54,6 +55,7 @@ pub const InterpEnv = struct {
     tlb_fill_fn: ?TlbFillFn = null,
     host: HostBridge = .{},
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
+    wasm_jit_compile_fn: ?WasmJitCompileFn = null,
     jit_entries: []usize = &.{},
     jit_threshold: u32 = 64,
     active_fiber: ?*frame_mod.Fiber = null,
@@ -313,6 +315,18 @@ fn jitTlbStoreSlowBridge(
 }
 
 pub fn buildVmCtx(env: *InterpEnv, out: *context_mod.VmCtx) void {
+    if (builtin.cpu.arch == .wasm32) {
+        out.* = .{
+            .linear_mem_base = if (env.linear_mem) |m| (if (m.base_ptr) |p| @intFromPtr(p) else 0) else 0,
+            .linear_mem_len = if (env.linear_mem) |m| m.committed_bytes else 0,
+            .safepoint_countdown = if (env.active_fiber) |f| f.budget_remaining else std.math.maxInt(i64),
+            .globals_ptr = if (env.globals.len > 0) @intFromPtr(env.globals.ptr) else 0,
+            .globals_len = env.globals.len,
+            .scratch = &env.jit_scratch,
+            .trap_code = 0,
+        };
+        return;
+    }
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) {
         out.* = .{ .scratch = &env.jit_scratch };
         return;
@@ -357,6 +371,37 @@ pub fn tryCallJitWithCtx(
     args: []const u64,
     existing_ctx: ?*context_mod.VmCtx,
 ) JitCallOutcome {
+    if (builtin.cpu.arch == .wasm32) {
+        const compile_fn = env.wasm_jit_compile_fn orelse return .fallback;
+        const callee: *func_mod.SrkFunc = @constCast(callee_const);
+        if (callee.jit_state == .rejected) return .fallback;
+        if (callee.jit_state == .cold) {
+            callee.jit_hits +|= 1;
+            if (callee.jit_hits < env.jit_threshold) return .fallback;
+            const slot = compile_fn(callee_const);
+            if (slot == 0) {
+                callee.jit_state = .rejected;
+                return .fallback;
+            }
+            callee.jit_entry = slot;
+            callee.jit_state = .compiled;
+        }
+        var local_ctx: context_mod.VmCtx = undefined;
+        const vm_ctx: *context_mod.VmCtx = existing_ctx orelse blk: {
+            buildVmCtx(env, &local_ctx);
+            break :blk &local_ctx;
+        };
+        vm_ctx.trap_code = 0;
+        const WasmJitFn = *const fn (*context_mod.VmCtx, [*]const u64) callconv(.c) u64;
+        const jit_fn: WasmJitFn = @ptrFromInt(callee.jit_entry);
+        const args_ptr: [*]const u64 = if (args.len > 0) args.ptr else @as([*]const u64, @ptrCast(&env.jit_scratch));
+        const raw = jit_fn(vm_ctx, args_ptr);
+        if (vm_ctx.trap_code != 0) {
+            const trap_err: errors.VmError = std.enums.fromInt(errors.VmError, @as(u16, @truncate(vm_ctx.trap_code))) orelse .unreachable_trap;
+            return .{ .trap = trap_err };
+        }
+        return .{ .ok = if (callee.result_type == .i32) @as(u64, @as(u32, @truncate(raw))) else raw };
+    }
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return .fallback;
     const cache = env.jit_cache orelse return .fallback;
     const callee: *func_mod.SrkFunc = @constCast(callee_const);
@@ -539,7 +584,7 @@ pub fn runFiber(env: *InterpEnv, fiber: *frame_mod.Fiber) frame_mod.FiberState {
     return runFiberUntil(env, fiber, 0);
 }
 
-fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) frame_mod.FiberState {
+pub fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) frame_mod.FiberState {
     if (fiber.state != .ready) return fiber.state;
 
     const prev_fiber = env.active_fiber;
@@ -1365,6 +1410,17 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 var host_out: u64 = 0;
                 switch (cb(env.host.ctx, span.target_id, arg_scratch[0..span.count], &host_out)) {
                     .completed => {
+                        if (fiber.top_frame != frame) {
+                            if (fiber.call_depth <= stop_depth) {
+                                fiber.state = .completed;
+                                fiber.last_error = .none;
+                                return .completed;
+                            }
+                            frame = fiber.top_frame orelse return .completed;
+                            func = frame.func;
+                            insts = func.insts.items;
+                            continue;
+                        }
                         if (!inst.ty.isVoid()) frame.slots[idx] = host_out;
                     },
                     .suspend_fiber => {

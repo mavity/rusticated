@@ -547,6 +547,7 @@ pub const LinuxGuest = struct {
     wait_wstatus_va: u64 = 0,
     wait_target_pid: i32 = -1,
     jit_cache: ?*jit_code_cache.JitCodeCache = null,
+    wasm_jit_compile_fn: ?despatch.WasmJitCompileFn = null,
 
     fn initThreads() [8]GuestThread {
         var t: [8]GuestThread = @splat(.{});
@@ -3040,12 +3041,13 @@ pub const LinuxGuest = struct {
             .tlb_fill_fn = tlbFillCallback,
             .host = .{ .ctx = self, .call_fn = svcCallback },
             .jit_cache = self.jit_cache,
+            .wasm_jit_compile_fn = self.wasm_jit_compile_fn,
             .jit_threshold = 32,
         };
 
         var vm_ctx: context_mod.VmCtx = undefined;
         var vm_ctx_ready = false;
-        if (self.jit_cache != null) {
+        if (self.jit_cache != null or self.wasm_jit_compile_fn != null) {
             despatch.buildVmCtx(&env, &vm_ctx);
             vm_ctx_ready = true;
         }

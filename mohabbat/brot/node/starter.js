@@ -141,8 +141,8 @@ async function run() {
     console.error('[mohabbat] MHBTPOOL missing washmhost-node.js or brain.wasm');
     process.exit(8);
   }
-  const kwemuWasm = entries.get('kwemu.wasm') || null;
-  const nodeWasm = entries.get('node.wasm') || null;
+  const kwemuWasm = entries.get('ddlj.wasm') || entries.get('kwemu.wasm') || null;
+  const nodeWasm = entries.get('node.wasm') || kwemuWasm;
   const ptyKey = `nodepty-${process.platform}-${process.arch}.node`;
   const ptyBytes = entries.get(ptyKey);
   let ptyAddon = null;

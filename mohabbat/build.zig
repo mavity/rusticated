@@ -174,6 +174,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("hourglass/hourglass.zig"),
     });
     hg_core_mod.addImport("pal_abi", pal_abi_x86);
+    hg_core_mod.addAnonymousImport("node_self_hosted_js", .{ .root_source_file = b.path("node/src/self_hosted.js") });
+    hg_core_mod.addAnonymousImport("node_stdlib_js", .{ .root_source_file = b.path("node/src/node_stdlib.js") });
+    hg_core_mod.addAnonymousImport("npm_cli_js", .{ .root_source_file = b.path("node/src/npm_cli.js") });
     _ = zwasm_root_path;
 
     for (flat_specs) |spec| {
@@ -295,6 +298,9 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         });
         hg_test_mod.addImport("pal_abi", pal_abi_x86);
+        hg_test_mod.addAnonymousImport("node_self_hosted_js", .{ .root_source_file = b.path("node/src/self_hosted.js") });
+        hg_test_mod.addAnonymousImport("node_stdlib_js", .{ .root_source_file = b.path("node/src/node_stdlib.js") });
+        hg_test_mod.addAnonymousImport("npm_cli_js", .{ .root_source_file = b.path("node/src/npm_cli.js") });
         const hg_tests = b.addTest(.{
             .root_module = hg_test_mod,
         });
@@ -310,6 +316,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("hourglass/hourglass.zig"),
         });
         hg_mod.addImport("pal_abi", pal_abi_x86);
+        hg_mod.addAnonymousImport("node_self_hosted_js", .{ .root_source_file = b.path("node/src/self_hosted.js") });
+        hg_mod.addAnonymousImport("node_stdlib_js", .{ .root_source_file = b.path("node/src/node_stdlib.js") });
+        hg_mod.addAnonymousImport("npm_cli_js", .{ .root_source_file = b.path("node/src/npm_cli.js") });
 
         for (hg_native_arches) |spec| {
             const target = freestandingTarget(b, spec.arch);
@@ -370,14 +379,16 @@ pub fn build(b: *std.Build) void {
             "hourglass_wasm_emit_arm64_loop",
             "hourglass_wasm_arm64_ctx_ptr",
             "hourglass_wasm_arm64_globals_ptr",
+            "ddlj_wasm_emit_js",
         };
         const hg_wasm_exe = b.addExecutable(.{
-            .name = "hourglass-wasm32",
+            .name = "ddlj",
             .root_module = hg_wasm_mod,
         });
         hg_wasm_exe.entry = .disabled;
-        const install_hg_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/hourglass-wasm32.wasm");
-        hourglass_step.dependOn(&install_hg_wasm.step);
-        b.getInstallStep().dependOn(&install_hg_wasm.step);
+        hg_wasm_exe.export_table = true;
+        const install_ddlj_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/ddlj.wasm");
+        hourglass_step.dependOn(&install_ddlj_wasm.step);
+        b.getInstallStep().dependOn(&install_ddlj_wasm.step);
     }
 }
