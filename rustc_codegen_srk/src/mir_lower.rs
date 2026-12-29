@@ -1,17 +1,18 @@
 //! Direct monomorphized MIR -> SRK lowering with `ValueFact` propagation.
 
 use rustc_data_structures::fx::FxHashMap;
+use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc, Scalar};
 use rustc_middle::mir::{
-    BasicBlock, BinOp, Body, Const, Local, Operand, Place, ProjectionElem, Rvalue, StatementKind,
-    TerminatorKind, UnOp,
+    BasicBlock, BinOp, Body, CastKind, Const, ConstValue, Local, Operand, Place, ProjectionElem,
+    Rvalue, StatementKind, TerminatorKind, UnOp,
 };
 use rustc_middle::mono::MonoItem;
-use rustc_middle::ty::{FloatTy, Instance, IntTy, Ty, TyCtxt, TyKind, UintTy};
+use rustc_middle::ty::{FloatTy, Instance, IntTy, Ty, TyCtxt, TyKind, TypeVisitableExt, UintTy};
 
 use crate::data_slab::{DataSlabBuilder, FuncTableBuilder};
 use crate::wire::{
-    BrTableSpan, CallArgsSpan, InstFlags, Opcode, SrkBlock, SrkFunc, SrkInst, SrkModule, SrkType,
-    Symbol, SymbolKind, ValueFactFlags,
+    CallArgsSpan, InstFlags, Opcode, SrkBlock, SrkFunc, SrkInst, SrkModule, SrkType, Symbol,
+    SymbolKind, ValueFactFlags,
 };
 
 fn ty_to_srk(ty: Ty<'_>) -> SrkType {
@@ -42,14 +43,19 @@ fn attach_type_facts(tcx: TyCtxt<'_>, func: &mut SrkFunc, val_id: u32, ty: Ty<'_
         TyKind::Ref(..) => {
             func.set_fact_flags(val_id, ValueFactFlags::NON_NULL | ValueFactFlags::NOT_GCREF);
         }
-        TyKind::Uint(u) => {
-            func.set_fact_flags(val_id, ValueFactFlags::NON_NEGATIVE);
-            match u {
-                UintTy::U8 => func.set_fact_range(val_id, 0, u8::MAX as i64),
-                UintTy::U16 => func.set_fact_range(val_id, 0, u16::MAX as i64),
-                UintTy::U32 | UintTy::U64 | UintTy::Usize | UintTy::U128 => {}
+        TyKind::Uint(u) => match u {
+            UintTy::U8 => {
+                func.set_fact_flags(val_id, ValueFactFlags::NON_NEGATIVE);
+                func.set_fact_range(val_id, 0, u8::MAX as i64);
             }
-        }
+            UintTy::U16 => {
+                func.set_fact_flags(val_id, ValueFactFlags::NON_NEGATIVE);
+                func.set_fact_range(val_id, 0, u16::MAX as i64);
+            }
+            // Do NOT mark u32/u64/usize/u128 as NON_NEGATIVE: `prove.zig` treats
+            // `non_negative` as signed `>= 0` in i64, which is unsound when the MSB is set.
+            UintTy::U32 | UintTy::U64 | UintTy::Usize | UintTy::U128 => {}
+        },
         TyKind::Int(i) => match i {
             IntTy::I8 => func.set_fact_range(val_id, i8::MIN as i64, i8::MAX as i64),
             IntTy::I16 => func.set_fact_range(val_id, i16::MIN as i64, i16::MAX as i64),
@@ -184,7 +190,9 @@ fn binop_to_srk(op: BinOp, signed: bool, is_float: bool) -> (Opcode, u8) {
                 (Opcode::IcmpUge, 0)
             }
         }
-        BinOp::Offset | BinOp::Cmp => (Opcode::Add, 0),
+        BinOp::Offset | BinOp::Cmp => {
+            unreachable!("BinOp::Offset and BinOp::Cmp are handled separately in lower_rvalue")
+        }
     }
 }
 
@@ -231,8 +239,12 @@ struct FnLowerer<'a, 'tcx> {
     stack_slots: FxHashMap<Local, u32>,
     frame_size: u32,
     frame_base_local: Option<u32>,
+    trap_block: Option<usize>,
     fn_ids: &'a FxHashMap<Instance<'tcx>, u32>,
     func_table: &'a mut FuncTableBuilder,
+    data_slab: &'a mut Vec<u8>,
+    data_slab_align: &'a mut u32,
+    static_offsets: &'a mut FxHashMap<AllocId, u32>,
 }
 
 impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
@@ -377,17 +389,72 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             rustc_middle::ty::EarlyBinder::bind(value),
         )
     }
+    fn ensure_trap_block(&mut self) -> usize {
+        if let Some(idx) = self.trap_block {
+            return idx;
+        }
+        let idx = self.func.blocks.len();
+        self.func.blocks.push(SrkBlock::default());
+        self.func.emit_inst(
+            idx,
+            SrkInst::new(
+                Opcode::Trap,
+                SrkType::Void,
+                InstFlags(
+                    InstFlags::IS_TERMINATOR | InstFlags::CAN_FAULT | InstFlags::HAS_SIDE_EFFECT,
+                ),
+                0,
+                0,
+                0,
+            ),
+        );
+        self.trap_block = Some(idx);
+        idx
+    }
+
     fn emit_const(&mut self, blk_idx: usize, c: &Const<'tcx>, ty: Ty<'tcx>) -> u32 {
-        let srk_ty = ty_to_srk(ty);
+        let mono_ty = self.monomorphize(ty);
+        let srk_ty = ty_to_srk(mono_ty);
+        let evaluated;
+        let c = match c {
+            Const::Unevaluated(uv, u_ty) => {
+                let mono_uv = self.monomorphize(*uv);
+                let mono_u_ty = self.monomorphize(*u_ty);
+                match self.tcx.const_eval_resolve(
+                    rustc_middle::ty::TypingEnv::fully_monomorphized(),
+                    mono_uv,
+                    rustc_span::DUMMY_SP,
+                ) {
+                    Ok(val) => {
+                        evaluated = Const::Val(val, mono_u_ty);
+                        &evaluated
+                    }
+                    _ => c,
+                }
+            }
+            _ => c,
+        };
         if let Some(scalar) = c.try_to_scalar_int() {
             let bits = scalar.to_bits(scalar.size());
+            if matches!(mono_ty.kind(), TyKind::Int(IntTy::I128) | TyKind::Uint(UintTy::U128)) {
+                self.tcx
+                    .dcx()
+                    .fatal(format!("SRK backend does not yet support 128-bit constant of type {mono_ty}"));
+            }
             return match srk_ty {
                 SrkType::I32 => {
                     let v = self.func.emit_inst(
                         blk_idx,
-                        SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, bits as u32),
+                        SrkInst::new(
+                            Opcode::ConstI32,
+                            SrkType::I32,
+                            InstFlags(0),
+                            0,
+                            0,
+                            bits as u32,
+                        ),
                     );
-                        attach_type_facts(self.tcx, &mut self.func, v, ty);
+                    attach_type_facts(self.tcx, &mut self.func, v, mono_ty);
                     v
                 }
                 SrkType::I64 | SrkType::RawPtr => {
@@ -397,12 +464,19 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         blk_idx,
                         SrkInst::new(Opcode::ConstI64, srk_ty, InstFlags(0), 0, 0, cidx),
                     );
-                        attach_type_facts(self.tcx, &mut self.func, v, ty);
+                    attach_type_facts(self.tcx, &mut self.func, v, mono_ty);
                     v
                 }
                 SrkType::F32 => self.func.emit_inst(
                     blk_idx,
-                    SrkInst::new(Opcode::ConstF32, SrkType::F32, InstFlags(0), 0, 0, bits as u32),
+                    SrkInst::new(
+                        Opcode::ConstF32,
+                        SrkType::F32,
+                        InstFlags(0),
+                        0,
+                        0,
+                        bits as u32,
+                    ),
                 ),
                 SrkType::F64 => {
                     let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
@@ -412,29 +486,69 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         SrkInst::new(Opcode::ConstF64, SrkType::F64, InstFlags(0), 0, 0, cidx),
                     )
                 }
-                _ => 0,
+                SrkType::Void => 0,
+                other => self
+                    .tcx
+                    .dcx()
+                    .fatal(format!("SRK backend cannot emit scalar constant of type {other:?}")),
             };
         }
-        // Fallback zero constant for unit/zero-sized or symbolic constants.
-        match srk_ty {
-            SrkType::Void => 0,
-            SrkType::I32 => self.func.emit_inst(
-                blk_idx,
-                SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, 0),
-            ),
-            SrkType::F32 => self.func.emit_inst(
-                blk_idx,
-                SrkInst::new(Opcode::ConstF32, SrkType::F32, InstFlags(0), 0, 0, 0),
-            ),
-            _ => {
-                let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
-                self.func.const_u64.push(0);
-                self.func.emit_inst(
-                    blk_idx,
-                    SrkInst::new(Opcode::ConstI64, srk_ty, InstFlags(0), 0, 0, cidx),
-                )
+
+        // Handle pointer constants (`GlobalAlloc`: statics, promoted allocations, function items).
+        if let Const::Val(ConstValue::Scalar(Scalar::Ptr(ptr, _)), _) = c {
+            let (prov, byte_offset) = ptr.into_raw_parts();
+            let target_id = prov.alloc_id();
+            let resolved = resolve_alloc_id(
+                self.tcx,
+                target_id,
+                self.fn_ids,
+                self.func_table,
+                self.static_offsets,
+                self.data_slab,
+                self.data_slab_align,
+            );
+            match resolved {
+                Some(ResolvedAlloc::FuncSlot(slot)) => {
+                    return self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::FuncAddr, SrkType::RawPtr, InstFlags(0), 0, 0, slot),
+                    );
+                }
+                Some(ResolvedAlloc::DataOffset(off)) => {
+                    let total = (off as u64).wrapping_add(byte_offset.bytes());
+                    let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                    self.func.const_u64.push(total);
+                    let v = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::ConstI64, srk_ty, InstFlags(0), 0, 0, cidx),
+                    );
+                    attach_type_facts(self.tcx, &mut self.func, v, mono_ty);
+                    return v;
+                }
+                None => {
+                    self.tcx.dcx().fatal(format!(
+                        "SRK backend failed to resolve pointer constant alloc {target_id:?} of type {mono_ty}"
+                    ));
+                }
             }
         }
+
+        // Allow zero-sized types (unit `()`, `FnDef` values, marker ZSTs).
+        if srk_ty == SrkType::Void || matches!(mono_ty.kind(), TyKind::FnDef(..)) {
+            return 0;
+        }
+        if let Ok(layout) = self
+            .tcx
+            .layout_of(rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(mono_ty))
+        {
+            if layout.size.bytes() == 0 {
+                return 0;
+            }
+        }
+
+        self.tcx
+            .dcx()
+            .fatal(format!("SRK backend does not yet support constant {c:?} of type {mono_ty}"));
     }
 
     /// Resolves a `Place` rooted at `ProjectionElem::Deref` into
@@ -534,6 +648,22 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                     );
                     cur_ty = elem_ty;
                 }
+                ProjectionElem::ConstantIndex {
+                    offset,
+                    min_length: _,
+                    from_end: false,
+                } => {
+                    let elem_ty = match cur_ty.kind() {
+                        TyKind::Array(t, _) | TyKind::Slice(t) => *t,
+                        _ => return None,
+                    };
+                    let layout_env =
+                        rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(elem_ty);
+                    let elem_stride = self.tcx.layout_of(layout_env).ok()?.size.bytes();
+                    let delta = u32::try_from(offset.checked_mul(elem_stride)?).ok()?;
+                    const_off = const_off.checked_add(delta)?;
+                    cur_ty = elem_ty;
+                }
                 _ => return None,
             }
         }
@@ -561,12 +691,9 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             attach_type_facts(self.tcx, &mut self.func, v, elem_ty);
             return v;
         }
-        let v = self.func.emit_inst(
-            blk_idx,
-            SrkInst::new(Opcode::LocalGet, base_srk, InstFlags(0), 0, 0, local_idx),
-        );
-        attach_type_facts(self.tcx, &mut self.func, v, base_ty);
-        v
+        self.tcx.dcx().fatal(format!(
+            "SRK backend does not yet support reading projected place {place:?}"
+        ));
     }
 
     fn lower_operand(&mut self, blk_idx: usize, op: &Operand<'tcx>) -> u32 {
@@ -590,6 +717,103 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 let mut r = self.lower_operand(blk_idx, rhs);
                 let l_ty = self.monomorphize(lhs.ty(self.body, self.tcx));
                 let r_ty = self.monomorphize(rhs.ty(self.body, self.tcx));
+                if *op == BinOp::Offset {
+                    let pointee_ty = l_ty.builtin_deref(true).unwrap_or_else(|| {
+                        self.tcx
+                            .dcx()
+                            .fatal(format!("SRK backend BinOp::Offset on non-pointer type {l_ty}"))
+                    });
+                    let layout_env = rustc_middle::ty::TypingEnv::fully_monomorphized()
+                        .as_query_input(pointee_ty);
+                    let stride = self
+                        .tcx
+                        .layout_of(layout_env)
+                        .map(|lay| lay.size.bytes())
+                        .unwrap_or_else(|_| {
+                            self.tcx.dcx().fatal(format!(
+                                "SRK backend failed to compute layout for BinOp::Offset pointee {pointee_ty}"
+                            ))
+                        });
+                    let l_i64 = if ty_to_srk(l_ty) == SrkType::I64 {
+                        l
+                    } else {
+                        self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::Bitcast, SrkType::I64, InstFlags(0), l, 0, 0),
+                        )
+                    };
+                    let r_i64 = match ty_to_srk(r_ty) {
+                        SrkType::I64 => r,
+                        SrkType::I32 => self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(
+                                if is_signed_ty(r_ty) {
+                                    Opcode::Sext
+                                } else {
+                                    Opcode::Zext
+                                },
+                                SrkType::I64,
+                                InstFlags(0),
+                                r,
+                                0,
+                                0,
+                            ),
+                        ),
+                        _ => self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::Bitcast, SrkType::I64, InstFlags(0), r, 0, 0),
+                        ),
+                    };
+                    let byte_delta = if stride == 1 {
+                        r_i64
+                    } else {
+                        let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                        self.func.const_u64.push(stride);
+                        let stride_v = self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+                        );
+                        self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(
+                                Opcode::Mul,
+                                SrkType::I64,
+                                InstFlags(InstFlags::COMMUTATIVE),
+                                r_i64,
+                                stride_v,
+                                0,
+                            ),
+                        )
+                    };
+                    let sum = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(
+                            Opcode::Add,
+                            SrkType::I64,
+                            InstFlags(InstFlags::COMMUTATIVE),
+                            l_i64,
+                            byte_delta,
+                            0,
+                        ),
+                    );
+                    let res = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::Bitcast, out_ty, InstFlags(0), sum, 0, 0),
+                    );
+                    attach_type_facts(self.tcx, &mut self.func, res, dest_ty);
+                    return res;
+                }
+                if matches!(
+                    op,
+                    BinOp::Cmp
+                        | BinOp::AddWithOverflow
+                        | BinOp::SubWithOverflow
+                        | BinOp::MulWithOverflow
+                ) {
+                    self.tcx
+                        .dcx()
+                        .fatal(format!("SRK backend does not yet support binary op {op:?}"));
+                }
                 let (srk_op, flags) = binop_to_srk(*op, is_signed_ty(l_ty), is_float_ty(l_ty));
                 let is_int_arith = matches!(
                     srk_op,
@@ -689,42 +913,99 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             )
                         }
                     }
-                    UnOp::PtrMetadata => src,
+                    UnOp::PtrMetadata => {
+                        self.tcx
+                            .dcx()
+                            .fatal("SRK backend does not yet support UnOp::PtrMetadata (fat pointers)");
+                    }
                 };
                 attach_type_facts(self.tcx, &mut self.func, v, dest_ty);
                 v
             }
-            Rvalue::Cast(_, op, target_ty) => {
+            Rvalue::Cast(cast_kind, op, target_ty) => {
                 let src = self.lower_operand(blk_idx, op);
-                let src_ty = op.ty(self.body, self.tcx);
+                let src_ty = self.monomorphize(op.ty(self.body, self.tcx));
+                let mono_target = self.monomorphize(*target_ty);
                 let src_srk = ty_to_srk(src_ty);
-                let dst_srk = ty_to_srk(*target_ty);
-                if src_srk == dst_srk {
-                    src
-                } else if matches!((src_srk, dst_srk), (SrkType::I32, SrkType::I64)) {
-                    let cast_op = if is_signed_ty(src_ty) {
-                        Opcode::Sext
-                    } else {
-                        Opcode::Zext
-                    };
-                    let v = self.func.emit_inst(
-                        blk_idx,
-                        SrkInst::new(cast_op, dst_srk, InstFlags(0), src, 0, 0),
-                    );
-                    attach_type_facts(self.tcx, &mut self.func, v, *target_ty);
-                    v
-                } else if matches!((src_srk, dst_srk), (SrkType::I64, SrkType::I32)) {
-                    let v = self.func.emit_inst(
-                        blk_idx,
-                        SrkInst::new(Opcode::Trunc, dst_srk, InstFlags(0), src, 0, 0),
-                    );
-                    attach_type_facts(self.tcx, &mut self.func, v, *target_ty);
-                    v
-                } else {
-                    self.func.emit_inst(
-                        blk_idx,
-                        SrkInst::new(Opcode::Bitcast, dst_srk, InstFlags(0), src, 0, 0),
-                    )
+                let dst_srk = ty_to_srk(mono_target);
+                match cast_kind {
+                    CastKind::IntToFloat => {
+                        let cop = if is_signed_ty(src_ty) {
+                            Opcode::FcvtFromSint
+                        } else {
+                            Opcode::FcvtFromUint
+                        };
+                        let v = self
+                            .func
+                            .emit_inst(blk_idx, SrkInst::new(cop, dst_srk, InstFlags(0), src, 0, 0));
+                        v
+                    }
+                    CastKind::FloatToInt => {
+                        let cop = if is_signed_ty(mono_target) {
+                            Opcode::FcvtToSintSat
+                        } else {
+                            Opcode::FcvtToUintSat
+                        };
+                        let v = self
+                            .func
+                            .emit_inst(blk_idx, SrkInst::new(cop, dst_srk, InstFlags(0), src, 0, 0));
+                        attach_type_facts(self.tcx, &mut self.func, v, mono_target);
+                        v
+                    }
+                    CastKind::FloatToFloat => {
+                        if src_srk == dst_srk {
+                            src
+                        } else if src_srk == SrkType::F32 && dst_srk == SrkType::F64 {
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(Opcode::Fpromote, dst_srk, InstFlags(0), src, 0, 0),
+                            )
+                        } else {
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(Opcode::Fdemote, dst_srk, InstFlags(0), src, 0, 0),
+                            )
+                        }
+                    }
+                    CastKind::IntToInt
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerExposeProvenance
+                    | CastKind::PointerWithExposedProvenance
+                    | CastKind::Transmute
+                    | CastKind::FnPtrToPtr => {
+                        if src_srk == dst_srk {
+                            src
+                        } else if matches!((src_srk, dst_srk), (SrkType::I32, SrkType::I64)) {
+                            let cast_op = if is_signed_ty(src_ty) {
+                                Opcode::Sext
+                            } else {
+                                Opcode::Zext
+                            };
+                            let v = self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(cast_op, dst_srk, InstFlags(0), src, 0, 0),
+                            );
+                            attach_type_facts(self.tcx, &mut self.func, v, mono_target);
+                            v
+                        } else if matches!((src_srk, dst_srk), (SrkType::I64, SrkType::I32)) {
+                            let v = self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(Opcode::Trunc, dst_srk, InstFlags(0), src, 0, 0),
+                            );
+                            attach_type_facts(self.tcx, &mut self.func, v, mono_target);
+                            v
+                        } else {
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(Opcode::Bitcast, dst_srk, InstFlags(0), src, 0, 0),
+                            )
+                        }
+                    }
+                    other => {
+                        self.tcx.dcx().fatal(format!(
+                            "SRK backend does not yet support cast {other:?} from {src_ty} to {mono_target}"
+                        ));
+                    }
                 }
             }
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
@@ -800,14 +1081,9 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 }
             }
             _ => {
-                if out_ty == SrkType::Void {
-                    0
-                } else {
-                    self.func.emit_inst(
-                        blk_idx,
-                        SrkInst::new(Opcode::ConstI32, out_ty, InstFlags(0), 0, 0, 0),
-                    )
-                }
+                self.tcx.dcx().fatal(format!(
+                    "SRK backend does not yet support rvalue {rv:?} of type {dest_ty}"
+                ));
             }
         }
     }
@@ -1009,6 +1285,11 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             );
                         }
                     } else {
+                        if !place.projection.is_empty() {
+                            self.tcx.dcx().fatal(format!(
+                                "SRK backend does not yet support assigning to projected place {place:?}"
+                            ));
+                        }
                         let dest_ty = self.body.local_decls[place.local].ty;
                         let v = self.lower_rvalue(blk_idx, dest_ty, rvalue);
                         if v != 0 {
@@ -1078,6 +1359,8 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let cond = self.lower_operand(blk_idx, discr);
+                let discr_ty = self.monomorphize(discr.ty(self.body, self.tcx));
+                let discr_srk = ty_to_srk(discr_ty);
                 let otherwise = targets.otherwise().index() as u32;
                 let values: Vec<_> = targets.iter().collect();
                 if values.len() == 1 && (values[0].0 == 0 || values[0].0 == 1) {
@@ -1101,31 +1384,87 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         ),
                     );
                 } else {
-                    let start = u32::try_from(self.func.br_targets.len()).unwrap_or(0);
-                    let mut count = 0u32;
-                    for (_, tgt) in values {
-                        self.func.br_targets.push(tgt.index() as u32);
-                        count += 1;
+                    // Sound comparison chain for sparse, signed, non-zero-based, or wide switches.
+                    let mut cur_blk = blk_idx;
+                    for (idx, (val, tgt)) in values.iter().enumerate() {
+                        let case_target = tgt.index() as u32;
+                        let is_last = idx + 1 == values.len();
+                        let next_blk = if is_last {
+                            otherwise as usize
+                        } else {
+                            let nb = self.func.blocks.len();
+                            self.func.blocks.push(SrkBlock::default());
+                            nb
+                        };
+                        let case_const = if discr_srk == SrkType::I64 {
+                            let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                            self.func.const_u64.push(*val as u64);
+                            self.func.emit_inst(
+                                cur_blk,
+                                SrkInst::new(
+                                    Opcode::ConstI64,
+                                    SrkType::I64,
+                                    InstFlags(0),
+                                    0,
+                                    0,
+                                    cidx,
+                                ),
+                            )
+                        } else {
+                            self.func.emit_inst(
+                                cur_blk,
+                                SrkInst::new(
+                                    Opcode::ConstI32,
+                                    SrkType::I32,
+                                    InstFlags(0),
+                                    0,
+                                    0,
+                                    *val as u32,
+                                ),
+                            )
+                        };
+                        let cmp = self.func.emit_inst(
+                            cur_blk,
+                            SrkInst::new(
+                                Opcode::IcmpEq,
+                                SrkType::I32,
+                                InstFlags(InstFlags::COMMUTATIVE),
+                                cond,
+                                case_const,
+                                0,
+                            ),
+                        );
+                        self.func.blocks[cur_blk].succ_count = 2;
+                        self.func.blocks[cur_blk].succ0 = case_target + 1;
+                        self.func.blocks[cur_blk].succ1 = (next_blk as u32) + 1;
+                        self.func.emit_inst(
+                            cur_blk,
+                            SrkInst::new(
+                                Opcode::BrIf,
+                                SrkType::Void,
+                                InstFlags(InstFlags::IS_TERMINATOR | InstFlags::HAS_SIDE_EFFECT),
+                                cmp,
+                                0,
+                                case_target,
+                            ),
+                        );
+                        cur_blk = next_blk;
                     }
-                    let tbl_idx = u32::try_from(self.func.br_tables.len()).unwrap_or(0);
-                    self.func.br_tables.push(BrTableSpan {
-                        start,
-                        count,
-                        default_target: otherwise,
-                    });
-                    self.func.blocks[blk_idx].succ_count = 1;
-                    self.func.blocks[blk_idx].succ0 = otherwise + 1;
-                    self.func.emit_inst(
-                        blk_idx,
-                        SrkInst::new(
-                            Opcode::BrTable,
-                            SrkType::Void,
-                            InstFlags(InstFlags::IS_TERMINATOR | InstFlags::HAS_SIDE_EFFECT),
-                            cond,
-                            0,
-                            tbl_idx,
-                        ),
-                    );
+                    if values.is_empty() {
+                        self.func.blocks[blk_idx].succ_count = 1;
+                        self.func.blocks[blk_idx].succ0 = otherwise + 1;
+                        self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(
+                                Opcode::Br,
+                                SrkType::Void,
+                                InstFlags(InstFlags::IS_TERMINATOR | InstFlags::HAS_SIDE_EFFECT),
+                                0,
+                                0,
+                                otherwise,
+                            ),
+                        );
+                    }
                 }
             }
             TerminatorKind::Call {
@@ -1182,30 +1521,43 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                     self.func
                         .emit_inst(blk_idx, SrkInst::new(iop, ret_ty, InstFlags(flags), a0, a1, aux))
                 } else {
-                    let (op, target_id) = if let Operand::Constant(c) = callee {
+                    let (op, target_id, indirect_callee) = if let Operand::Constant(c) = callee {
                         let callee_ty = self.monomorphize(c.ty());
                         if let TyKind::FnDef(def_id, substs) = callee_ty.kind() {
-                            if let Ok(Some(inst)) = Instance::try_resolve(
+                            if substs.has_param() {
+                                self.tcx.dcx().fatal(format!(
+                                    "SRK backend encountered unmonomorphized call to {def_id:?}"
+                                ));
+                            }
+                            let resolved = Instance::try_resolve(
                                 self.tcx,
                                 rustc_middle::ty::TypingEnv::fully_monomorphized(),
                                 *def_id,
                                 substs,
-                            ) {
-                                if let Some(&fid) = self.fn_ids.get(&inst) {
-                                    (Opcode::Call, fid as u16)
-                                } else {
-                                    (Opcode::CallIndirect, 0)
+                            );
+                            match resolved {
+                                Ok(Some(inst)) => {
+                                    if let Some(&fid) = self.fn_ids.get(&inst) {
+                                        (Opcode::Call, fid as u16, 0)
+                                    } else {
+                                        self.tcx.dcx().fatal(format!(
+                                            "SRK backend could not find lowered callee {inst:?} (cross-crate/import calls not yet supported)"
+                                        ));
+                                    }
                                 }
-                            } else {
-                                (Opcode::CallIndirect, 0)
+                                _ => {
+                                    self.tcx.dcx().fatal(format!(
+                                        "SRK backend failed to resolve call target {def_id:?}"
+                                    ));
+                                }
                             }
                         } else {
-                            (Opcode::CallIndirect, 0)
+                            let fn_ptr_val = self.lower_operand(blk_idx, callee);
+                            (Opcode::CallIndirect, 0, fn_ptr_val)
                         }
                     } else {
                         let fn_ptr_val = self.lower_operand(blk_idx, callee);
-                        let _ = self.func_table.intern(fn_ptr_val);
-                        (Opcode::CallIndirect, 0)
+                        (Opcode::CallIndirect, 0, fn_ptr_val)
                     };
 
                     let span_idx = u32::try_from(self.func.call_spans.len()).unwrap_or(0);
@@ -1220,7 +1572,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             op,
                             ret_ty,
                             InstFlags(InstFlags::IS_SAFEPOINT | InstFlags::HAS_SIDE_EFFECT),
-                            0,
+                            indirect_callee,
                             0,
                             span_idx,
                         ),
@@ -1340,23 +1692,38 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                     ),
                 );
             }
-            TerminatorKind::Assert { target, .. } => {
-                let t = target.index() as u32;
-                self.func.blocks[blk_idx].succ_count = 1;
-                self.func.blocks[blk_idx].succ0 = t + 1;
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                target,
+                ..
+            } => {
+                let cond_val = self.lower_operand(blk_idx, cond);
+                let trap_idx = self.ensure_trap_block() as u32;
+                let ok_idx = target.index() as u32;
+                let (true_t, false_t) = if *expected {
+                    (ok_idx, trap_idx)
+                } else {
+                    (trap_idx, ok_idx)
+                };
+                self.func.blocks[blk_idx].succ_count = 2;
+                self.func.blocks[blk_idx].succ0 = true_t + 1;
+                self.func.blocks[blk_idx].succ1 = false_t + 1;
                 self.func.emit_inst(
                     blk_idx,
                     SrkInst::new(
-                        Opcode::Br,
+                        Opcode::BrIf,
                         SrkType::Void,
                         InstFlags(InstFlags::IS_TERMINATOR | InstFlags::HAS_SIDE_EFFECT),
+                        cond_val,
                         0,
-                        0,
-                        t,
+                        true_t,
                     ),
                 );
             }
-            TerminatorKind::Unreachable | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_) => {
+            TerminatorKind::Unreachable
+            | TerminatorKind::UnwindResume
+            | TerminatorKind::UnwindTerminate(_) => {
                 self.func.emit_inst(
                     blk_idx,
                     SrkInst::new(
@@ -1373,24 +1740,85 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                     ),
                 );
             }
-            _ => {
-                self.func.emit_inst(
-                    blk_idx,
-                    SrkInst::new(
-                        Opcode::Trap,
-                        SrkType::Void,
-                        InstFlags(
-                            InstFlags::IS_TERMINATOR
-                                | InstFlags::CAN_FAULT
-                                | InstFlags::HAS_SIDE_EFFECT,
-                        ),
-                        0,
-                        0,
-                        1,
-                    ),
-                );
+            other => {
+                self.tcx
+                    .dcx()
+                    .fatal(format!("SRK backend does not yet support terminator {other:?}"));
             }
         }
+    }
+}
+
+enum ResolvedAlloc {
+    DataOffset(u32),
+    FuncSlot(u32),
+}
+
+fn resolve_alloc_id<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target_id: AllocId,
+    fn_ids: &FxHashMap<Instance<'tcx>, u32>,
+    func_table: &mut FuncTableBuilder,
+    static_offsets: &mut FxHashMap<AllocId, u32>,
+    data_slab: &mut Vec<u8>,
+    data_slab_align: &mut u32,
+) -> Option<ResolvedAlloc> {
+    if let Some(&target_off) = static_offsets.get(&target_id) {
+        return Some(ResolvedAlloc::DataOffset(target_off));
+    }
+    let global = tcx.try_get_global_alloc(target_id)?;
+    match global {
+        GlobalAlloc::Function { instance, .. } => {
+            fn_ids.get(&instance).map(|&fid| ResolvedAlloc::FuncSlot(func_table.intern(fid)))
+        }
+        GlobalAlloc::Static(did) => {
+            let sid = tcx.reserve_and_set_static_alloc(did);
+            static_offsets.get(&sid).map(|&o| ResolvedAlloc::DataOffset(o))
+        }
+        GlobalAlloc::Memory(mem) => {
+            let mb = mem.inner();
+            let b = mb.inspect_with_uninit_and_ptr_outside_interpreter(0..mb.len());
+            let align_u32 = u32::try_from(mb.align.bytes()).unwrap_or(1).max(1);
+            if align_u32 > *data_slab_align {
+                *data_slab_align = align_u32;
+            }
+            let align = align_u32 as usize;
+            let rem = data_slab.len() % align;
+            if rem != 0 {
+                data_slab.resize(data_slab.len() + (align - rem), 0);
+            }
+            let off = u32::try_from(data_slab.len()).unwrap_or(0);
+            data_slab.extend_from_slice(b);
+            // Insert before recursing to avoid cycles on self-referential allocations.
+            static_offsets.insert(target_id, off);
+            for (ptr_off, prov) in mb.provenance().ptrs().iter() {
+                let byte_pos = (off as usize) + (ptr_off.bytes() as usize);
+                if byte_pos + 8 > data_slab.len() {
+                    continue;
+                }
+                if let Some(res) = resolve_alloc_id(
+                    tcx,
+                    prov.alloc_id(),
+                    fn_ids,
+                    func_table,
+                    static_offsets,
+                    data_slab,
+                    data_slab_align,
+                ) {
+                    let val = match res {
+                        ResolvedAlloc::DataOffset(o) => o as u64,
+                        ResolvedAlloc::FuncSlot(s) => s as u64,
+                    };
+                    let existing = u64::from_le_bytes(
+                        data_slab[byte_pos..byte_pos + 8].try_into().unwrap(),
+                    );
+                    let patched = existing.wrapping_add(val);
+                    data_slab[byte_pos..byte_pos + 8].copy_from_slice(&patched.to_le_bytes());
+                }
+            }
+            Some(ResolvedAlloc::DataOffset(off))
+        }
+        _ => None,
     }
 }
 
@@ -1422,10 +1850,8 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
     let mut slab = DataSlabBuilder::new();
     let mut func_table = FuncTableBuilder::new();
     let mut symbols = Vec::new();
-    let mut static_offsets: FxHashMap<rustc_middle::mir::interpret::AllocId, u32> =
-        FxHashMap::default();
-    let mut static_allocs: Vec<(rustc_middle::mir::interpret::AllocId, u32, rustc_middle::mir::interpret::ConstAllocation<'tcx>)> =
-        Vec::new();
+    let mut static_offsets: FxHashMap<AllocId, u32> = FxHashMap::default();
+    let mut static_allocs: Vec<(AllocId, u32, ConstAllocation<'tcx>)> = Vec::new();
 
     // Pass 1: reserve aligned slab space for every static initializer and record AllocId -> offset.
     for def_id in static_items {
@@ -1447,7 +1873,7 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
         }
     }
 
-    let (mut data_slab, data_slab_align) = slab.finish();
+    let (mut data_slab, mut data_slab_align) = slab.finish();
 
     // Pass 2: patch static-to-static / static-to-fn pointers into relocation-free
     // integer slab offsets and function-table indices.
@@ -1459,37 +1885,22 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
                 continue;
             }
             let target_id = prov.alloc_id();
-            let resolved: Option<u64> = if let Some(&target_off) = static_offsets.get(&target_id) {
-                Some(target_off as u64)
-            } else if let Some(global) = tcx.try_get_global_alloc(target_id) {
-                match global {
-                    rustc_middle::mir::interpret::GlobalAlloc::Function { instance, .. } => {
-                        fn_ids.get(&instance).map(|&fid| func_table.intern(fid) as u64)
-                    }
-                    rustc_middle::mir::interpret::GlobalAlloc::Static(did) => {
-                        let sid = tcx.reserve_and_set_static_alloc(did);
-                        static_offsets.get(&sid).map(|&o| o as u64)
-                    }
-                    rustc_middle::mir::interpret::GlobalAlloc::Memory(mem) => {
-                        let mb = mem.inner();
-                        let b = mb.inspect_with_uninit_and_ptr_outside_interpreter(0..mb.len());
-                        let align = mb.align.bytes().max(1) as usize;
-                        let rem = data_slab.len() % align;
-                        if rem != 0 {
-                            data_slab.resize(data_slab.len() + (align - rem), 0);
-                        }
-                        let off = u32::try_from(data_slab.len()).unwrap_or(0);
-                        data_slab.extend_from_slice(b);
-                        static_offsets.insert(target_id, off);
-                        Some(off as u64)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(val) = resolved {
-                let existing = u64::from_le_bytes(data_slab[byte_pos..byte_pos + 8].try_into().unwrap());
+            let resolved = resolve_alloc_id(
+                tcx,
+                target_id,
+                &fn_ids,
+                &mut func_table,
+                &mut static_offsets,
+                &mut data_slab,
+                &mut data_slab_align,
+            );
+            if let Some(res) = resolved {
+                let val = match res {
+                    ResolvedAlloc::DataOffset(o) => o as u64,
+                    ResolvedAlloc::FuncSlot(s) => s as u64,
+                };
+                let existing =
+                    u64::from_le_bytes(data_slab[byte_pos..byte_pos + 8].try_into().unwrap());
                 let patched = existing.wrapping_add(val);
                 data_slab[byte_pos..byte_pos + 8].copy_from_slice(&patched.to_le_bytes());
             }
@@ -1509,8 +1920,12 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
             stack_slots: FxHashMap::default(),
             frame_size: 0,
             frame_base_local: None,
+            trap_block: None,
             fn_ids: &fn_ids,
             func_table: &mut func_table,
+            data_slab: &mut data_slab,
+            data_slab_align: &mut data_slab_align,
+            static_offsets: &mut static_offsets,
         };
         lowerer.lower_body();
         funcs.push(lowerer.func);
