@@ -506,4 +506,23 @@ fn test_in_process_pipeline_pager_wizard_and_git_color() {
         "unclosed quote should not submit line"
     );
     assert_eq!(sh.input.value(), "echo \"unclosed\n");
+
+    // Spinner line on active block
+    let sbid = sh.push_block(
+        crate::ui::shell_widget::BlockKind::Command,
+        "sleep 1",
+        crate::ui::shell_widget::BlockStatus::Active,
+    );
+    sh.set_spinner(sbid, 2, "running…");
+    let anim = sh.blocks.iter().find(|b| b.id == sbid).unwrap().anim_line.clone();
+    assert!(anim.contains("⠹") && anim.contains("running…"));
+
+    // SGR mouse decoding + PagerWidget wheel scrolling
+    let evs = crate::ui::widget::decode_events(b"\x1b[<65;10;5M\x1b[<64;10;5M\x1b[<0;12;3M\x1b[<0;12;3m");
+    assert_eq!(evs.len(), 4);
+    let mut pg_m = PagerWidget::new("mouse", "0\n1\n2\n3\n4\n5\n6\n7\n8\n");
+    pg_m.handle_event(&evs[0]); // WheelDown
+    assert_eq!(pg_m.scroll, 3);
+    pg_m.handle_event(&evs[1]); // WheelUp
+    assert_eq!(pg_m.scroll, 0);
 }

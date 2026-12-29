@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! `Grid` layout container ported 1:1 from Go `kabibi/ui/widgets/grid.go`
 //! (round-robin fraction remainder distribution matching `grid.go:416-423`).
 

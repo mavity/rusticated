@@ -574,9 +574,27 @@ fn handle_text_key(ed: &mut Editor, ke: &KeyEvent) {
     let ctrl = ke.mods.ctrl;
     let alt = ke.mods.alt;
 
-    // Clipboard & line-kill shortcuts
+    // Clipboard, undo/redo & line-kill shortcuts
     if ctrl && !alt {
         match ke.code {
+            KeyCode::Char('z') if shift => {
+                if ed.ensure_writable() {
+                    ed.redo();
+                }
+                return;
+            }
+            KeyCode::Char('z') => {
+                if ed.ensure_writable() {
+                    ed.undo();
+                }
+                return;
+            }
+            KeyCode::Char('y') => {
+                if ed.ensure_writable() {
+                    ed.redo();
+                }
+                return;
+            }
             KeyCode::Char('a') => {
                 let last_row = ed.lines.len().saturating_sub(1);
                 let last_col = ed.lines[last_row].chars().count();

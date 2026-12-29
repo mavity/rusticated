@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! `TextInput` widget ported 1:1 from Go `kabibi/ui/widgets/text_input.go`.
 
 use crate::ui::terminal::{

@@ -405,6 +405,111 @@ impl ModelWizardDraft {
     }
 }
 
+enum FileOpKind {
+    Copy,
+    Move,
+    Delete,
+}
+
+struct FileOpTask {
+    kind: FileOpKind,
+    items: Vec<(String, String)>, // (src, dst) — dst unused for Delete
+    index: usize,
+    skip_all: bool,
+    overwrite_all: bool,
+    waiting_collision: bool,
+}
+
+impl FileOpTask {
+    fn title(&self) -> &'static str {
+        match self.kind {
+            FileOpKind::Copy => "Copy Progress",
+            FileOpKind::Move => "Move Progress",
+            FileOpKind::Delete => "Delete Progress",
+        }
+    }
+
+    fn fraction(&self) -> f64 {
+        if self.items.is_empty() {
+            1.0
+        } else {
+            self.index as f64 / self.items.len() as f64
+        }
+    }
+}
+
+async fn step_file_op(
+    host: &mut Host<AppWidget>,
+    op_slot: &mut Option<FileOpTask>,
+) {
+    loop {
+        let Some(op) = op_slot.as_mut() else {
+            return;
+        };
+        if op.waiting_collision {
+            return;
+        }
+        if op.index >= op.items.len() {
+            *op_slot = None;
+            host.root.dialog = None;
+            let ld = host.root.panels.left.dir.clone();
+            let rd = host.root.panels.right.dir.clone();
+            refresh_pane_and_git(&mut host.root, 0, &ld).await;
+            refresh_pane_and_git(&mut host.root, 1, &rd).await;
+            return;
+        }
+        let (src, dst) = op.items[op.index].clone();
+        let title = op.title();
+        let frac = op.fraction();
+        host.root.dialog = Some(ui::dialog::ModalDialog::progress(title, &src, frac));
+
+        match op.kind {
+            FileOpKind::Copy | FileOpKind::Move => {
+                if !op.overwrite_all && std::fs::metadata(&dst).await.is_ok() {
+                    if op.skip_all {
+                        op.index += 1;
+                        continue;
+                    }
+                    op.waiting_collision = true;
+                    if let Some(dlg) = host.root.dialog.as_mut() {
+                        dlg.set_collision(&dst);
+                    }
+                    return;
+                }
+                let res = match op.kind {
+                    FileOpKind::Copy => {
+                        file_ops::copy_entry_checked(&src, &dst, true).await.map(|_| ())
+                    }
+                    FileOpKind::Move => std::fs::rename(&src, &dst).await,
+                    FileOpKind::Delete => Ok(()),
+                };
+                if let Err(e) = res {
+                    *op_slot = None;
+                    host.root
+                        .show_error("File Operation Failed", format!("{src} -> {dst}: {e}"));
+                    let ld = host.root.panels.left.dir.clone();
+                    let rd = host.root.panels.right.dir.clone();
+                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    return;
+                }
+            }
+            FileOpKind::Delete => {
+                if let Err(e) = file_ops::delete_entry(&src).await {
+                    *op_slot = None;
+                    host.root.show_error("Delete Failed", format!("{src}: {e}"));
+                    let ld = host.root.panels.left.dir.clone();
+                    let rd = host.root.panels.right.dir.clone();
+                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    return;
+                }
+            }
+        }
+        op.index += 1;
+    }
+}
+
 async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let _raw_guard = RawModeGuard::new();
 
@@ -440,6 +545,8 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let mut pending_rebase_todo: Option<(String, String, String)> = None; // (cwd, onto, todo_path)
     let mut ai_history: Vec<(String, String)> = Vec::new();
     let mut completion_gen: u64 = 0;
+    let mut spinner_tick: usize = 0;
+    let mut active_file_op: Option<FileOpTask> = None;
 
     // Emit startup terminal modes + initial humble-stack frame.
     let mut init_bytes = String::from(host.startup_sequence());
@@ -491,10 +598,12 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Output) => {
+                    spinner_tick = spinner_tick.wrapping_add(1);
                     if !raw_chunk.is_empty() {
                         host.root.shell.append_output(block_id, &raw_chunk);
-                        needs_redraw = true;
                     }
+                    host.root.shell.set_spinner(block_id, spinner_tick, "running…");
+                    needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Done {
                     exit_code,
@@ -535,9 +644,45 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
             match res {
                 std::rt::Either::Left((Ok(0), _)) | std::rt::Either::Left((Err(_), _)) => break,
                 std::rt::Either::Left((Ok(n), buf)) => {
+                    let mut typed_in_shell = false;
                     for ev in decode_events(&buf[..n]) {
+                        if matches!(ev, ui::Event::Key(_))
+                            && host.root.editor.is_none()
+                            && host.root.dialog.is_none()
+                            && host.root.wizard.is_none()
+                            && host.root.pager.is_none()
+                        {
+                            typed_in_shell = true;
+                        }
                         if host.handle_event(&ev) {
                             needs_redraw = true;
+                        }
+                    }
+                    if typed_in_shell {
+                        let val = host.root.shell.input.value();
+                        if val.trim().is_empty() {
+                            host.root.shell.footer_hint.clear();
+                        } else {
+                            completion_gen += 1;
+                            let cur_gen = completion_gen;
+                            let cur = host.root.shell.input.cursor_pos();
+                            let cwd_now = host.root.shell.cwd.clone();
+                            let res = complete::complete(&val, cur, &cwd_now, cur_gen).await;
+                            if cur_gen == completion_gen {
+                                if !res.candidates.is_empty() {
+                                    let preview: Vec<&str> = res
+                                        .candidates
+                                        .iter()
+                                        .take(5)
+                                        .map(|s| s.as_str())
+                                        .collect();
+                                    host.root.shell.footer_hint =
+                                        format!("  {}", preview.join("  "));
+                                } else {
+                                    host.root.shell.footer_hint.clear();
+                                }
+                                needs_redraw = true;
+                            }
                         }
                     }
                 }
@@ -957,64 +1102,131 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     let active_pane = host.root.panels.active_pane;
                     refresh_pane_and_git(&mut host.root, active_pane, &dir).await;
                 }
+                AppEffect::CopyToClipboard(text) => {
+                    host.handle.copy_to_clipboard(text);
+                }
+                AppEffect::CancelFileOp => {
+                    active_file_op = None;
+                    let ld = host.root.panels.left.dir.clone();
+                    let rd = host.root.panels.right.dir.clone();
+                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                }
+                AppEffect::FileOpCollision { action } => {
+                    use ui::dialog::CollisionAction;
+                    if let Some(op) = active_file_op.as_mut() {
+                        op.waiting_collision = false;
+                        match action {
+                            CollisionAction::Cancel => {
+                                active_file_op = None;
+                                host.root.dialog = None;
+                                let ld = host.root.panels.left.dir.clone();
+                                let rd = host.root.panels.right.dir.clone();
+                                refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                                refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                                continue;
+                            }
+                            CollisionAction::Skip => {
+                                op.index += 1;
+                            }
+                            CollisionAction::SkipAll => {
+                                op.skip_all = true;
+                                op.index += 1;
+                            }
+                            CollisionAction::Overwrite => {
+                                let (src, dst) = op.items[op.index].clone();
+                                let res = match op.kind {
+                                    FileOpKind::Copy => file_ops::copy_entry_checked(&src, &dst, true)
+                                        .await
+                                        .map(|_| ()),
+                                    FileOpKind::Move => std::fs::rename(&src, &dst).await,
+                                    FileOpKind::Delete => Ok(()),
+                                };
+                                if let Err(e) = res {
+                                    active_file_op = None;
+                                    host.root.show_error(
+                                        "File Operation Failed",
+                                        format!("{src} -> {dst}: {e}"),
+                                    );
+                                    continue;
+                                }
+                                op.index += 1;
+                            }
+                            CollisionAction::OverwriteAll => {
+                                op.overwrite_all = true;
+                            }
+                        }
+                        step_file_op(&mut host, &mut active_file_op).await;
+                    }
+                }
                 AppEffect::Copy { sources, dest } => {
                     let dest_is_dir = std::fs::metadata(&dest)
                         .await
                         .map(|m| m.is_dir())
                         .unwrap_or(false);
-                    for src in &sources {
-                        let dst = if dest_is_dir || sources.len() > 1 {
-                            let name = ui::filepane::dir_title_name(src);
-                            file_ops::join_path(&dest, &name)
-                        } else {
-                            dest.clone()
-                        };
-                        if let Err(e) = file_ops::copy_entry_checked(src, &dst, true).await {
-                            host.root
-                                .show_error("Copy Failed", format!("{src} -> {dst}: {e}"));
-                            break;
-                        }
-                    }
-                    let ld = host.root.panels.left.dir.clone();
-                    let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    let treat_as_dir = dest_is_dir || sources.len() > 1;
+                    let items: Vec<(String, String)> = sources
+                        .into_iter()
+                        .map(|src| {
+                            let dst = if treat_as_dir {
+                                let name = ui::filepane::dir_title_name(&src);
+                                file_ops::join_path(&dest, &name)
+                            } else {
+                                dest.clone()
+                            };
+                            (src, dst)
+                        })
+                        .collect();
+                    active_file_op = Some(FileOpTask {
+                        kind: FileOpKind::Copy,
+                        items,
+                        index: 0,
+                        skip_all: false,
+                        overwrite_all: false,
+                        waiting_collision: false,
+                    });
+                    step_file_op(&mut host, &mut active_file_op).await;
                 }
                 AppEffect::Move { sources, dest } => {
                     let dest_is_dir = std::fs::metadata(&dest)
                         .await
                         .map(|m| m.is_dir())
                         .unwrap_or(false);
-                    for src in &sources {
-                        let dst = if dest_is_dir || sources.len() > 1 {
-                            let name = ui::filepane::dir_title_name(src);
-                            file_ops::join_path(&dest, &name)
-                        } else {
-                            dest.clone()
-                        };
-                        if let Err(e) = std::fs::rename(src, &dst).await {
-                            host.root
-                                .show_error("Move Failed", format!("{src} -> {dst}: {e}"));
-                            break;
-                        }
-                    }
-                    let ld = host.root.panels.left.dir.clone();
-                    let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    let treat_as_dir = dest_is_dir || sources.len() > 1;
+                    let items: Vec<(String, String)> = sources
+                        .into_iter()
+                        .map(|src| {
+                            let dst = if treat_as_dir {
+                                let name = ui::filepane::dir_title_name(&src);
+                                file_ops::join_path(&dest, &name)
+                            } else {
+                                dest.clone()
+                            };
+                            (src, dst)
+                        })
+                        .collect();
+                    active_file_op = Some(FileOpTask {
+                        kind: FileOpKind::Move,
+                        items,
+                        index: 0,
+                        skip_all: false,
+                        overwrite_all: false,
+                        waiting_collision: false,
+                    });
+                    step_file_op(&mut host, &mut active_file_op).await;
                 }
                 AppEffect::Delete { targets } => {
-                    for t in &targets {
-                        if let Err(e) = file_ops::delete_entry(t).await {
-                            host.root
-                                .show_error("Delete Failed", format!("{t}: {e}"));
-                            break;
-                        }
-                    }
-                    let ld = host.root.panels.left.dir.clone();
-                    let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    let items: Vec<(String, String)> =
+                        targets.into_iter().map(|t| (t, String::new())).collect();
+                    active_file_op = Some(FileOpTask {
+                        kind: FileOpKind::Delete,
+                        items,
+                        index: 0,
+                        skip_all: false,
+                        overwrite_all: false,
+                        waiting_collision: false,
+                    });
+                    step_file_op(&mut host, &mut active_file_op).await;
                 }
                 AppEffect::FindFiles {
                     dir,

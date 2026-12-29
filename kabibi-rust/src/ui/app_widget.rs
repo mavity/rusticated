@@ -6,7 +6,7 @@
 
 use crate::editor::{Editor, EditorOutcome};
 use crate::git::RepoBadgeInfo;
-use crate::ui::dialog::{DialogKind, DialogOutcome, ModalDialog, apply_dialog_shadow};
+use crate::ui::dialog::{CollisionAction, DialogKind, DialogOutcome, ModalDialog, apply_dialog_shadow};
 use crate::ui::dualpane::DualPaneWidget;
 use crate::ui::filepane::{PaneAction, PaneEntry};
 use crate::ui::git_commit_editor::{CommitEditorOutcome, GitCommitEditor};
@@ -65,6 +65,9 @@ pub enum AppEffect {
     },
     SaveEditor,
     SaveAndCloseEditor,
+    CopyToClipboard(String),
+    FileOpCollision { action: CollisionAction },
+    CancelFileOp,
     WizardCompleted { tag: String, value: String },
     WizardCancelled { tag: String },
 }
@@ -657,7 +660,22 @@ impl Widget for AppWidget {
 
         // 1. Full-screen Editor overlay
         if let Some(ed) = self.editor.as_mut() {
-            let outcome = ed.handle_ui_event(ev);
+            let outcome = if let Event::Mouse(me) = ev {
+                match me.button {
+                    crate::ui::widget::MouseButton::WheelUp => {
+                        ed.handle_ui_event(&Event::Key(crate::ui::widget::KeyEvent::special(KeyCode::Up)))
+                    }
+                    crate::ui::widget::MouseButton::WheelDown => {
+                        ed.handle_ui_event(&Event::Key(crate::ui::widget::KeyEvent::special(KeyCode::Down)))
+                    }
+                    _ => EditorOutcome::Continue,
+                }
+            } else {
+                ed.handle_ui_event(ev)
+            };
+            if let Some(clip) = ed.take_pending_clipboard_write() {
+                self.pending_effects.push(AppEffect::CopyToClipboard(clip));
+            }
             match outcome {
                 EditorOutcome::Continue => {}
                 EditorOutcome::Save => {
@@ -738,6 +756,23 @@ impl Widget for AppWidget {
             dlg.handle_event(ev);
             if let Some(outcome) = dlg.take_outcome() {
                 let kind = dlg.kind.clone();
+                if matches!(kind, DialogKind::Progress { .. }) {
+                    match outcome {
+                        DialogOutcome::CollisionChoice(action) => {
+                            if matches!(action, CollisionAction::Cancel) {
+                                self.dialog = None;
+                            }
+                            self.pending_effects
+                                .push(AppEffect::FileOpCollision { action });
+                        }
+                        DialogOutcome::Cancel => {
+                            self.dialog = None;
+                            self.pending_effects.push(AppEffect::CancelFileOp);
+                        }
+                        _ => {}
+                    }
+                    return true;
+                }
                 self.dialog = None;
                 let active_dir = self.panels.active().dir.clone();
                 match (kind, outcome) {

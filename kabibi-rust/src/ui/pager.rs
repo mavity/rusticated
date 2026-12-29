@@ -135,6 +135,19 @@ impl Widget for PagerWidget {
     }
 
     fn handle_event(&mut self, ev: &Event) -> bool {
+        if let Event::Mouse(me) = ev {
+            match me.button {
+                crate::ui::widget::MouseButton::WheelUp => {
+                    self.scroll = self.scroll.saturating_sub(3);
+                    return true;
+                }
+                crate::ui::widget::MouseButton::WheelDown => {
+                    self.scroll = self.scroll.saturating_add(3);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
         let Event::Key(ke) = ev else {
             return false;
         };

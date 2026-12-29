@@ -27,6 +27,17 @@ use crate::ui::editor::search::{
 use crate::ui::terminal::{CellBuf, CursorPos, Rect};
 use crate::ui::widget::{Constraints, Event, RenderContext, Size, Widget, ansi_frame};
 
+const MAX_UNDO_SNAPSHOTS: usize = 128;
+
+/// Snapshot of editable text state for undo/redo.
+#[derive(Clone, Debug)]
+struct EditorSnapshot {
+    lines: Vec<String>,
+    cursor_row: usize,
+    cursor_col: usize,
+    dirty: bool,
+}
+
 /// Outcome returned by `Editor::handle_ui_event`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorOutcome {
@@ -58,6 +69,9 @@ pub struct Editor {
     pub scroll_col: usize,
     pub selection: Option<((usize, usize), (usize, usize))>,
     pub clipboard: String,
+    pub pending_clipboard_write: Option<String>,
+    undo_stack: Vec<EditorSnapshot>,
+    redo_stack: Vec<EditorSnapshot>,
 
     // Search & instant search
     pub search_query: String,
@@ -137,6 +151,9 @@ impl Editor {
             scroll_col: 0,
             selection: None,
             clipboard: String::new(),
+            pending_clipboard_write: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             search_query: String::new(),
             search_opts: SearchOptions::default(),
             search_matches: Vec::new(),
@@ -442,6 +459,7 @@ impl Editor {
     pub fn replace_current(&mut self, replacement: &str) {
         self.refresh_search_matches();
         if let Some(m) = find_next_match(&self.search_matches, self.cursor_row, self.cursor_col, true) {
+            self.push_undo_snapshot();
             if let Some(line) = self.lines.get_mut(m.row) {
                 let b0 = char_to_byte(line, m.start_char);
                 let b1 = char_to_byte(line, m.end_char);
@@ -714,10 +732,72 @@ impl Editor {
         out
     }
 
+    pub fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(EditorSnapshot {
+            lines: self.lines.clone(),
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            dirty: self.dirty,
+        });
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snap) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(EditorSnapshot {
+            lines: self.lines.clone(),
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            dirty: self.dirty,
+        });
+        self.lines = snap.lines;
+        self.cursor_row = snap.cursor_row;
+        self.cursor_col = snap.cursor_col;
+        self.dirty = snap.dirty;
+        self.selection = None;
+        self.pref_vcol = None;
+        self.sync_raw_bytes_from_lines();
+        self.recompute_diff();
+        self.status_msg = String::from("Undo");
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(snap) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(EditorSnapshot {
+            lines: self.lines.clone(),
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            dirty: self.dirty,
+        });
+        self.lines = snap.lines;
+        self.cursor_row = snap.cursor_row;
+        self.cursor_col = snap.cursor_col;
+        self.dirty = snap.dirty;
+        self.selection = None;
+        self.pref_vcol = None;
+        self.sync_raw_bytes_from_lines();
+        self.recompute_diff();
+        self.status_msg = String::from("Redo");
+        true
+    }
+
+    pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
+        self.pending_clipboard_write.take()
+    }
+
     pub fn copy_selection(&mut self) {
         let s = self.selected_text();
         if !s.is_empty() {
-            self.clipboard = s;
+            self.clipboard = s.clone();
+            self.pending_clipboard_write = Some(s);
             self.status_msg = String::from("Copied selection");
         }
     }
@@ -725,7 +805,9 @@ impl Editor {
     pub fn cut_selection(&mut self) {
         let s = self.selected_text();
         if !s.is_empty() {
-            self.clipboard = s;
+            self.push_undo_snapshot();
+            self.clipboard = s.clone();
+            self.pending_clipboard_write = Some(s);
             self.delete_selection_inner();
             self.sync_raw_bytes_from_lines();
             self.recompute_diff();
@@ -742,13 +824,16 @@ impl Editor {
                     .iter()
                     .map(|byte| format!("{byte:02X}"))
                     .collect();
-                self.clipboard = hex.join(" ");
+                let joined = hex.join(" ");
+                self.clipboard = joined.clone();
+                self.pending_clipboard_write = Some(joined);
                 self.status_msg = format!("Copied {} hex byte(s)", end - s);
             }
         }
     }
 
     pub fn insert_text(&mut self, text: &str) {
+        self.push_undo_snapshot();
         self.delete_selection_inner();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let parts: Vec<&str> = normalized.split('\n').collect();
@@ -785,6 +870,7 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
+        self.push_undo_snapshot();
         if self.delete_selection_inner() {
             self.sync_raw_bytes_from_lines();
             self.recompute_diff();
@@ -811,6 +897,7 @@ impl Editor {
     }
 
     pub fn delete_forward(&mut self) {
+        self.push_undo_snapshot();
         if self.delete_selection_inner() {
             self.sync_raw_bytes_from_lines();
             self.recompute_diff();
@@ -835,6 +922,7 @@ impl Editor {
     }
 
     pub fn delete_word_backward(&mut self) {
+        self.push_undo_snapshot();
         let start = (self.cursor_row, self.cursor_col);
         self.move_word_left(false);
         self.selection = Some(((self.cursor_row, self.cursor_col), start));
@@ -844,6 +932,7 @@ impl Editor {
     }
 
     pub fn delete_word_forward(&mut self) {
+        self.push_undo_snapshot();
         let start = (self.cursor_row, self.cursor_col);
         self.move_word_right(false);
         self.selection = Some((start, (self.cursor_row, self.cursor_col)));
@@ -854,9 +943,12 @@ impl Editor {
 
     pub fn kill_to_line_start(&mut self) {
         if self.cursor_col > 0 {
+            self.push_undo_snapshot();
             let line = &mut self.lines[self.cursor_row];
             let b = char_to_byte(line, self.cursor_col);
-            self.clipboard = line[..b].to_string();
+            let killed = line[..b].to_string();
+            self.clipboard = killed.clone();
+            self.pending_clipboard_write = Some(killed);
             line.replace_range(..b, "");
             self.cursor_col = 0;
             self.dirty = true;
@@ -869,7 +961,11 @@ impl Editor {
         let line = &mut self.lines[self.cursor_row];
         let b = char_to_byte(line, self.cursor_col);
         if b < line.len() {
-            self.clipboard = line[b..].to_string();
+            let killed = line[b..].to_string();
+            self.push_undo_snapshot();
+            let line = &mut self.lines[self.cursor_row];
+            self.clipboard = killed.clone();
+            self.pending_clipboard_write = Some(killed);
             line.truncate(b);
             self.dirty = true;
             self.sync_raw_bytes_from_lines();
@@ -1015,7 +1111,7 @@ mod tests {
         ed.jump_to(parse_jump_target("2:4").unwrap());
         assert_eq!((ed.cursor_row, ed.cursor_col), (1, 3));
 
-        // Shift+Right selection + Ctrl+C copy
+        // Shift+Right selection + Ctrl+C copy (and OSC-52 pending write)
         ed.handle_ui_event(&Event::Key(KeyEvent::with_mods(
             KeyCode::Right,
             KeyMod::SHIFT,
@@ -1026,5 +1122,14 @@ mod tests {
         )));
         ed.handle_ui_event(&Event::Key(KeyEvent::ctrl('c')));
         assert_eq!(ed.clipboard, "on");
+        assert_eq!(ed.take_pending_clipboard_write(), Some(String::from("on")));
+
+        // Undo/Redo via Ctrl+Z / Ctrl+Y
+        ed.insert_text("XYZ");
+        assert!(ed.lines[1].contains("XYZ"));
+        ed.handle_ui_event(&Event::Key(KeyEvent::ctrl('z')));
+        assert!(!ed.lines[1].contains("XYZ"));
+        ed.handle_ui_event(&Event::Key(KeyEvent::ctrl('y')));
+        assert!(ed.lines[1].contains("XYZ"));
     }
 }

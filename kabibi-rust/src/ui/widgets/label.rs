@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! `Label` and `TextBlock` widgets ported 1:1 from Go `kabibi/ui/widgets/label.go`.
 
 use crate::ui::terminal::{

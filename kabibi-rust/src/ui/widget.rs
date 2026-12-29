@@ -307,9 +307,37 @@ impl KeyEvent {
 }
 
 /// Canonical terminal input event delivered to `Widget::handle_event`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    None,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MouseKind {
+    Down,
+    Up,
+    Drag,
+    Scroll,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub x: usize,
+    pub y: usize,
+    pub button: MouseButton,
+    pub kind: MouseKind,
+    pub mods: KeyMod,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Paste(String),
     Resize(usize, usize),
     FocusGained,
@@ -497,6 +525,52 @@ fn parse_csi_event(params: &[u8], final_b: u8) -> Option<Event> {
         b'O' => return Some(Event::FocusLost),
         b'Z' => return Some(Event::Key(KeyEvent::special(KeyCode::BackTab))),
         _ => {}
+    }
+
+    // SGR mouse event: `\x1b[<btn;col;rowM` (press/scroll/drag) or `m` (release)
+    if (final_b == b'M' || final_b == b'm') && s.starts_with('<') {
+        let mut parts = s[1..].split(';');
+        let cb = parts.next()?.parse::<usize>().ok()?;
+        let col = parts.next()?.parse::<usize>().ok()?;
+        let row = parts.next()?.parse::<usize>().ok()?;
+        let mods = KeyMod {
+            shift: (cb & 4) != 0,
+            alt: (cb & 8) != 0,
+            ctrl: (cb & 16) != 0,
+        };
+        let is_drag = (cb & 32) != 0;
+        let is_wheel = (cb & 64) != 0;
+        let btn_bits = cb & 3;
+        let (button, kind) = if is_wheel {
+            let b = match btn_bits {
+                0 => MouseButton::WheelUp,
+                1 => MouseButton::WheelDown,
+                _ => MouseButton::None,
+            };
+            (b, MouseKind::Scroll)
+        } else {
+            let b = match btn_bits {
+                0 => MouseButton::Left,
+                1 => MouseButton::Middle,
+                2 => MouseButton::Right,
+                _ => MouseButton::None,
+            };
+            let k = if final_b == b'm' {
+                MouseKind::Up
+            } else if is_drag {
+                MouseKind::Drag
+            } else {
+                MouseKind::Down
+            };
+            (b, k)
+        };
+        return Some(Event::Mouse(MouseEvent {
+            x: col.saturating_sub(1),
+            y: row.saturating_sub(1),
+            button,
+            kind,
+            mods,
+        }));
     }
 
     // Kitty CSI-u format: `codepoint[:shifted[:base]][;mods[:event_type]]u`

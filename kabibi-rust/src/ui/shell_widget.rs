@@ -348,6 +348,17 @@ impl ShellWidget {
         }
     }
 
+    /// Updates the Braille spinner line on an active command/AI block.
+    pub fn set_spinner(&mut self, id: u64, tick: usize, label: &str) {
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) {
+            if b.status == BlockStatus::Active {
+                let f = FRAMES[tick % FRAMES.len()];
+                b.anim_line = format!("\x1b[38;2;255;215;0m{f}\x1b[0m \x1b[38;2;138;149;165m{label}\x1b[0m");
+            }
+        }
+    }
+
     /// Marks the block with `id` finished with `exit_code`.
     pub fn finish_block(&mut self, id: u64, exit_code: i32) {
         if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) {
