@@ -47,8 +47,12 @@ const SectionId = enum(u8) {
     type_sec = 1,
     import_sec = 2,
     func_sec = 3,
+    table_sec = 4,
+    memory_sec = 5,
     export_sec = 7,
+    elem_sec = 9,
     code_sec = 10,
+    data_sec = 11,
 };
 
 const WasmOp = struct {
@@ -1060,6 +1064,173 @@ pub fn emitWasmModule(
     if (!emitSection(out, arena, .code_sec, sec_buf.bytes.items)) return .out_of_memory;
 
     return .none;
+}
+
+/// Emits a complete, self-contained multi-function Core 2.0 `.wasm` module
+/// from a decoded `SrkModule` (merging `data_slab` into an active data segment
+/// at offset 0, exporting all `fn_export` symbols, and emitting `func_table`
+/// as a `funcref` table + active element segment).
+pub fn emitWasmSrkModule(
+    arena: *arena_mod.PalArena,
+    mod: *const @import("../srk/wire.zig").SrkModule,
+    out: *codebuf.CodeBuf,
+) errors.VmError {
+    const wire = @import("../srk/wire.zig");
+    out.bytes.clearRetainingCapacity();
+
+    // Wasm magic + version 1
+    if (!out.emitSlice(arena, &.{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 })) return .out_of_memory;
+
+    var sec_buf: codebuf.CodeBuf = .{};
+    defer sec_buf.deinit(arena);
+
+    const n_funcs: u32 = @intCast(mod.funcs.items.len);
+
+    // 1. Type section (one type entry per function for direct indexing)
+    sec_buf.bytes.clearRetainingCapacity();
+    if (!emitUleb32(&sec_buf, arena, n_funcs)) return .out_of_memory;
+    for (mod.funcs.items) |*f| {
+        if (!sec_buf.emitU8(arena, 0x60)) return .out_of_memory;
+        if (!emitUleb32(&sec_buf, arena, f.param_count)) return .out_of_memory;
+        const b0 = if (f.blocks.items.len > 0) f.blocks.items[0] else func_mod.SrkBlock{};
+        for (0..f.param_count) |p| {
+            const pty: ValType = if (p < b0.param_count and (b0.param_start + p) < f.insts.items.len)
+                (srkTypeToWasm(f.insts.items[b0.param_start + p].ty) orelse .i32)
+            else
+                .i64;
+            if (!sec_buf.emitU8(arena, @intFromEnum(pty))) return .out_of_memory;
+        }
+        if (f.result_type == .void) {
+            if (!emitUleb32(&sec_buf, arena, 0)) return .out_of_memory;
+        } else {
+            const rty = srkTypeToWasm(f.result_type) orelse .i32;
+            if (!emitUleb32(&sec_buf, arena, 1) or !sec_buf.emitU8(arena, @intFromEnum(rty))) return .out_of_memory;
+        }
+    }
+    if (!emitSection(out, arena, .type_sec, sec_buf.bytes.items)) return .out_of_memory;
+
+    // 2. Function section (func i uses type i)
+    sec_buf.bytes.clearRetainingCapacity();
+    if (!emitUleb32(&sec_buf, arena, n_funcs)) return .out_of_memory;
+    for (0..n_funcs) |fi| {
+        if (!emitUleb32(&sec_buf, arena, @intCast(fi))) return .out_of_memory;
+    }
+    if (!emitSection(out, arena, .func_sec, sec_buf.bytes.items)) return .out_of_memory;
+
+    // 3. Table section (funcref table when func_table is non-empty)
+    if (mod.func_table.items.len > 0) {
+        const tlen: u32 = @intCast(mod.func_table.items.len);
+        sec_buf.bytes.clearRetainingCapacity();
+        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory;
+        if (!sec_buf.emitU8(arena, 0x70)) return .out_of_memory; // funcref
+        if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // min only
+        if (!emitUleb32(&sec_buf, arena, tlen)) return .out_of_memory;
+        if (!emitSection(out, arena, .table_sec, sec_buf.bytes.items)) return .out_of_memory;
+    }
+
+    // 4. Memory section (at least 1 page covering data_slab)
+    const min_pages: u32 = @max(1, @as(u32, @intCast((mod.data_slab.items.len + 65535) / 65536)));
+    sec_buf.bytes.clearRetainingCapacity();
+    if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory;
+    if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // min only
+    if (!emitUleb32(&sec_buf, arena, min_pages)) return .out_of_memory;
+    if (!emitSection(out, arena, .memory_sec, sec_buf.bytes.items)) return .out_of_memory;
+
+    // 5. Export section (all fn_export symbols + "memory")
+    var exp_count: u32 = 1; // memory
+    for (mod.symbols.items) |*sym| {
+        if (sym.kind == wire.SymbolKind.fn_export and sym.target_idx < n_funcs) exp_count += 1;
+    }
+    sec_buf.bytes.clearRetainingCapacity();
+    if (!emitUleb32(&sec_buf, arena, exp_count)) return .out_of_memory;
+    if (!emitName(&sec_buf, arena, "memory")) return .out_of_memory;
+    if (!sec_buf.emitU8(arena, 0x02) or !emitUleb32(&sec_buf, arena, 0)) return .out_of_memory;
+    for (mod.symbols.items) |*sym| {
+        if (sym.kind == wire.SymbolKind.fn_export and sym.target_idx < n_funcs) {
+            if (!emitName(&sec_buf, arena, sym.name.items)) return .out_of_memory;
+            if (!sec_buf.emitU8(arena, 0x00) or !emitUleb32(&sec_buf, arena, sym.target_idx)) return .out_of_memory;
+        }
+    }
+    if (!emitSection(out, arena, .export_sec, sec_buf.bytes.items)) return .out_of_memory;
+
+    // 6. Element section (active segment populating funcref table)
+    if (mod.func_table.items.len > 0) {
+        const tlen: u32 = @intCast(mod.func_table.items.len);
+        sec_buf.bytes.clearRetainingCapacity();
+        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory;
+        if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // active, table 0
+        if (!sec_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&sec_buf, arena, 0) or !sec_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
+        if (!emitUleb32(&sec_buf, arena, tlen)) return .out_of_memory;
+        for (mod.func_table.items) |fn_idx| {
+            if (!emitUleb32(&sec_buf, arena, fn_idx)) return .out_of_memory;
+        }
+        if (!emitSection(out, arena, .elem_sec, sec_buf.bytes.items)) return .out_of_memory;
+    }
+
+    // 7. Code section: compile each function body (standalone ABI per function).
+    sec_buf.bytes.clearRetainingCapacity();
+    if (!emitUleb32(&sec_buf, arena, n_funcs)) return .out_of_memory;
+    var tmp_mod: codebuf.CodeBuf = .{};
+    defer tmp_mod.deinit(arena);
+    for (mod.funcs.items) |*f_const| {
+        var f_mut = f_const.*;
+        tmp_mod.bytes.clearRetainingCapacity();
+        const err = emitWasmModule(arena, &f_mut, .{ .mode = .standalone, .run_opt_passes = false }, &tmp_mod);
+        if (err != .none) return err;
+        // Extract the single function body from the trailing Code section of `tmp_mod`.
+        const body = extractSingleCodeBody(tmp_mod.bytes.items) orelse return .jit_compile_failed;
+        if (!emitUleb32(&sec_buf, arena, @intCast(body.len))) return .out_of_memory;
+        if (!sec_buf.emitSlice(arena, body)) return .out_of_memory;
+    }
+    if (!emitSection(out, arena, .code_sec, sec_buf.bytes.items)) return .out_of_memory;
+
+    // 8. Data section (active segment at offset 0 for mod.data_slab)
+    if (mod.data_slab.items.len > 0) {
+        sec_buf.bytes.clearRetainingCapacity();
+        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory;
+        if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // active, mem 0
+        if (!sec_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&sec_buf, arena, 0) or !sec_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
+        if (!emitUleb32(&sec_buf, arena, @intCast(mod.data_slab.items.len))) return .out_of_memory;
+        if (!sec_buf.emitSlice(arena, mod.data_slab.items)) return .out_of_memory;
+        if (!emitSection(out, arena, .data_sec, sec_buf.bytes.items)) return .out_of_memory;
+    }
+
+    return .none;
+}
+
+fn readUleb32Slice(bytes: []const u8, pos: *usize) ?u32 {
+    var result: u32 = 0;
+    var shift: u5 = 0;
+    while (pos.* < bytes.len) {
+        const b = bytes[pos.*];
+        pos.* += 1;
+        result |= @as(u32, b & 0x7F) << shift;
+        if ((b & 0x80) == 0) return result;
+        if (shift >= 28) return null;
+        shift += 7;
+    }
+    return null;
+}
+
+fn extractSingleCodeBody(wasm: []const u8) ?[]const u8 {
+    if (wasm.len < 8) return null;
+    var pos: usize = 8;
+    while (pos < wasm.len) {
+        const sec_id = wasm[pos];
+        pos += 1;
+        const sec_len = readUleb32Slice(wasm, &pos) orelse return null;
+        if (pos + sec_len > wasm.len) return null;
+        if (sec_id == @intFromEnum(SectionId.code_sec)) {
+            var cpos = pos;
+            const count = readUleb32Slice(wasm, &cpos) orelse return null;
+            if (count != 1) return null;
+            const blen = readUleb32Slice(wasm, &cpos) orelse return null;
+            if (cpos + blen > pos + sec_len) return null;
+            return wasm[cpos .. cpos + blen];
+        }
+        pos += sec_len;
+    }
+    return null;
 }
 
 test "WASM Dynamic Emitter compiles multi-block factorial loop and round-trips through WASM frontend identically to Cold Interpreter" {

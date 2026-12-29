@@ -96,31 +96,48 @@ fn fitsType(ty: func_mod.SrkType, lo: i128, hi: i128) bool {
 pub fn runProve(f: *func_mod.SrkFunc) u32 {
     var eliminated: u32 = 0;
 
-    const max_blocks: usize = 64;
+    const max_blocks: usize = 256;
     const max_nn: usize = 16;
     const num_blocks = f.blocks.items.len;
+    const undef_dom: u32 = std.math.maxInt(u32);
 
-    // Precompute single-predecessor links so `proven_nonnull` facts flow across
-    // straight-line / dominated edges (not just within one basic block).
-    var pred_count: [max_blocks]u16 = @splat(0);
-    var single_pred: [max_blocks]u32 = @splat(0);
+    // Compute immediate dominators (`idom`) via Cooper-Harvey-Kennedy iterative
+    // dataflow so `proven_nonnull` propagates across all dominated CFG blocks
+    // (including diamonds and loops), not just single-predecessor chains.
+    var idom: [max_blocks]u32 = @splat(undef_dom);
     var blk_nn: [max_blocks][max_nn]ValueId = @splat(@splat(.none));
     var blk_nn_len: [max_blocks]u8 = @splat(0);
 
-    if (num_blocks <= max_blocks) {
-        for (f.blocks.items, 0..) |b, bi| {
-            if (b.succ_count >= 1 and !b.succ0.isNone()) {
-                const s = b.succ0.index();
-                if (s < num_blocks) {
-                    pred_count[s] +|= 1;
-                    single_pred[s] = @intCast(bi);
+    if (num_blocks > 0 and num_blocks <= max_blocks) {
+        idom[0] = 0;
+        var changed = true;
+        var iters: usize = 0;
+        while (changed and iters < 32) : (iters += 1) {
+            changed = false;
+            var bi: usize = 1;
+            while (bi < num_blocks) : (bi += 1) {
+                var new_idom: u32 = undef_dom;
+                for (f.blocks.items, 0..) |pb, pi| {
+                    const is_pred = (pb.succ_count >= 1 and !pb.succ0.isNone() and pb.succ0.index() == bi) or
+                        (pb.succ_count >= 2 and !pb.succ1.isNone() and pb.succ1.index() == bi);
+                    if (!is_pred) continue;
+                    if (idom[pi] == undef_dom) continue;
+                    if (new_idom == undef_dom) {
+                        new_idom = @intCast(pi);
+                    } else {
+                        var a: u32 = new_idom;
+                        var b: u32 = @intCast(pi);
+                        var guard: usize = 0;
+                        while (a != b and guard < max_blocks * 2) : (guard += 1) {
+                            while (a > b) a = if (idom[a] != undef_dom) idom[a] else 0;
+                            while (b > a) b = if (idom[b] != undef_dom) idom[b] else 0;
+                        }
+                        new_idom = a;
+                    }
                 }
-            }
-            if (b.succ_count >= 2 and !b.succ1.isNone()) {
-                const s = b.succ1.index();
-                if (s < num_blocks) {
-                    pred_count[s] +|= 1;
-                    single_pred[s] = @intCast(bi);
+                if (new_idom != undef_dom and new_idom != idom[bi]) {
+                    idom[bi] = new_idom;
+                    changed = true;
                 }
             }
         }
@@ -130,8 +147,8 @@ pub fn runProve(f: *func_mod.SrkFunc) u32 {
         var proven_nonnull: [64]ValueId = @splat(.none);
         var proven_nonnull_count: usize = 0;
 
-        if (num_blocks <= max_blocks and pred_count[bi] == 1 and single_pred[bi] < bi) {
-            const p = single_pred[bi];
+        if (num_blocks <= max_blocks and bi > 0 and idom[bi] != undef_dom and idom[bi] < bi) {
+            const p = idom[bi];
             const plen: usize = blk_nn_len[p];
             for (0..plen) |k| {
                 if (proven_nonnull_count < proven_nonnull.len) {

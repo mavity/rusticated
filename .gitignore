@@ -14,3 +14,5 @@ eadme
 /dist/
 /external/
 /external/**/*
+
+/rustc_codegen_srk/target/

@@ -11,13 +11,67 @@ use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProduct, WorkProductId};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
-use rustc_session::config::{OutputFilenames, OutputType};
+use rustc_session::config::{CrateType, OutputFilenames, OutputType};
 
 pub struct SrkCodegenBackend;
 
 struct OngoingSrkCodegen {
     crate_name: String,
     encoded_srkw: Vec<u8>,
+}
+
+const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+
+fn push_ar_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    let header_name = format!("{name}/");
+    let header = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        header_name,
+        0,
+        0,
+        0,
+        "100644",
+        data.len()
+    );
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(data);
+    if !data.len().is_multiple_of(2) {
+        out.push(b'\n');
+    }
+}
+
+fn read_ar_member(archive: &[u8], wanted_name: &str) -> Option<Vec<u8>> {
+    if archive.len() < 8 || &archive[0..8] != AR_MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= archive.len() {
+        let name_field = std::str::from_utf8(&archive[pos..pos + 16]).ok()?.trim();
+        let name = name_field.trim_end_matches('/');
+        let size_field = std::str::from_utf8(&archive[pos + 48..pos + 58]).ok()?.trim();
+        let size: usize = size_field.parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > archive.len() {
+            return None;
+        }
+        if name == wanted_name {
+            return Some(archive[data_start..data_end].to_vec());
+        }
+        pos = data_end + (size % 2);
+    }
+    None
+}
+
+fn write_rlib(out_path: &std::path::Path, rmeta: &[u8], srkw: &[u8]) -> std::io::Result<()> {
+    let mut ar = Vec::with_capacity(8 + 128 + rmeta.len() + srkw.len());
+    ar.extend_from_slice(AR_MAGIC);
+    push_ar_member(&mut ar, "lib.rmeta", rmeta);
+    push_ar_member(&mut ar, "module.srkw", srkw);
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(out_path, ar)
 }
 
 impl CodegenBackend for SrkCodegenBackend {
@@ -84,8 +138,8 @@ impl CodegenBackend for SrkCodegenBackend {
         &self,
         sess: &Session,
         compiled_modules: CompiledModules,
-        _crate_info: CrateInfo,
-        _metadata: EncodedMetadata,
+        crate_info: CrateInfo,
+        metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
         let mut loaded = Vec::new();
@@ -111,26 +165,71 @@ impl CodegenBackend for SrkCodegenBackend {
             sess.dcx().fatal("SRK link received no compiled modules");
         }
 
-        let merged = if loaded.len() == 1 {
-            loaded.remove(0)
-        } else {
-            crate::wire::merge_modules(&loaded)
-        };
-        let stripped = crate::wire::dead_strip_unreachable(&merged);
-        let encoded = crate::wire::encode(&stripped).unwrap_or_else(|e| {
-            sess.dcx()
-                .fatal(format!("failed to encode merged SRK module: {e:?}"));
-        });
-
-        let out_path = outputs.path(OutputType::Exe).as_path().to_path_buf();
-        if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        for &crate_type in &sess.opts.crate_types {
+            match crate_type {
+                CrateType::Rlib | CrateType::StaticLib => {
+                    let merged = if loaded.len() == 1 {
+                        loaded[0].clone()
+                    } else {
+                        crate::wire::merge_modules(&loaded)
+                    };
+                    let encoded = crate::wire::encode(&merged).unwrap_or_else(|e| {
+                        sess.dcx()
+                            .fatal(format!("failed to encode SRK rlib module: {e:?}"));
+                    });
+                    let out_path = rustc_session::output::out_filename(
+                        sess,
+                        crate_type,
+                        outputs,
+                        crate_info.local_crate_name,
+                    );
+                    write_rlib(out_path.as_path(), metadata.stub_or_full(), &encoded)
+                        .unwrap_or_else(|e| {
+                            sess.dcx().fatal(format!(
+                                "failed to write SRK rlib {}: {e}",
+                                out_path.as_path().display()
+                            ));
+                        });
+                }
+                _ => {
+                    let mut all_modules = Vec::new();
+                    for &cnum in &crate_info.used_crates {
+                        let Some(src) = crate_info.used_crate_source.get(&cnum) else {
+                            continue;
+                        };
+                        if let Some(rlib_path) = &src.rlib {
+                            if let Ok(ar_bytes) = fs::read(rlib_path) {
+                                if let Some(srkw_bytes) = read_ar_member(&ar_bytes, "module.srkw") {
+                                    if let Ok(dep_mod) = crate::wire::decode(&srkw_bytes) {
+                                        all_modules.push(dep_mod);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    all_modules.extend(loaded.iter().cloned());
+                    let merged = if all_modules.len() == 1 {
+                        all_modules.remove(0)
+                    } else {
+                        crate::wire::merge_modules(&all_modules)
+                    };
+                    let stripped = crate::wire::dead_strip_unreachable(&merged);
+                    let encoded = crate::wire::encode(&stripped).unwrap_or_else(|e| {
+                        sess.dcx()
+                            .fatal(format!("failed to encode merged SRK module: {e:?}"));
+                    });
+                    let out_path = outputs.path(OutputType::Exe).as_path().to_path_buf();
+                    if let Some(parent) = out_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(&out_path, &encoded).unwrap_or_else(|e| {
+                        sess.dcx().fatal(format!(
+                            "failed to write linked SRK output {}: {e}",
+                            out_path.display()
+                        ));
+                    });
+                }
+            }
         }
-        fs::write(&out_path, &encoded).unwrap_or_else(|e| {
-            sess.dcx().fatal(format!(
-                "failed to write linked SRK output {}: {e}",
-                out_path.display()
-            ));
-        });
     }
 }

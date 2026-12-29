@@ -1103,6 +1103,69 @@ fn runFiberUntil(env: *InterpEnv, fiber: *frame_mod.Fiber, stop_depth: u32) fram
                 const err = slab.fill(asU32(a0), @truncate(a1), len_v);
                 if (err != .none) return trapFiber(fiber, err);
             },
+            .lin_atomic_rmw => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const off = a0 +% @as(u64, inst.aux >> 8);
+                const rmw_op: u8 = @truncate(inst.aux);
+                if (inst.ty == .i32) {
+                    const old_res = slab.loadInt(u32, off);
+                    if (old_res.isErr()) return trapFiber(fiber, old_res.err);
+                    const old = old_res.ok;
+                    const rhs = asU32(a1);
+                    const next: u32 = switch (rmw_op) {
+                        0 => old +% rhs,
+                        1 => old -% rhs,
+                        2 => old & rhs,
+                        3 => old | rhs,
+                        4 => old ^ rhs,
+                        5 => rhs,
+                        else => return trapFiber(fiber, .invalid_srk),
+                    };
+                    const err = slab.storeInt(u32, off, next);
+                    if (err != .none) return trapFiber(fiber, err);
+                    frame.slots[idx] = old;
+                } else {
+                    const old_res = slab.loadInt(u64, off);
+                    if (old_res.isErr()) return trapFiber(fiber, old_res.err);
+                    const old = old_res.ok;
+                    const next: u64 = switch (rmw_op) {
+                        0 => old +% a1,
+                        1 => old -% a1,
+                        2 => old & a1,
+                        3 => old | a1,
+                        4 => old ^ a1,
+                        5 => a1,
+                        else => return trapFiber(fiber, .invalid_srk),
+                    };
+                    const err = slab.storeInt(u64, off, next);
+                    if (err != .none) return trapFiber(fiber, err);
+                    frame.slots[idx] = old;
+                }
+            },
+            .lin_atomic_cmpxchg => {
+                const slab = env.linear_mem orelse return trapFiber(fiber, .bounds_out_of_range);
+                const repl_id: op_mod.ValueId = @enumFromInt(inst.aux);
+                const repl = if (repl_id.isNone()) 0 else frame.slots[repl_id.index()];
+                if (inst.ty == .i32) {
+                    const old_res = slab.loadInt(u32, a0);
+                    if (old_res.isErr()) return trapFiber(fiber, old_res.err);
+                    const old = old_res.ok;
+                    if (old == asU32(a1)) {
+                        const err = slab.storeInt(u32, a0, asU32(repl));
+                        if (err != .none) return trapFiber(fiber, err);
+                    }
+                    frame.slots[idx] = old;
+                } else {
+                    const old_res = slab.loadInt(u64, a0);
+                    if (old_res.isErr()) return trapFiber(fiber, old_res.err);
+                    const old = old_res.ok;
+                    if (old == a1) {
+                        const err = slab.storeInt(u64, a0, repl);
+                        if (err != .none) return trapFiber(fiber, err);
+                    }
+                    frame.slots[idx] = old;
+                }
+            },
             .tlb_load => {
                 const tlb = env.soft_tlb orelse return trapFiber(fiber, .tlb_fault);
                 const width: usize = if ((inst.aux & 0xFF) != 0) @intCast(inst.aux & 0xFF) else (if (inst.ty == .i32 or inst.ty == .f32) 4 else 8);

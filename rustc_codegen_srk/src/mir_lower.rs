@@ -204,16 +204,165 @@ fn is_float_ty(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), TyKind::Float(_))
 }
 
+/// Reserved Hourglass global index holding the linear-memory stack pointer
+/// used for address-taken Rust locals and stack-allocated aggregates.
+pub const SP_GLOBAL_ID: u32 = 0;
+
 struct FnLowerer<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
     body: &'tcx Body<'tcx>,
     func: SrkFunc,
     locals: FxHashMap<Local, u32>,
+    stack_slots: FxHashMap<Local, u32>,
+    frame_size: u32,
+    frame_base_local: Option<u32>,
     fn_ids: &'a FxHashMap<Instance<'tcx>, u32>,
     func_table: &'a mut FuncTableBuilder,
 }
 
 impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
+    fn collect_stack_slots(&mut self) {
+        let mut needed: Vec<Local> = Vec::new();
+        for bb_data in self.body.basic_blocks.iter() {
+            for stmt in &bb_data.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let (place, rvalue) = &**assign;
+                    match rvalue {
+                        Rvalue::Ref(_, _, src) | Rvalue::RawPtr(_, src) => {
+                            if !matches!(src.projection.first(), Some(ProjectionElem::Deref))
+                                && !needed.contains(&src.local)
+                            {
+                                needed.push(src.local);
+                            }
+                        }
+                        Rvalue::Aggregate(_, _) => {
+                            if place.projection.is_empty() && !needed.contains(&place.local) {
+                                needed.push(place.local);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut offset: u32 = 0;
+        for local in needed {
+            let ty = self.monomorphize(self.body.local_decls[local].ty);
+            let layout_env =
+                rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(ty);
+            let (sz, align) = self
+                .tcx
+                .layout_of(layout_env)
+                .map(|l| (l.size.bytes() as u32, (l.align.bytes() as u32).max(1)))
+                .unwrap_or((8, 8));
+            let rem = offset % align;
+            if rem != 0 {
+                offset = offset.saturating_add(align - rem);
+            }
+            self.stack_slots.insert(local, offset);
+            offset = offset.saturating_add(sz.max(1));
+        }
+        if offset > 0 {
+            let rem = offset % 16;
+            if rem != 0 {
+                offset = offset.saturating_add(16 - rem);
+            }
+            self.frame_size = offset;
+            // Reserve a synthetic local slot after all MIR locals to cache `frame_base`.
+            self.frame_base_local = Some(self.body.local_decls.len() as u32);
+        }
+    }
+
+    fn emit_stack_slot_addr(&mut self, blk_idx: usize, slot_off: u32) -> u32 {
+        let fp_local = self.frame_base_local.expect("frame_base_local set");
+        let base = self.func.emit_inst(
+            blk_idx,
+            SrkInst::new(Opcode::LocalGet, SrkType::RawPtr, InstFlags(0), 0, 0, fp_local),
+        );
+        if slot_off == 0 {
+            return base;
+        }
+        let base_i64 = self.func.emit_inst(
+            blk_idx,
+            SrkInst::new(Opcode::Bitcast, SrkType::I64, InstFlags(0), base, 0, 0),
+        );
+        let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+        self.func.const_u64.push(slot_off as u64);
+        let off_v = self.func.emit_inst(
+            blk_idx,
+            SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+        );
+        let sum = self.func.emit_inst(
+            blk_idx,
+            SrkInst::new(
+                Opcode::Add,
+                SrkType::I64,
+                InstFlags(InstFlags::COMMUTATIVE),
+                base_i64,
+                off_v,
+                0,
+            ),
+        );
+        self.func.emit_inst(
+            blk_idx,
+            SrkInst::new(Opcode::Bitcast, SrkType::RawPtr, InstFlags(0), sum, 0, 0),
+        )
+    }
+
+    fn emit_aggregate_stores(
+        &mut self,
+        blk_idx: usize,
+        base_addr: u32,
+        base_off: u32,
+        dest_ty: Ty<'tcx>,
+        operands: &rustc_index::IndexVec<rustc_abi::FieldIdx, Operand<'tcx>>,
+    ) {
+        let mono_dest = self.monomorphize(dest_ty);
+        let layout_env =
+            rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(mono_dest);
+        let layout = self.tcx.layout_of(layout_env).ok();
+        for (fi, op) in operands.iter_enumerated() {
+            let val = self.lower_operand(blk_idx, op);
+            if val == 0 {
+                continue;
+            }
+            let f_ty = self.monomorphize(op.ty(self.body, self.tcx));
+            let f_off = layout
+                .as_ref()
+                .and_then(|l| {
+                    if fi.as_usize() < l.fields.count() {
+                        Some(l.fields.offset(fi.as_usize()).bytes() as u32)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or((fi.as_usize() as u32) * 8);
+            let sop = store_op_for_ty(f_ty);
+            self.func.emit_inst(
+                blk_idx,
+                SrkInst::new(
+                    sop,
+                    SrkType::Void,
+                    InstFlags(InstFlags::CAN_FAULT | InstFlags::HAS_SIDE_EFFECT),
+                    base_addr,
+                    val,
+                    base_off.saturating_add(f_off),
+                ),
+            );
+        }
+    }
+
+    fn monomorphize<T>(&self, value: T) -> T
+    where
+        T: rustc_middle::ty::TypeFoldable<TyCtxt<'tcx>> + Copy,
+    {
+        self.instance.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            rustc_middle::ty::TypingEnv::fully_monomorphized(),
+            rustc_middle::ty::EarlyBinder::bind(value),
+        )
+    }
     fn emit_const(&mut self, blk_idx: usize, c: &Const<'tcx>, ty: Ty<'tcx>) -> u32 {
         let srk_ty = ty_to_srk(ty);
         if let Some(scalar) = c.try_to_scalar_int() {
@@ -274,6 +423,109 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
         }
     }
 
+    /// Resolves a `Place` rooted at `ProjectionElem::Deref` into
+    /// `(addr_val, byte_offset, leaf_ty)` by walking `Field` and `Index`
+    /// projections using `tcx.layout_of`.
+    fn resolve_deref_place_addr(
+        &mut self,
+        blk_idx: usize,
+        place: &Place<'tcx>,
+    ) -> Option<(u32, u32, Ty<'tcx>)> {
+        if !matches!(place.projection.first(), Some(ProjectionElem::Deref)) {
+            return None;
+        }
+        let mut cur_ty = self.monomorphize(self.body.local_decls[place.local].ty);
+        cur_ty = cur_ty.builtin_deref(true)?;
+        let mut addr = self.func.emit_inst(
+            blk_idx,
+            SrkInst::new(
+                Opcode::LocalGet,
+                SrkType::RawPtr,
+                InstFlags(0),
+                0,
+                0,
+                place.local.index() as u32,
+            ),
+        );
+        let mut const_off: u32 = 0;
+
+        for proj in place.projection.iter().skip(1) {
+            match proj {
+                ProjectionElem::Field(field_idx, field_ty) => {
+                    let layout_env =
+                        rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(cur_ty);
+                    let layout = self.tcx.layout_of(layout_env).ok()?;
+                    let foff = layout.fields.offset(field_idx.as_usize()).bytes();
+                    const_off = const_off.checked_add(u32::try_from(foff).ok()?)?;
+                    cur_ty = self.monomorphize(field_ty);
+                }
+                ProjectionElem::Index(idx_local) => {
+                    let elem_ty = match cur_ty.kind() {
+                        TyKind::Array(t, _) | TyKind::Slice(t) => *t,
+                        _ => return None,
+                    };
+                    let layout_env =
+                        rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(elem_ty);
+                    let elem_stride = self.tcx.layout_of(layout_env).ok()?.size.bytes() as u64;
+                    let idx_val = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(
+                            Opcode::LocalGet,
+                            SrkType::I64,
+                            InstFlags(0),
+                            0,
+                            0,
+                            idx_local.index() as u32,
+                        ),
+                    );
+                    let byte_delta = if elem_stride == 1 {
+                        idx_val
+                    } else {
+                        let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                        self.func.const_u64.push(elem_stride);
+                        let stride_val = self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+                        );
+                        self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(
+                                Opcode::Mul,
+                                SrkType::I64,
+                                InstFlags(InstFlags::COMMUTATIVE),
+                                idx_val,
+                                stride_val,
+                                0,
+                            ),
+                        )
+                    };
+                    let addr_i64 = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::Bitcast, SrkType::I64, InstFlags(0), addr, 0, 0),
+                    );
+                    let sum_i64 = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(
+                            Opcode::Add,
+                            SrkType::I64,
+                            InstFlags(InstFlags::COMMUTATIVE),
+                            addr_i64,
+                            byte_delta,
+                            0,
+                        ),
+                    );
+                    addr = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::Bitcast, SrkType::RawPtr, InstFlags(0), sum_i64, 0, 0),
+                    );
+                    cur_ty = elem_ty;
+                }
+                _ => return None,
+            }
+        }
+        Some((addr, const_off, cur_ty))
+    }
+
     fn lower_place_read(&mut self, blk_idx: usize, place: &Place<'tcx>) -> u32 {
         let local_idx = place.local.index() as u32;
         let base_ty = self.body.local_decls[place.local].ty;
@@ -286,17 +538,11 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             attach_type_facts(&mut self.func, v, base_ty);
             return v;
         }
-        // Handle `*ptr` dereference reads via linear-memory loads.
-        if place.projection.len() == 1 && matches!(place.projection[0], ProjectionElem::Deref) {
-            let addr = self.func.emit_inst(
-                blk_idx,
-                SrkInst::new(Opcode::LocalGet, SrkType::RawPtr, InstFlags(0), 0, 0, local_idx),
-            );
-            let elem_ty = place.ty(&self.body.local_decls, self.tcx).ty;
+        if let Some((addr, const_off, elem_ty)) = self.resolve_deref_place_addr(blk_idx, place) {
             let (lop, lty) = load_op_for_ty(elem_ty);
             let v = self.func.emit_inst(
                 blk_idx,
-                SrkInst::new(lop, lty, InstFlags(InstFlags::CAN_FAULT), addr, 0, 0),
+                SrkInst::new(lop, lty, InstFlags(InstFlags::CAN_FAULT), addr, 0, const_off),
             );
             attach_type_facts(&mut self.func, v, elem_ty);
             return v;
@@ -326,14 +572,66 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             Rvalue::Use(op, _) => self.lower_operand(blk_idx, op),
             Rvalue::BinaryOp(op, operands) => {
                 let (lhs, rhs) = &**operands;
-                let l = self.lower_operand(blk_idx, lhs);
-                let r = self.lower_operand(blk_idx, rhs);
-                let l_ty = lhs.ty(self.body, self.tcx);
+                let mut l = self.lower_operand(blk_idx, lhs);
+                let mut r = self.lower_operand(blk_idx, rhs);
+                let l_ty = self.monomorphize(lhs.ty(self.body, self.tcx));
+                let r_ty = self.monomorphize(rhs.ty(self.body, self.tcx));
                 let (srk_op, flags) = binop_to_srk(*op, is_signed_ty(l_ty), is_float_ty(l_ty));
-                let v = self.func.emit_inst(
-                    blk_idx,
-                    SrkInst::new(srk_op, out_ty, InstFlags(flags), l, r, 0),
+                let is_int_arith = matches!(
+                    srk_op,
+                    Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Mul
+                        | Opcode::Sdiv
+                        | Opcode::Udiv
+                        | Opcode::BitAnd
+                        | Opcode::BitOr
+                        | Opcode::BitXor
                 );
+                let mut inst_ty = out_ty;
+                if is_int_arith {
+                    let l_srk = ty_to_srk(l_ty);
+                    let r_srk = ty_to_srk(r_ty);
+                    let arith_ty = if matches!(l_srk, SrkType::I64 | SrkType::RawPtr)
+                        || matches!(r_srk, SrkType::I64 | SrkType::RawPtr)
+                        || matches!(out_ty, SrkType::I64 | SrkType::RawPtr)
+                    {
+                        SrkType::I64
+                    } else {
+                        SrkType::I32
+                    };
+                    if l_srk != arith_ty {
+                        let cop = if l_srk == SrkType::I32 && arith_ty == SrkType::I64 {
+                            if is_signed_ty(l_ty) { Opcode::Sext } else { Opcode::Zext }
+                        } else if l_srk == SrkType::I64 && arith_ty == SrkType::I32 {
+                            Opcode::Trunc
+                        } else {
+                            Opcode::Bitcast
+                        };
+                        l = self.func.emit_inst(blk_idx, SrkInst::new(cop, arith_ty, InstFlags(0), l, 0, 0));
+                    }
+                    if r_srk != arith_ty {
+                        let cop = if r_srk == SrkType::I32 && arith_ty == SrkType::I64 {
+                            if is_signed_ty(r_ty) { Opcode::Sext } else { Opcode::Zext }
+                        } else if r_srk == SrkType::I64 && arith_ty == SrkType::I32 {
+                            Opcode::Trunc
+                        } else {
+                            Opcode::Bitcast
+                        };
+                        r = self.func.emit_inst(blk_idx, SrkInst::new(cop, arith_ty, InstFlags(0), r, 0, 0));
+                    }
+                    inst_ty = arith_ty;
+                }
+                let mut v = self.func.emit_inst(
+                    blk_idx,
+                    SrkInst::new(srk_op, inst_ty, InstFlags(flags), l, r, 0),
+                );
+                if inst_ty != out_ty {
+                    v = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::Bitcast, out_ty, InstFlags(0), v, 0, 0),
+                    );
+                }
                 attach_type_facts(&mut self.func, v, dest_ty);
                 v
             }
@@ -341,11 +639,20 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 let src = self.lower_operand(blk_idx, op);
                 let v = match uop {
                     UnOp::Not => {
-                        let mask = if dest_ty.is_bool() { 1u32 } else { u32::MAX };
-                        let c = self.func.emit_inst(
-                            blk_idx,
-                            SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, mask),
-                        );
+                        let c = if out_ty == SrkType::I64 {
+                            let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                            self.func.const_u64.push(u64::MAX);
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+                            )
+                        } else {
+                            let mask = if dest_ty.is_bool() { 1u32 } else { u32::MAX };
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(Opcode::ConstI32, out_ty, InstFlags(0), 0, 0, mask),
+                            )
+                        };
                         self.func.emit_inst(
                             blk_idx,
                             SrkInst::new(Opcode::BitXor, out_ty, InstFlags(InstFlags::COMMUTATIVE), src, c, 0),
@@ -407,9 +714,76 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 }
             }
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
-                let base = self.locals.get(&place.local).copied().unwrap_or(0);
-                attach_type_facts(&mut self.func, base, dest_ty);
-                base
+                if let Some((addr, const_off, _)) = self.resolve_deref_place_addr(blk_idx, place) {
+                    let base = if const_off == 0 {
+                        addr
+                    } else {
+                        let a_i64 = self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::Bitcast, SrkType::I64, InstFlags(0), addr, 0, 0),
+                        );
+                        let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                        self.func.const_u64.push(const_off as u64);
+                        let o_val = self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+                        );
+                        let sum = self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(
+                                Opcode::Add,
+                                SrkType::I64,
+                                InstFlags(InstFlags::COMMUTATIVE),
+                                a_i64,
+                                o_val,
+                                0,
+                            ),
+                        );
+                        self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::Bitcast, SrkType::RawPtr, InstFlags(0), sum, 0, 0),
+                        )
+                    };
+                    attach_type_facts(&mut self.func, base, dest_ty);
+                    base
+                } else if let Some(&slot_off) = self.stack_slots.get(&place.local) {
+                    let addr = self.emit_stack_slot_addr(blk_idx, slot_off);
+                    attach_type_facts(&mut self.func, addr, dest_ty);
+                    addr
+                } else {
+                    let base = self.locals.get(&place.local).copied().unwrap_or(0);
+                    attach_type_facts(&mut self.func, base, dest_ty);
+                    base
+                }
+            }
+            Rvalue::Discriminant(place) => {
+                let v = if let Some((addr, const_off, elem_ty)) =
+                    self.resolve_deref_place_addr(blk_idx, place)
+                {
+                    let (lop, lty) = load_op_for_ty(elem_ty);
+                    self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(lop, lty, InstFlags(InstFlags::CAN_FAULT), addr, 0, const_off),
+                    )
+                } else {
+                    let local_idx = place.local.index() as u32;
+                    let base_ty = self.body.local_decls[place.local].ty;
+                    self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::LocalGet, ty_to_srk(base_ty), InstFlags(0), 0, 0, local_idx),
+                    )
+                };
+                if self.func.insts.last().map(|i| i.ty) != Some(out_ty) && out_ty != SrkType::Void {
+                    let cast_op = match out_ty {
+                        SrkType::I32 => Opcode::Trunc,
+                        SrkType::I64 => Opcode::Zext,
+                        _ => Opcode::Bitcast,
+                    };
+                    self.func
+                        .emit_inst(blk_idx, SrkInst::new(cast_op, out_ty, InstFlags(0), v, 0, 0))
+                } else {
+                    v
+                }
             }
             _ => {
                 if out_ty == SrkType::Void {
@@ -425,6 +799,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
     }
 
     fn lower_body(&mut self) {
+        self.collect_stack_slots();
         let num_blocks = self.body.basic_blocks.len();
         self.func.blocks.resize(num_blocks, SrkBlock::default());
 
@@ -463,28 +838,121 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             );
         }
 
+        // Reserve linear-memory stack frame when address-taken locals or aggregates exist.
+        if let Some(fp_local) = self.frame_base_local {
+            let cur_sp = self.func.emit_inst(
+                0,
+                SrkInst::new(Opcode::GlobalGet, SrkType::I64, InstFlags(0), 0, 0, SP_GLOBAL_ID),
+            );
+            let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+            self.func.const_u64.push(self.frame_size as u64);
+            let fsz_v = self.func.emit_inst(
+                0,
+                SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+            );
+            let new_sp = self.func.emit_inst(
+                0,
+                SrkInst::new(Opcode::Sub, SrkType::I64, InstFlags(0), cur_sp, fsz_v, 0),
+            );
+            self.func.emit_inst(
+                0,
+                SrkInst::new(
+                    Opcode::GlobalSet,
+                    SrkType::Void,
+                    InstFlags(InstFlags::HAS_SIDE_EFFECT),
+                    new_sp,
+                    0,
+                    SP_GLOBAL_ID,
+                ),
+            );
+            let fp_ptr = self.func.emit_inst(
+                0,
+                SrkInst::new(Opcode::Bitcast, SrkType::RawPtr, InstFlags(0), new_sp, 0, 0),
+            );
+            self.func.emit_inst(
+                0,
+                SrkInst::new(
+                    Opcode::LocalSet,
+                    SrkType::Void,
+                    InstFlags(InstFlags::HAS_SIDE_EFFECT),
+                    fp_ptr,
+                    0,
+                    fp_local,
+                ),
+            );
+        }
+
         for (bb, bb_data) in self.body.basic_blocks.iter_enumerated() {
             let blk_idx = bb.index();
             for stmt in &bb_data.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (place, rvalue) = &**assign;
-                    if place.projection.len() == 1
-                        && matches!(place.projection[0], ProjectionElem::Deref)
-                    {
-                        let elem_ty = place.ty(&self.body.local_decls, self.tcx).ty;
-                        let val = self.lower_rvalue(blk_idx, elem_ty, rvalue);
-                        if val != 0 {
-                            let addr = self.func.emit_inst(
+                match &stmt.kind {
+                    StatementKind::SetDiscriminant { place, variant_index } => {
+                        let discr_val = variant_index.as_u32();
+                        let c = self.func.emit_inst(
+                            blk_idx,
+                            SrkInst::new(Opcode::ConstI32, SrkType::I32, InstFlags(0), 0, 0, discr_val),
+                        );
+                        if let Some((addr, const_off, elem_ty)) =
+                            self.resolve_deref_place_addr(blk_idx, place)
+                        {
+                            let sop = store_op_for_ty(elem_ty);
+                            self.func.emit_inst(
                                 blk_idx,
                                 SrkInst::new(
-                                    Opcode::LocalGet,
-                                    SrkType::RawPtr,
-                                    InstFlags(0),
-                                    0,
+                                    sop,
+                                    SrkType::Void,
+                                    InstFlags(InstFlags::CAN_FAULT | InstFlags::HAS_SIDE_EFFECT),
+                                    addr,
+                                    c,
+                                    const_off,
+                                ),
+                            );
+                        } else {
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::LocalSet,
+                                    SrkType::Void,
+                                    InstFlags(InstFlags::HAS_SIDE_EFFECT),
+                                    c,
                                     0,
                                     place.local.index() as u32,
                                 ),
                             );
+                        }
+                    }
+                    StatementKind::Assign(assign) => {
+                    let (place, rvalue) = &**assign;
+                    if let Rvalue::Aggregate(_, operands) = rvalue {
+                        let dest_ty = self.body.local_decls[place.local].ty;
+                        if let Some((addr, const_off, elem_ty)) =
+                            self.resolve_deref_place_addr(blk_idx, place)
+                        {
+                            self.emit_aggregate_stores(blk_idx, addr, const_off, elem_ty, operands);
+                            continue;
+                        }
+                        if let Some(&slot_off) = self.stack_slots.get(&place.local) {
+                            let addr = self.emit_stack_slot_addr(blk_idx, slot_off);
+                            self.emit_aggregate_stores(blk_idx, addr, 0, dest_ty, operands);
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::LocalSet,
+                                    SrkType::Void,
+                                    InstFlags(InstFlags::HAS_SIDE_EFFECT),
+                                    addr,
+                                    0,
+                                    place.local.index() as u32,
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                    if let Some((addr, const_off, elem_ty)) =
+                        self.resolve_deref_place_addr(blk_idx, place)
+                    {
+                        let val = self.lower_rvalue(blk_idx, elem_ty, rvalue);
+                        if val != 0 {
                             let sop = store_op_for_ty(elem_ty);
                             self.func.emit_inst(
                                 blk_idx,
@@ -494,7 +962,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                                     InstFlags(InstFlags::CAN_FAULT | InstFlags::HAS_SIDE_EFFECT),
                                     addr,
                                     val,
-                                    0,
+                                    const_off,
                                 ),
                             );
                         }
@@ -516,6 +984,8 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             );
                         }
                     }
+                    }
+                    _ => {}
                 }
             }
 
@@ -540,7 +1010,9 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
             }
         }
 
-        self.func.local_count = u16::try_from(self.body.local_decls.len()).unwrap_or(u16::MAX);
+        let extra = usize::from(self.frame_base_local.is_some());
+        self.func.local_count =
+            u16::try_from(self.body.local_decls.len() + extra).unwrap_or(u16::MAX);
         self.func.sort_facts();
     }
 
@@ -669,7 +1141,8 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         .emit_inst(blk_idx, SrkInst::new(iop, ret_ty, InstFlags(flags), a0, a1, aux))
                 } else {
                     let (op, target_id) = if let Operand::Constant(c) = callee {
-                        if let TyKind::FnDef(def_id, substs) = c.ty().kind() {
+                        let callee_ty = self.monomorphize(c.ty());
+                        if let TyKind::FnDef(def_id, substs) = callee_ty.kind() {
                             if let Ok(Some(inst)) = Instance::try_resolve(
                                 self.tcx,
                                 rustc_middle::ty::TypingEnv::fully_monomorphized(),
@@ -745,9 +1218,64 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                             t,
                         ),
                     );
+                } else {
+                    // Diverging call (`-> !`): terminate block explicitly with `trap`.
+                    self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(
+                            Opcode::Trap,
+                            SrkType::Void,
+                            InstFlags(
+                                InstFlags::IS_TERMINATOR
+                                    | InstFlags::CAN_FAULT
+                                    | InstFlags::HAS_SIDE_EFFECT,
+                            ),
+                            0,
+                            0,
+                            0,
+                        ),
+                    );
                 }
             }
             TerminatorKind::Return => {
+                if let Some(fp_local) = self.frame_base_local {
+                    let fp_ptr = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::LocalGet, SrkType::RawPtr, InstFlags(0), 0, 0, fp_local),
+                    );
+                    let fp_i64 = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::Bitcast, SrkType::I64, InstFlags(0), fp_ptr, 0, 0),
+                    );
+                    let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
+                    self.func.const_u64.push(self.frame_size as u64);
+                    let fsz_v = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(Opcode::ConstI64, SrkType::I64, InstFlags(0), 0, 0, cidx),
+                    );
+                    let restored_sp = self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(
+                            Opcode::Add,
+                            SrkType::I64,
+                            InstFlags(InstFlags::COMMUTATIVE),
+                            fp_i64,
+                            fsz_v,
+                            0,
+                        ),
+                    );
+                    self.func.emit_inst(
+                        blk_idx,
+                        SrkInst::new(
+                            Opcode::GlobalSet,
+                            SrkType::Void,
+                            InstFlags(InstFlags::HAS_SIDE_EFFECT),
+                            restored_sp,
+                            0,
+                            SP_GLOBAL_ID,
+                        ),
+                    );
+                }
                 let ret_ty = ty_to_srk(self.body.local_decls[Local::from_usize(0)].ty);
                 let ret_val = if ret_ty == SrkType::Void {
                     0
@@ -851,7 +1379,12 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
     let mut slab = DataSlabBuilder::new();
     let mut func_table = FuncTableBuilder::new();
     let mut symbols = Vec::new();
+    let mut static_offsets: FxHashMap<rustc_middle::mir::interpret::AllocId, u32> =
+        FxHashMap::default();
+    let mut static_allocs: Vec<(rustc_middle::mir::interpret::AllocId, u32, rustc_middle::mir::interpret::ConstAllocation<'tcx>)> =
+        Vec::new();
 
+    // Pass 1: reserve aligned slab space for every static initializer and record AllocId -> offset.
     for def_id in static_items {
         let name = tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_owned();
         if let Ok(alloc) = tcx.eval_static_initializer(def_id) {
@@ -859,6 +1392,9 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
             let bytes = inner.inspect_with_uninit_and_ptr_outside_interpreter(0..inner.len());
             let align = u32::try_from(inner.align.bytes()).unwrap_or(8);
             let off = slab.alloc_bytes(bytes, align);
+            let alloc_id = tcx.reserve_and_set_static_alloc(def_id);
+            static_offsets.insert(alloc_id, off);
+            static_allocs.push((alloc_id, off, alloc));
             symbols.push(Symbol {
                 kind: SymbolKind::DataDef,
                 flags: 0,
@@ -868,15 +1404,68 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
         }
     }
 
+    let (mut data_slab, data_slab_align) = slab.finish();
+
+    // Pass 2: patch static-to-static / static-to-fn pointers into relocation-free
+    // integer slab offsets and function-table indices.
+    for (_alloc_id, base_off, alloc) in &static_allocs {
+        let inner = alloc.inner();
+        for (ptr_off, prov) in inner.provenance().ptrs().iter() {
+            let byte_pos = (*base_off as usize) + (ptr_off.bytes() as usize);
+            if byte_pos + 8 > data_slab.len() {
+                continue;
+            }
+            let target_id = prov.alloc_id();
+            let resolved: Option<u64> = if let Some(&target_off) = static_offsets.get(&target_id) {
+                Some(target_off as u64)
+            } else if let Some(global) = tcx.try_get_global_alloc(target_id) {
+                match global {
+                    rustc_middle::mir::interpret::GlobalAlloc::Function { instance, .. } => {
+                        fn_ids.get(&instance).map(|&fid| func_table.intern(fid) as u64)
+                    }
+                    rustc_middle::mir::interpret::GlobalAlloc::Static(did) => {
+                        let sid = tcx.reserve_and_set_static_alloc(did);
+                        static_offsets.get(&sid).map(|&o| o as u64)
+                    }
+                    rustc_middle::mir::interpret::GlobalAlloc::Memory(mem) => {
+                        let mb = mem.inner();
+                        let b = mb.inspect_with_uninit_and_ptr_outside_interpreter(0..mb.len());
+                        let align = mb.align.bytes().max(1) as usize;
+                        let rem = data_slab.len() % align;
+                        if rem != 0 {
+                            data_slab.resize(data_slab.len() + (align - rem), 0);
+                        }
+                        let off = u32::try_from(data_slab.len()).unwrap_or(0);
+                        data_slab.extend_from_slice(b);
+                        static_offsets.insert(target_id, off);
+                        Some(off as u64)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(val) = resolved {
+                let existing = u64::from_le_bytes(data_slab[byte_pos..byte_pos + 8].try_into().unwrap());
+                let patched = existing.wrapping_add(val);
+                data_slab[byte_pos..byte_pos + 8].copy_from_slice(&patched.to_le_bytes());
+            }
+        }
+    }
+
     let mut funcs = Vec::with_capacity(fn_items.len());
     for (instance, sym_name, id) in fn_items {
         let body = tcx.instance_mir(instance.def);
         let ret_ty = ty_to_srk(body.local_decls[Local::from_usize(0)].ty);
         let mut lowerer = FnLowerer {
             tcx,
+            instance,
             body,
             func: SrkFunc::new(id, body.arg_count as u16, ret_ty),
             locals: FxHashMap::default(),
+            stack_slots: FxHashMap::default(),
+            frame_size: 0,
+            frame_base_local: None,
             fn_ids: &fn_ids,
             func_table: &mut func_table,
         };
@@ -890,7 +1479,6 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
         });
     }
 
-    let (data_slab, data_slab_align) = slab.finish();
     SrkModule {
         flags: crate::wire::FLAG_DATA_SLAB_IN_LINEAR_MEM,
         data_slab_align,
