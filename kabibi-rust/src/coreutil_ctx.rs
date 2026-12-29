@@ -13,6 +13,229 @@ pub async fn run_in_process(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> O
     }
 }
 
+/// Result of executing an in-process coreutils/`git_builtin` pipeline or redirection.
+#[derive(Clone, Debug)]
+pub struct PipelineOutcome {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub mutated_fs: bool,
+    pub page_output: bool,
+}
+
+#[derive(Clone, Debug)]
+enum RedirOut {
+    None,
+    Truncate(String),
+    Append(String),
+}
+
+fn split_simple_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(core::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Attempts to execute a pipeline (`a | b | c`) or redirection (`< in`, `> out`, `>> out`)
+/// entirely in-process when every stage is a supported coreutil, `git`, or `more`.
+/// Returns `None` if the line uses unsupported shell constructs (`;`, `&`, `$`, `` ` ``, `(`)
+/// or external binaries, so `/bin/sh` handles it instead.
+pub async fn try_run_in_process_pipeline(
+    line: &str,
+    cwd: &str,
+    env: &std::collections::HashMap<String, String>,
+    term_cols: usize,
+    term_rows: usize,
+    is_tty: bool,
+) -> Option<PipelineOutcome> {
+    if line.contains([';', '&', '$', '`', '(', ')', '*', '?']) {
+        return None;
+    }
+    let raw_stages: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
+    if raw_stages.is_empty() || raw_stages.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+
+    // Parse each stage's words and optional `<`, `>`, `>>` redirections.
+    let mut stages: Vec<(String, Vec<String>, Option<String>, RedirOut)> = Vec::new();
+    let mut page_output = false;
+    for (idx, raw) in raw_stages.iter().enumerate() {
+        let words = split_simple_words(raw);
+        if words.is_empty() {
+            return None;
+        }
+        let mut argv = Vec::new();
+        let mut redir_in: Option<String> = None;
+        let mut redir_out = RedirOut::None;
+        let mut i = 0usize;
+        while i < words.len() {
+            match words[i].as_str() {
+                "<" if i + 1 < words.len() => {
+                    redir_in = Some(words[i + 1].clone());
+                    i += 2;
+                }
+                ">" if i + 1 < words.len() => {
+                    redir_out = RedirOut::Truncate(words[i + 1].clone());
+                    i += 2;
+                }
+                ">>" if i + 1 < words.len() => {
+                    redir_out = RedirOut::Append(words[i + 1].clone());
+                    i += 2;
+                }
+                _ => {
+                    argv.push(words[i].clone());
+                    i += 1;
+                }
+            }
+        }
+        if argv.is_empty() {
+            return None;
+        }
+        let cmd = argv.remove(0);
+        if cmd == "more" && idx + 1 == raw_stages.len() {
+            page_output = true;
+            if !argv.is_empty() {
+                // `more <file>` -> treat as `cat <file>` with `page_output = true`
+                stages.push((String::from("cat"), argv, redir_in, redir_out));
+            }
+            continue;
+        }
+        if cmd != "git" && !SUPPORTED_COMMANDS.contains(&cmd.as_str()) {
+            return None;
+        }
+        stages.push((cmd, argv, redir_in, redir_out));
+    }
+
+    if stages.is_empty() {
+        return None;
+    }
+
+    let mut pipe_bytes: Vec<u8> = Vec::new();
+    let mut stderr_all = String::new();
+    let mut exit_code = 0i32;
+    let mut mutated_fs = false;
+    let total = stages.len();
+
+    for (idx, (cmd, argv, redir_in, redir_out)) in stages.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let stdout_tty = is_tty && is_last && matches!(redir_out, RedirOut::None);
+        if let Some(in_path) = redir_in {
+            let full = resolve_rel(cwd, &in_path);
+            match std::fs::read(&full).await {
+                Ok(b) => pipe_bytes = b,
+                Err(e) => {
+                    stderr_all.push_str(&format!("{in_path}: {e}\n"));
+                    return Some(PipelineOutcome {
+                        stdout: String::new(),
+                        stderr: stderr_all,
+                        exit_code: 1,
+                        mutated_fs,
+                        page_output: false,
+                    });
+                }
+            }
+        }
+
+        let (stage_out, stage_err, code) = if cmd == "git" {
+            let res = crate::git_builtin::run_git(cwd, &argv).await;
+            let colorize = stdout_tty
+                && env.get("NO_COLOR").map(|v| v.is_empty()).unwrap_or(true)
+                && env.get("TERM").map(|v| v != "dumb").unwrap_or(true);
+            let out = if colorize {
+                let sub = argv.first().map(|s| s.as_str()).unwrap_or("");
+                crate::git_builtin::colorize_git_output(sub, &res.stdout)
+            } else {
+                res.stdout
+            };
+            mutated_fs = true;
+            (out.into_bytes(), res.stderr, res.exit_code)
+        } else {
+            if matches!(cmd.as_str(), "mkdir" | "rm" | "cp" | "mv" | "touch") {
+                mutated_fs = true;
+            }
+            let ctx = CoreutilCtx::new(argv.clone(), cwd, env.clone()).with_tty(
+                is_tty && idx == 0 && pipe_bytes.is_empty(),
+                stdout_tty,
+                is_tty,
+                term_cols,
+                term_rows,
+            );
+            if !pipe_bytes.is_empty() {
+                ctx.set_stdin(core::mem::take(&mut pipe_bytes));
+            }
+            let code = run_in_process(&ctx, &cmd, &argv).await.unwrap_or(127);
+            let err_s = String::from_utf8_lossy(&ctx.take_stderr()).into_owned();
+            (ctx.take_stdout(), err_s, code)
+        };
+
+        stderr_all.push_str(&stage_err);
+        exit_code = code;
+
+        match redir_out {
+            RedirOut::None => {
+                pipe_bytes = stage_out;
+            }
+            RedirOut::Truncate(path) => {
+                let full = resolve_rel(cwd, &path);
+                if let Err(e) = std::fs::write(&full, &stage_out).await {
+                    stderr_all.push_str(&format!("{path}: {e}\n"));
+                    exit_code = 1;
+                }
+                mutated_fs = true;
+                pipe_bytes = Vec::new();
+            }
+            RedirOut::Append(path) => {
+                let full = resolve_rel(cwd, &path);
+                let mut existing = std::fs::read(&full).await.unwrap_or_default();
+                existing.extend_from_slice(&stage_out);
+                if let Err(e) = std::fs::write(&full, &existing).await {
+                    stderr_all.push_str(&format!("{path}: {e}\n"));
+                    exit_code = 1;
+                }
+                mutated_fs = true;
+                pipe_bytes = Vec::new();
+            }
+        }
+    }
+
+    Some(PipelineOutcome {
+        stdout: String::from_utf8_lossy(&pipe_bytes).into_owned(),
+        stderr: stderr_all,
+        exit_code,
+        mutated_fs,
+        page_output,
+    })
+}
+
+fn resolve_rel(cwd: &str, path: &str) -> String {
+    if path.starts_with('/') || path.starts_with('\\') || (path.len() >= 2 && path.as_bytes()[1] == b':') {
+        path.to_string()
+    } else {
+        crate::file_ops::join_path(cwd, path)
+    }
+}
+
 /// If `cmd` is a simple, shell-metacharacter-free invocation of a supported in-process
 /// coreutil, returns `(cmd_name, args)`. Otherwise returns `None` so Hourglass `/bin/sh`
 /// handles pipelines, redirections, quoting, and variable expansion.
@@ -92,6 +315,51 @@ mod tests {
                 Some(0)
             );
             assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "/a/b\n");
+
+            // TTY detection: non-TTY vs attached TTY
+            assert_eq!(run_in_process(&parent, "tty", &[]).await, Some(1));
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "not a tty\n");
+
+            let tty_ctx = CoreutilCtx::new(Vec::new(), "/workspace", HashMap::new())
+                .with_tty(true, true, true, 100, 30);
+            assert_eq!(run_in_process(&tty_ctx, "tty", &[]).await, Some(0));
+            assert_eq!(String::from_utf8_lossy(&tty_ctx.take_stdout()), "/dev/tty\n");
+
+            // Stdin fallback: cat, wc, tr, and colorized grep on TTY vs plain when piped
+            tty_ctx.set_stdin(b"hello world\nfoo bar\n".to_vec());
+            assert_eq!(run_in_process(&tty_ctx, "cat", &[]).await, Some(0));
+            assert_eq!(
+                String::from_utf8_lossy(&tty_ctx.take_stdout()),
+                "hello world\nfoo bar\n"
+            );
+
+            tty_ctx.set_stdin(b"alpha\nbeta match\ngamma\n".to_vec());
+            assert_eq!(
+                run_in_process(&tty_ctx, "grep", &[String::from("match")]).await,
+                Some(0)
+            );
+            let grep_tty_out = String::from_utf8_lossy(&tty_ctx.take_stdout()).into_owned();
+            assert!(
+                grep_tty_out.contains("\x1b[1;31mmatch\x1b[0m"),
+                "expected ANSI highlight on TTY grep, got: {grep_tty_out:?}"
+            );
+
+            parent.set_stdin(b"alpha\nbeta match\ngamma\n".to_vec());
+            assert_eq!(
+                run_in_process(&parent, "grep", &[String::from("match")]).await,
+                Some(0)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&parent.take_stdout()),
+                "beta match\n"
+            );
+
+            parent.set_stdin(b"cab".to_vec());
+            assert_eq!(
+                run_in_process(&parent, "tr", &[String::from("abc"), String::from("XYZ")]).await,
+                Some(0)
+            );
+            assert_eq!(String::from_utf8_lossy(&parent.take_stdout()), "ZXY");
         });
     }
 }

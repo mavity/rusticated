@@ -53,6 +53,8 @@ pub struct ShellSession {
     live: Option<LiveShell>,
     seq: u64,
     last_cwd: String,
+    term_cols: usize,
+    term_rows: usize,
 }
 
 impl ShellSession {
@@ -61,7 +63,23 @@ impl ShellSession {
             live: None,
             seq: 0,
             last_cwd: String::new(),
+            term_cols: 80,
+            term_rows: 24,
         }
+    }
+
+    /// Updates logical terminal dimensions propagated via `COLUMNS`/`LINES` to `/bin/sh`.
+    pub fn set_terminal_size(&mut self, cols: usize, rows: usize) {
+        self.term_cols = cols.max(1);
+        self.term_rows = rows.max(1);
+    }
+
+    /// Forwards raw interactive input bytes to the running shell's stdin pipe.
+    pub async fn send_input(&mut self, bytes: &[u8]) -> bool {
+        let Some(live) = self.live.as_mut() else {
+            return false;
+        };
+        write_all_stdin(&mut live.stdin, bytes).await.is_ok()
     }
 
     async fn ensure_started(&mut self, initial_cwd: &str) -> Result<&mut LiveShell, String> {
@@ -70,6 +88,10 @@ impl ShellSession {
             if !initial_cwd.is_empty() {
                 cmd.current_dir(initial_cwd);
             }
+            cmd.env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor")
+                .env("COLUMNS", self.term_cols.to_string())
+                .env("LINES", self.term_rows.to_string());
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -131,8 +153,85 @@ impl ShellSession {
         Ok(frame_prefix)
     }
 
+    /// Polls one async chunk of raw stdout/stderr bytes from a running command,
+    /// preserving `\r` progress bars, partial lines, and ANSI sequences for live VT rendering
+    /// while cleanly stripping the OSC-777 completion sentinel.
+    pub async fn poll_raw_chunk(
+        &mut self,
+        sentinel_prefix: &str,
+        out_chunk: &mut String,
+    ) -> ShellStep {
+        let Some(live) = self.live.as_mut() else {
+            return ShellStep::Eof;
+        };
+
+        if let Some((code, pwd)) = drain_raw_until_sentinel(&mut live.stdout_buf, sentinel_prefix, out_chunk) {
+            drain_raw_stderr(&mut live.stderr_buf, out_chunk);
+            if let Some(ref p) = pwd {
+                self.last_cwd = p.clone();
+            }
+            return ShellStep::Done {
+                exit_code: code,
+                cwd: pwd,
+            };
+        }
+        drain_raw_stderr(&mut live.stderr_buf, out_chunk);
+
+        let mut eof = false;
+        if let Some(ref mut err_pipe) = live.stderr {
+            match std::rt::select(
+                live.stdout.read(Vec::with_capacity(4096)),
+                err_pipe.read(Vec::with_capacity(4096)),
+            )
+            .await
+            {
+                std::rt::Either::Left((res, chunk)) => match res {
+                    Ok(0) | Err(_) => eof = true,
+                    Ok(n) => live.stdout_buf.extend_from_slice(&chunk[..n]),
+                },
+                std::rt::Either::Right((res, chunk)) => match res {
+                    Ok(0) | Err(_) => live.stderr = None,
+                    Ok(n) => live.stderr_buf.extend_from_slice(&chunk[..n]),
+                },
+            }
+        } else {
+            let (res, chunk) = live.stdout.read(Vec::with_capacity(4096)).await;
+            match res {
+                Ok(0) | Err(_) => eof = true,
+                Ok(n) => live.stdout_buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+
+        if let Some((code, pwd)) = drain_raw_until_sentinel(&mut live.stdout_buf, sentinel_prefix, out_chunk) {
+            drain_raw_stderr(&mut live.stderr_buf, out_chunk);
+            if let Some(ref p) = pwd {
+                self.last_cwd = p.clone();
+            }
+            return ShellStep::Done {
+                exit_code: code,
+                cwd: pwd,
+            };
+        }
+        drain_raw_stderr(&mut live.stderr_buf, out_chunk);
+
+        if eof {
+            if let Some(live) = self.live.take() {
+                if !live.stdout_buf.is_empty() {
+                    out_chunk.push_str(&String::from_utf8_lossy(&live.stdout_buf));
+                }
+                if !live.stderr_buf.is_empty() {
+                    out_chunk.push_str(&String::from_utf8_lossy(&live.stderr_buf));
+                }
+            }
+            return ShellStep::Eof;
+        }
+
+        ShellStep::Output
+    }
+
     /// Polls one async chunk of stdout/stderr from a running command, appending complete
     /// lines to `out_lines` for live streaming rendering.
+    #[allow(dead_code)]
     pub async fn poll_output(&mut self, sentinel_prefix: &str, out_lines: &mut Vec<String>) -> ShellStep {
         let Some(live) = self.live.as_mut() else {
             return ShellStep::Eof;
@@ -289,6 +388,71 @@ fn drain_complete_lines(
             }
         }
         out_lines.push(line.into_owned());
+    }
+    None
+}
+
+fn drain_raw_stderr(buf: &mut Vec<u8>, out_chunk: &mut String) {
+    if !buf.is_empty() {
+        out_chunk.push_str(&String::from_utf8_lossy(buf));
+        buf.clear();
+    }
+}
+
+fn drain_raw_until_sentinel(
+    buf: &mut Vec<u8>,
+    sentinel_prefix: &str,
+    out_chunk: &mut String,
+) -> Option<(i32, Option<String>)> {
+    let needle = sentinel_prefix.as_bytes();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(pos) = buf.windows(needle.len()).position(|w| w == needle) {
+        if pos > 0 {
+            out_chunk.push_str(&String::from_utf8_lossy(&buf[..pos]));
+        }
+        // Look for BEL (`\x07`) terminator of the OSC-777 frame.
+        let after_prefix = &buf[pos + needle.len()..];
+        if let Some(bel_rel) = after_prefix.iter().position(|&b| b == 0x07) {
+            let payload = String::from_utf8_lossy(&after_prefix[..bel_rel]);
+            let mut parts = payload.splitn(2, ';');
+            let code = parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let pwd = parts
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut consume = pos + needle.len() + bel_rel + 1;
+            if buf.get(consume) == Some(&b'\r') {
+                consume += 1;
+            }
+            if buf.get(consume) == Some(&b'\n') {
+                consume += 1;
+            }
+            buf.drain(..consume);
+            return Some((code, pwd));
+        }
+        // Incomplete OSC-777 frame: keep from `pos` onward until BEL arrives.
+        buf.drain(..pos);
+        return None;
+    }
+
+    // Hold back at most the longest suffix of `buf` that is a prefix of `needle`.
+    let max_hold = (needle.len() - 1).min(buf.len());
+    let mut hold = 0usize;
+    for k in (1..=max_hold).rev() {
+        if buf[buf.len() - k..] == needle[..k] {
+            hold = k;
+            break;
+        }
+    }
+    let emit_len = buf.len() - hold;
+    if emit_len > 0 {
+        out_chunk.push_str(&String::from_utf8_lossy(&buf[..emit_len]));
+        buf.drain(..emit_len);
     }
     None
 }

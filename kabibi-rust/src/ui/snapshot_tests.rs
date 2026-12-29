@@ -369,3 +369,89 @@ fn test_git_navigator_and_commit_editor_render() {
     assert!(ctext.contains("Alice"));
     assert!(ctext.contains("Initial async git commit"));
 }
+
+#[test]
+fn test_in_process_pipeline_pager_wizard_and_git_color() {
+    use crate::coreutil_ctx::try_run_in_process_pipeline;
+    use crate::git_builtin::colorize_git_output;
+    use crate::ui::pager::PagerWidget;
+    use crate::ui::wizard::{WizardOutcome, WizardWidget};
+
+    std::spawn!(async {
+        let env = std::collections::HashMap::new();
+        // Multi-stage pipeline: echo -> tr -> grep (TTY color only on last stage!)
+        let res = try_run_in_process_pipeline(
+            "echo alpha beta | tr a-z A-Z | grep BETA",
+            "/work",
+            &env,
+            80,
+            24,
+            true,
+        )
+        .await
+        .expect("pipeline handled in-process");
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.contains("\x1b[1;31mBETA\x1b[0m"));
+        assert!(!res.page_output);
+
+        // Pipe into `more` sets `page_output = true`
+        let paged = try_run_in_process_pipeline("echo line1 | more", "/work", &env, 80, 24, true)
+            .await
+            .expect("more pipeline");
+        assert!(paged.page_output);
+        assert_eq!(paged.stdout, "line1\n");
+    });
+
+    // Git ANSI colorization
+    let colored_diff = colorize_git_output("diff", "@@ -1 +1 @@\n-old\n+new\n");
+    assert!(colored_diff.contains("\x1b[36m@@ -1 +1 @@\x1b[0m"));
+    assert!(colored_diff.contains("\x1b[31m-old\x1b[0m"));
+    assert!(colored_diff.contains("\x1b[32m+new\x1b[0m"));
+
+    // PagerWidget scrolling and quit
+    let mut pg = PagerWidget::new("test", "a\nb\nc\nd\ne\n");
+    let pbuf = pg.render_cellbuf(60, 4);
+    let ptext: String = (0..pbuf.width)
+        .map(|x| pbuf.get(x as i32, 3).grapheme)
+        .collect();
+    assert!(ptext.contains("--More--"));
+    pg.handle_event(&Event::Key(KeyEvent::char('j')));
+    assert_eq!(pg.scroll, 1);
+    pg.handle_event(&Event::Key(KeyEvent::char('q')));
+    assert!(pg.closed);
+
+    // WizardWidget choose + quick numeric hotkey
+    let mut wiz = WizardWidget::choose(
+        "model_provider",
+        "AI Model Setup",
+        "Choose provider:",
+        vec![String::from("OpenAI"), String::from("Anthropic")],
+    );
+    wiz.handle_event(&Event::Key(KeyEvent::char('2')));
+    assert_eq!(
+        wiz.take_outcome(),
+        Some(WizardOutcome::Submitted(String::from("Anthropic")))
+    );
+
+    // Regression test: `/model` wizard must visibly render in humble-stack mode (panels hidden)
+    let mut app = AppWidget::new("/work", false, false, Some("፧"));
+    app.wizard = Some(WizardWidget::choose(
+        "model_provider",
+        "AI Model Setup (1/3)",
+        "Choose provider:",
+        vec![String::from("OpenAI"), String::from("Anthropic"), String::from("Gemini")],
+    ));
+    let mut host = Host::new(app, HostHandle::new());
+    let _ = host.run_frame(80, 24);
+    let buf = host.last_buffer();
+    let mut screen = String::new();
+    for y in 0..buf.height {
+        for x in 0..buf.width {
+            screen.push_str(&buf.get(x as i32, y as i32).grapheme);
+        }
+        screen.push('\n');
+    }
+    assert!(buf.height >= 14, "wizard must expand humble-stack height, got {}", buf.height);
+    assert!(screen.contains("AI Model Setup (1/3)"), "wizard title missing:\n{screen}");
+    assert!(screen.contains("OpenAI"), "wizard options missing:\n{screen}");
+}

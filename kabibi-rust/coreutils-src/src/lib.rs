@@ -11,34 +11,50 @@ pub use ctx::{CoreutilCtx, CoreutilExit, CtxStderr, CtxStdin, CtxStdout, VarErro
 
 /// Returns the list of in-process coreutil command names supported by this crate.
 pub const SUPPORTED_COMMANDS: &[&str] = &[
-    "echo", "pwd", "env", "basename", "dirname", "cat", "head", "tail", "wc", "ls", "mkdir", "rm",
-    "cp", "mv", "touch", "tr", "grep", "sort", "uniq", "cut",
+    "echo", "pwd", "env", "tty", "basename", "dirname", "cat", "head", "tail", "wc", "ls", "mkdir",
+    "rm", "cp", "mv", "touch", "tr", "grep", "sort", "uniq", "cut",
 ];
 
 /// Dispatches an in-process coreutil command by name, returning `Some(exit_code)` if handled.
-pub fn dispatch(name: &str, argv: &[String]) -> Option<i32> {
+pub fn dispatch(ctx: &CoreutilCtx, name: &str, argv: &[String]) -> Option<i32> {
     match name {
         "echo" => Some(cmd_echo(argv)),
         "pwd" => Some(cmd_pwd()),
         "env" => Some(cmd_env(argv)),
+        "tty" => Some(cmd_tty(ctx, argv)),
         "basename" => Some(cmd_basename(argv)),
         "dirname" => Some(cmd_dirname(argv)),
-        "cat" => Some(cmd_cat(argv)),
-        "head" => Some(cmd_head(argv)),
-        "tail" => Some(cmd_tail(argv)),
-        "wc" => Some(cmd_wc(argv)),
-        "ls" => Some(cmd_ls(argv)),
+        "cat" => Some(cmd_cat(ctx, argv)),
+        "head" => Some(cmd_head(ctx, argv)),
+        "tail" => Some(cmd_tail(ctx, argv)),
+        "wc" => Some(cmd_wc(ctx, argv)),
+        "ls" => Some(cmd_ls(ctx, argv)),
         "mkdir" => Some(cmd_mkdir(argv)),
         "rm" => Some(cmd_rm(argv)),
         "cp" => Some(cmd_cp(argv)),
         "mv" => Some(cmd_mv(argv)),
         "touch" => Some(cmd_touch(argv)),
-        "tr" => Some(cmd_tr(argv)),
-        "grep" => Some(cmd_grep(argv)),
-        "sort" => Some(cmd_sort(argv)),
-        "uniq" => Some(cmd_uniq(argv)),
-        "cut" => Some(cmd_cut(argv)),
+        "tr" => Some(cmd_tr(ctx, argv)),
+        "grep" => Some(cmd_grep(ctx, argv)),
+        "sort" => Some(cmd_sort(ctx, argv)),
+        "uniq" => Some(cmd_uniq(ctx, argv)),
+        "cut" => Some(cmd_cut(ctx, argv)),
         _ => None,
+    }
+}
+
+fn cmd_tty(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    let silent = argv.iter().any(|a| a == "-s" || a == "--silent" || a == "--quiet");
+    if ctx.stdin_is_tty() {
+        if !silent {
+            println!("/dev/tty");
+        }
+        0
+    } else {
+        if !silent {
+            println!("not a tty");
+        }
+        1
     }
 }
 
@@ -151,12 +167,21 @@ fn cmd_dirname(argv: &[String]) -> i32 {
     0
 }
 
-fn cmd_cat(argv: &[String]) -> i32 {
+fn cmd_cat(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     if argv.is_empty() {
+        let input = ctx.read_stdin_string();
+        if !input.is_empty() {
+            print!("{input}");
+        }
         return 0;
     }
     let mut status = 0;
     for path in argv {
+        if path == "-" {
+            let input = ctx.read_stdin_string();
+            print!("{input}");
+            continue;
+        }
         let full = resolve_path(path);
         match std::fs::read_to_string(&full) {
             Ok(content) => print!("{content}"),
@@ -169,7 +194,7 @@ fn cmd_cat(argv: &[String]) -> i32 {
     status
 }
 
-fn cmd_head(argv: &[String]) -> i32 {
+fn cmd_head(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     let mut count = 10usize;
     let mut idx = 0usize;
     if argv.get(0).map(|s| s.as_str()) == Some("-n") {
@@ -179,6 +204,13 @@ fn cmd_head(argv: &[String]) -> i32 {
                 idx = 2;
             }
         }
+    }
+    if idx >= argv.len() {
+        let content = ctx.read_stdin_string();
+        for line in content.lines().take(count) {
+            println!("{line}");
+        }
+        return 0;
     }
     let mut status = 0;
     for path in &argv[idx..] {
@@ -198,7 +230,7 @@ fn cmd_head(argv: &[String]) -> i32 {
     status
 }
 
-fn cmd_tail(argv: &[String]) -> i32 {
+fn cmd_tail(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     let mut count = 10usize;
     let mut idx = 0usize;
     if argv.get(0).map(|s| s.as_str()) == Some("-n") {
@@ -208,6 +240,15 @@ fn cmd_tail(argv: &[String]) -> i32 {
                 idx = 2;
             }
         }
+    }
+    if idx >= argv.len() {
+        let content = ctx.read_stdin_string();
+        let lines: Vec<&str> = content.lines().collect();
+        let start = lines.len().saturating_sub(count);
+        for line in &lines[start..] {
+            println!("{line}");
+        }
+        return 0;
     }
     let mut status = 0;
     for path in &argv[idx..] {
@@ -229,12 +270,24 @@ fn cmd_tail(argv: &[String]) -> i32 {
     status
 }
 
-fn cmd_wc(argv: &[String]) -> i32 {
+fn cmd_wc(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     let mut lines_only = false;
     let mut idx = 0usize;
     if argv.first().map(|s| s.as_str()) == Some("-l") {
         lines_only = true;
         idx = 1;
+    }
+    if idx >= argv.len() {
+        let content = ctx.read_stdin_string();
+        let line_count = content.lines().count();
+        if lines_only {
+            println!("{line_count}");
+        } else {
+            let word_count = content.split_whitespace().count();
+            let byte_count = content.len();
+            println!("{line_count} {word_count} {byte_count}");
+        }
+        return 0;
     }
     let mut status = 0;
     for path in &argv[idx..] {
@@ -259,37 +312,116 @@ fn cmd_wc(argv: &[String]) -> i32 {
     status
 }
 
-fn cmd_ls(argv: &[String]) -> i32 {
+fn cmd_ls(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     let mut show_all = false;
+    let mut long_fmt = false;
+    let mut one_per_line = false;
+    let mut color_override: Option<bool> = None;
     let mut targets: Vec<&str> = Vec::new();
     for arg in argv {
-        if arg == "-a" || arg == "-la" || arg == "-al" {
-            show_all = true;
-        } else if !arg.starts_with('-') {
+        if arg == "--color=always" || arg == "--color" {
+            color_override = Some(true);
+        } else if arg == "--color=never" {
+            color_override = Some(false);
+        } else if arg == "--color=auto" {
+            color_override = None;
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'a' | 'A' => show_all = true,
+                    'l' => long_fmt = true,
+                    '1' => one_per_line = true,
+                    _ => {}
+                }
+            }
+        } else {
             targets.push(arg.as_str());
         }
     }
     if targets.is_empty() {
         targets.push(".");
     }
+    let colorize = color_override.unwrap_or_else(|| ctx.should_colorize());
+    let term_w = ctx.term_cols();
+    let multi_col = !long_fmt && !one_per_line && ctx.stdout_is_tty();
+
     let mut status = 0;
     for target in targets {
         let full = resolve_path(target);
         match std::fs::read_dir(&full) {
             Ok(entries) => {
-                let mut names: Vec<String> = Vec::new();
+                // (name, is_dir, is_exec, size)
+                let mut items: Vec<(String, bool, bool, u64)> = Vec::new();
                 for entry in entries {
                     if let Ok(entry) = entry {
                         let name = entry.file_name().to_string_lossy().into_owned();
                         if !show_all && name.starts_with('.') {
                             continue;
                         }
-                        names.push(name);
+                        let meta = entry.metadata().ok();
+                        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let is_exec = !is_dir
+                            && (name.ends_with(".sh")
+                                || name.ends_with(".exe")
+                                || name.ends_with(".bat"));
+                        items.push((name, is_dir, is_exec, size));
                     }
                 }
-                names.sort();
-                for name in names {
-                    println!("{name}");
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let fmt_name = |name: &str, is_dir: bool, is_exec: bool| -> String {
+                    if !colorize {
+                        return name.to_string();
+                    }
+                    if is_dir {
+                        format!("\x1b[1;34m{name}\x1b[0m")
+                    } else if is_exec {
+                        format!("\x1b[1;32m{name}\x1b[0m")
+                    } else {
+                        name.to_string()
+                    }
+                };
+
+                if long_fmt {
+                    for (name, is_dir, is_exec, size) in &items {
+                        let perm = if *is_dir {
+                            "drwxr-xr-x"
+                        } else if *is_exec {
+                            "-rwxr-xr-x"
+                        } else {
+                            "-rw-r--r--"
+                        };
+                        let shown = fmt_name(name, *is_dir, *is_exec);
+                        println!("{perm} {size:>8} {shown}");
+                    }
+                } else if multi_col && !items.is_empty() {
+                    let max_len = items.iter().map(|i| i.0.chars().count()).max().unwrap_or(1);
+                    let col_w = max_len + 2;
+                    let cols = (term_w / col_w).max(1);
+                    let rows = items.len().div_ceil(cols);
+                    for r in 0..rows {
+                        let mut line = String::new();
+                        for c in 0..cols {
+                            let idx = c * rows + r;
+                            if idx >= items.len() {
+                                continue;
+                            }
+                            let (name, is_dir, is_exec, _) = &items[idx];
+                            line.push_str(&fmt_name(name, *is_dir, *is_exec));
+                            if c + 1 < cols && (c + 1) * rows + r < items.len() {
+                                let pad = col_w.saturating_sub(name.chars().count());
+                                for _ in 0..pad {
+                                    line.push(' ');
+                                }
+                            }
+                        }
+                        println!("{line}");
+                    }
+                } else {
+                    for (name, is_dir, is_exec, _) in &items {
+                        println!("{}", fmt_name(name, *is_dir, *is_exec));
+                    }
                 }
             }
             Err(e) => {
@@ -453,15 +585,20 @@ fn cmd_touch(argv: &[String]) -> i32 {
     status
 }
 
-fn cmd_tr(argv: &[String]) -> i32 {
-    if argv.len() < 3 {
-        eprintln!("tr: usage: tr <from> <to> <text>");
+fn cmd_tr(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    if argv.len() < 2 {
+        eprintln!("tr: usage: tr <from> <to> [text]");
         return 1;
     }
     let from: Vec<char> = argv[0].chars().collect();
     let to: Vec<char> = argv[1].chars().collect();
+    let input = if let Some(inline) = argv.get(2) {
+        inline.clone()
+    } else {
+        ctx.read_stdin_string()
+    };
     let mut out = String::new();
-    for ch in argv[2].chars() {
+    for ch in input.chars() {
         if let Some(pos) = from.iter().position(|&c| c == ch) {
             if let Some(&rep) = to.get(pos).or_else(|| to.last()) {
                 out.push(rep);
@@ -470,24 +607,109 @@ fn cmd_tr(argv: &[String]) -> i32 {
         }
         out.push(ch);
     }
-    println!("{out}");
+    if argv.len() >= 3 {
+        println!("{out}");
+    } else {
+        print!("{out}");
+    }
     0
 }
 
-fn cmd_grep(argv: &[String]) -> i32 {
-    if argv.len() < 2 {
-        eprintln!("grep: usage: grep <pattern> <file...>");
-        return 2;
+fn highlight_grep_line(line: &str, pattern: &str, ignore_case: bool, colorize: bool) -> Option<String> {
+    if pattern.is_empty() {
+        return Some(line.to_string());
     }
-    let pattern = &argv[0];
+    if !ignore_case {
+        if !line.contains(pattern) {
+            return None;
+        }
+        if !colorize {
+            return Some(line.to_string());
+        }
+        let highlighted = line.replace(pattern, &format!("\x1b[1;31m{pattern}\x1b[0m"));
+        return Some(highlighted);
+    }
+    let low_line = line.to_lowercase();
+    let low_pat = pattern.to_lowercase();
+    if !low_line.contains(&low_pat) {
+        return None;
+    }
+    if !colorize {
+        return Some(line.to_string());
+    }
+    // Highlight case-insensitive matches when byte lengths match
+    if low_line.len() == line.len() {
+        let mut out = String::with_capacity(line.len() + 16);
+        let mut pos = 0usize;
+        while let Some(rel) = low_line[pos..].find(&low_pat) {
+            let start = pos + rel;
+            let end = start + low_pat.len();
+            out.push_str(&line[pos..start]);
+            out.push_str("\x1b[1;31m");
+            out.push_str(&line[start..end]);
+            out.push_str("\x1b[0m");
+            pos = end;
+        }
+        out.push_str(&line[pos..]);
+        Some(out)
+    } else {
+        Some(line.to_string())
+    }
+}
+
+fn cmd_grep(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    let mut ignore_case = false;
+    let mut line_numbers = false;
+    let mut color_override: Option<bool> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in argv {
+        if arg == "--color=always" || arg == "--color" {
+            color_override = Some(true);
+        } else if arg == "--color=never" {
+            color_override = Some(false);
+        } else if arg == "--color=auto" {
+            color_override = None;
+        } else if arg == "-i" {
+            ignore_case = true;
+        } else if arg == "-n" {
+            line_numbers = true;
+        } else {
+            positional.push(arg.as_str());
+        }
+    }
+    let Some(&pattern) = positional.first() else {
+        eprintln!("grep: usage: grep [-i] [-n] [--color=auto|always|never] <pattern> [file...]");
+        return 2;
+    };
+    let colorize = color_override.unwrap_or_else(|| ctx.should_colorize());
     let mut matched = false;
-    for path in &argv[1..] {
+    if positional.len() == 1 {
+        let content = ctx.read_stdin_string();
+        for (idx, line) in content.lines().enumerate() {
+            if let Some(out) = highlight_grep_line(line, pattern, ignore_case, colorize) {
+                if line_numbers {
+                    println!("{}:{out}", idx + 1);
+                } else {
+                    println!("{out}");
+                }
+                matched = true;
+            }
+        }
+        return if matched { 0 } else { 1 };
+    }
+    let multi = positional.len() > 2;
+    for &path in &positional[1..] {
         let full = resolve_path(path);
         match std::fs::read_to_string(&full) {
             Ok(content) => {
-                for line in content.lines() {
-                    if line.contains(pattern.as_str()) {
-                        println!("{line}");
+                for (idx, line) in content.lines().enumerate() {
+                    if let Some(out) = highlight_grep_line(line, pattern, ignore_case, colorize) {
+                        match (multi, line_numbers) {
+                            (true, true) => println!("{path}:{}:{out}", idx + 1),
+                            (true, false) => println!("{path}:{out}"),
+                            (false, true) => println!("{}:{out}", idx + 1),
+                            (false, false) => println!("{out}"),
+                        }
                         matched = true;
                     }
                 }
@@ -501,7 +723,7 @@ fn cmd_grep(argv: &[String]) -> i32 {
     if matched { 0 } else { 1 }
 }
 
-fn cmd_sort(argv: &[String]) -> i32 {
+fn cmd_sort(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     let mut reverse = false;
     let mut files: Vec<&str> = Vec::new();
     for arg in argv {
@@ -512,17 +734,23 @@ fn cmd_sort(argv: &[String]) -> i32 {
         }
     }
     let mut all_lines: Vec<String> = Vec::new();
-    for path in files {
-        let full = resolve_path(path);
-        match std::fs::read_to_string(&full) {
-            Ok(content) => {
-                for line in content.lines() {
-                    all_lines.push(line.to_string());
+    if files.is_empty() {
+        for line in ctx.read_stdin_string().lines() {
+            all_lines.push(line.to_string());
+        }
+    } else {
+        for path in files {
+            let full = resolve_path(path);
+            match std::fs::read_to_string(&full) {
+                Ok(content) => {
+                    for line in content.lines() {
+                        all_lines.push(line.to_string());
+                    }
                 }
-            }
-            Err(e) => {
-                eprintln!("sort: {path}: {e:?}");
-                return 1;
+                Err(e) => {
+                    eprintln!("sort: {path}: {e:?}");
+                    return 1;
+                }
             }
         }
     }
@@ -536,30 +764,30 @@ fn cmd_sort(argv: &[String]) -> i32 {
     0
 }
 
-fn cmd_uniq(argv: &[String]) -> i32 {
-    let Some(path) = argv.first() else {
-        return 0;
-    };
-    let full = resolve_path(path);
-    match std::fs::read_to_string(&full) {
-        Ok(content) => {
-            let mut prev: Option<&str> = None;
-            for line in content.lines() {
-                if prev != Some(line) {
-                    println!("{line}");
-                    prev = Some(line);
-                }
+fn cmd_uniq(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
+    let content = if let Some(path) = argv.first() {
+        let full = resolve_path(path);
+        match std::fs::read_to_string(&full) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("uniq: {path}: {e:?}");
+                return 1;
             }
-            0
         }
-        Err(e) => {
-            eprintln!("uniq: {path}: {e:?}");
-            1
+    } else {
+        ctx.read_stdin_string()
+    };
+    let mut prev: Option<&str> = None;
+    for line in content.lines() {
+        if prev != Some(line) {
+            println!("{line}");
+            prev = Some(line);
         }
     }
+    0
 }
 
-fn cmd_cut(argv: &[String]) -> i32 {
+fn cmd_cut(ctx: &CoreutilCtx, argv: &[String]) -> i32 {
     let mut delim = '\t';
     let mut field = 1usize;
     let mut idx = 0usize;
@@ -577,6 +805,13 @@ fn cmd_cut(argv: &[String]) -> i32 {
         } else {
             break;
         }
+    }
+    if idx >= argv.len() {
+        for line in ctx.read_stdin_string().lines() {
+            let piece = line.split(delim).nth(field - 1).unwrap_or("");
+            println!("{piece}");
+        }
+        return 0;
     }
     let mut status = 0;
     for path in &argv[idx..] {

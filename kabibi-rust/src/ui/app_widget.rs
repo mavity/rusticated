@@ -11,11 +11,13 @@ use crate::ui::dualpane::DualPaneWidget;
 use crate::ui::filepane::{PaneAction, PaneEntry};
 use crate::ui::git_commit_editor::{CommitEditorOutcome, GitCommitEditor};
 use crate::ui::git_navigator::GitNavAction;
+use crate::ui::pager::PagerWidget;
 use crate::ui::shell_widget::{BlockKind, BlockStatus, ShellAction, ShellWidget};
 use crate::ui::terminal::{CellBuf, Rect, Terminal};
 use crate::ui::widget::{
     Constraints, Event, KeyCode, RenderContext, Size, Widget, ansi_frame,
 };
+use crate::ui::wizard::{WizardOutcome, WizardWidget};
 
 const DEFAULT_PANEL_GAP_ROWS: usize = 6;
 
@@ -63,6 +65,7 @@ pub enum AppEffect {
     },
     SaveEditor,
     SaveAndCloseEditor,
+    WizardCompleted { tag: String, value: String },
 }
 
 /// Composite root UI coordinator implementing `ui::Widget`.
@@ -74,6 +77,8 @@ pub struct AppWidget {
     pub show_hidden: bool,
     pub full_screen_claimed: bool,
     pub dialog: Option<ModalDialog>,
+    pub wizard: Option<WizardWidget>,
+    pub pager: Option<PagerWidget>,
     pub editor: Option<Editor>,
     pub commit_editor: Option<GitCommitEditor>,
     pub disable_ai: bool,
@@ -92,6 +97,8 @@ impl AppWidget {
             show_hidden: true,
             full_screen_claimed: false,
             dialog: None,
+            wizard: None,
+            pager: None,
             editor: None,
             commit_editor: None,
             disable_ai,
@@ -511,6 +518,7 @@ impl Widget for AppWidget {
         let max_h = if c.max_h > 0 { c.max_h } else { 24 };
         if self.editor.is_some()
             || self.commit_editor.is_some()
+            || self.pager.is_some()
             || self.panels_visible
             || self.full_screen_claimed
         {
@@ -520,6 +528,11 @@ impl Widget for AppWidget {
             let shell_sz = self.shell.measure(c);
             let dlg_sz = dlg.measure(Constraints { max_w, max_h });
             let h = shell_sz.h.max(dlg_sz.h + 3).min(max_h);
+            return Size { w: max_w, h };
+        }
+        if self.wizard.is_some() {
+            let shell_sz = self.shell.measure(c);
+            let h = shell_sz.h.max(14).min(max_h);
             return Size { w: max_w, h };
         }
         self.shell.measure(c)
@@ -532,12 +545,15 @@ impl Widget for AppWidget {
         if let Some(ce) = self.commit_editor.as_mut() {
             return ce.render(r, &ctx.for_child(true));
         }
+        if let Some(pg) = self.pager.as_mut() {
+            return pg.render(r, &ctx.for_child(true));
+        }
 
         let w = r.w.max(1) as usize;
         let h = r.h.max(1) as usize;
-        let has_dialog = self.dialog.is_some();
+        let has_overlay = self.dialog.is_some() || self.wizard.is_some();
 
-        let shell_ansi = self.shell.render(r, &ctx.for_child(!has_dialog));
+        let shell_ansi = self.shell.render(r, &ctx.for_child(!has_overlay));
         let (shell_frame, mut cursor, shell_h) =
             self.compositor.render_ansi_for_composition(&shell_ansi, w, h);
 
@@ -562,6 +578,14 @@ impl Widget for AppWidget {
                 }
             }
         }
+        if self.wizard.is_some() && shell_buf.width > 0 && shell_buf.height > 0 {
+            let needed_h = h.min(14);
+            if !self.panels_visible && shell_buf.height < needed_h {
+                let mut expanded = CellBuf::new(shell_buf.width, needed_h);
+                expanded.blit(&shell_buf, 0, 0);
+                shell_buf = expanded;
+            }
+        }
 
         if self.panels_visible && w > 0 && h > 0 {
             let (panel_h, _) = self.compute_panel_height(w, h);
@@ -574,7 +598,7 @@ impl Widget for AppWidget {
                 };
                 let panel_ansi = self
                     .panels
-                    .render(panel_rect, &ctx.for_child(!has_dialog));
+                    .render(panel_rect, &ctx.for_child(!has_overlay));
                 ctx.composite_ansi(&mut shell_buf, &mut self.compositor, panel_rect, &panel_ansi);
             }
         }
@@ -603,6 +627,15 @@ impl Widget for AppWidget {
                     &ctx.for_child(true),
                 );
                 cursor = ctx.composite_ansi(&mut shell_buf, &mut self.compositor, dlg_rect, &dlg_ansi);
+            }
+        }
+
+        if let Some(wiz) = self.wizard.as_ref() {
+            if shell_buf.width > 0 && shell_buf.height > 0 {
+                let sw = shell_buf.width;
+                let sh = shell_buf.height;
+                wiz.render_overlay(&mut shell_buf, sw, sh);
+                cursor.visible = false;
             }
         }
 
@@ -662,6 +695,34 @@ impl Widget for AppWidget {
                         parent_oid,
                         file_path,
                     });
+                }
+            }
+            return true;
+        }
+
+        // 1c. Full-screen `--More--` pager overlay
+        if let Some(pg) = self.pager.as_mut() {
+            pg.handle_event(ev);
+            if pg.closed {
+                self.pager = None;
+            }
+            return true;
+        }
+
+        // 1d. Wizard onboarding overlay
+        if let Some(wiz) = self.wizard.as_mut() {
+            wiz.handle_event(ev);
+            if let Some(outcome) = wiz.take_outcome() {
+                let tag = wiz.tag.clone();
+                self.wizard = None;
+                match outcome {
+                    WizardOutcome::Submitted(value) => {
+                        self.pending_effects
+                            .push(AppEffect::WizardCompleted { tag, value });
+                    }
+                    WizardOutcome::Cancelled => {
+                        self.on_shell_command_finished();
+                    }
                 }
             }
             return true;

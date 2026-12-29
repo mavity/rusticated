@@ -291,6 +291,46 @@ async fn run_find_files(
     out
 }
 
+fn build_coreutil_env(cwd: &str, cols: usize, rows: usize) -> std::collections::HashMap<String, String> {
+    let mut env = std::collections::HashMap::new();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "USERNAME",
+        "USERPROFILE",
+        "SHELL",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "LS_COLORS",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(String::from(key), val);
+        }
+    }
+    env.insert(String::from("PWD"), cwd.to_string());
+    env.entry(String::from("TERM"))
+        .or_insert_with(|| String::from("xterm-256color"));
+    env.entry(String::from("COLORTERM"))
+        .or_insert_with(|| String::from("truecolor"));
+    env.insert(String::from("COLUMNS"), cols.max(1).to_string());
+    env.insert(String::from("LINES"), rows.max(1).to_string());
+    env
+}
+
 async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let _raw_guard = RawModeGuard::new();
 
@@ -315,11 +355,15 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
 
     let mut host = Host::new(app_widget, handle);
     let mut shell_session = ShellSession::new();
+    shell_session.set_terminal_size(width as usize, height as usize);
     let mut jobs = JobTable::new();
     let mut active_block_id: Option<u64> = None;
     let mut active_sentinel = String::new();
     let mut active_cmd_text = String::new();
+    let mut interrupt_sent = false;
     let mut ai_config = ai::ModelConfig::default();
+    let mut wizard_provider = String::new();
+    let mut wizard_model = String::new();
     let mut ai_history: Vec<(String, String)> = Vec::new();
     let mut completion_gen: u64 = 0;
 
@@ -333,38 +377,57 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
         let mut needs_redraw = false;
 
         if let Some(block_id) = active_block_id {
-            // Active shell command running: race stdin and streaming shell output.
-            let mut line_buf: Vec<String> = Vec::new();
+            // Active shell command running: race stdin, live resize, and raw streaming output.
+            let mut raw_chunk = String::new();
             let in_buf = Vec::with_capacity(256);
             let step = std::rt::select(
-                input.read(in_buf),
-                shell_session.poll_output(&active_sentinel, &mut line_buf),
+                std::rt::select(input.read(in_buf), size_stream.next()),
+                shell_session.poll_raw_chunk(&active_sentinel, &mut raw_chunk),
             )
             .await;
 
             match step {
-                std::rt::Either::Left((Ok(0), _)) | std::rt::Either::Left((Err(_), _)) => break,
-                std::rt::Either::Left((Ok(n), buf)) => {
-                    for ev in decode_events(&buf[..n]) {
-                        if host.handle_event(&ev) {
-                            needs_redraw = true;
+                std::rt::Either::Left(std::rt::Either::Left((Ok(0), _)))
+                | std::rt::Either::Left(std::rt::Either::Left((Err(_), _))) => break,
+                std::rt::Either::Left(std::rt::Either::Left((Ok(n), buf))) => {
+                    let raw_slice = &buf[..n];
+                    let events = decode_events(raw_slice);
+                    let mut intercepted = false;
+                    for ev in &events {
+                        if let ui::Event::Key(ke) = ev {
+                            if ke.mods.ctrl
+                                && !ke.mods.alt
+                                && matches!(ke.code, ui::KeyCode::Char('c' | 'b' | 'q'))
+                            {
+                                if host.handle_event(ev) {
+                                    needs_redraw = true;
+                                }
+                                intercepted = true;
+                            }
                         }
                     }
+                    if !intercepted {
+                        let _ = shell_session.send_input(raw_slice).await;
+                    }
+                }
+                std::rt::Either::Left(std::rt::Either::Right((nw, nh))) => {
+                    width = nw;
+                    height = nh;
+                    shell_session.set_terminal_size(width as usize, height as usize);
+                    needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Output) => {
-                    for line in line_buf {
-                        host.root.shell.append_output(block_id, &line);
-                        host.root.shell.append_output(block_id, "\n");
+                    if !raw_chunk.is_empty() {
+                        host.root.shell.append_output(block_id, &raw_chunk);
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Done {
                     exit_code,
                     cwd: new_cwd,
                 }) => {
-                    for line in line_buf {
-                        host.root.shell.append_output(block_id, &line);
-                        host.root.shell.append_output(block_id, "\n");
+                    if !raw_chunk.is_empty() {
+                        host.root.shell.append_output(block_id, &raw_chunk);
                     }
                     host.root.shell.finish_block(block_id, exit_code);
                     host.root.shell.running = false;
@@ -379,6 +442,9 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Eof) => {
+                    if !raw_chunk.is_empty() {
+                        host.root.shell.append_output(block_id, &raw_chunk);
+                    }
                     host.root.shell.finish_block(block_id, 1);
                     host.root.shell.running = false;
                     active_block_id = None;
@@ -404,6 +470,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 std::rt::Either::Right((nw, nh)) => {
                     width = nw;
                     height = nh;
+                    shell_session.set_terminal_size(width as usize, height as usize);
                     needs_redraw = true;
                 }
             }
@@ -418,23 +485,43 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     should_quit = true;
                 }
                 AppEffect::InterruptShell => {
-                    if let Some(bid) = active_block_id.take() {
-                        shell_session = ShellSession::new();
-                        active_sentinel.clear();
-                        host.root.shell.append_output(bid, "^C\n");
-                        host.root.shell.finish_block(bid, 130);
-                        host.root.shell.running = false;
+                    if let Some(bid) = active_block_id {
+                        if !interrupt_sent && shell_session.send_input(b"\x03").await {
+                            interrupt_sent = true;
+                            host.root.shell.append_output(bid, "^C\n");
+                        } else {
+                            active_block_id = None;
+                            interrupt_sent = false;
+                            shell_session = ShellSession::new();
+                            shell_session.set_terminal_size(width as usize, height as usize);
+                            active_sentinel.clear();
+                            host.root.shell.append_output(bid, "^C [terminated]\n");
+                            host.root.shell.finish_block(bid, 130);
+                            host.root.shell.running = false;
+                            host.root.on_shell_command_finished();
+                        }
                     } else {
                         host.root.shell.input.reset();
                     }
                 }
                 AppEffect::EjectShellBackground => {
                     if let Some(bid) = active_block_id.take() {
+                        interrupt_sent = false;
+                        let captured: Vec<String> = host
+                            .root
+                            .shell
+                            .blocks
+                            .iter()
+                            .find(|b| b.id == bid)
+                            .map(|b| b.output.lines().map(ToString::to_string).collect())
+                            .unwrap_or_default();
                         let jid = jobs.eject(
                             active_cmd_text.clone(),
                             host.root.shell.cwd.clone(),
-                            Vec::new(),
+                            captured,
                         );
+                        shell_session = ShellSession::new();
+                        shell_session.set_terminal_size(width as usize, height as usize);
                         active_sentinel.clear();
                         host.root.shell.append_output(
                             bid,
@@ -442,6 +529,64 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         );
                         host.root.shell.finish_block(bid, 0);
                         host.root.shell.running = false;
+                        host.root.on_shell_command_finished();
+                    }
+                }
+                AppEffect::WizardCompleted { tag, value } => {
+                    match tag.as_str() {
+                        "model_provider" => {
+                            wizard_provider = value.to_lowercase();
+                            let default_model = match wizard_provider.as_str() {
+                                "anthropic" => "claude-3-7-sonnet-latest",
+                                "gemini" => "gemini-2.5-pro",
+                                _ => "gpt-4o",
+                            };
+                            host.root.wizard = Some(ui::wizard::WizardWidget::text(
+                                "model_name",
+                                "AI Model Setup (2/3)",
+                                format!("Enter model name for {wizard_provider}:"),
+                                default_model,
+                                default_model,
+                            ));
+                        }
+                        "model_name" => {
+                            wizard_model = value;
+                            host.root.wizard = Some(ui::wizard::WizardWidget::secret(
+                                "model_apikey",
+                                "AI Model Setup (3/3)",
+                                format!("Enter API key for {wizard_provider}/{wizard_model}:"),
+                                "sk-...",
+                            ));
+                        }
+                        "model_apikey" => {
+                            let endpoint = match wizard_provider.as_str() {
+                                "anthropic" => "https://api.anthropic.com/v1/messages",
+                                "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+                                _ => "https://api.openai.com/v1/chat/completions",
+                            };
+                            let cmd = format!("{wizard_provider} {wizard_model} {endpoint} {value}");
+                            let bid = host.root.shell.push_block(
+                                BlockKind::Command,
+                                "/model",
+                                BlockStatus::Active,
+                            );
+                            match ai::ModelConfig::parse_command(&cmd) {
+                                Ok(cfg) => {
+                                    ai_config = cfg;
+                                    host.root.shell.append_output(
+                                        bid,
+                                        &format!("Model configured: {}\n", ai_config.summary()),
+                                    );
+                                    host.root.shell.finish_block(bid, 0);
+                                }
+                                Err(e) => {
+                                    host.root.shell.append_output(bid, &format!("{e}\n"));
+                                    host.root.shell.finish_block(bid, 1);
+                                }
+                            }
+                            host.root.on_shell_command_finished();
+                        }
+                        _ => {}
                     }
                 }
                 AppEffect::RequestCompletion => {
@@ -760,21 +905,30 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         continue;
                     }
                     if line.starts_with("/model") {
+                        let args = line.strip_prefix("/model").unwrap_or("").trim();
+                        if args.is_empty() {
+                            host.root.wizard = Some(ui::wizard::WizardWidget::choose(
+                                "model_provider",
+                                "AI Model Setup (1/3)",
+                                format!("Current: {} — choose provider:", ai_config.summary()),
+                                vec![
+                                    String::from("OpenAI"),
+                                    String::from("Anthropic"),
+                                    String::from("Gemini"),
+                                ],
+                            ));
+                            continue;
+                        }
                         let bid = host
                             .root
                             .shell
                             .push_block(BlockKind::Command, &line, BlockStatus::Active);
-                        let args = line.strip_prefix("/model").unwrap_or("").trim();
-                        let reply = if args.is_empty() {
-                            format!("Current model: {}", ai_config.summary())
-                        } else {
-                            match ai::ModelConfig::parse_command(args) {
-                                Ok(cfg) => {
-                                    ai_config = cfg;
-                                    format!("Model updated: {}", ai_config.summary())
-                                }
-                                Err(e) => e,
+                        let reply = match ai::ModelConfig::parse_command(args) {
+                            Ok(cfg) => {
+                                ai_config = cfg;
+                                format!("Model updated: {}", ai_config.summary())
                             }
+                            Err(e) => e,
                         };
                         host.root.shell.append_output(bid, &reply);
                         host.root.shell.append_output(bid, "\n");
@@ -805,57 +959,112 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         host.root.on_shell_command_finished();
                         continue;
                     }
-
-                    // 0. Try in-process lifted `gitoxide` (`git_builtin`) for simple `git ...` invocations.
-                    if let Some(git_args) = parse_simple_git_command(&line) {
-                        let bid = host.root.shell.push_block(
-                            BlockKind::Command,
-                            &line,
-                            BlockStatus::Active,
+                    if let Some(rest) = line.strip_prefix("/job ") {
+                        let bid = host
+                            .root
+                            .shell
+                            .push_block(BlockKind::Command, &line, BlockStatus::Active);
+                        if let Ok(jid) = rest.trim().parse::<u64>() {
+                            match jobs.read_output(jid) {
+                                Some((lines, status)) => {
+                                    let st = match status {
+                                        Some(c) => format!("exit {c}"),
+                                        None => String::from("running"),
+                                    };
+                                    host.root.shell.append_output(bid, &format!("[job #{jid} {st}]\n"));
+                                    for l in lines {
+                                        host.root.shell.append_output(bid, &l);
+                                        host.root.shell.append_output(bid, "\n");
+                                    }
+                                }
+                                None => host.root.shell.append_output(bid, &format!("unknown job #{jid}\n")),
+                            }
+                        } else {
+                            host.root.shell.append_output(bid, "usage: /job <id>\n");
+                        }
+                        host.root.shell.finish_block(bid, 0);
+                        host.root.on_shell_command_finished();
+                        continue;
+                    }
+                    if line == "/mount" || line.starts_with("/mount ") {
+                        let bid = host
+                            .root
+                            .shell
+                            .push_block(BlockKind::Command, &line, BlockStatus::Active);
+                        host.root.shell.append_output(
+                            bid,
+                            &format!("Workspace root mounted at {cwd_now} (strictly async PAL/VFS)\n"),
                         );
-                        let res = git_builtin::run_git(&cwd_now, &git_args).await;
-                        if !res.stdout.is_empty() {
-                            host.root.shell.append_output(bid, &res.stdout);
-                        }
-                        if !res.stderr.is_empty() {
-                            host.root.shell.append_output(bid, &res.stderr);
-                        }
-                        host.root.shell.finish_block(bid, res.exit_code);
-                        let ld = host.root.panels.left.dir.clone();
-                        let rd = host.root.panels.right.dir.clone();
-                        refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                        refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                        host.root.shell.finish_block(bid, 0);
+                        host.root.on_shell_command_finished();
+                        continue;
+                    }
+                    if line == "/download" || line.starts_with("/download ") {
+                        let bid = host
+                            .root
+                            .shell
+                            .push_block(BlockKind::Command, &line, BlockStatus::Active);
+                        host.root.shell.append_output(
+                            bid,
+                            &format!("Kabibi v{} (rust vegetable) — self-contained cross-platform binary.\n", cli::VERSION),
+                        );
+                        host.root.shell.finish_block(bid, 0);
+                        host.root.on_shell_command_finished();
+                        continue;
+                    }
+                    if line == "/update" {
+                        let bid = host
+                            .root
+                            .shell
+                            .push_block(BlockKind::Command, &line, BlockStatus::Active);
+                        host.root.shell.append_output(
+                            bid,
+                            &format!("Kabibi v{} (rust) is up to date.\n", cli::VERSION),
+                        );
+                        host.root.shell.finish_block(bid, 0);
                         host.root.on_shell_command_finished();
                         continue;
                     }
 
-                    // 1. Try in-process `rustast`-rewritten async coreutils first for simple commands.
-                    if let Some((name, args)) = coreutil_ctx::parse_simple_coreutil(&line) {
-                        let mut env = std::collections::HashMap::new();
-                        env.insert(String::from("PWD"), cwd_now.clone());
-                        let ctx =
-                            coreutil_ctx::CoreutilCtx::new(Vec::new(), cwd_now.clone(), env);
-                        if let Some(code) =
-                            coreutil_ctx::run_in_process(&ctx, &name, &args).await
-                        {
+                    // 0+1. Unified in-process pipeline runner for coreutils, `git_builtin`, and `more` pager.
+                    let env = build_coreutil_env(&cwd_now, width as usize, height as usize);
+                    if let Some(outcome) = coreutil_ctx::try_run_in_process_pipeline(
+                        &line,
+                        &cwd_now,
+                        &env,
+                        width as usize,
+                        height as usize,
+                        true,
+                    )
+                    .await
+                    {
+                        if outcome.page_output {
+                            host.root.pager = Some(ui::pager::PagerWidget::new(
+                                line.clone(),
+                                outcome.stdout,
+                            ));
+                        } else {
                             let bid = host.root.shell.push_block(
                                 BlockKind::Command,
                                 &line,
                                 BlockStatus::Active,
                             );
-                            let stdout_str =
-                                String::from_utf8_lossy(&ctx.take_stdout()).into_owned();
-                            let stderr_str =
-                                String::from_utf8_lossy(&ctx.take_stderr()).into_owned();
-                            if !stdout_str.is_empty() {
-                                host.root.shell.append_output(bid, &stdout_str);
+                            if !outcome.stdout.is_empty() {
+                                host.root.shell.append_output(bid, &outcome.stdout);
                             }
-                            if !stderr_str.is_empty() {
-                                host.root.shell.append_output(bid, &stderr_str);
+                            if !outcome.stderr.is_empty() {
+                                host.root.shell.append_output(bid, &outcome.stderr);
                             }
-                            host.root.shell.finish_block(bid, code);
-                            continue;
+                            host.root.shell.finish_block(bid, outcome.exit_code);
                         }
+                        if outcome.mutated_fs {
+                            let ld = host.root.panels.left.dir.clone();
+                            let rd = host.root.panels.right.dir.clone();
+                            refresh_pane_and_git(&mut host.root, 0, &ld).await;
+                            refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                        }
+                        host.root.on_shell_command_finished();
+                        continue;
                     }
 
                     // 2. Route via 3-way classifier: AI vs persistent `/bin/sh`.

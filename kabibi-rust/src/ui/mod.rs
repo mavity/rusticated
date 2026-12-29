@@ -8,6 +8,7 @@ pub mod filepane;
 pub mod git_commit_editor;
 pub mod git_navigator;
 pub mod host;
+pub mod pager;
 pub mod shell_widget;
 #[cfg(test)]
 mod snapshot_tests;
@@ -15,6 +16,7 @@ pub mod styles;
 pub mod terminal;
 pub mod widget;
 pub mod widgets;
+pub mod wizard;
 
 #[allow(unused_imports)]
 pub use app_widget::{AppEffect, AppWidget};

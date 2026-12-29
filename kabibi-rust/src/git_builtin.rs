@@ -2572,6 +2572,80 @@ async fn stat_for_file(path: &Path, fallback_len: u32) -> gix_index::entry::Stat
     }
 }
 
+/// Applies standard Git ANSI colorization for TTY output (`status`, `log`, `diff`, `show`).
+pub fn colorize_git_output(subcmd: &str, raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len() + 64);
+    for line in raw.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        match subcmd {
+            "diff" | "show" => {
+                if body.starts_with("+++ ") || body.starts_with("--- ") || body.starts_with("diff --git") {
+                    out.push_str("\x1b[1m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else if body.starts_with("@@") {
+                    out.push_str("\x1b[36m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else if body.starts_with('+') {
+                    out.push_str("\x1b[32m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else if body.starts_with('-') {
+                    out.push_str("\x1b[31m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(body);
+                }
+            }
+            "log" => {
+                if body.starts_with("commit ") {
+                    out.push_str("\x1b[33m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else if body.len() >= 8
+                    && body.as_bytes()[7] == b' '
+                    && body[..7].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    out.push_str("\x1b[33m");
+                    out.push_str(&body[..7]);
+                    out.push_str("\x1b[0m");
+                    out.push_str(&body[7..]);
+                } else {
+                    out.push_str(body);
+                }
+            }
+            "status" => {
+                if body.starts_with("?? ") || body.starts_with(" D ") || body.starts_with("D  ") {
+                    out.push_str("\x1b[31m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else if body.starts_with("A  ") || body.starts_with("M  ") {
+                    out.push_str("\x1b[32m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else if body.starts_with(" M ") || body.starts_with("MM ") {
+                    out.push_str("\x1b[33m");
+                    out.push_str(body);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(body);
+                }
+            }
+            _ => out.push_str(body),
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

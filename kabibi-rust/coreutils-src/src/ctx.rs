@@ -91,8 +91,8 @@ impl std::io::AsyncWrite for CtxStderr<'_> {
     }
 }
 
-/// Captured environment, working directory, arguments, and stdio streams for a single
-/// concurrent coreutil or subshell invocation.
+/// Captured environment, working directory, arguments, TTY metadata, and stdio streams
+/// for a single concurrent coreutil or subshell invocation.
 #[derive(Debug, Default)]
 pub struct CoreutilCtx {
     args: Vec<String>,
@@ -101,6 +101,11 @@ pub struct CoreutilCtx {
     stdin_buf: RefCell<Vec<u8>>,
     stdout_buf: RefCell<Vec<u8>>,
     stderr_buf: RefCell<Vec<u8>>,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    term_cols: usize,
+    term_rows: usize,
 }
 
 impl CoreutilCtx {
@@ -113,7 +118,64 @@ impl CoreutilCtx {
             stdin_buf: RefCell::new(Vec::new()),
             stdout_buf: RefCell::new(Vec::new()),
             stderr_buf: RefCell::new(Vec::new()),
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+            term_cols: 80,
+            term_rows: 24,
         }
+    }
+
+    /// Attaches logical TTY flags and terminal dimensions (mirroring Go `CommandTerminal` + `core.IO`).
+    pub fn with_tty(
+        mut self,
+        stdin_is_tty: bool,
+        stdout_is_tty: bool,
+        stderr_is_tty: bool,
+        term_cols: usize,
+        term_rows: usize,
+    ) -> Self {
+        self.stdin_is_tty = stdin_is_tty;
+        self.stdout_is_tty = stdout_is_tty;
+        self.stderr_is_tty = stderr_is_tty;
+        self.term_cols = term_cols.max(1);
+        self.term_rows = term_rows.max(1);
+        self
+    }
+
+    pub const fn stdin_is_tty(&self) -> bool {
+        self.stdin_is_tty
+    }
+
+    pub const fn stdout_is_tty(&self) -> bool {
+        self.stdout_is_tty
+    }
+
+    pub const fn stderr_is_tty(&self) -> bool {
+        self.stderr_is_tty
+    }
+
+    pub const fn term_cols(&self) -> usize {
+        if self.term_cols == 0 { 80 } else { self.term_cols }
+    }
+
+    pub const fn term_rows(&self) -> usize {
+        if self.term_rows == 0 { 24 } else { self.term_rows }
+    }
+
+    /// Returns `true` when stdout is a TTY and neither `NO_COLOR` nor `TERM=dumb` disables color.
+    pub fn should_colorize(&self) -> bool {
+        if !self.stdout_is_tty {
+            return false;
+        }
+        let env = self.env.borrow();
+        if env.get("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        if env.get("TERM").is_some_and(|v| v == "dumb") {
+            return false;
+        }
+        true
     }
 
     /// Creates an isolated child/subshell clone with independent mutable state.
@@ -125,6 +187,11 @@ impl CoreutilCtx {
             stdin_buf: RefCell::new(Vec::new()),
             stdout_buf: RefCell::new(Vec::new()),
             stderr_buf: RefCell::new(Vec::new()),
+            stdin_is_tty: self.stdin_is_tty,
+            stdout_is_tty: self.stdout_is_tty,
+            stderr_is_tty: self.stderr_is_tty,
+            term_cols: self.term_cols,
+            term_rows: self.term_rows,
         }
     }
 

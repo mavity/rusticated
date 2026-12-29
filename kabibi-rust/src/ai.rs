@@ -580,26 +580,31 @@ pub fn parse_tool_call(line: &str) -> Option<AiTool> {
 pub async fn execute_tool(tool: AiTool, cwd: &str, jobs: &mut JobTable) -> String {
     match tool {
         AiTool::Run { command } => {
-            if let Some((name, args)) = coreutil_ctx::parse_simple_coreutil(&command) {
-                let mut env = HashMap::new();
-                env.insert(String::from("PWD"), cwd.to_string());
-                let ctx = coreutil_ctx::CoreutilCtx::new(args.clone(), cwd.to_string(), env);
-                if let Some(code) = coreutil_ctx::run_in_process(&ctx, &name, &args).await {
-                    let out = String::from_utf8_lossy(&ctx.take_stdout()).into_owned();
-                    let err = String::from_utf8_lossy(&ctx.take_stderr()).into_owned();
-                    return format!(
-                        "[exit {code}] {}{}",
-                        out.trim_end(),
-                        if err.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n{err}")
-                        }
-                    );
-                }
+            let mut env = HashMap::new();
+            env.insert(String::from("PWD"), cwd.to_string());
+            if let Some(outcome) = coreutil_ctx::try_run_in_process_pipeline(
+                &command, cwd, &env, 80, 24, false,
+            )
+            .await
+            {
+                return format!(
+                    "[exit {}] {}{}",
+                    outcome.exit_code,
+                    outcome.stdout.trim_end(),
+                    if outcome.stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", outcome.stderr.trim_end())
+                    }
+                );
             }
-            let jid = jobs.eject(command.clone(), cwd.to_string(), Vec::new());
-            format!("[queued background job #{jid}: {command}]")
+            // Fallback: run via async `/bin/sh` and record output in `JobTable`
+            let mut sh = crate::shell::ShellSession::new();
+            let res = sh.execute(&command, cwd).await;
+            let jid = jobs.eject(command.clone(), cwd.to_string(), res.lines.clone());
+            jobs.mark_done(jid, res.exit_code);
+            let joined = res.lines.join("\n");
+            format!("[job #{jid} exit {}] {}", res.exit_code, joined.trim_end())
         }
         AiTool::RunRead { job_id } => match jobs.read_output(job_id) {
             Some((lines, status)) => {
