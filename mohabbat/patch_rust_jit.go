@@ -13,15 +13,17 @@ import (
 var rustastOverlayMu sync.Mutex
 
 // RustastOverlaySpec describes an upstream Rust crate hydrated into
-// `target/<Name>-upstream`, rewritten deterministically by `mohabbat/rustast`
-// (Async + Context + typed Exit wavefront + optional SSR rules), and flushed
-// into `mohabbat/rusticated-jit/<Name>`.
+// `target/<Name>-upstream` (or copied from local `SourceDir`), rewritten
+// deterministically by `mohabbat/rustast` (Async + Context + typed Exit wavefront
+// + optional SSR rules), and flushed into `mohabbat/rusticated-jit/<Name>`.
 type RustastOverlaySpec struct {
 	// Name identifies both `target/<Name>-upstream` and `mohabbat/rusticated-jit/<Name>`.
 	Name string
-	// RepoURL is the upstream Git URL to clone (shallow `--depth 1`).
+	// SourceDir is an optional local directory to stage from instead of cloning RepoURL.
+	SourceDir string
+	// RepoURL is the upstream Git URL to clone (shallow `--depth 1`) when SourceDir is empty.
 	RepoURL string
-	// Ref is the tag, branch, or commit to pin.
+	// Ref is the tag, branch, or commit to pin (or local version tag when SourceDir is set).
 	Ref string
 	// Sentinel is a relative path confirming the upstream checkout is valid.
 	Sentinel string
@@ -52,8 +54,11 @@ func ApplyRustastOverlay(ws string, spec RustastOverlaySpec, verbose bool) error
 	rustastOverlayMu.Lock()
 	defer rustastOverlayMu.Unlock()
 
-	if spec.Name == "" || spec.RepoURL == "" || spec.Ref == "" {
-		return fmt.Errorf("rustast overlay spec requires Name, RepoURL, and Ref")
+	if spec.Name == "" {
+		return fmt.Errorf("rustast overlay spec requires Name")
+	}
+	if spec.SourceDir == "" && (spec.RepoURL == "" || spec.Ref == "") {
+		return fmt.Errorf("rustast overlay spec %q requires either SourceDir or RepoURL+Ref", spec.Name)
 	}
 
 	dstDir := filepath.Join(ws, "mohabbat", jitDirName, spec.Name)
@@ -68,14 +73,27 @@ func ApplyRustastOverlay(ws string, spec RustastOverlaySpec, verbose bool) error
 		}
 	}
 
-	upstreamDir := filepath.Join(ws, "target", spec.Name+"-upstream")
-	if err := ensureRustastUpstream(upstreamDir, spec, verbose); err != nil {
-		return err
+	var upstreamDir string
+	if spec.SourceDir != "" {
+		upstreamDir = spec.SourceDir
+		if !filepath.IsAbs(upstreamDir) {
+			upstreamDir = filepath.Join(ws, upstreamDir)
+		}
+	} else {
+		upstreamDir = filepath.Join(ws, "target", spec.Name+"-upstream")
+		if err := ensureRustastUpstream(upstreamDir, spec, verbose); err != nil {
+			return err
+		}
 	}
 
 	files, err := loadRustastTree(upstreamDir)
 	if err != nil {
 		return fmt.Errorf("load %s upstream: %w", spec.Name, err)
+	}
+	// Ensure standalone single-crate overlays carry `[workspace]` so Cargo/rust-analyzer
+	// does not reject them as stray members of the enclosing repository workspace.
+	if rawToml, ok := files["Cargo.toml"]; ok && !strings.Contains(string(rawToml), "[workspace]") {
+		files["Cargo.toml"] = append(append([]byte(nil), rawToml...), []byte("\n[workspace]\n")...)
 	}
 
 	changed, err := flushJitFilesIfChanged(dstDir, files)
@@ -121,8 +139,11 @@ func ApplyRustastOverlay(ws string, spec RustastOverlaySpec, verbose bool) error
 	if spec.NoRewriteMain {
 		args = append(args, "--no-rewrite-main")
 	}
+	if verbose {
+		args = append(args, "--verbose")
+	}
 
-	cmd := exec.Command("cargo", args...)
+	cmd := rustCommand("cargo", args...)
 	cmd.Dir = ws
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("rustast rewrite failed for %s: %w\n%s", spec.Name, err, strings.TrimSpace(string(out)))
@@ -132,6 +153,128 @@ func ApplyRustastOverlay(ws string, spec RustastOverlaySpec, verbose bool) error
 		return fmt.Errorf("write rustast overlay stamp: %w", err)
 	}
 	return nil
+}
+
+// ApplyProjectRustastOverlays reads optional `[[package.metadata.mohabbat.rustast]]`
+// overlay declarations from `<absProjectDir>/Cargo.toml` and applies each via `ApplyRustastOverlay`.
+func ApplyProjectRustastOverlays(ws, absProjectDir string, verbose bool) error {
+	cargoToml := filepath.Join(absProjectDir, "Cargo.toml")
+	data, err := os.ReadFile(cargoToml)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", cargoToml, err)
+	}
+	specs, err := parseProjectRustastOverlays(string(data))
+	if err != nil {
+		return fmt.Errorf("parse rustast overlays in %s: %w", cargoToml, err)
+	}
+	for _, spec := range specs {
+		if err := ApplyRustastOverlay(ws, spec, verbose); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseProjectRustastOverlays extracts `[[package.metadata.mohabbat.rustast]]` tables
+// from a Cargo.toml string without external TOML dependencies.
+func parseProjectRustastOverlays(tomlContent string) ([]RustastOverlaySpec, error) {
+	var specs []RustastOverlaySpec
+	var cur *RustastOverlaySpec
+	inSection := false
+
+	for _, rawLine := range strings.Split(tomlContent, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if line == "[[package.metadata.mohabbat.rustast]]" {
+				if cur != nil {
+					specs = append(specs, *cur)
+				}
+				cur = &RustastOverlaySpec{}
+				inSection = true
+			} else {
+				if cur != nil {
+					specs = append(specs, *cur)
+					cur = nil
+				}
+				inSection = false
+			}
+			continue
+		}
+		if !inSection || cur == nil {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		switch key {
+		case "name":
+			cur.Name = unquoteTomlString(val)
+		case "source_dir":
+			cur.SourceDir = unquoteTomlString(val)
+		case "repo":
+			cur.RepoURL = unquoteTomlString(val)
+		case "ref":
+			cur.Ref = unquoteTomlString(val)
+		case "sentinel":
+			cur.Sentinel = unquoteTomlString(val)
+		case "stamp":
+			cur.StampVersion = unquoteTomlString(val)
+		case "default_anchors":
+			cur.IncludeDefaultAnchors = val == "true"
+		case "context_anchors":
+			cur.IncludeContextAnchors = val == "true"
+		case "no_sysroot":
+			cur.NoSysroot = val == "true"
+		case "no_rewrite_main":
+			cur.NoRewriteMain = val == "true"
+		case "extra_anchors":
+			cur.ExtraAnchors = parseTomlStringList(val)
+		case "extra_ctx_anchors":
+			cur.ExtraCtxAnchors = parseTomlStringList(val)
+		case "ssr_rules":
+			cur.SsrRules = parseTomlStringList(val)
+		}
+	}
+	if cur != nil {
+		specs = append(specs, *cur)
+	}
+	return specs, nil
+}
+
+func unquoteTomlString(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func parseTomlStringList(s string) []string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+		return nil
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	if inner == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(inner, ",") {
+		item := unquoteTomlString(part)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func ensureRustastUpstream(upstreamDir string, spec RustastOverlaySpec, verbose bool) error {

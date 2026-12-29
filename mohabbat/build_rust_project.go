@@ -19,6 +19,9 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 			return fmt.Errorf("apply boa overlay: %w", err)
 		}
 	}
+	if err := ApplyProjectRustastOverlays(ws, absProjectDir, verbose); err != nil {
+		return fmt.Errorf("apply rustast overlays: %w", err)
+	}
 	vlogf(verbose, "🍆  Building Rust project %s -> WASM\n", absProjectDir)
 
 	meta := GetBuildMetadata(ws)

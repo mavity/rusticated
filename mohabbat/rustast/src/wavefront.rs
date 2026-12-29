@@ -50,6 +50,8 @@ pub struct MigrationConfig {
     pub rewrite_main: bool,
     /// Safety cap on BFS wavefront depth.
     pub max_waves: usize,
+    /// When `true`, emit per-phase and per-wave progress timings to stderr.
+    pub verbose: bool,
 }
 
 impl Default for MigrationConfig {
@@ -63,6 +65,7 @@ impl Default for MigrationConfig {
             exit_type: String::from("CoreutilExit"),
             rewrite_main: true,
             max_waves: 128,
+            verbose: false,
         }
     }
 }
@@ -210,11 +213,20 @@ fn run_wavefront_attached(
     let db = &session.db;
     let sema = Semantics::new(db);
 
+    let t_anchors = std::time::Instant::now();
     let resolved_anchors = resolve_anchors(db, &config.anchors);
     let matched_anchors: Vec<String> = resolved_anchors
         .iter()
         .map(|a| a.resolved_path.clone())
         .collect();
+    if config.verbose {
+        eprintln!(
+            "rustast: resolved {}/{} anchor(s) in {:.2}s",
+            matched_anchors.len(),
+            config.anchors.len(),
+            t_anchors.elapsed().as_secs_f32()
+        );
+    }
 
     let mut pending_edits: BTreeMap<FileId, Vec<SpanEdit>> = BTreeMap::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -247,7 +259,14 @@ fn run_wavefront_attached(
         }
     }
 
-    let workspace_scope = build_workspace_scope(session, &sema);
+    let t_scope = std::time::Instant::now();
+    let workspace_scope = build_workspace_scope(session, &sema, config.verbose);
+    if config.verbose {
+        eprintln!(
+            "rustast: built workspace search scope in {:.2}s",
+            t_scope.elapsed().as_secs_f32()
+        );
+    }
 
     let mut wave_index = 0usize;
     while !frontier.is_empty() {
@@ -256,6 +275,14 @@ fn run_wavefront_attached(
         }
 
         let current_wave: Vec<WaveItem> = frontier.drain(..).collect();
+        let t_wave = std::time::Instant::now();
+        if config.verbose {
+            eprintln!(
+                "rustast: wave {} starting ({} target(s))",
+                wave_index,
+                current_wave.len()
+            );
+        }
         let mut report = WaveReport {
             wave_index,
             targets: current_wave
@@ -314,44 +341,136 @@ fn run_wavefront_attached(
                         continue;
                     };
 
-                    // Determine the call or macro-call node and apply call-site edits.
+                    // Check enclosing callable BEFORE emitting call-site edits so we never
+                    // inject invalid `.await` / `ctx,` / `?` inside uncolourable boundaries
+                    // (sync closures, `const fn`, `extern` ABI, `Drop`, `const`/`static` inits).
+                    let probe_node = match item.target {
+                        ResolvedAnchorTarget::Macro(_) => find_enclosing_macro_call(&parent),
+                        ResolvedAnchorTarget::Function(_) => find_enclosing_call(&parent)
+                            .or_else(|| (parent.kind() == SyntaxKind::TOKEN_TREE).then(|| parent.clone())),
+                    };
+                    let Some(probe_node) = probe_node else {
+                        continue;
+                    };
+                    let enclosing = find_enclosing_callable(&probe_node);
+                    let site_uncolourable = match &enclosing {
+                        EnclosingCallable::Closure(closure) => {
+                            !(item.colors.is_async
+                                && closure.async_token().is_some()
+                                && !item.colors.needs_ctx
+                                && !item.colors.needs_exit)
+                        }
+                        EnclosingCallable::ConstOrStatic(_) => true,
+                        EnclosingCallable::Fn(ast_fn) => {
+                            let existing_colors = detect_existing_fn_colors(
+                                db,
+                                caller_fn_opt(&sema, ast_fn),
+                                ast_fn,
+                                config,
+                            );
+                            let missing = item.colors.difference(existing_colors);
+                            if missing.is_empty() {
+                                false
+                            } else if ast_fn.const_token().is_some() || ast_fn.abi().is_some() {
+                                true
+                            } else if let Some(caller_fn) = sema.to_def(ast_fn) {
+                                if let Some(AssocItemContainer::Impl(imp)) =
+                                    caller_fn.as_assoc_item(db).map(|ai| ai.container(db))
+                                {
+                                    if let Some(tr) = imp.trait_(db) {
+                                        let tr_name = tr.name(db).as_str().to_string();
+                                        let fn_name = ast_fn
+                                            .name()
+                                            .map(|n| n.text().to_string())
+                                            .unwrap_or_default();
+                                        let is_drop = tr_name == "Drop" && fn_name == "drop";
+                                        let trait_owned = tr
+                                            .source(db)
+                                            .map(|src| {
+                                                session.is_workspace_file(
+                                                    src.file_id.original_file(db).file_id(db),
+                                                )
+                                            })
+                                            .unwrap_or(false);
+                                        is_drop
+                                            || (!trait_owned
+                                                && !config.trait_migration_map.contains_key(&tr_name))
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        EnclosingCallable::None => false,
+                    };
+
+                    // Determine the call or macro-call node and apply call-site edits
+                    // only when the enclosing callable is colourable (or already coloured).
                     let (site_node, replaced_full_expr) = match item.target {
                         ResolvedAnchorTarget::Macro(_) => {
-                            let Some(mac_node) = find_enclosing_macro_call(&parent) else {
-                                continue;
-                            };
+                            let mac_node = probe_node;
                             report.call_sites_found += 1;
-                            if let Some(ref tpl) = item.call_rewrite {
-                                if let Some(mac_ast) = ast::MacroCall::cast(mac_node.clone()) {
-                                    if let (Some(mac_path), Some(tt)) = (mac_ast.path(), mac_ast.token_tree()) {
-                                        if let Some((prefix, suffix)) = tpl.split_once("$args") {
-                                            let prefix = render_rewrite_template(prefix, "", config);
-                                            let suffix = render_rewrite_template(suffix, "", config);
-                                            let path_start = usize::from(mac_path.syntax().text_range().start());
-                                            let tt_start = usize::from(tt.syntax().text_range().start());
-                                            let tt_end = usize::from(tt.syntax().text_range().end());
-                                            let tt_raw = tt.syntax().text().to_string();
-                                            let is_empty_args = tt_raw.len() >= 2
-                                                && tt_raw[1..tt_raw.len() - 1].trim().is_empty();
-                                            // For zero-arg macros like `println!()`, emit `format_args!("")`
-                                            // rather than invalid `format_args!()`.
-                                            let head_repl = if is_empty_args && prefix.contains("format_args!(") {
-                                                format!("{prefix}\"\"")
-                                            } else {
-                                                prefix
-                                            };
-                                            pending_edits.entry(real_file_id).or_default().push(SpanEdit {
-                                                start: path_start,
-                                                end: tt_start + 1,
-                                                replacement: head_repl,
-                                                reason: format!("rewrite macro head {}", item.label),
-                                            });
-                                            pending_edits.entry(real_file_id).or_default().push(SpanEdit {
-                                                start: tt_end - 1,
-                                                end: tt_end,
-                                                replacement: suffix,
-                                                reason: format!("rewrite macro tail {}", item.label),
-                                            });
+                            if !site_uncolourable {
+                                if let Some(ref tpl) = item.call_rewrite {
+                                    if let Some(mac_ast) = ast::MacroCall::cast(mac_node.clone()) {
+                                        if let (Some(mac_path), Some(tt)) =
+                                            (mac_ast.path(), mac_ast.token_tree())
+                                        {
+                                            if let Some((prefix, suffix)) = tpl.split_once("$args") {
+                                                let prefix =
+                                                    render_rewrite_template(prefix, "", config);
+                                                let suffix =
+                                                    render_rewrite_template(suffix, "", config);
+                                                let path_start = usize::from(
+                                                    mac_path.syntax().text_range().start(),
+                                                );
+                                                let tt_start =
+                                                    usize::from(tt.syntax().text_range().start());
+                                                let tt_end =
+                                                    usize::from(tt.syntax().text_range().end());
+                                                let tt_raw = tt.syntax().text().to_string();
+                                                let is_empty_args = tt_raw.len() >= 2
+                                                    && tt_raw[1..tt_raw.len() - 1]
+                                                        .trim()
+                                                        .is_empty();
+                                                // For zero-arg macros like `println!()`, emit `format_args!("")`
+                                                // rather than invalid `format_args!()`.
+                                                let head_repl = if is_empty_args
+                                                    && prefix.contains("format_args!(")
+                                                {
+                                                    format!("{prefix}\"\"")
+                                                } else {
+                                                    prefix
+                                                };
+                                                pending_edits
+                                                    .entry(real_file_id)
+                                                    .or_default()
+                                                    .push(SpanEdit {
+                                                        start: path_start,
+                                                        end: tt_start + 1,
+                                                        replacement: head_repl,
+                                                        reason: format!(
+                                                            "rewrite macro head {}",
+                                                            item.label
+                                                        ),
+                                                    });
+                                                pending_edits
+                                                    .entry(real_file_id)
+                                                    .or_default()
+                                                    .push(SpanEdit {
+                                                        start: tt_end - 1,
+                                                        end: tt_end,
+                                                        replacement: suffix,
+                                                        reason: format!(
+                                                            "rewrite macro tail {}",
+                                                            item.label
+                                                        ),
+                                                    });
+                                            }
                                         }
                                     }
                                 }
@@ -361,59 +480,87 @@ fn run_wavefront_attached(
                         ResolvedAnchorTarget::Function(_) => {
                             if let Some(call_node) = find_enclosing_call(&parent) {
                                 report.call_sites_found += 1;
-                                let replaced = apply_call_site_edits(
-                                    real_file_id,
-                                    &call_node,
-                                    &item,
-                                    config,
-                                    &mut pending_edits,
-                                );
+                                let replaced = if !site_uncolourable {
+                                    apply_call_site_edits(
+                                        real_file_id,
+                                        &call_node,
+                                        &item,
+                                        config,
+                                        &mut pending_edits,
+                                    )
+                                } else {
+                                    false
+                                };
                                 (call_node, replaced)
                             } else if parent.kind() == SyntaxKind::TOKEN_TREE {
                                 // Call nested inside a macro invocation's unparsed token tree
-                                // (e.g. `println!("{}", read_cwd())`): emit `ctx` / `.await` / `?`
-                                // and fall through so the enclosing `fn` is also coloured.
+                                // (e.g. `println!("{}", read_cwd())` or `writeln!(std::io::stdout(), ...)`).
                                 let Some((lparen, rparen)) = find_tt_call_parens(&token) else {
                                     continue;
                                 };
                                 report.call_sites_found += 1;
-                                if item.colors.needs_ctx {
-                                    let has_args = tt_call_has_args(&lparen);
-                                    let repl = if has_args {
-                                        format!("{}, ", config.ctx_param)
-                                    } else {
-                                        config.ctx_param.clone()
-                                    };
-                                    let pos = usize::from(lparen.text_range().end());
-                                    pending_edits.entry(real_file_id).or_default().push(SpanEdit {
-                                        start: pos,
-                                        end: pos,
-                                        replacement: repl,
-                                        reason: format!(
-                                            "pass `{}` to {} inside macro call",
-                                            config.ctx_param, item.label
-                                        ),
-                                    });
-                                }
-                                if item.colors.is_async || item.colors.needs_exit {
-                                    let mut suffix = String::new();
-                                    if item.colors.is_async {
-                                        suffix.push_str(".await");
+                                if !site_uncolourable {
+                                    if let Some(ref tpl) = item.call_rewrite {
+                                        if !tpl.contains("$args") {
+                                            let callee_start = find_tt_callee_start(&token);
+                                            let callee_end = usize::from(token.text_range().end());
+                                            pending_edits
+                                                .entry(real_file_id)
+                                                .or_default()
+                                                .push(SpanEdit {
+                                                    start: callee_start,
+                                                    end: callee_end,
+                                                    replacement: tpl.clone(),
+                                                    reason: format!(
+                                                        "rewrite callee {} -> {tpl} inside macro call",
+                                                        item.label
+                                                    ),
+                                                });
+                                        }
+                                    } else if item.colors.needs_ctx {
+                                        let has_args = tt_call_has_args(&lparen);
+                                        let repl = if has_args {
+                                            format!("{}, ", config.ctx_param)
+                                        } else {
+                                            config.ctx_param.clone()
+                                        };
+                                        let pos = usize::from(lparen.text_range().end());
+                                        pending_edits
+                                            .entry(real_file_id)
+                                            .or_default()
+                                            .push(SpanEdit {
+                                                start: pos,
+                                                end: pos,
+                                                replacement: repl,
+                                                reason: format!(
+                                                    "pass `{}` to {} inside macro call",
+                                                    config.ctx_param, item.label
+                                                ),
+                                            });
                                     }
-                                    if item.colors.needs_exit {
-                                        suffix.push('?');
+                                    if item.colors.is_async || item.colors.needs_exit {
+                                        let mut suffix = String::new();
+                                        if item.colors.is_async {
+                                            suffix.push_str(".await");
+                                        }
+                                        if item.colors.needs_exit {
+                                            suffix.push('?');
+                                        }
+                                        let pos = usize::from(rparen.text_range().end());
+                                        pending_edits
+                                            .entry(real_file_id)
+                                            .or_default()
+                                            .push(SpanEdit {
+                                                start: pos,
+                                                end: pos,
+                                                replacement: suffix,
+                                                reason: format!(
+                                                    "propagate [{}] at {} inside macro call",
+                                                    item.colors.label(),
+                                                    item.label
+                                                ),
+                                            });
                                     }
-                                    let pos = usize::from(rparen.text_range().end());
-                                    pending_edits.entry(real_file_id).or_default().push(SpanEdit {
-                                        start: pos,
-                                        end: pos,
-                                        replacement: suffix,
-                                        reason: format!(
-                                            "propagate [{}] at {} inside macro call",
-                                            item.colors.label(),
-                                            item.label
-                                        ),
-                                    });
                                 }
                                 (parent, false)
                             } else {
@@ -443,7 +590,7 @@ fn run_wavefront_attached(
                     }
 
                     // Walk up from the call site to determine the enclosing callable.
-                    match find_enclosing_callable(&site_node) {
+                    match enclosing {
                         EnclosingCallable::Closure(closure) => {
                             if item.colors.is_async && closure.async_token().is_some()
                                 && !item.colors.needs_ctx
@@ -676,8 +823,44 @@ fn run_wavefront_attached(
             }
         }
 
+        if config.verbose {
+            eprintln!(
+                "rustast: wave {} done in {:.2}s ({} call site(s), {} trait impl(s), {} stopped)",
+                wave_index,
+                t_wave.elapsed().as_secs_f32(),
+                report.call_sites_found,
+                report.trait_impls_migrated,
+                report.stopped_at_existing_colour
+            );
+        }
         waves.push(report);
         wave_index += 1;
+    }
+
+    // Emit `fn main()` wrappers once with each `main`'s FINAL accumulated ColorSet
+    // so `async`, `ctx`, and `exit` colours arriving in different waves never disagree.
+    if config.rewrite_main {
+        for (&func, &colors) in &coloured_decls {
+            if !colors.is_async && !colors.needs_exit && !colors.needs_ctx {
+                continue;
+            }
+            if func.name(db).as_str() != "main" {
+                continue;
+            }
+            let Some(src) = func.source(db) else {
+                continue;
+            };
+            if src.file_id.is_macro() {
+                continue;
+            }
+            let fid = src.file_id.original_file(db).file_id(db);
+            if !session.is_workspace_file(fid) {
+                continue;
+            }
+            if is_top_level_main(&src.value) {
+                emit_main_wrapper_edit(fid, &src.value, colors, config, &mut pending_edits);
+            }
+        }
     }
 
     // Apply `Ok(...)` tail-expression wrappers, coalescing with any `.await`/`?` suffix
@@ -753,13 +936,46 @@ fn run_wavefront_attached(
 fn build_workspace_scope(
     session: &WorkspaceSession,
     sema: &Semantics<'_, RootDatabase>,
+    verbose: bool,
 ) -> SearchScope {
+    let db = &session.db;
+    let mut seen: HashSet<FileId> = HashSet::new();
     let mut files = Vec::new();
-    for (file_id, _) in session.vfs.iter() {
-        if session.is_workspace_file(file_id) {
-            files.push(sema.attach_first_edition(file_id));
+    for krate in hir::Crate::all(db) {
+        if !krate.origin(db).is_local() {
+            continue;
+        }
+        let cname = krate
+            .display_name(db)
+            .map(|n| n.canonical_name().as_str().to_string())
+            .unwrap_or_default();
+        if cname == "build-script-build" {
+            continue;
+        }
+        let t_k = std::time::Instant::now();
+        let before = files.len();
+        for module in krate.modules(db) {
+            let Some(file_id) = module.definition_source_file_id(db).file_id() else {
+                continue;
+            };
+            let raw_id = file_id.file_id(db);
+            if session.is_workspace_file(raw_id) && seen.insert(raw_id) {
+                files.push(file_id);
+            }
+        }
+        if verbose {
+            eprintln!(
+                "  scope crate {}: {} file(s) in {:.2}s",
+                cname,
+                files.len() - before,
+                t_k.elapsed().as_secs_f32()
+            );
         }
     }
+    if verbose {
+        eprintln!("rustast: scope contains {} workspace module file(s)", files.len());
+    }
+    let _ = sema;
     SearchScope::files(&files)
 }
 
@@ -814,25 +1030,49 @@ fn apply_call_site_edits(
         emit_ctx_arg_edit(file_id, call_node, &config.ctx_param, &item.label, pending_edits);
     }
 
-    // Standard propagated `Async` + `Exit` suffix edit (combined when both apply so
-    // two zero-length insertions at the same offset never conflict).
+    // Standard propagated `Async` + `Exit` suffix edit. A target can gain `async`
+    // and `exit` in separate waves, so coalesce zero-length suffix insertions at the
+    // same offset into a single ordered suffix (always `.await` before `?`).
     let need_await = item.colors.is_async && !is_already_awaited(call_node);
     let need_try = item.colors.needs_exit && !is_already_tried(call_node);
     if need_await || need_try {
-        let mut suffix = String::new();
-        if need_await {
-            suffix.push_str(".await");
-        }
-        if need_try {
-            suffix.push('?');
-        }
         let pos = usize::from(call_node.text_range().end());
-        pending_edits.entry(file_id).or_default().push(SpanEdit {
-            start: pos,
-            end: pos,
-            replacement: suffix,
-            reason: format!("propagate [{}] at call to {}", item.colors.label(), item.label),
-        });
+        let edits = pending_edits.entry(file_id).or_default();
+        if let Some(existing) = edits
+            .iter_mut()
+            .find(|e| e.start == pos && e.end == pos && (e.replacement.starts_with('.') || e.replacement.starts_with('?')))
+        {
+            let mut has_await = existing.replacement.contains(".await");
+            let mut has_try = existing.replacement.ends_with('?') || existing.replacement.ends_with("?)");
+            let has_close = existing.replacement.ends_with(')');
+            has_await |= need_await;
+            has_try |= need_try;
+            let mut merged = String::new();
+            if has_await {
+                merged.push_str(".await");
+            }
+            if has_try {
+                merged.push('?');
+            }
+            if has_close {
+                merged.push(')');
+            }
+            existing.replacement = merged;
+        } else {
+            let mut suffix = String::new();
+            if need_await {
+                suffix.push_str(".await");
+            }
+            if need_try {
+                suffix.push('?');
+            }
+            edits.push(SpanEdit {
+                start: pos,
+                end: pos,
+                replacement: suffix,
+                reason: format!("propagate [{}] at call to {}", item.colors.label(), item.label),
+            });
+        }
     }
 
     false
@@ -935,28 +1175,9 @@ fn emit_fn_decl_edits(
 ) {
     let is_main = fn_name == "main" && config.rewrite_main && is_top_level_main(ast_fn);
 
-    if is_main && (newly_added.is_async || newly_added.needs_exit) {
-        emit_main_wrapper_edit(file_id, ast_fn, newly_added.needs_exit, &config.exit_type, pending_edits);
-        if newly_added.needs_exit {
-            emit_exit_ret_type_edit(
-                db,
-                func,
-                file_id,
-                path,
-                text,
-                ast_fn,
-                fn_name,
-                provenance,
-                config,
-                pending_edits,
-                ok_wrap_tails,
-                diagnostics,
-            );
-        }
-        return;
-    }
-
-    if newly_added.is_async && ast_fn.async_token().is_none() {
+    // Defer the `fn main` -> `fn main() { std::spawn!(...); } async fn async_main`
+    // wrapper until after the BFS loop so it sees the final `ColorSet`.
+    if !is_main && newly_added.is_async && ast_fn.async_token().is_none() {
         if let Some(pos) = async_insertion_offset(ast_fn) {
             pending_edits.entry(file_id).or_default().push(SpanEdit {
                 start: pos,
@@ -1080,7 +1301,7 @@ fn emit_exit_ret_type_edit(
                 let tr = tail.syntax().text_range();
                 ok_wrap_tails.push((file_id, usize::from(tr.start()), usize::from(tr.end())));
             }
-            wrap_explicit_returns_in_ok(file_id, ast_fn, &config.exit_type, pending_edits);
+            wrap_explicit_returns_in_ok(file_id, ast_fn, &config.exit_type, pending_edits, ok_wrap_tails);
         }
     } else if let Some(param_list) = ast_fn.param_list() {
         let pos = usize::from(param_list.syntax().text_range().end());
@@ -1090,7 +1311,7 @@ fn emit_exit_ret_type_edit(
             replacement: format!(" -> Result<(), {}>", config.exit_type),
             reason: format!("add Result<(), {}> return type to `{fn_name}`", config.exit_type),
         });
-        wrap_explicit_returns_in_ok(file_id, ast_fn, &config.exit_type, pending_edits);
+        wrap_explicit_returns_in_ok(file_id, ast_fn, &config.exit_type, pending_edits, ok_wrap_tails);
         if let Some(body) = ast_fn.body() {
             if let Some(stmt_list) = body.stmt_list() {
                 if let Some(rbrace) = stmt_list.r_curly_token() {
@@ -1195,10 +1416,25 @@ fn escalate_trait_method(
     let method_name = trait_fn.name(db).as_str().to_string();
     let target_trait_name = config.trait_migration_map.get(&tr_name).cloned();
 
-    // 1. Colour the trait method declaration itself (if workspace-owned).
+    // 1. Colour the trait method declaration itself (if workspace-owned and not macro-generated).
     if let Some(src) = trait_fn.source(db) {
         let fid = src.file_id.original_file(db).file_id(db);
-        if session.is_workspace_file(fid) {
+        if src.file_id.is_macro() {
+            if session.is_workspace_file(fid) {
+                let path = session.file_path(fid).unwrap_or_default();
+                diagnostics.push(Diagnostic {
+                    kind: BoundaryKind::MacroExpandedCallSite,
+                    file: path,
+                    line: 1,
+                    col: 1,
+                    symbol: format!("{tr_name}::{method_name}"),
+                    provenance: provenance.to_vec(),
+                    message: format!(
+                        "trait method `{tr_name}::{method_name}` is macro-generated; edit the defining macro"
+                    ),
+                });
+            }
+        } else if session.is_workspace_file(fid) {
             let prev_decl = coloured_decls.get(&trait_fn).copied().unwrap_or_default();
             let decl_add = esc_add.difference(prev_decl);
             if !decl_add.is_empty() {
@@ -1254,7 +1490,22 @@ fn escalate_trait_method(
             }
             if let Some(src) = impl_fn.source(db) {
                 let fid = src.file_id.original_file(db).file_id(db);
-                if session.is_workspace_file(fid) {
+                if src.file_id.is_macro() {
+                    if session.is_workspace_file(fid) {
+                        let path = session.file_path(fid).unwrap_or_default();
+                        diagnostics.push(Diagnostic {
+                            kind: BoundaryKind::MacroExpandedCallSite,
+                            file: path,
+                            line: 1,
+                            col: 1,
+                            symbol: format!("<impl {tr_name}>::{method_name}"),
+                            provenance: provenance.to_vec(),
+                            message: format!(
+                                "impl method `{tr_name}::{method_name}` is macro-generated; edit the defining macro"
+                            ),
+                        });
+                    }
+                } else if session.is_workspace_file(fid) {
                     let prev_decl = coloured_decls.get(&impl_fn).copied().unwrap_or_default();
                     let decl_add = esc_add.difference(prev_decl);
                     if !decl_add.is_empty() {
@@ -1287,7 +1538,7 @@ fn escalate_trait_method(
             if let Some(ref new_tr) = target_trait_name {
                 if let Some(imp_src) = imp.source(db) {
                     let fid = imp_src.file_id.original_file(db).file_id(db);
-                    if session.is_workspace_file(fid) {
+                    if !imp_src.file_id.is_macro() && session.is_workspace_file(fid) {
                         if let Some(trait_ty) = imp_src.value.trait_() {
                             let all_items_count = imp.items(db).len();
                             if all_items_count == 1 {
@@ -1341,7 +1592,7 @@ fn escalate_trait_method(
 
     // 3. Surface generic-bound / `dyn` references when renaming a trait.
     if let Some(ref new_tr) = target_trait_name {
-        let workspace_scope = build_workspace_scope(session, sema);
+        let workspace_scope = build_workspace_scope(session, sema, config.verbose);
         let tr_usages = Definition::Trait(tr)
             .usages(sema)
             .in_scope(&workspace_scope)
@@ -1436,6 +1687,7 @@ fn wrap_explicit_returns_in_ok(
     ast_fn: &ast::Fn,
     exit_type: &str,
     pending_edits: &mut BTreeMap<FileId, Vec<SpanEdit>>,
+    ok_wrap_tails: &mut Vec<(FileId, usize, usize)>,
 ) {
     let Some(body) = ast_fn.body() else {
         return;
@@ -1455,18 +1707,9 @@ fn wrap_explicit_returns_in_ok(
                 let expr_text = expr.syntax().text().to_string();
                 if !expr_text.starts_with("Err(") || !expr_text.contains(exit_type) {
                     let r = expr.syntax().text_range();
-                    pending_edits.entry(file_id).or_default().push(SpanEdit {
-                        start: usize::from(r.start()),
-                        end: usize::from(r.start()),
-                        replacement: String::from("Ok("),
-                        reason: String::from("wrap early return expression in Ok(...)"),
-                    });
-                    pending_edits.entry(file_id).or_default().push(SpanEdit {
-                        start: usize::from(r.end()),
-                        end: usize::from(r.end()),
-                        replacement: String::from(")"),
-                        reason: String::from("close Ok(...) wrapper on early return"),
-                    });
+                    // Queue into `ok_wrap_tails` so the closing `)` coalesces with any
+                    // `.await` / `?` suffix inserted at `r.end()`.
+                    ok_wrap_tails.push((file_id, usize::from(r.start()), usize::from(r.end())));
                 }
             } else if let Some(ret_tok) = ret_expr.return_token() {
                 let pos = usize::from(ret_tok.text_range().end());
@@ -1485,12 +1728,72 @@ fn wrap_explicit_returns_in_ok(
     }
 }
 
+fn find_tt_callee_start(token: &ra_ap_syntax::SyntaxToken) -> usize {
+    let mut start = usize::from(token.text_range().start());
+    let mut cur = token.prev_token();
+    while let Some(tok) = cur.take() {
+        match tok.kind() {
+            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => cur = tok.prev_token(),
+            // In unparsed `TOKEN_TREE`s, `::` is tokenized as two `COLON` tokens
+            // rather than a single `COLON2` token.
+            SyntaxKind::COLON2 => {
+                start = usize::from(tok.text_range().start());
+                cur = tok.prev_token();
+            }
+            SyntaxKind::COLON => {
+                if let Some(prev) = tok.prev_token() {
+                    if prev.kind() == SyntaxKind::COLON {
+                        start = usize::from(prev.text_range().start());
+                        cur = prev.prev_token();
+                        continue;
+                    }
+                }
+                break;
+            }
+            SyntaxKind::IDENT => {
+                start = usize::from(tok.text_range().start());
+                // Only keep walking left if another `::` immediately precedes this segment.
+                let mut found_sep = false;
+                let mut peek = tok.prev_token();
+                while let Some(pt) = peek {
+                    match pt.kind() {
+                        SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => peek = pt.prev_token(),
+                        SyntaxKind::COLON2 => {
+                            start = usize::from(pt.text_range().start());
+                            cur = pt.prev_token();
+                            found_sep = true;
+                            break;
+                        }
+                        SyntaxKind::COLON => {
+                            if let Some(prev) = pt.prev_token() {
+                                if prev.kind() == SyntaxKind::COLON {
+                                    start = usize::from(prev.text_range().start());
+                                    cur = prev.prev_token();
+                                    found_sep = true;
+                                    break;
+                                }
+                            }
+                            return start;
+                        }
+                        _ => return start,
+                    }
+                }
+                if !found_sep {
+                    return start;
+                }
+            }
+            _ => break,
+        }
+    }
+    start
+}
+
 fn find_tt_call_parens(
     token: &ra_ap_syntax::SyntaxToken,
 ) -> Option<(ra_ap_syntax::SyntaxToken, ra_ap_syntax::SyntaxToken)> {
     let mut cur = token.next_token();
     let mut lparen = None;
-    while let Some(tok) = cur {
+    while let Some(tok) = cur.take() {
         match tok.kind() {
             SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => cur = tok.next_token(),
             SyntaxKind::L_PAREN => {
@@ -1521,7 +1824,7 @@ fn find_tt_call_parens(
 
 fn tt_call_has_args(lparen: &ra_ap_syntax::SyntaxToken) -> bool {
     let mut cur = lparen.next_token();
-    while let Some(tok) = cur {
+    while let Some(tok) = cur.take() {
         match tok.kind() {
             SyntaxKind::WHITESPACE | SyntaxKind::COMMENT => cur = tok.next_token(),
             SyntaxKind::R_PAREN => return false,
@@ -1666,8 +1969,8 @@ fn is_top_level_main(ast_fn: &ast::Fn) -> bool {
 fn emit_main_wrapper_edit(
     file_id: FileId,
     ast_fn: &ast::Fn,
-    with_exit: bool,
-    exit_type: &str,
+    colors: ColorSet,
+    config: &MigrationConfig,
     pending_edits: &mut BTreeMap<FileId, Vec<SpanEdit>>,
 ) {
     let Some(fn_tok) = ast_fn.fn_token() else {
@@ -1678,18 +1981,28 @@ fn emit_main_wrapper_edit(
     };
     let start = usize::from(fn_tok.text_range().start());
     let end = usize::from(name.syntax().text_range().end());
-    let replacement = if with_exit {
-        format!(
-            "fn main() {{\n    std::spawn!(async {{\n        let _ = async_main().await;\n    }});\n}}\n\nasync fn async_main"
-        )
-    } else {
-        String::from("fn main() {\n    std::spawn!(async_main());\n}\n\nasync fn async_main")
+    let has_ret = ast_fn.ret_type().is_some() || colors.needs_exit;
+    let call_expr = match (colors.needs_ctx, has_ret) {
+        (true, true) => format!(
+            "async {{\n        let {p} = {t}::default();\n        let _ = async_main(&{p}).await;\n    }}",
+            p = config.ctx_param,
+            t = config.ctx_type
+        ),
+        (true, false) => format!(
+            "async {{\n        let {p} = {t}::default();\n        async_main(&{p}).await;\n    }}",
+            p = config.ctx_param,
+            t = config.ctx_type
+        ),
+        (false, true) => String::from("async {\n        let _ = async_main().await;\n    }"),
+        (false, false) => String::from("async_main()"),
     };
-    let reason = if with_exit {
-        format!("wrap `fn main()` with `std::spawn!` handling `{exit_type}`")
-    } else {
-        String::from("wrap `fn main()` with `std::spawn!(async_main())`")
-    };
+    let replacement = format!(
+        "fn main() {{\n    std::spawn!({call_expr});\n}}\n\nasync fn async_main"
+    );
+    let reason = format!(
+        "wrap `fn main()` with `std::spawn!` for [{}]",
+        colors.label()
+    );
     pending_edits.entry(file_id).or_default().push(SpanEdit {
         start,
         end,

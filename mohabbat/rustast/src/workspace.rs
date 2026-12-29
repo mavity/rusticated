@@ -66,6 +66,17 @@ fn normalize_path(p: &Path) -> PathBuf {
     canon
 }
 
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p.to_path_buf()
+}
+
 impl WorkspaceSession {
     /// Loads the Cargo workspace at `manifest_or_dir` into a static `RootDatabase`.
     pub fn load(manifest_or_dir: &Path, opts: &LoadOptions) -> Result<Self, WorkspaceError> {
@@ -99,7 +110,7 @@ impl WorkspaceSession {
 
         let (db, vfs, _proc_macro) =
             load_workspace_at(&abs, &cargo_config, &load_config, &|_| {}).map_err(|e| {
-                WorkspaceError(format!("rust-analyzer load_workspace_at failed: {e}"))
+                WorkspaceError(format!("rust-analyzer load_workspace_at failed: {e:#}"))
             })?;
 
         Ok(Self { db, vfs, root })
@@ -110,7 +121,7 @@ impl WorkspaceSession {
         self.vfs
             .file_path(file_id)
             .as_path()
-            .map(|p| normalize_path(Path::new(p.as_str())))
+            .map(|p| strip_verbatim_prefix(Path::new(p.as_str())))
     }
 
     /// Returns the UTF-8 source text of `file_id` from the database snapshot.
@@ -120,9 +131,10 @@ impl WorkspaceSession {
 
     /// Returns `true` if `file_id` resides inside the loaded workspace root.
     pub fn is_workspace_file(&self, file_id: FileId) -> bool {
-        let Some(path) = self.file_path(file_id) else {
+        let Some(path) = self.vfs.file_path(file_id).as_path() else {
             return false;
         };
-        path.starts_with(&self.root)
+        let p = strip_verbatim_prefix(Path::new(path.as_str()));
+        p.starts_with(&self.root)
     }
 }

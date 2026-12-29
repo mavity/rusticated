@@ -1,9 +1,9 @@
 //! Sync I/O, ambient-context, macro-stdio, and exit anchor specifications and resolution
 //! against a loaded `RootDatabase`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use ra_ap_hir::{self as hir, Crate, Function, Macro, Module, ModuleDef};
+use ra_ap_hir::{self as hir, Adt, Crate, Function, Impl, Macro, Module, ModuleDef};
 use ra_ap_ide_db::RootDatabase;
 
 /// Bitmask of migration colours propagated by the wavefront engine.
@@ -332,15 +332,38 @@ pub fn resolve_anchors(db: &RootDatabase, specs: &[AnchorSpec]) -> Vec<ResolvedA
         .map(|s| s.path.as_str())
         .collect();
 
+    // Only walk crates and module/type paths that are strict prefixes of a wanted anchor.
+    // Without this pruning, walking `module.scope(db, None)` with `load_sysroot = true`
+    // traverses tens of thousands of re-exported items across `std`, `windows-sys`, etc.
+    let mut wanted_crates: HashSet<&str> = HashSet::new();
+    let mut wanted_prefixes: HashSet<String> = HashSet::new();
+    for spec in specs {
+        let mut parts = spec.path.split("::");
+        if let Some(first) = parts.next() {
+            wanted_crates.insert(first);
+            let mut acc = first.to_string();
+            wanted_prefixes.insert(acc.clone());
+            for seg in parts {
+                acc.push_str("::");
+                acc.push_str(seg);
+                wanted_prefixes.insert(acc.clone());
+            }
+        }
+    }
+
     let mut resolved = Vec::new();
     let mut seen = HashSet::new();
     let mut visited_modules = HashSet::new();
+    let mut impl_cache: HashMap<Crate, HashMap<Adt, Vec<Impl>>> = HashMap::new();
 
     for krate in Crate::all(db) {
         let crate_name = krate
             .display_name(db)
             .map(|n| n.canonical_name().as_str().to_string())
             .unwrap_or_default();
+        if !wanted_crates.contains(crate_name.as_str()) {
+            continue;
+        }
         let root_mod = krate.root_module(db);
         visit_module(
             db,
@@ -349,6 +372,8 @@ pub fn resolve_anchors(db: &RootDatabase, specs: &[AnchorSpec]) -> Vec<ResolvedA
             specs,
             &wanted_fns,
             &wanted_macros,
+            &wanted_prefixes,
+            &mut impl_cache,
             &mut visited_modules,
             &mut seen,
             &mut resolved,
@@ -366,6 +391,8 @@ fn visit_module(
     specs: &[AnchorSpec],
     wanted_fns: &HashSet<&str>,
     wanted_macros: &HashSet<&str>,
+    wanted_prefixes: &HashSet<String>,
+    impl_cache: &mut HashMap<Crate, HashMap<Adt, Vec<Impl>>>,
     visited_modules: &mut HashSet<Module>,
     seen: &mut HashSet<ResolvedAnchorTarget>,
     out: &mut Vec<ResolvedAnchor>,
@@ -382,6 +409,9 @@ fn visit_module(
         };
         let name_str = name.as_str();
         let full_path = join_path(prefix, name_str);
+        if !wanted_prefixes.contains(&full_path) {
+            continue;
+        }
 
         match def {
             ModuleDef::Function(func) => {
@@ -425,13 +455,22 @@ fn visit_module(
             }
             ModuleDef::Adt(adt) => {
                 let def_krate = adt.module(db).krate(db);
-                for imp in hir::Impl::all_in_crate(db, def_krate) {
-                    if imp.trait_(db).is_some() {
-                        continue;
+                let by_adt = impl_cache.entry(def_krate).or_insert_with(|| {
+                    let mut map: HashMap<Adt, Vec<Impl>> = HashMap::new();
+                    for imp in hir::Impl::all_in_crate(db, def_krate) {
+                        if imp.trait_(db).is_some() {
+                            continue;
+                        }
+                        if let Some(self_adt) = imp.self_ty(db).as_adt() {
+                            map.entry(self_adt).or_default().push(imp);
+                        }
                     }
-                    if imp.self_ty(db).as_adt() != Some(adt) {
-                        continue;
-                    }
+                    map
+                });
+                let Some(impls) = by_adt.get(&adt) else {
+                    continue;
+                };
+                for imp in impls {
                     for item in imp.items(db) {
                         if let hir::AssocItem::Function(func) = item {
                             let fn_name = func.name(db).as_str().to_string();
@@ -450,8 +489,6 @@ fn visit_module(
                 }
             }
             ModuleDef::Module(sub) => {
-                // Only recurse into submodules owned by the same crate or explicitly
-                // named under this prefix; `visited_modules` prevents cycles.
                 visit_module(
                     db,
                     sub,
@@ -459,6 +496,8 @@ fn visit_module(
                     specs,
                     wanted_fns,
                     wanted_macros,
+                    wanted_prefixes,
+                    impl_cache,
                     visited_modules,
                     seen,
                     out,

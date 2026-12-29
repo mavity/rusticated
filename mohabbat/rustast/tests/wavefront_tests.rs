@@ -560,3 +560,151 @@ fn main() {
         "must not double-wrap Result alias:\n{out}"
     );
 }
+
+#[test]
+fn test_sync_closure_not_mutated_and_main_combines_async_ctx() {
+    let tc = TempCrate::new(
+        "closure_main_demo",
+        &[(
+            "src/main.rs",
+            r#"pub struct CoreutilCtx;
+impl CoreutilCtx {
+    pub fn default() -> Self { Self }
+    pub fn current_dir(&self) -> usize { 1 }
+}
+
+pub fn fake_io() -> usize { 42 }
+pub fn fake_cwd() -> usize { 0 }
+
+fn leaf() -> usize {
+    fake_io() + fake_cwd()
+}
+
+fn call_in_closure(xs: &[usize]) -> usize {
+    let _ = xs.iter().map(|_| leaf());
+    leaf()
+}
+
+fn main() {
+    let _ = call_in_closure(&[1]);
+}
+"#,
+        )],
+    );
+
+    let session = load_no_sysroot(&tc.manifest());
+    let config = MigrationConfig {
+        anchors: vec![
+            AnchorSpec::new("closure_main_demo::fake_io"),
+            AnchorSpec::new("closure_main_demo::fake_cwd")
+                .with_colors(ColorSet::CONTEXT)
+                .with_call_rewrite("ctx.current_dir"),
+        ],
+        rewrite_main: true,
+        ..MigrationConfig::default()
+    };
+
+    let plan = run_wavefront(&session, &config).expect("run wavefront");
+    let main_path = tc.file("src/main.rs");
+    let out = &plan.files.get(&main_path).expect("src/main.rs modified").rewritten;
+
+    // The sync closure must remain unmutated (no invalid `.await` or `ctx` inside `|_| leaf()`).
+    assert!(
+        out.contains(".map(|_| leaf())"),
+        "sync closure should not be mutated with .await/ctx:\n{out}"
+    );
+    assert!(
+        plan.diagnostics.iter().any(|d| d.kind == BoundaryKind::SyncClosure),
+        "expected SyncClosure diagnostic"
+    );
+
+    // `main()` received both Async and Context across waves; wrapper must construct `ctx` and pass `&ctx`.
+    assert!(out.contains("let ctx = CoreutilCtx::default();"), "{out}");
+    assert!(out.contains("async_main(&ctx).await;"), "{out}");
+    assert!(out.contains("async fn async_main(ctx: &CoreutilCtx)"), "{out}");
+}
+
+#[test]
+fn test_macro_generated_trait_impl_and_token_tree_path_rewrite() {
+    let tc = TempCrate::new(
+        "macro_impl_demo",
+        &[(
+            "src/lib.rs",
+            r#"//! Doc comment on line 1 must never be corrupted by macro-generated impls.
+pub struct CoreutilCtx;
+impl CoreutilCtx {
+    pub fn stdout(&self) -> usize { 0 }
+}
+
+pub mod fake_io {
+    pub fn stdout() -> usize { 0 }
+}
+
+macro_rules! eat_expr {
+    ($e:expr) => { let _ = $e; };
+}
+
+pub trait Work {
+    fn work(&self) -> usize;
+}
+
+pub struct A;
+pub struct B;
+
+macro_rules! impl_work {
+    ($t:ty) => {
+        impl Work for $t {
+            fn work(&self) -> usize { 1 }
+        }
+    };
+}
+
+impl_work!(A);
+
+impl Work for B {
+    fn work(&self) -> usize {
+        eat_expr!(fake_io::stdout());
+        2
+    }
+}
+"#,
+        )],
+    );
+
+    let session = load_no_sysroot(&tc.manifest());
+    let config = MigrationConfig {
+        anchors: vec![
+            AnchorSpec::new("macro_impl_demo::fake_io::stdout")
+                .with_colors(ColorSet::CONTEXT)
+                .with_call_rewrite("ctx.stdout"),
+        ],
+        rewrite_main: false,
+        ..MigrationConfig::default()
+    };
+
+    let plan = run_wavefront(&session, &config).expect("run wavefront");
+    let lib_path = tc.file("src/lib.rs");
+    let out = &plan.files.get(&lib_path).expect("src/lib.rs modified").rewritten;
+
+    // Line 1 doc comment must remain completely intact (no macro-buffer offset corruption).
+    assert!(
+        out.starts_with("//! Doc comment on line 1 must never be corrupted by macro-generated impls."),
+        "doc comment was corrupted:\n{out}"
+    );
+    // Token-tree qualified path `fake_io::stdout()` must rewrite cleanly to `ctx.stdout()`.
+    assert!(
+        out.contains("eat_expr!(ctx.stdout());"),
+        "expected clean token-tree path rewrite:\n{out}"
+    );
+    assert!(
+        !out.contains("fake_io::ctx.stdout"),
+        "must not leave stray path prefix:\n{out}"
+    );
+    // Macro-generated `impl Work for A` must emit a MacroExpandedCallSite diagnostic.
+    assert!(
+        plan.diagnostics
+            .iter()
+            .any(|d| d.kind == BoundaryKind::MacroExpandedCallSite),
+        "expected MacroExpandedCallSite diagnostic for macro-generated impl"
+    );
+}

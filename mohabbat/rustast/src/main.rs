@@ -26,6 +26,7 @@ Options:\n\
   --no-sysroot               Skip loading Rust sysroot (faster for local-anchor runs)\n\
   --no-rewrite-main          Do not wrap `fn main()` with `std::spawn!(async_main())`\n\
   --apply                    Write rewritten files in place (default is dry-run diff preview)\n\
+  --verbose                  Print per-phase and per-wave progress timings to stderr\n\
   -h, --help                 Show this help message\n"
 }
 
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
     let mut load_sysroot = true;
     let mut rewrite_main = true;
     let mut apply = false;
+    let mut verbose = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -121,6 +123,7 @@ fn main() -> ExitCode {
             "--no-sysroot" => load_sysroot = false,
             "--no-rewrite-main" => rewrite_main = false,
             "--apply" => apply = true,
+            "--verbose" | "-v" => verbose = true,
             other => {
                 eprintln!("error: unknown argument {other:?}\n{}", usage());
                 return ExitCode::FAILURE;
@@ -143,6 +146,7 @@ fn main() -> ExitCode {
         ..LoadOptions::default()
     };
 
+    let t_load = std::time::Instant::now();
     let session = match WorkspaceSession::load(&manifest, &load_opts) {
         Ok(s) => s,
         Err(e) => {
@@ -150,6 +154,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    eprintln!(
+        "rustast: loaded workspace in {:.2}s",
+        t_load.elapsed().as_secs_f32()
+    );
 
     let config = MigrationConfig {
         anchors,
@@ -158,9 +166,11 @@ fn main() -> ExitCode {
         ctx_type,
         exit_type,
         rewrite_main,
+        verbose,
         ..MigrationConfig::default()
     };
 
+    let t_run = std::time::Instant::now();
     let plan = match run_wavefront(&session, &config) {
         Ok(p) => p,
         Err(e) => {
@@ -170,11 +180,12 @@ fn main() -> ExitCode {
     };
 
     eprintln!(
-        "rustast: matched {} anchor(s), {} wave(s), {} file(s) changed, {} diagnostic(s)",
+        "rustast: matched {} anchor(s), {} wave(s), {} file(s) changed, {} diagnostic(s) in {:.2}s",
         plan.matched_anchors.len(),
         plan.waves.len(),
         plan.files.len(),
-        plan.diagnostics.len()
+        plan.diagnostics.len(),
+        t_run.elapsed().as_secs_f32()
     );
 
     for wave in &plan.waves {
