@@ -1,10 +1,13 @@
 //! Relocation-free contiguous data slab and integer-indexed function table
 //! builder for `rustc_codegen_srk`.
 
+use crate::wire::{LinkFixup, LinkFixupSource, LinkFixupTarget};
+
 #[derive(Debug, Default)]
 pub struct DataSlabBuilder {
     bytes: Vec<u8>,
     max_align: u32,
+    link_fixups: Vec<LinkFixup>,
 }
 
 impl DataSlabBuilder {
@@ -12,6 +15,7 @@ impl DataSlabBuilder {
         Self {
             bytes: Vec::new(),
             max_align: 8,
+            link_fixups: Vec::new(),
         }
     }
 
@@ -35,9 +39,18 @@ impl DataSlabBuilder {
         let data_off = self.alloc_bytes(s.as_bytes(), 1);
         let len = u32::try_from(s.len()).expect("static str exceeds u32");
         let mut entry = [0u8; 8];
-        entry[0..4].copy_from_slice(&data_off.to_le_bytes());
         entry[4..8].copy_from_slice(&len.to_le_bytes());
-        self.alloc_bytes(&entry, 4)
+        let entry_off = self.alloc_bytes(&entry, 4);
+        self.link_fixups.push(LinkFixup {
+            source: LinkFixupSource::DataSlab,
+            width: 4,
+            target: LinkFixupTarget::SlabOffset,
+            source_func_id: 0,
+            source_idx: entry_off,
+            target_idx: data_off,
+            addend: 0,
+        });
+        entry_off
     }
 
     pub fn alloc_vtable(
@@ -48,21 +61,50 @@ impl DataSlabBuilder {
         method_fn_slots: &[u32],
     ) -> u32 {
         let mut raw = Vec::with_capacity((3 + method_fn_slots.len()) * 4);
-        raw.extend_from_slice(&drop_fn_slot.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
         raw.extend_from_slice(&size.to_le_bytes());
         raw.extend_from_slice(&align.to_le_bytes());
-        for &slot in method_fn_slots {
-            raw.extend_from_slice(&slot.to_le_bytes());
+        for _ in method_fn_slots {
+            raw.extend_from_slice(&0u32.to_le_bytes());
         }
-        self.alloc_bytes(&raw, 4)
+        let offset = self.alloc_bytes(&raw, 4);
+        self.link_fixups.push(LinkFixup {
+            source: LinkFixupSource::DataSlab,
+            width: 4,
+            target: LinkFixupTarget::FuncTableSlot,
+            source_func_id: 0,
+            source_idx: offset,
+            target_idx: drop_fn_slot,
+            addend: 0,
+        });
+        for (index, &slot) in method_fn_slots.iter().enumerate() {
+            let relative = index
+                .checked_mul(4)
+                .and_then(|bytes| u32::try_from(bytes).ok())
+                .expect("vtable too large");
+            let source_idx = offset
+                .checked_add(12)
+                .and_then(|base| base.checked_add(relative))
+                .expect("vtable too large");
+            self.link_fixups.push(LinkFixup {
+                source: LinkFixupSource::DataSlab,
+                width: 4,
+                target: LinkFixupTarget::FuncTableSlot,
+                source_func_id: 0,
+                source_idx,
+                target_idx: slot,
+                addend: 0,
+            });
+        }
+        offset
     }
 
     pub fn max_align(&self) -> u32 {
         self.max_align
     }
 
-    pub fn finish(self) -> (Vec<u8>, u32) {
-        (self.bytes, self.max_align)
+    pub fn finish(self) -> (Vec<u8>, u32, Vec<LinkFixup>) {
+        (self.bytes, self.max_align, self.link_fixups)
     }
 }
 
@@ -105,10 +147,11 @@ mod tests {
         let m0_slot = ftab.intern(20);
         assert_eq!(ftab.intern(20), m0_slot);
 
+        slab.alloc_bytes(b"x", 1);
         let str_fat_off = slab.alloc_static_str("hi") as usize;
         let vt_off = slab.alloc_vtable(drop_slot, 16, 8, &[m0_slot]) as usize;
 
-        let (bytes, max_align) = slab.finish();
+        let (bytes, max_align, fixups) = slab.finish();
         assert_eq!(max_align, 8);
 
         let data_off = u32::from_le_bytes(bytes[str_fat_off..str_fat_off + 4].try_into().unwrap());
@@ -116,12 +159,24 @@ mod tests {
             u32::from_le_bytes(bytes[str_fat_off + 4..str_fat_off + 8].try_into().unwrap());
         assert_eq!(data_off, 0);
         assert_eq!(data_len, 2);
-        assert_eq!(&bytes[data_off as usize..(data_off + data_len) as usize], b"hi");
+        assert_eq!(
+            &bytes[1..3],
+            b"hi",
+            "the pointer cell stays zero until link fixups are applied"
+        );
 
         let vt_drop = u32::from_le_bytes(bytes[vt_off..vt_off + 4].try_into().unwrap());
         let vt_size = u32::from_le_bytes(bytes[vt_off + 4..vt_off + 8].try_into().unwrap());
         let vt_align = u32::from_le_bytes(bytes[vt_off + 8..vt_off + 12].try_into().unwrap());
         let vt_m0 = u32::from_le_bytes(bytes[vt_off + 12..vt_off + 16].try_into().unwrap());
-        assert_eq!((vt_drop, vt_size, vt_align, vt_m0), (drop_slot, 16, 8, m0_slot));
+        assert_eq!((vt_drop, vt_size, vt_align, vt_m0), (0, 16, 8, 0));
+        assert_eq!(fixups.len(), 3);
+        assert_eq!(fixups[0].source_idx, str_fat_off as u32);
+        assert_eq!(fixups[0].width, 4);
+        assert_eq!(fixups[0].target_idx, 1);
+        assert_eq!(fixups[1].source_idx, vt_off as u32);
+        assert_eq!(fixups[1].target_idx, drop_slot);
+        assert_eq!(fixups[2].source_idx, vt_off as u32 + 12);
+        assert_eq!(fixups[2].target_idx, m0_slot);
     }
 }

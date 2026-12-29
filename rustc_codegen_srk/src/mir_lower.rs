@@ -11,8 +11,8 @@ use rustc_middle::ty::{FloatTy, Instance, IntTy, Ty, TyCtxt, TyKind, TypeVisitab
 
 use crate::data_slab::{DataSlabBuilder, FuncTableBuilder};
 use crate::wire::{
-    CallArgsSpan, InstFlags, Opcode, SrkBlock, SrkFunc, SrkInst, SrkModule, SrkType, Symbol,
-    SymbolKind, ValueFactFlags,
+    CallArgsSpan, InstFlags, LinkFixup, LinkFixupSource, LinkFixupTarget, Opcode, SrkBlock,
+    SrkFunc, SrkInst, SrkModule, SrkType, Symbol, SymbolKind, ValueFactFlags,
 };
 
 fn ty_to_srk(ty: Ty<'_>) -> SrkType {
@@ -226,6 +226,16 @@ fn is_float_ty(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), TyKind::Float(_))
 }
 
+fn target_pointer_width(tcx: TyCtxt<'_>) -> u8 {
+    match tcx.data_layout.pointer_size().bytes() {
+        4 => 4,
+        8 => 8,
+        width => tcx.dcx().fatal(format!(
+            "SRK backend does not support {width}-byte pointers"
+        )),
+    }
+}
+
 /// Reserved Hourglass global index holding the linear-memory stack pointer
 /// used for address-taken Rust locals and stack-allocated aggregates.
 pub const SP_GLOBAL_ID: u32 = 0;
@@ -245,6 +255,9 @@ struct FnLowerer<'a, 'tcx> {
     data_slab: &'a mut Vec<u8>,
     data_slab_align: &'a mut u32,
     static_offsets: &'a mut FxHashMap<AllocId, u32>,
+    static_symbol_indices: &'a mut FxHashMap<AllocId, u32>,
+    symbols: &'a mut Vec<Symbol>,
+    link_fixups: &'a mut Vec<LinkFixup>,
 }
 
 impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
@@ -506,6 +519,9 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                 self.static_offsets,
                 self.data_slab,
                 self.data_slab_align,
+                self.static_symbol_indices,
+                self.symbols,
+                self.link_fixups,
             );
             match resolved {
                 Some(ResolvedAlloc::FuncSlot(slot)) => {
@@ -514,10 +530,34 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                         SrkInst::new(Opcode::FuncAddr, SrkType::RawPtr, InstFlags(0), 0, 0, slot),
                     );
                 }
-                Some(ResolvedAlloc::DataOffset(off)) => {
-                    let total = (off as u64).wrapping_add(byte_offset.bytes());
-                    let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or(0);
-                    self.func.const_u64.push(total);
+                Some(data @ (ResolvedAlloc::DataOffset(_) | ResolvedAlloc::DataSymbol(_))) => {
+                    let (target, target_idx) = match data {
+                        ResolvedAlloc::DataOffset(offset) => (LinkFixupTarget::SlabOffset, offset),
+                        ResolvedAlloc::DataSymbol(symbol_idx) => {
+                            (LinkFixupTarget::DataSymbol, symbol_idx)
+                        }
+                        ResolvedAlloc::FuncSlot(_) => unreachable!(),
+                    };
+                    let cidx = u32::try_from(self.func.const_u64.len()).unwrap_or_else(|_| {
+                        self.tcx
+                            .dcx()
+                            .fatal("SRK function constant pool exceeds u32")
+                    });
+                    self.func.const_u64.push(0);
+                    let addend = i64::try_from(byte_offset.bytes()).unwrap_or_else(|_| {
+                        self.tcx
+                            .dcx()
+                            .fatal("SRK pointer constant addend exceeds i64")
+                    });
+                    self.link_fixups.push(LinkFixup {
+                        source: LinkFixupSource::FunctionConstU64,
+                        width: 8,
+                        target,
+                        source_func_id: self.func.id,
+                        source_idx: cidx,
+                        target_idx,
+                        addend,
+                    });
                     let v = self.func.emit_inst(
                         blk_idx,
                         SrkInst::new(Opcode::ConstI64, srk_ty, InstFlags(0), 0, 0, cidx),
@@ -1751,6 +1791,7 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
 
 enum ResolvedAlloc {
     DataOffset(u32),
+    DataSymbol(u32),
     FuncSlot(u32),
 }
 
@@ -1762,23 +1803,53 @@ fn resolve_alloc_id<'tcx>(
     static_offsets: &mut FxHashMap<AllocId, u32>,
     data_slab: &mut Vec<u8>,
     data_slab_align: &mut u32,
+    static_symbol_indices: &mut FxHashMap<AllocId, u32>,
+    symbols: &mut Vec<Symbol>,
+    link_fixups: &mut Vec<LinkFixup>,
 ) -> Option<ResolvedAlloc> {
+    if let Some(&symbol_idx) = static_symbol_indices.get(&target_id) {
+        return Some(ResolvedAlloc::DataSymbol(symbol_idx));
+    }
     if let Some(&target_off) = static_offsets.get(&target_id) {
         return Some(ResolvedAlloc::DataOffset(target_off));
     }
     let global = tcx.try_get_global_alloc(target_id)?;
     match global {
-        GlobalAlloc::Function { instance, .. } => {
-            fn_ids.get(&instance).map(|&fid| ResolvedAlloc::FuncSlot(func_table.intern(fid)))
-        }
+        GlobalAlloc::Function { instance, .. } => fn_ids
+            .get(&instance)
+            .map(|&fid| ResolvedAlloc::FuncSlot(func_table.intern(fid))),
         GlobalAlloc::Static(did) => {
             let sid = tcx.reserve_and_set_static_alloc(did);
-            static_offsets.get(&sid).map(|&o| ResolvedAlloc::DataOffset(o))
+            if let Some(&symbol_idx) = static_symbol_indices.get(&sid) {
+                return Some(ResolvedAlloc::DataSymbol(symbol_idx));
+            }
+            if let Some(&offset) = static_offsets.get(&sid) {
+                return Some(ResolvedAlloc::DataOffset(offset));
+            }
+            let name = tcx.symbol_name(Instance::mono(tcx, did)).name.to_owned();
+            let symbol_idx = if let Some(index) = symbols
+                .iter()
+                .position(|symbol| symbol.kind == SymbolKind::DataImport && symbol.name == name)
+            {
+                u32::try_from(index).ok()?
+            } else {
+                let index = u32::try_from(symbols.len()).ok()?;
+                symbols.push(Symbol {
+                    kind: SymbolKind::DataImport,
+                    flags: 0,
+                    target_idx: 0,
+                    name,
+                });
+                index
+            };
+            static_symbol_indices.insert(sid, symbol_idx);
+            Some(ResolvedAlloc::DataSymbol(symbol_idx))
         }
         GlobalAlloc::Memory(mem) => {
             let mb = mem.inner();
             let b = mb.inspect_with_uninit_and_ptr_outside_interpreter(0..mb.len());
-            let align_u32 = u32::try_from(mb.align.bytes()).unwrap_or(1).max(1);
+            let align_u32 = u32::try_from(mb.align.bytes())
+                .unwrap_or_else(|_| tcx.dcx().fatal("SRK allocation alignment exceeds u32"));
             if align_u32 > *data_slab_align {
                 *data_slab_align = align_u32;
             }
@@ -1787,34 +1858,79 @@ fn resolve_alloc_id<'tcx>(
             if rem != 0 {
                 data_slab.resize(data_slab.len() + (align - rem), 0);
             }
-            let off = u32::try_from(data_slab.len()).unwrap_or(0);
+            let off = u32::try_from(data_slab.len())
+                .unwrap_or_else(|_| tcx.dcx().fatal("SRK data slab exceeds u32"));
             data_slab.extend_from_slice(b);
             // Insert before recursing to avoid cycles on self-referential allocations.
             static_offsets.insert(target_id, off);
             for (ptr_off, prov) in mb.provenance().ptrs().iter() {
-                let byte_pos = (off as usize) + (ptr_off.bytes() as usize);
-                if byte_pos + 8 > data_slab.len() {
-                    continue;
+                let width = target_pointer_width(tcx);
+                let relative_pos = usize::try_from(ptr_off.bytes())
+                    .unwrap_or_else(|_| tcx.dcx().fatal("SRK pointer offset exceeds usize"));
+                let relative_end = relative_pos
+                    .checked_add(usize::from(width))
+                    .unwrap_or_else(|| tcx.dcx().fatal("SRK pointer range overflows usize"));
+                if relative_end > mb.len() {
+                    tcx.dcx()
+                        .fatal("SRK pointer initializer extends past its allocation");
                 }
-                if let Some(res) = resolve_alloc_id(
+                let byte_pos = (off as usize) + relative_pos;
+                let end = byte_pos.checked_add(usize::from(width)).unwrap_or_else(|| {
+                    tcx.dcx()
+                        .fatal("SRK pointer initializer range overflows usize")
+                });
+                if end > data_slab.len() {
+                    tcx.dcx()
+                        .fatal("SRK pointer initializer extends past its allocation");
+                }
+                let target_id = prov.alloc_id();
+                let res = resolve_alloc_id(
                     tcx,
-                    prov.alloc_id(),
+                    target_id,
                     fn_ids,
                     func_table,
                     static_offsets,
                     data_slab,
                     data_slab_align,
-                ) {
-                    let val = match res {
-                        ResolvedAlloc::DataOffset(o) => o as u64,
-                        ResolvedAlloc::FuncSlot(s) => s as u64,
-                    };
-                    let existing = u64::from_le_bytes(
-                        data_slab[byte_pos..byte_pos + 8].try_into().unwrap(),
-                    );
-                    let patched = existing.wrapping_add(val);
-                    data_slab[byte_pos..byte_pos + 8].copy_from_slice(&patched.to_le_bytes());
-                }
+                    static_symbol_indices,
+                    symbols,
+                    link_fixups,
+                )
+                .unwrap_or_else(|| {
+                    tcx.dcx().fatal(format!(
+                        "SRK could not resolve pointer target {target_id:?}"
+                    ))
+                });
+                let (target, target_idx) = match res {
+                    ResolvedAlloc::DataOffset(offset) => (LinkFixupTarget::SlabOffset, offset),
+                    ResolvedAlloc::DataSymbol(symbol_idx) => {
+                        (LinkFixupTarget::DataSymbol, symbol_idx)
+                    }
+                    ResolvedAlloc::FuncSlot(slot) => (LinkFixupTarget::FuncTableSlot, slot),
+                };
+                let existing = match width {
+                    4 => u64::from(u32::from_le_bytes(
+                        data_slab[byte_pos..end].try_into().unwrap(),
+                    )),
+                    8 => u64::from_le_bytes(data_slab[byte_pos..end].try_into().unwrap()),
+                    _ => unreachable!("target_pointer_width only returns supported widths"),
+                };
+                let addend = i64::try_from(existing).unwrap_or_else(|_| {
+                    tcx.dcx()
+                        .fatal("SRK pointer initializer addend exceeds i64")
+                });
+                data_slab[byte_pos..end].fill(0);
+                link_fixups.push(LinkFixup {
+                    source: LinkFixupSource::DataSlab,
+                    width,
+                    target,
+                    source_func_id: 0,
+                    source_idx: u32::try_from(byte_pos).unwrap_or_else(|_| {
+                        tcx.dcx().fatal("SRK data slab source offset exceeds u32")
+                    }),
+                    target_idx,
+                    addend,
+                });
             }
             Some(ResolvedAlloc::DataOffset(off))
         }
@@ -1833,7 +1949,8 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
             match *mono_item {
                 MonoItem::Fn(instance) => {
                     let sym = tcx.symbol_name(instance).name.to_owned();
-                    let id = u32::try_from(fn_items.len()).unwrap_or(0);
+                    let id = u32::try_from(fn_items.len())
+                        .unwrap_or_else(|_| tcx.dcx().fatal("SRK function count exceeds u32"));
                     fn_ids.insert(instance, id);
                     fn_items.push((instance, sym, id));
                 }
@@ -1841,7 +1958,8 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
                     static_items.push(def_id);
                 }
                 MonoItem::GlobalAsm(_) => {
-                    tcx.dcx().err("global_asm! is not supported by relocation-free SRK backend");
+                    tcx.dcx()
+                        .err("global_asm! is not supported by relocation-free SRK backend");
                 }
             }
         }
@@ -1851,38 +1969,58 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
     let mut func_table = FuncTableBuilder::new();
     let mut symbols = Vec::new();
     let mut static_offsets: FxHashMap<AllocId, u32> = FxHashMap::default();
+    let mut static_symbol_indices: FxHashMap<AllocId, u32> = FxHashMap::default();
     let mut static_allocs: Vec<(AllocId, u32, ConstAllocation<'tcx>)> = Vec::new();
 
     // Pass 1: reserve aligned slab space for every static initializer and record AllocId -> offset.
     for def_id in static_items {
         let name = tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_owned();
-        if let Ok(alloc) = tcx.eval_static_initializer(def_id) {
-            let inner = alloc.inner();
-            let bytes = inner.inspect_with_uninit_and_ptr_outside_interpreter(0..inner.len());
-            let align = u32::try_from(inner.align.bytes()).unwrap_or(8);
-            let off = slab.alloc_bytes(bytes, align);
-            let alloc_id = tcx.reserve_and_set_static_alloc(def_id);
-            static_offsets.insert(alloc_id, off);
-            static_allocs.push((alloc_id, off, alloc));
-            symbols.push(Symbol {
-                kind: SymbolKind::DataDef,
-                flags: 0,
-                target_idx: off,
-                name,
-            });
-        }
+        let alloc = tcx.eval_static_initializer(def_id).unwrap_or_else(|_| {
+            tcx.dcx()
+                .fatal(format!("SRK failed to evaluate static initializer {name}"))
+        });
+        let inner = alloc.inner();
+        let bytes = inner.inspect_with_uninit_and_ptr_outside_interpreter(0..inner.len());
+        let align = u32::try_from(inner.align.bytes())
+            .unwrap_or_else(|_| tcx.dcx().fatal("SRK static alignment exceeds u32"));
+        let off = slab.alloc_bytes(bytes, align);
+        let alloc_id = tcx.reserve_and_set_static_alloc(def_id);
+        static_offsets.insert(alloc_id, off);
+        static_allocs.push((alloc_id, off, alloc));
+        let symbol_idx = u32::try_from(symbols.len())
+            .unwrap_or_else(|_| tcx.dcx().fatal("SRK symbol count exceeds u32"));
+        static_symbol_indices.insert(alloc_id, symbol_idx);
+        symbols.push(Symbol {
+            kind: SymbolKind::DataExport,
+            flags: 0,
+            target_idx: off,
+            name,
+        });
     }
 
-    let (mut data_slab, mut data_slab_align) = slab.finish();
+    let (mut data_slab, mut data_slab_align, mut link_fixups) = slab.finish();
 
-    // Pass 2: patch static-to-static / static-to-fn pointers into relocation-free
-    // integer slab offsets and function-table indices.
+    // Pass 2: record static-to-static / static-to-fn references as link fixups.
     for (_alloc_id, base_off, alloc) in &static_allocs {
         let inner = alloc.inner();
         for (ptr_off, prov) in inner.provenance().ptrs().iter() {
-            let byte_pos = (*base_off as usize) + (ptr_off.bytes() as usize);
-            if byte_pos + 8 > data_slab.len() {
-                continue;
+            let width = target_pointer_width(tcx);
+            let relative_pos = usize::try_from(ptr_off.bytes())
+                .unwrap_or_else(|_| tcx.dcx().fatal("SRK static pointer offset exceeds usize"));
+            let relative_end = relative_pos
+                .checked_add(usize::from(width))
+                .unwrap_or_else(|| tcx.dcx().fatal("SRK static pointer range overflows usize"));
+            if relative_end > inner.len() {
+                tcx.dcx()
+                    .fatal("SRK static pointer extends past its allocation");
+            }
+            let byte_pos = (*base_off as usize) + relative_pos;
+            let end = byte_pos
+                .checked_add(usize::from(width))
+                .unwrap_or_else(|| tcx.dcx().fatal("SRK static pointer range overflows usize"));
+            if end > data_slab.len() {
+                tcx.dcx()
+                    .fatal("SRK static pointer extends past its allocation");
             }
             let target_id = prov.alloc_id();
             let resolved = resolve_alloc_id(
@@ -1893,17 +2031,42 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
                 &mut static_offsets,
                 &mut data_slab,
                 &mut data_slab_align,
-            );
-            if let Some(res) = resolved {
-                let val = match res {
-                    ResolvedAlloc::DataOffset(o) => o as u64,
-                    ResolvedAlloc::FuncSlot(s) => s as u64,
-                };
-                let existing =
-                    u64::from_le_bytes(data_slab[byte_pos..byte_pos + 8].try_into().unwrap());
-                let patched = existing.wrapping_add(val);
-                data_slab[byte_pos..byte_pos + 8].copy_from_slice(&patched.to_le_bytes());
-            }
+                &mut static_symbol_indices,
+                &mut symbols,
+                &mut link_fixups,
+            )
+            .unwrap_or_else(|| {
+                tcx.dcx().fatal(format!(
+                    "SRK could not resolve static pointer target {target_id:?}"
+                ))
+            });
+            let (target, target_idx) = match resolved {
+                ResolvedAlloc::DataOffset(offset) => (LinkFixupTarget::SlabOffset, offset),
+                ResolvedAlloc::DataSymbol(symbol_idx) => (LinkFixupTarget::DataSymbol, symbol_idx),
+                ResolvedAlloc::FuncSlot(slot) => (LinkFixupTarget::FuncTableSlot, slot),
+            };
+            let existing = match width {
+                4 => u64::from(u32::from_le_bytes(
+                    data_slab[byte_pos..end].try_into().unwrap(),
+                )),
+                8 => u64::from_le_bytes(data_slab[byte_pos..end].try_into().unwrap()),
+                _ => unreachable!("target_pointer_width only returns supported widths"),
+            };
+            let addend = i64::try_from(existing).unwrap_or_else(|_| {
+                tcx.dcx()
+                    .fatal("SRK static pointer initializer addend exceeds i64")
+            });
+            data_slab[byte_pos..end].fill(0);
+            link_fixups.push(LinkFixup {
+                source: LinkFixupSource::DataSlab,
+                width,
+                target,
+                source_func_id: 0,
+                source_idx: u32::try_from(byte_pos)
+                    .unwrap_or_else(|_| tcx.dcx().fatal("SRK data slab source offset exceeds u32")),
+                target_idx,
+                addend,
+            });
         }
     }
 
@@ -1911,24 +2074,30 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
     for (instance, sym_name, id) in fn_items {
         let body = tcx.instance_mir(instance.def);
         let ret_ty = ty_to_srk(body.local_decls[Local::from_usize(0)].ty);
-        let mut lowerer = FnLowerer {
-            tcx,
-            instance,
-            body,
-            func: SrkFunc::new(id, body.arg_count as u16, ret_ty),
-            locals: FxHashMap::default(),
-            stack_slots: FxHashMap::default(),
-            frame_size: 0,
-            frame_base_local: None,
-            trap_block: None,
-            fn_ids: &fn_ids,
-            func_table: &mut func_table,
-            data_slab: &mut data_slab,
-            data_slab_align: &mut data_slab_align,
-            static_offsets: &mut static_offsets,
+        let lowered_func = {
+            let mut lowerer = FnLowerer {
+                tcx,
+                instance,
+                body,
+                func: SrkFunc::new(id, body.arg_count as u16, ret_ty),
+                locals: FxHashMap::default(),
+                stack_slots: FxHashMap::default(),
+                frame_size: 0,
+                frame_base_local: None,
+                trap_block: None,
+                fn_ids: &fn_ids,
+                func_table: &mut func_table,
+                data_slab: &mut data_slab,
+                data_slab_align: &mut data_slab_align,
+                static_offsets: &mut static_offsets,
+                static_symbol_indices: &mut static_symbol_indices,
+                symbols: &mut symbols,
+                link_fixups: &mut link_fixups,
+            };
+            lowerer.lower_body();
+            lowerer.func
         };
-        lowerer.lower_body();
-        funcs.push(lowerer.func);
+        funcs.push(lowered_func);
         symbols.push(Symbol {
             kind: SymbolKind::FnExport,
             flags: 0,
@@ -1944,6 +2113,7 @@ pub fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> SrkModule {
         func_table: func_table.finish(),
         host_imports: Vec::new(),
         symbols,
+        link_fixups,
         funcs,
     }
 }

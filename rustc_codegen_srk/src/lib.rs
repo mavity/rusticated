@@ -21,6 +21,9 @@ pub mod data_slab;
 pub mod mir_lower;
 pub mod wire;
 
+#[cfg(test)]
+mod srkw_static_fixups;
+
 /// Entry point loaded by `rustc -Z codegen-backend=<path-to-dylib>`.
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn rustc_codegen_ssa::traits::CodegenBackend> {
