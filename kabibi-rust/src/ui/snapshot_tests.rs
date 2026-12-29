@@ -355,7 +355,7 @@ fn test_git_navigator_and_commit_editor_render() {
     assert!(matches!(act, Some(GitNavAction::OpenFileDiff { .. })));
 
     // Commit editor renders header, HEAD badge, and fields
-    let ce = GitCommitEditor::from_commit(String::from("/repo"), &commit, true, 1);
+    let mut ce = GitCommitEditor::from_commit(String::from("/repo"), &commit, true, 1);
     let cbuf = ce.render_cellbuf(90, 20);
     let mut ctext = String::new();
     for y in 0..cbuf.height {
@@ -525,4 +525,328 @@ fn test_in_process_pipeline_pager_wizard_and_git_color() {
     assert_eq!(pg_m.scroll, 3);
     pg_m.handle_event(&evs[1]); // WheelUp
     assert_eq!(pg_m.scroll, 0);
+}
+
+#[test]
+fn test_pane_focus_on_parent_faded_git_badge_stat_batch_and_clean_exit() {
+    use crate::git::RepoBadgeInfo;
+    use crate::ui::filepane::{FilePaneWidget, PaneEntry, PaneStatUpdate};
+    use crate::ui::{AppEffect, AppWidget, Event, Host, HostHandle, KeyCode, KeyEvent, Widget};
+
+    fn mk_entry(name: &str, is_dir: bool, size: u64) -> PaneEntry {
+        PaneEntry {
+            name: String::from(name),
+            is_dir,
+            is_exec: false,
+            size,
+            mode: if is_dir { 0o755 } else { 0o644 },
+            meta_loaded: true,
+            mod_time_str: String::new(),
+            selected: false,
+            git_change: None,
+            git_badge: None,
+        }
+    }
+
+    // 1. Pressing Enter on `..` emits LoadPaneDir with focus_name = former directory name.
+    let mut app = AppWidget::new("/work/alpha/beta", false, true, Some("፧"));
+    app.set_pane_entries(
+        0,
+        "/work/alpha/beta",
+        vec![PaneEntry::parent_dir(), mk_entry("notes.txt", false, 10)],
+    );
+    app.handle_event(&Event::Key(KeyEvent::special(KeyCode::Enter)));
+    let effects = app.drain_effects();
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            AppEffect::LoadPaneDir {
+                pane: 0,
+                dir,
+                focus_name: Some(name)
+            } if dir == "/work/alpha" && name == "beta"
+        )),
+        "Enter on .. must emit LoadPaneDir with focus_name=Some(\"beta\"), got: {effects:?}"
+    );
+
+    // 2. set_entries_focus highlights `focus_name` and scrolls to its column.
+    let mut pane = FilePaneWidget::new("/work/alpha");
+    pane.last_width = 40;
+    pane.last_height = 8; // 4 items per col, 2 cols visible
+    let mut items = vec![PaneEntry::parent_dir()];
+    for i in 0..12 {
+        items.push(mk_entry(&format!("dir_{i:02}"), true, 0));
+    }
+    items.push(mk_entry("beta", true, 0));
+    pane.set_entries_focus("/work/alpha", items, Some("beta"), false);
+    assert_eq!(pane.selected_item().map(|e| e.name.as_str()), Some("beta"));
+    assert!(
+        pane.first_visible_col > 0,
+        "selected column for 'beta' should scroll into view"
+    );
+    assert!(!pane.stats_done);
+
+    // 3. apply_stat_batch incrementally updates entry metadata and marks stats_done on complete.
+    pane.apply_stat_batch(
+        "/work/alpha",
+        &[PaneStatUpdate {
+            name: String::from("beta"),
+            is_dir: true,
+            is_exec: false,
+            size: 0,
+            mode: 0o755,
+            mod_time_str: String::from("01.01.2026 00:00:00"),
+        }],
+        true,
+    );
+    assert!(pane.stats_done);
+    let beta = pane.items.iter().find(|e| e.name == "beta").unwrap();
+    assert!(beta.meta_loaded);
+    assert_eq!(beta.mod_time_str, "01.01.2026 00:00:00");
+
+    // 4. apply_git_badge_styled switches between faded LRU colors and full live colors.
+    let mut git_pane = FilePaneWidget::new("/repo");
+    git_pane.set_entries(
+        "/repo",
+        vec![
+            PaneEntry::parent_dir(),
+            mk_entry(".git", true, 0),
+            mk_entry("mod.rs", false, 42),
+        ],
+    );
+    let info = RepoBadgeInfo {
+        branch: String::from("main"),
+        added: 1,
+        modified: 2,
+        deleted: 0,
+        loaded: true,
+        entry_changes: vec![(String::from("mod.rs"), 'M')],
+    };
+    git_pane.apply_git_badge_styled(&info, true);
+    assert!(git_pane.git_faded);
+    let faded_buf = git_pane.render_buf(40, 8, false);
+    let mut saw_faded_yellow = false;
+    for y in 0..faded_buf.height {
+        for x in 0..faded_buf.width {
+            let c = faded_buf.get(x as i32, y as i32);
+            if c.grapheme == "◈" && c.style.foreground() == crate::ui::filepane::COLOR_FADED_YELLOW {
+                saw_faded_yellow = true;
+            }
+        }
+    }
+    assert!(saw_faded_yellow, "stale LRU badge must render with faded yellow glyph");
+
+    git_pane.apply_git_badge_styled(&info, false);
+    assert!(!git_pane.git_faded);
+    let live_buf = git_pane.render_buf(40, 8, false);
+    let mut saw_full_yellow = false;
+    for y in 0..live_buf.height {
+        for x in 0..live_buf.width {
+            let c = live_buf.get(x as i32, y as i32);
+            if c.grapheme == "◈" && c.style.foreground() == crate::ui::filepane::COLOR_YELLOW {
+                saw_full_yellow = true;
+            }
+        }
+    }
+    assert!(saw_full_yellow, "fresh/settled badge must render with full yellow glyph");
+
+    // 5. Clean exit teardown removes panels from the rendered frame.
+    let mut host = Host::new(AppWidget::new("/work", false, true, Some("፧")), HostHandle::new());
+    let _ = host.run_frame(80, 24);
+    assert!(host.root.panels_visible);
+    host.root.set_panels_visible(false);
+    let _ = host.run_frame(80, 24);
+    let clean_buf = host.last_buffer();
+    let mut clean_screen = String::new();
+    for y in 0..clean_buf.height {
+        for x in 0..clean_buf.width {
+            clean_screen.push_str(&clean_buf.get(x as i32, y as i32).grapheme);
+        }
+    }
+    assert!(
+        !clean_screen.contains('┌'),
+        "closing panels before exit must leave no panel border on screen"
+    );
+}
+
+#[test]
+fn test_vt_sgr7_scroll_region_input_decoder_and_commit_editor_textinput() {
+    use crate::ui::dialog::ModalDialog;
+    use crate::ui::filepane::normalize_option_glyph;
+    use crate::ui::git_commit_editor::{CommitEditorOutcome, CommitField, GitCommitEditor};
+    use crate::ui::git_navigator::{GitNavCommit, GitRefChip, GitRefKind};
+    use crate::ui::terminal::{CHAR_BLINK, Color, Rect, Terminal};
+    use crate::ui::{Event, Host, HostHandle, InputDecoder, KeyCode, KeyEvent, KeyMod, RenderContext, Widget};
+
+    // 1. InputDecoder coalesces split CSI, split paste, split UTF-8, OSC 11 theme, and Kitty base key.
+    let mut dec = InputDecoder::new();
+    assert!(dec.feed(b"\x1b[").is_empty());
+    let evs = dec.feed(b"A");
+    assert_eq!(evs, vec![Event::Key(KeyEvent::special(KeyCode::Up))]);
+
+    assert!(dec.feed(b"\x1b[200~hel").is_empty());
+    let paste_evs = dec.feed(b"lo\x1b[201~");
+    assert_eq!(paste_evs, vec![Event::Paste(String::from("hello"))]);
+
+    let e_acute = "é".as_bytes();
+    assert!(dec.feed(&e_acute[..1]).is_empty());
+    assert_eq!(dec.feed(&e_acute[1..]), vec![Event::Key(KeyEvent::char('é'))]);
+
+    let osc_evs = dec.feed(b"\x1b]11;rgb:ffff/eeee/dddd\x07");
+    assert_eq!(
+        osc_evs,
+        vec![Event::OscTheme {
+            is_bg: true,
+            color: Color::rgb(0xFF, 0xEE, 0xDD),
+        }]
+    );
+    let mut host = Host::new(crate::ui::AppWidget::new("/w", false, false, Some("፧")), HostHandle::new());
+    host.handle_event(&osc_evs[0]);
+    assert!(host.theme.has_default_bg);
+    assert_eq!(host.theme.default_background, Color::rgb(0xFF, 0xEE, 0xDD));
+
+    // Kitty CSI-u non-ASCII Alt+key falls back to base ASCII key (`97` = 'a')
+    let kitty_evs = dec.feed(b"\x1b[1092::97;3u");
+    assert_eq!(kitty_evs, vec![Event::Key(KeyEvent::with_mods(KeyCode::Char('a'), KeyMod::ALT))]);
+
+    // 2. stateful::Terminal SGR 7 reverse video (not CHAR_BLINK), colon truecolor, scroll regions, DCS.
+    let mut vt = Terminal::new(10, 4);
+    vt.write_str("\x1b[38:2::10:20:30m\x1b[7mX\x1b[27m\x1bPignored\x1b\\Y");
+    let snap = vt.viewport_snapshot();
+    let cx = snap.get(0, 0);
+    assert_eq!(cx.grapheme, "X");
+    assert!(!cx.style.has_attribute(CHAR_BLINK), "SGR 7 must not set CHAR_BLINK");
+    assert_eq!(cx.style.background(), Color::rgb(10, 20, 30), "SGR 7 swaps fg into bg");
+    let cy = snap.get(1, 0);
+    assert_eq!(cy.grapheme, "Y");
+    assert_eq!(cy.style.foreground(), Color::rgb(10, 20, 30));
+
+    // Scroll region CSI 2;3r + CSI S
+    let mut vt2 = Terminal::new(5, 4);
+    vt2.write_str("0000\n1111\n2222\n3333\x1b[2;3r\x1b[1S");
+    let s2 = vt2.viewport_snapshot();
+    assert_eq!(s2.get(0, 0).grapheme, "0");
+    assert_eq!(s2.get(0, 1).grapheme, "2");
+    assert_eq!(s2.get(0, 2).grapheme, " ");
+    assert_eq!(s2.get(0, 3).grapheme, "3");
+
+    // 3. Option+digit normalization and middle path elision
+    assert_eq!(normalize_option_glyph('¡'), Some('1'));
+    assert_eq!(normalize_option_glyph('º'), Some('0'));
+    let elided = ModalDialog::elide_middle_path("/very/long/directory/path/to/some/file.rs", 20);
+    assert!(elided.contains('…') && elided.chars().count() <= 20);
+
+    // 4. GitCommitEditor real TextInput editing, visible hardware cursor, synced committer skip, confirm_close
+    let sample_commit = GitNavCommit {
+        oid_hex: String::from("0123456789abcdef0123456789abcdef01234567"),
+        short_oid: String::from("0123456"),
+        parents: vec![String::from("abcdef0123456789abcdef0123456789abcdef01")],
+        author_name: String::from("Alice"),
+        author_email: String::from("alice@example.com"),
+        author_time: String::from("2026-12-30 10:00:00 +0000"),
+        committer_name: String::from("Alice"),
+        committer_email: String::from("alice@example.com"),
+        committer_time: String::from("2026-12-30 10:00:00 +0000"),
+        subject: String::from("Initial commit"),
+        body: String::new(),
+        refs: vec![GitRefChip {
+            name: String::from("main"),
+            kind: GitRefKind::Branch,
+        }],
+        added: vec![String::from("src/main.rs")],
+        updated: Vec::new(),
+        deleted: Vec::new(),
+        lane: 0,
+    };
+    let mut ce = GitCommitEditor::from_commit(String::from("/repo"), &sample_commit, true, 1);
+    assert!(ce.sync_committer);
+    assert_eq!(ce.focus_field, CommitField::Message);
+    ce.handle_ui_event(&Event::Key(KeyEvent::char('!')));
+    assert!(ce.dirty);
+    assert_eq!(ce.message_input.value(), "Initial commit!");
+
+    // Render via Widget::render and confirm hardware cursor is visible inside the focused TextInput
+    let ctx = RenderContext::default();
+    let ansi = ce.render(Rect { x: 0, y: 0, w: 80, h: 24 }, &ctx);
+    assert!(ansi.contains("\x1b[?25h"), "GitCommitEditor must show hardware cursor inside active TextInput");
+
+    // Esc while dirty opens confirm_close; Y returns SaveAndClose; N returns Close
+    assert_eq!(ce.handle_ui_event(&Event::Key(KeyEvent::special(KeyCode::Esc))), CommitEditorOutcome::Continue);
+    assert!(ce.confirm_close);
+    assert_eq!(ce.handle_ui_event(&Event::Key(KeyEvent::char('y'))), CommitEditorOutcome::SaveAndClose);
+
+    // 5. Shell classifier: comments, heredocs, and `[[ ]]`
+    assert!(!crate::classifier::is_incomplete_shell("echo hi # it's a comment"));
+    assert!(crate::classifier::is_incomplete_shell("cat <<EOF\nhello"));
+    assert!(!crate::classifier::is_incomplete_shell("cat <<EOF\nhello\nEOF"));
+    assert!(crate::classifier::is_incomplete_shell("[[ -f foo"));
+    assert!(!crate::classifier::is_incomplete_shell("[[ -f foo ]]"));
+
+    // 6. AI HTTP chunked transfer decoding + CLI `-p` flag
+    assert_eq!(
+        crate::ai::decode_http_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+        "hello world"
+    );
+    let parsed = crate::cli::parse_args(&[
+        String::from("kabibi-rust"),
+        String::from("-p"),
+        String::from("explain git"),
+    ])
+    .expect("parse -p");
+    assert_eq!(
+        parsed.action,
+        crate::cli::CliAction::Prompt(String::from("explain git"))
+    );
+
+    // 7. ShellWidget hides PromptInput cursor while running
+    let mut sh = crate::ui::shell_widget::ShellWidget::new("/work", false, Some("፧"));
+    sh.running = true;
+    let sh_ansi = sh.render(Rect { x: 0, y: 0, w: 80, h: 12 }, &ctx);
+    assert!(
+        !sh_ansi.contains("\x1b[?25h"),
+        "ShellWidget must hide prompt cursor while a command is running"
+    );
+
+    // 8. gitcore ignore.rs escaped `#`/`!` and `[abc]` character classes
+    let mut ig = crate::gitcore::ignore::IgnoreRules::new();
+    ig.add_file("", "\\#notes.txt\n\\!important.md\nfile[0-9].log\n");
+    assert!(ig.is_ignored("#notes.txt", false));
+    assert!(ig.is_ignored("!important.md", false));
+    assert!(ig.is_ignored("file5.log", false));
+    assert!(!ig.is_ignored("filea.log", false));
+
+    // 9. ShellWidget interactive completion popup (Tab cycles, Enter accepts)
+    let mut sh_comp = crate::ui::shell_widget::ShellWidget::new("/work", false, Some("፧"));
+    sh_comp.input.set_value("git c");
+    sh_comp.set_completions(vec![String::from("checkout"), String::from("commit")], 4, 5);
+    sh_comp.handle_event(&Event::Key(KeyEvent::special(KeyCode::Tab)));
+    assert_eq!(sh_comp.completion_idx, 1);
+    sh_comp.handle_event(&Event::Key(KeyEvent::special(KeyCode::Enter)));
+    assert_eq!(sh_comp.input.value(), "git commit");
+    assert!(sh_comp.completion_items.is_empty());
+
+    // 10. Editor diff common prefix/suffix stripping on large unchanged files
+    let old_big: Vec<String> = (0..5000).map(|i| format!("line {i}")).collect();
+    let mut new_big = old_big.clone();
+    new_big[2500] = String::from("line 2500 MODIFIED");
+    let diff = crate::ui::editor::diff::compute_diff(&old_big, &new_big);
+    assert_eq!(diff.added, 1);
+    assert_eq!(diff.deleted, 1);
+    let _ = old_big.len();
+
+    // 11. Grid multi-span column deficit distribution and auto squeezing
+    let mut g = crate::ui::widgets::Grid::new();
+    g.columns = vec![crate::ui::widgets::Track::auto(), crate::ui::widgets::Track::auto()];
+    g.rows = vec![crate::ui::widgets::Track::auto()];
+    g.children.push(crate::ui::widgets::GridChild {
+        row: 0,
+        col: 0,
+        row_span: 1,
+        col_span: 2,
+        child: Box::new(crate::ui::widgets::Label::new("twelve_chars")),
+    });
+    let gsz = g.measure(crate::ui::Constraints { max_w: 80, max_h: 5 });
+    assert_eq!(gsz.w, 12);
+    let gsz_sq = g.measure(crate::ui::Constraints { max_w: 8, max_h: 5 });
+    assert_eq!(gsz_sq.w, 8);
 }

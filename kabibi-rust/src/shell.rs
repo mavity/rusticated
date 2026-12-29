@@ -38,13 +38,19 @@ pub enum ShellStep {
     Eof,
 }
 
-struct LiveShell {
+pub struct LiveShell {
     _child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr: Option<ChildStderr>,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
+}
+
+impl std::fmt::Debug for LiveShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveShell").finish_non_exhaustive()
+    }
 }
 
 /// Persistent asynchronous interactive `/bin/sh` session preserving variables,
@@ -72,6 +78,14 @@ impl ShellSession {
     pub fn set_terminal_size(&mut self, cols: usize, rows: usize) {
         self.term_cols = cols.max(1);
         self.term_rows = rows.max(1);
+    }
+
+    /// Sends `Ctrl+C` (`\x03`) interrupt to the running child process's stdin.
+    pub async fn send_sigint(&mut self) -> bool {
+        let Some(live) = self.live.as_mut() else {
+            return false;
+        };
+        write_all_stdin(&mut live.stdin, b"\x03").await.is_ok()
     }
 
     /// Forwards raw interactive input bytes to the running shell's stdin pipe.
@@ -123,6 +137,13 @@ impl ShellSession {
     pub fn abort(&mut self) {
         self.live = None;
         self.last_cwd.clear();
+    }
+
+    /// Detaches the running `/bin/sh` child without killing it so it can continue running
+    /// in the background inside `JobTable` (live `^B` / timeout ejection).
+    pub fn detach_live(&mut self) -> Option<LiveShell> {
+        self.last_cwd.clear();
+        self.live.take()
     }
 
     /// Starts a command asynchronously on the persistent `/bin/sh` session and returns
@@ -475,7 +496,7 @@ fn drain_stderr_lines(buf: &mut Vec<u8>, out_lines: &mut Vec<String>, flush_part
 
 /// An isolated background command ejected from the foreground shell (`run` timeout or `^B`),
 /// addressable by `id` for `run_read` / `run_send` inspection.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct EjectedJob {
     pub id: u64,
     pub command: String,
@@ -483,6 +504,8 @@ pub struct EjectedJob {
     pub output: Vec<String>,
     pub stdin_queue: Vec<String>,
     pub exit_code: Option<i32>,
+    live: Option<LiveShell>,
+    sentinel: String,
 }
 
 /// Registry of ejected background jobs supporting `run_read` and `run_send`.
@@ -511,8 +534,69 @@ impl JobTable {
             output: initial_output,
             stdin_queue: Vec::new(),
             exit_code: None,
+            live: None,
+            sentinel: String::new(),
         });
         id
+    }
+
+    /// Ejects a **live** running `LiveShell` into the background table without killing it,
+    /// so it continues executing, streaming output, and accepting `send_input_async`.
+    pub fn eject_live(
+        &mut self,
+        command: String,
+        cwd: String,
+        initial_output: Vec<String>,
+        live: LiveShell,
+        sentinel: String,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.jobs.push(EjectedJob {
+            id,
+            command,
+            cwd,
+            output: initial_output,
+            stdin_queue: Vec::new(),
+            exit_code: None,
+            live: Some(live),
+            sentinel,
+        });
+        id
+    }
+
+    /// Writes `text` directly to a live ejected job's stdin (and records it in `stdin_queue`).
+    pub async fn send_input_live(&mut self, id: u64, text: String) -> bool {
+        let Some(job) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.exit_code.is_none())
+        else {
+            return false;
+        };
+        job.stdin_queue.push(text.clone());
+        if let Some(ref mut live) = job.live {
+            return write_all_stdin(&mut live.stdin, text.as_bytes()).await.is_ok();
+        }
+        true
+    }
+
+    /// Drains any buffered output lines or completion status from a live ejected job.
+    pub fn drain_live_buffered(&mut self, id: u64) {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        if let Some(ref mut live) = job.live {
+            if let Some((code, _)) =
+                drain_complete_lines(&mut live.stdout_buf, &job.sentinel, &mut job.output)
+            {
+                drain_stderr_lines(&mut live.stderr_buf, &mut job.output, true);
+                job.exit_code = Some(code);
+                job.live = None;
+            } else {
+                drain_stderr_lines(&mut live.stderr_buf, &mut job.output, false);
+            }
+        }
     }
 
     /// Appends streamed output lines to an ejected job.

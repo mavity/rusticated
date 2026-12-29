@@ -2,7 +2,14 @@
 //! persistent Hourglass `/bin/sh` session, `rustast` coreutils, live Git status,
 //! and the async `rustls` AI client.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::future::Future;
 use std::io::{AsyncRead, AsyncWrite};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use std::tty::{Tty, disable_raw_mode, enable_raw_mode, size, stderr, stdin, stdout};
 
 mod ai;
@@ -22,7 +29,9 @@ use classifier::{InputRoute, classify_input};
 use cli::CliAction;
 use editor::Editor;
 use shell::{JobTable, ShellSession, ShellStep};
-use ui::{AppEffect, AppWidget, BlockKind, BlockStatus, Host, HostHandle, PaneEntry, decode_events};
+use ui::{
+    AppEffect, AppWidget, BlockKind, BlockStatus, Host, HostHandle, InputDecoder, PaneEntry,
+};
 
 struct RawModeGuard;
 
@@ -76,6 +85,30 @@ async fn async_main() {
         CliAction::Command(cmd) => {
             let code = cli::run_command_batch(&cmd).await;
             std::process::exit(code);
+        }
+        CliAction::Prompt(prompt) => {
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| String::from("."));
+            let cfg_ai = ai::ModelConfig::load_from_disk().await;
+            let mut hist = Vec::new();
+            let mut jobs = JobTable::new();
+            let reply = if cfg.disable_ai {
+                String::from("AI is disabled (--disable-ai).\n")
+            } else if cfg_ai.can_stream_live() {
+                format!(
+                    "{}\n",
+                    ai::run_agent_turn(&cfg_ai, &prompt, &mut hist, &cwd, &mut jobs).await
+                )
+            } else {
+                format!(
+                    "AI not configured ({}). Run /model in interactive mode.\n",
+                    cfg_ai.summary()
+                )
+            };
+            let mut out = stdout();
+            cli::write_tty_all(&mut out, reply.as_bytes()).await;
+            std::process::exit(0);
         }
         CliAction::Script(script) => {
             let code = cli::run_command_batch(&script).await;
@@ -133,9 +166,63 @@ fn format_epoch_ns(ns: i64) -> String {
     format!("{d:02}.{m:02}.{year:04} {hour:02}:{minute:02}:{second:02}")
 }
 
-/// Loads directory entries strictly asynchronously using `std::fs::read_dir` + `metadata`
-/// (real `mode()` and `modified_ns()` timestamps).
-async fn load_dir_entries(dir: &str, show_hidden: bool) -> Vec<PaneEntry> {
+/// Maximum number of recent directories retained in the stale-while-revalidate Git badge LRU.
+const GIT_BADGE_LRU_CAP: usize = 8;
+/// Cached Git badges younger than this are displayed at full color while refreshing in background;
+/// older entries are displayed faded (`COLOR_FADED_*`) until the background refresh settles.
+const GIT_BADGE_FRESH_TTL: Duration = Duration::from_secs(2);
+
+struct GitBadgeLru {
+    entries: VecDeque<(String, Instant, git::RepoBadgeInfo)>,
+}
+
+impl GitBadgeLru {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(GIT_BADGE_LRU_CAP),
+        }
+    }
+
+    fn get(&mut self, dir: &str) -> Option<(git::RepoBadgeInfo, bool)> {
+        let pos = self.entries.iter().position(|(d, _, _)| d == dir)?;
+        let entry = self.entries.remove(pos)?;
+        let faded = entry.1.elapsed() >= GIT_BADGE_FRESH_TTL;
+        let info = entry.2.clone();
+        self.entries.push_back(entry);
+        Some((info, faded))
+    }
+
+    fn put(&mut self, dir: String, info: git::RepoBadgeInfo) {
+        if let Some(pos) = self.entries.iter().position(|(d, _, _)| d == &dir) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back((dir, Instant::now(), info));
+        while self.entries.len() > GIT_BADGE_LRU_CAP {
+            self.entries.pop_front();
+        }
+    }
+}
+
+enum BgPaneUpdate {
+    StatBatch {
+        pane: usize,
+        gen_id: u64,
+        dir: String,
+        updates: Vec<ui::filepane::PaneStatUpdate>,
+        complete: bool,
+    },
+    GitBadge {
+        pane: usize,
+        gen_id: u64,
+        dir: String,
+        info: git::RepoBadgeInfo,
+        loaded: bool,
+    },
+}
+
+/// Fast directory name scan using a single `std::fs::read_dir` call and zero per-entry `metadata()`.
+/// Metadata (size, mode, mtime) is populated asynchronously by the background stat worker.
+async fn load_dir_names_fast(dir: &str, show_hidden: bool) -> Vec<PaneEntry> {
     let mut entries = vec![PaneEntry::parent_dir()];
     let Ok(mut rd) = std::fs::read_dir(dir).await else {
         return entries;
@@ -150,42 +237,15 @@ async fn load_dir_entries(dir: &str, show_hidden: bool) -> Vec<PaneEntry> {
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let full = file_ops::join_path(dir, &name);
-        let (is_dir, size, mode, mod_time_str, meta_loaded) = match std::fs::metadata(&full).await {
-            Ok(m) => {
-                let d = m.is_dir();
-                let sz = if d { 0 } else { m.len() };
-                let raw_mode = m.mode();
-                let perm = if (raw_mode & 0o777) != 0 {
-                    raw_mode & 0o777
-                } else if d {
-                    0o755
-                } else if name.ends_with(".sh")
-                    || name.ends_with(".exe")
-                    || name.ends_with(".bat")
-                    || name.ends_with(".cmd")
-                {
-                    0o755
-                } else {
-                    0o644
-                };
-                let ts = format_epoch_ns(m.modified_ns());
-                (d, sz, perm, ts, true)
-            }
-            Err(_) => {
-                let d = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                (d, 0, if d { 0o755 } else { 0o644 }, String::new(), false)
-            }
-        };
-        let is_exec = !is_dir && (mode & 0o111) != 0;
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
         let item = PaneEntry {
             name,
             is_dir,
-            is_exec,
-            size,
-            mode,
-            meta_loaded,
-            mod_time_str,
+            is_exec: false,
+            size: 0,
+            mode: if is_dir { 0o755 } else { 0o644 },
+            meta_loaded: false,
+            mod_time_str: String::new(),
             selected: false,
             git_change: None,
             git_badge: None,
@@ -203,12 +263,285 @@ async fn load_dir_entries(dir: &str, show_hidden: bool) -> Vec<PaneEntry> {
     entries
 }
 
-async fn refresh_pane_and_git(app: &mut AppWidget, pane: usize, dir: &str) {
-    let entries = load_dir_entries(dir, app.show_hidden).await;
-    app.set_pane_entries(pane, dir, entries);
-    if let Some(info) = git::repo_badge_info(dir).await {
-        app.apply_git_badge(dir, &info);
+/// Computes 3-tier priority order of entry names to stat:
+/// 1. Selected entry first
+/// 2. Visible page entries
+/// 3. Remaining entries
+fn prioritize_stat_names(pane: &ui::filepane::FilePaneWidget) -> Vec<String> {
+    let total = pane.items.len();
+    if total == 0 {
+        return Vec::new();
     }
+    let mut seen = vec![false; total];
+    let mut out = Vec::with_capacity(total);
+    let mut push_idx = |idx: usize| {
+        if idx < total && !seen[idx] {
+            seen[idx] = true;
+            let name = &pane.items[idx].name;
+            if name != ".." {
+                out.push(name.clone());
+            }
+        }
+    };
+    push_idx(pane.selected_idx);
+    let grid = ui::filepane::pane_grid_metrics(pane.last_width, pane.last_height, &pane.items);
+    let page_start = pane.first_visible_col.saturating_mul(grid.items_per_col);
+    let page_len = grid.num_cols.saturating_mul(grid.items_per_col).max(32);
+    let page_end = (page_start + page_len).min(total);
+    for idx in page_start..page_end {
+        push_idx(idx);
+    }
+    for idx in 0..total {
+        push_idx(idx);
+    }
+    out
+}
+
+type PaneWorkerFuture = Pin<Box<dyn Future<Output = ()>>>;
+type StdinReadFuture = Pin<Box<dyn Future<Output = (std::io::Result<usize>, Vec<u8>)>>>;
+
+fn next_stdin_read() -> StdinReadFuture {
+    Box::pin(async {
+        let mut t = stdin();
+        t.read(Vec::with_capacity(256)).await
+    })
+}
+
+/// Yields control once to the outer `run_tui` event loop so incremental UI frames
+/// can be flushed and pending stdin events can win before continuing background work.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// Polls active background pane workers cooperatively inside `std::rt::select`.
+struct PollBgWorkers<'a> {
+    workers: &'a mut [Option<PaneWorkerFuture>; 2],
+    bg_queue: &'a Rc<RefCell<VecDeque<BgPaneUpdate>>>,
+}
+
+impl Future for PollBgWorkers<'_> {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if !this.bg_queue.borrow().is_empty() {
+            return Poll::Ready(());
+        }
+        let mut any_finished = false;
+        for slot in this.workers.iter_mut() {
+            if let Some(fut) = slot.as_mut() {
+                if fut.as_mut().poll(cx).is_ready() {
+                    *slot = None;
+                    any_finished = true;
+                }
+            }
+        }
+        if any_finished || !this.bg_queue.borrow().is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Paints directory entries immediately from `read_dir` and installs a cancellable background
+/// worker future for 3-tier batched metadata stats and stale-while-revalidate Git status refresh.
+/// Replacing `pane_workers[pane]` immediately drops and cancels any previous in-flight worker.
+async fn schedule_pane_load(
+    app: &mut AppWidget,
+    pane: usize,
+    dir: &str,
+    focus_name: Option<&str>,
+    git_lru: &mut GitBadgeLru,
+    pane_gens: &[Rc<Cell<u64>>; 2],
+    pane_workers: &mut [Option<PaneWorkerFuture>; 2],
+    bg_queue: &Rc<RefCell<VecDeque<BgPaneUpdate>>>,
+    handle: &HostHandle,
+) {
+    let entries = load_dir_names_fast(dir, app.show_hidden).await;
+    let has_git_entry = entries.iter().any(|e| e.name == ".git");
+    app.set_pane_entries_focus(pane, dir, entries, focus_name, false);
+
+    let had_lru_hit = if let Some((cached, faded)) = git_lru.get(dir) {
+        app.apply_git_badge_styled(dir, &cached, faded);
+        true
+    } else {
+        false
+    };
+
+    let ordered_names = if pane == 0 {
+        prioritize_stat_names(&app.panels.left)
+    } else {
+        prioritize_stat_names(&app.panels.right)
+    };
+
+    let gen_cell = Rc::clone(&pane_gens[pane]);
+    let my_gen = gen_cell.get().wrapping_add(1);
+    gen_cell.set(my_gen);
+
+    let queue = Rc::clone(bg_queue);
+    let dir_owned = dir.to_string();
+    let handle_clone = handle.clone();
+
+    pane_workers[pane] = Some(Box::pin(async move {
+        if !had_lru_hit && has_git_entry {
+            if let Some(placeholder) = git::quick_branch_placeholder(&dir_owned).await {
+                if gen_cell.get() != my_gen {
+                    return;
+                }
+                queue.borrow_mut().push_back(BgPaneUpdate::GitBadge {
+                    pane,
+                    gen_id: my_gen,
+                    dir: dir_owned.clone(),
+                    info: placeholder,
+                    loaded: false,
+                });
+                handle_clone.invalidate();
+                YieldOnce(false).await;
+            }
+        }
+
+        const BATCH_SIZE: usize = 16;
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        for name in ordered_names {
+            if gen_cell.get() != my_gen {
+                return;
+            }
+            let full = file_ops::join_path(&dir_owned, &name);
+            if let Ok(m) = std::fs::metadata(&full).await {
+                if gen_cell.get() != my_gen {
+                    return;
+                }
+                let is_dir = m.is_dir();
+                let size = if is_dir { 0 } else { m.len() };
+                let raw_mode = m.mode();
+                let mode = if (raw_mode & 0o777) != 0 {
+                    raw_mode & 0o777
+                } else if is_dir {
+                    0o755
+                } else if name.ends_with(".sh")
+                    || name.ends_with(".exe")
+                    || name.ends_with(".bat")
+                    || name.ends_with(".cmd")
+                {
+                    0o755
+                } else {
+                    0o644
+                };
+                let is_exec = !is_dir && (mode & 0o111) != 0;
+                let mod_time_str = format_epoch_ns(m.modified_ns());
+                batch.push(ui::filepane::PaneStatUpdate {
+                    name,
+                    is_dir,
+                    is_exec,
+                    size,
+                    mode,
+                    mod_time_str,
+                });
+                if batch.len() >= BATCH_SIZE {
+                    let updates = core::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                    queue.borrow_mut().push_back(BgPaneUpdate::StatBatch {
+                        pane,
+                        gen_id: my_gen,
+                        dir: dir_owned.clone(),
+                        updates,
+                        complete: false,
+                    });
+                    handle_clone.invalidate();
+                    YieldOnce(false).await;
+                }
+            }
+        }
+        if gen_cell.get() != my_gen {
+            return;
+        }
+        queue.borrow_mut().push_back(BgPaneUpdate::StatBatch {
+            pane,
+            gen_id: my_gen,
+            dir: dir_owned.clone(),
+            updates: batch,
+            complete: true,
+        });
+        handle_clone.invalidate();
+        YieldOnce(false).await;
+
+        if let Some(info) =
+            git::repo_badge_info_cancellable(&dir_owned, || gen_cell.get() != my_gen).await
+        {
+            if gen_cell.get() != my_gen {
+                return;
+            }
+            queue.borrow_mut().push_back(BgPaneUpdate::GitBadge {
+                pane,
+                gen_id: my_gen,
+                dir: dir_owned,
+                info,
+                loaded: true,
+            });
+            handle_clone.invalidate();
+        }
+    }));
+}
+
+fn drain_bg_pane_updates(
+    app: &mut AppWidget,
+    git_lru: &mut GitBadgeLru,
+    pane_gens: &[Rc<Cell<u64>>; 2],
+    bg_queue: &Rc<RefCell<VecDeque<BgPaneUpdate>>>,
+) -> bool {
+    let mut changed = false;
+    loop {
+        let next = bg_queue.borrow_mut().pop_front();
+        let Some(upd) = next else {
+            break;
+        };
+        match upd {
+            BgPaneUpdate::StatBatch {
+                pane,
+                gen_id,
+                dir,
+                updates,
+                complete,
+            } => {
+                if pane_gens[pane].get() != gen_id {
+                    continue;
+                }
+                if pane == 0 {
+                    app.panels.left.apply_stat_batch(&dir, &updates, complete);
+                } else {
+                    app.panels.right.apply_stat_batch(&dir, &updates, complete);
+                }
+                changed = true;
+            }
+            BgPaneUpdate::GitBadge {
+                pane,
+                gen_id,
+                dir,
+                info,
+                loaded,
+            } => {
+                if pane_gens[pane].get() != gen_id {
+                    continue;
+                }
+                if loaded {
+                    git_lru.put(dir.clone(), info.clone());
+                }
+                app.apply_git_badge_styled(&dir, &info, false);
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 async fn create_dir_all_async(path: &str) -> std::io::Result<()> {
@@ -422,6 +755,8 @@ struct FileOpTask {
     kind: FileOpKind,
     items: Vec<FileOpStep>,
     index: usize,
+    done_bytes: u64,
+    started_at: Instant,
     skip_all: bool,
     overwrite_all: bool,
     waiting_collision: bool,
@@ -436,12 +771,9 @@ impl FileOpTask {
         }
     }
 
-    fn fraction(&self) -> f64 {
-        if self.items.is_empty() {
-            1.0
-        } else {
-            self.index as f64 / self.items.len() as f64
-        }
+    fn bytes_per_sec(&self) -> u64 {
+        let ms = self.started_at.elapsed().as_millis().max(1) as u64;
+        self.done_bytes.saturating_mul(1000) / ms
     }
 }
 
@@ -554,104 +886,128 @@ async fn expand_delete_items(targets: Vec<String>) -> Vec<FileOpStep> {
     steps
 }
 
-async fn step_file_op(
+/// Advances an active `FileOpTask` by **one item** per call so `run_tui` can flush
+/// live progress + throughput stats and stay immediately responsive to `Cancel`/`Esc`.
+async fn step_file_op_once(
     host: &mut Host<AppWidget>,
     op_slot: &mut Option<FileOpTask>,
+    git_lru: &mut GitBadgeLru,
+    pane_gens: &[Rc<Cell<u64>>; 2],
+    pane_workers: &mut [Option<PaneWorkerFuture>; 2],
+    bg_queue: &Rc<RefCell<VecDeque<BgPaneUpdate>>>,
 ) {
-    loop {
-        let Some(op) = op_slot.as_mut() else {
-            return;
-        };
-        if op.waiting_collision {
-            return;
-        }
-        if op.index >= op.items.len() {
-            *op_slot = None;
-            host.root.dialog = None;
-            gitcore::dir_status::invalidate_repo_status_cache();
-            let ld = host.root.panels.left.dir.clone();
-            let rd = host.root.panels.right.dir.clone();
-            refresh_pane_and_git(&mut host.root, 0, &ld).await;
-            refresh_pane_and_git(&mut host.root, 1, &rd).await;
-            return;
-        }
-        let step_item = &op.items[op.index];
-        let src = step_item.src.clone();
-        let dst = step_item.dst.clone();
-        let is_dir_cleanup = step_item.is_dir_cleanup;
-        let title = op.title();
-        let frac = op.fraction();
-        host.root.dialog = Some(ui::dialog::ModalDialog::progress(title, &src, frac));
-
-        if is_dir_cleanup {
-            let _ = std::fs::remove_dir(&src).await;
-            op.index += 1;
-            continue;
-        }
-
-        match op.kind {
-            FileOpKind::Copy | FileOpKind::Move => {
-                if !op.overwrite_all && std::fs::metadata(&dst).await.is_ok() {
-                    if op.skip_all {
-                        op.index += 1;
-                        continue;
-                    }
-                    op.waiting_collision = true;
-                    if let Some(dlg) = host.root.dialog.as_mut() {
-                        dlg.set_collision(&dst);
-                    }
-                    return;
-                }
-                if let Some((parent, _)) = dst.rsplit_once('/') {
-                    if !parent.is_empty() {
-                        let _ = create_dir_all_async(parent).await;
-                    }
-                }
-                let res = match op.kind {
-                    FileOpKind::Copy => std::fs::copy(&src, &dst).await.map(|_| ()),
-                    FileOpKind::Move => match std::fs::rename(&src, &dst).await {
-                        Ok(()) => Ok(()),
-                        Err(_) => match std::fs::copy(&src, &dst).await {
-                            Ok(_) => std::fs::remove_file(&src).await,
-                            Err(e) => Err(e),
-                        },
-                    },
-                    FileOpKind::Delete => Ok(()),
-                };
-                if let Err(e) = res {
-                    *op_slot = None;
-                    gitcore::dir_status::invalidate_repo_status_cache();
-                    host.root
-                        .show_error("File Operation Failed", format!("{src} -> {dst}: {e}"));
-                    let ld = host.root.panels.left.dir.clone();
-                    let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
-                    return;
-                }
-            }
-            FileOpKind::Delete => {
-                if let Err(e) = std::fs::remove_file(&src).await {
-                    *op_slot = None;
-                    gitcore::dir_status::invalidate_repo_status_cache();
-                    host.root.show_error("Delete Failed", format!("{src}: {e}"));
-                    let ld = host.root.panels.left.dir.clone();
-                    let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
-                    return;
-                }
-            }
-        }
-        op.index += 1;
+    let Some(op) = op_slot.as_mut() else {
+        return;
+    };
+    if op.waiting_collision {
+        return;
     }
+    if op.index >= op.items.len() {
+        *op_slot = None;
+        host.root.dialog = None;
+        let ld = host.root.panels.left.dir.clone();
+        let rd = host.root.panels.right.dir.clone();
+        let lf = host.root.panels.left.refresh_focus_name();
+        let rf = host.root.panels.right.refresh_focus_name();
+        schedule_pane_load(&mut host.root, 0, &ld, lf.as_deref(), git_lru, pane_gens, pane_workers, bg_queue, &host.handle).await;
+        schedule_pane_load(&mut host.root, 1, &rd, rf.as_deref(), git_lru, pane_gens, pane_workers, bg_queue, &host.handle).await;
+        return;
+    }
+    let step_item = &op.items[op.index];
+    let src = step_item.src.clone();
+    let dst = step_item.dst.clone();
+    let is_dir_cleanup = step_item.is_dir_cleanup;
+    let title = op.title();
+    let done_items = op.index;
+    let total_items = op.items.len();
+    let done_bytes = op.done_bytes;
+    let bps = op.bytes_per_sec();
+    host.root.dialog = Some(ui::dialog::ModalDialog::progress_with_stats(
+        title,
+        &src,
+        done_items,
+        total_items,
+        done_bytes,
+        bps,
+    ));
+
+    if is_dir_cleanup {
+        let _ = std::fs::remove_dir(&src).await;
+        op.index += 1;
+        host.handle.invalidate();
+        return;
+    }
+
+    match op.kind {
+        FileOpKind::Copy | FileOpKind::Move => {
+            if src == dst {
+                op.index += 1;
+                host.handle.invalidate();
+                return;
+            }
+            if !op.overwrite_all && std::fs::metadata(&dst).await.is_ok() {
+                if op.skip_all {
+                    op.index += 1;
+                    host.handle.invalidate();
+                    return;
+                }
+                op.waiting_collision = true;
+                if let Some(dlg) = host.root.dialog.as_mut() {
+                    dlg.set_collision(&dst);
+                }
+                return;
+            }
+            if let Some((parent, _)) = dst.rsplit_once('/') {
+                if !parent.is_empty() {
+                    let _ = create_dir_all_async(parent).await;
+                }
+            }
+            let copied_bytes = std::fs::metadata(&src).await.map(|m| m.len()).unwrap_or(0);
+            let res = match op.kind {
+                FileOpKind::Copy => std::fs::copy(&src, &dst).await.map(|_| ()),
+                FileOpKind::Move => match std::fs::rename(&src, &dst).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => match std::fs::copy(&src, &dst).await {
+                        Ok(_) => std::fs::remove_file(&src).await,
+                        Err(e) => Err(e),
+                    },
+                },
+                FileOpKind::Delete => Ok(()),
+            };
+            if let Err(e) = res {
+                *op_slot = None;
+                host.root
+                    .show_error("File Operation Failed", format!("{src} -> {dst}: {e}"));
+                let ld = host.root.panels.left.dir.clone();
+                let rd = host.root.panels.right.dir.clone();
+                schedule_pane_load(&mut host.root, 0, &ld, None, git_lru, pane_gens, pane_workers, bg_queue, &host.handle).await;
+                schedule_pane_load(&mut host.root, 1, &rd, None, git_lru, pane_gens, pane_workers, bg_queue, &host.handle).await;
+                return;
+            }
+            op.done_bytes = op.done_bytes.saturating_add(copied_bytes);
+        }
+        FileOpKind::Delete => {
+            if let Err(e) = std::fs::remove_file(&src).await {
+                *op_slot = None;
+                host.root.show_error("Delete Failed", format!("{src}: {e}"));
+                let ld = host.root.panels.left.dir.clone();
+                let rd = host.root.panels.right.dir.clone();
+                schedule_pane_load(&mut host.root, 0, &ld, None, git_lru, pane_gens, pane_workers, bg_queue, &host.handle).await;
+                schedule_pane_load(&mut host.root, 1, &rd, None, git_lru, pane_gens, pane_workers, bg_queue, &host.handle).await;
+                return;
+            }
+        }
+    }
+    op.index += 1;
+    host.handle.invalidate();
 }
 
 async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let _raw_guard = RawModeGuard::new();
 
     let mut out = stdout();
-    let mut input = stdin();
+    let mut stdin_fut = next_stdin_read();
+    let mut input_decoder = InputDecoder::new();
     let mut size_stream = size();
 
     let (mut width, mut height) = size_stream.next().await;
@@ -661,12 +1017,16 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
 
     let handle = HostHandle::new();
     let mut app_widget = AppWidget::new(&cwd, disable_ai, false, None);
-    let mut panels_loaded = false;
+    let standalone_edit = initial_edit_path.is_some();
     if let Some(path) = initial_edit_path {
         app_widget.editor = Some(Editor::open(path, true).await);
     }
 
     let mut host = Host::new(app_widget, handle);
+    let mut git_lru = GitBadgeLru::new();
+    let pane_gens: [Rc<Cell<u64>>; 2] = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    let mut pane_workers: [Option<PaneWorkerFuture>; 2] = [None, None];
+    let bg_queue: Rc<RefCell<VecDeque<BgPaneUpdate>>> = Rc::new(RefCell::new(VecDeque::new()));
     let mut shell_session = ShellSession::new();
     shell_session.set_terminal_size(width as usize, height as usize);
     let mut jobs = JobTable::new();
@@ -679,29 +1039,59 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
     let mut pending_rebase_todo: Option<(String, String, String)> = None; // (cwd, onto, todo_path)
     let mut ai_history: Vec<(String, String)> = Vec::new();
     let mut completion_gen: u64 = 0;
-    let mut speculative_pending = false;
-    let mut last_shell_input = String::new();
     let mut spinner_tick: usize = 0;
     let mut active_file_op: Option<FileOpTask> = None;
 
-    // Emit startup terminal modes + initial humble-stack frame immediately
-    // without blocking on full directory + git repository scans.
+    // Emit startup terminal modes + initial humble-stack frame immediately (zero blocking on dir/git scan).
     let mut init_bytes = String::from(host.startup_sequence());
     init_bytes.push_str(&host.run_frame(width as usize, height as usize));
     write_all(&mut out, init_bytes.as_bytes()).await;
+
+    // Kick off non-blocking background directory + Git badge loads after frame 1 is on screen.
+    if !standalone_edit {
+        schedule_pane_load(
+            &mut host.root,
+            0,
+            &cwd,
+            None,
+            &mut git_lru,
+            &pane_gens,
+            &mut pane_workers,
+            &bg_queue,
+            &host.handle,
+        )
+        .await;
+        schedule_pane_load(
+            &mut host.root,
+            1,
+            &cwd,
+            None,
+            &mut git_lru,
+            &pane_gens,
+            &mut pane_workers,
+            &bg_queue,
+            &host.handle,
+        )
+        .await;
+    }
 
     let mut should_quit = false;
     while !should_quit && !host.handle.is_stopped() {
         let mut needs_redraw = false;
 
         if let Some(block_id) = active_block_id {
-            // Active shell command running: race stdin, resize, 100ms spinner tick, and raw streaming output.
+            // Active shell command running: race persistent stdin_fut, live resize, host wakeup/bg workers, and raw streaming output.
             let mut raw_chunk = String::new();
-            let in_buf = Vec::with_capacity(256);
             let step = std::rt::select(
                 std::rt::select(
-                    std::rt::select(input.read(in_buf), size_stream.next()),
-                    std::time::sleep(std::time::Duration::from_millis(100)),
+                    std::rt::select(&mut stdin_fut, size_stream.next()),
+                    std::rt::select(
+                        host.handle.notified(),
+                        PollBgWorkers {
+                            workers: &mut pane_workers,
+                            bg_queue: &bg_queue,
+                        },
+                    ),
                 ),
                 shell_session.poll_raw_chunk(&active_sentinel, &mut raw_chunk),
             )
@@ -709,14 +1099,20 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
 
             match step {
                 std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Ok(0), _))))
-                | std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Err(_), _)))) => {
-                    break;
-                }
+                | std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Err(_), _)))) => break,
                 std::rt::Either::Left(std::rt::Either::Left(std::rt::Either::Left((Ok(n), buf)))) => {
+                    stdin_fut = next_stdin_read();
                     let raw_slice = &buf[..n];
-                    let events = decode_events(raw_slice);
+                    let events = input_decoder.feed(raw_slice);
                     let mut intercepted = false;
                     for ev in &events {
+                        if let ui::Event::OscTheme { .. } = ev {
+                            if host.handle_event(ev) {
+                                needs_redraw = true;
+                            }
+                            intercepted = true;
+                            continue;
+                        }
                         if let ui::Event::Key(ke) = ev {
                             if ke.mods.ctrl
                                 && !ke.mods.alt
@@ -739,9 +1135,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     shell_session.set_terminal_size(width as usize, height as usize);
                     needs_redraw = true;
                 }
-                std::rt::Either::Left(std::rt::Either::Right(())) => {
-                    spinner_tick = spinner_tick.wrapping_add(1);
-                    host.root.shell.set_spinner(block_id, spinner_tick, "running…");
+                std::rt::Either::Left(std::rt::Either::Right(_)) => {
                     needs_redraw = true;
                 }
                 std::rt::Either::Right(ShellStep::Output) => {
@@ -763,11 +1157,21 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.shell.running = false;
                     active_block_id = None;
                     active_sentinel.clear();
-                    gitcore::dir_status::invalidate_repo_status_cache();
                     if let Some(nc) = new_cwd {
                         host.root.shell.set_cwd(&nc);
                         let active_pane = host.root.panels.active_pane;
-                        refresh_pane_and_git(&mut host.root, active_pane, &nc).await;
+                        schedule_pane_load(
+                            &mut host.root,
+                            active_pane,
+                            &nc,
+                            None,
+                            &mut git_lru,
+                            &pane_gens,
+                            &mut pane_workers,
+                            &bg_queue,
+                            &host.handle,
+                        )
+                        .await;
                     }
                     host.root.on_shell_command_finished();
                     needs_redraw = true;
@@ -780,17 +1184,21 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.shell.running = false;
                     active_block_id = None;
                     active_sentinel.clear();
-                    gitcore::dir_status::invalidate_repo_status_cache();
                     host.root.on_shell_command_finished();
                     needs_redraw = true;
                 }
             }
-        } else if speculative_pending && !host.root.panels_visible {
-            // Idle with pending 1s speculative completion debounce.
-            let in_buf = Vec::with_capacity(256);
+        } else {
+            // Idle: race persistent stdin_fut, resize, HostHandle wakeup, and cooperative background pane workers.
             let res = std::rt::select(
-                std::rt::select(input.read(in_buf), size_stream.next()),
-                std::time::sleep(std::time::Duration::from_millis(1000)),
+                std::rt::select(&mut stdin_fut, size_stream.next()),
+                std::rt::select(
+                    host.handle.notified(),
+                    PollBgWorkers {
+                        workers: &mut pane_workers,
+                        bg_queue: &bg_queue,
+                    },
+                ),
             )
             .await;
 
@@ -798,20 +1206,10 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 std::rt::Either::Left(std::rt::Either::Left((Ok(0), _)))
                 | std::rt::Either::Left(std::rt::Either::Left((Err(_), _))) => break,
                 std::rt::Either::Left(std::rt::Either::Left((Ok(n), buf))) => {
-                    for ev in decode_events(&buf[..n]) {
+                    stdin_fut = next_stdin_read();
+                    for ev in input_decoder.feed(&buf[..n]) {
                         if host.handle_event(&ev) {
                             needs_redraw = true;
-                        }
-                    }
-                    let val = host.root.shell.input.value();
-                    if val != last_shell_input {
-                        last_shell_input = val.clone();
-                        if val.trim().is_empty() || host.root.panels_visible {
-                            host.root.shell.footer_hint.clear();
-                            speculative_pending = false;
-                        } else {
-                            completion_gen += 1;
-                            speculative_pending = true;
                         }
                     }
                 }
@@ -821,76 +1219,29 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     shell_session.set_terminal_size(width as usize, height as usize);
                     needs_redraw = true;
                 }
-                std::rt::Either::Right(()) => {
-                    speculative_pending = false;
-                    let val = host.root.shell.input.value();
-                    if !val.trim().is_empty()
-                        && !host.root.panels_visible
-                        && host.root.editor.is_none()
-                        && host.root.dialog.is_none()
-                        && host.root.wizard.is_none()
-                        && host.root.pager.is_none()
-                    {
-                        let cur_gen = completion_gen;
-                        let cur = host.root.shell.input.cursor_pos();
-                        let cwd_now = host.root.shell.cwd.clone();
-                        let res = complete::complete(&val, cur, &cwd_now, cur_gen).await;
-                        if cur_gen == completion_gen {
-                            if !res.candidates.is_empty() {
-                                let preview: Vec<&str> = res
-                                    .candidates
-                                    .iter()
-                                    .take(5)
-                                    .map(|s| s.as_str())
-                                    .collect();
-                                host.root.shell.footer_hint =
-                                    format!("  {}", preview.join("  "));
-                            } else {
-                                host.root.shell.footer_hint.clear();
-                            }
-                            needs_redraw = true;
-                        }
-                    }
-                }
-            }
-        } else {
-            // Idle: race stdin and resize.
-            let in_buf = Vec::with_capacity(256);
-            let res = std::rt::select(input.read(in_buf), size_stream.next()).await;
-
-            match res {
-                std::rt::Either::Left((Ok(0), _)) | std::rt::Either::Left((Err(_), _)) => break,
-                std::rt::Either::Left((Ok(n), buf)) => {
-                    for ev in decode_events(&buf[..n]) {
-                        if host.handle_event(&ev) {
-                            needs_redraw = true;
-                        }
-                    }
-                    let val = host.root.shell.input.value();
-                    if val != last_shell_input {
-                        last_shell_input = val.clone();
-                        if val.trim().is_empty()
-                            || host.root.panels_visible
-                            || host.root.editor.is_some()
-                            || host.root.dialog.is_some()
-                            || host.root.wizard.is_some()
-                            || host.root.pager.is_some()
-                        {
-                            host.root.shell.footer_hint.clear();
-                            speculative_pending = false;
-                        } else {
-                            completion_gen += 1;
-                            speculative_pending = true;
-                        }
-                    }
-                }
-                std::rt::Either::Right((nw, nh)) => {
-                    width = nw;
-                    height = nh;
-                    shell_session.set_terminal_size(width as usize, height as usize);
+                std::rt::Either::Right(_) => {
                     needs_redraw = true;
                 }
             }
+        }
+
+        if drain_bg_pane_updates(&mut host.root, &mut git_lru, &pane_gens, &bg_queue) {
+            needs_redraw = true;
+        }
+        if active_file_op
+            .as_ref()
+            .is_some_and(|op| !op.waiting_collision)
+        {
+            step_file_op_once(
+                &mut host,
+                &mut active_file_op,
+                &mut git_lru,
+                &pane_gens,
+                &mut pane_workers,
+                &bg_queue,
+            )
+            .await;
+            needs_redraw = true;
         }
 
         // Process pending AppEffects emitted by the widget tree.
@@ -903,7 +1254,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 }
                 AppEffect::InterruptShell => {
                     if let Some(bid) = active_block_id {
-                        if !interrupt_sent && shell_session.send_input(b"\x03").await {
+                        if !interrupt_sent && shell_session.send_sigint().await {
                             interrupt_sent = true;
                             host.root.shell.append_output(bid, "^C\n");
                         } else {
@@ -932,17 +1283,28 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             .find(|b| b.id == bid)
                             .map(|b| b.output.lines().map(ToString::to_string).collect())
                             .unwrap_or_default();
-                        let jid = jobs.eject(
-                            active_cmd_text.clone(),
-                            host.root.shell.cwd.clone(),
-                            captured,
-                        );
+                        let detached = shell_session.detach_live();
+                        let sentinel_owned = core::mem::take(&mut active_sentinel);
+                        let jid = if let Some(live) = detached {
+                            jobs.eject_live(
+                                active_cmd_text.clone(),
+                                host.root.shell.cwd.clone(),
+                                captured,
+                                live,
+                                sentinel_owned,
+                            )
+                        } else {
+                            jobs.eject(
+                                active_cmd_text.clone(),
+                                host.root.shell.cwd.clone(),
+                                captured,
+                            )
+                        };
                         shell_session = ShellSession::new();
                         shell_session.set_terminal_size(width as usize, height as usize);
-                        active_sentinel.clear();
                         host.root.shell.append_output(
                             bid,
-                            &format!("[ejected to background job #{jid} — use /job {jid}]\n"),
+                            &format!("[ejected live to background job #{jid} — use /job {jid}]\n"),
                         );
                         host.root.shell.finish_block(bid, 0);
                         host.root.shell.running = false;
@@ -1082,27 +1444,57 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         new_val.push_str(&res.candidates[0]);
                         new_val.push_str(&val[res.replace_end..]);
                         host.root.shell.input.set_value(&new_val);
+                        host.root.shell.clear_completions();
                         host.root.shell.footer_hint.clear();
                     } else if !res.candidates.is_empty() {
-                        let preview: Vec<&str> =
-                            res.candidates.iter().take(6).map(|s| s.as_str()).collect();
-                        host.root.shell.footer_hint = format!("  {}", preview.join("  "));
+                        host.root.shell.set_completions(
+                            res.candidates,
+                            res.replace_start,
+                            res.replace_end,
+                        );
                     } else {
+                        host.root.shell.clear_completions();
                         host.root.shell.footer_hint.clear();
                     }
                 }
-                AppEffect::LoadPaneDir { pane, dir } => {
-                    refresh_pane_and_git(&mut host.root, pane, &dir).await;
+                AppEffect::LoadPaneDir {
+                    pane,
+                    dir,
+                    focus_name,
+                } => {
+                    schedule_pane_load(
+                        &mut host.root,
+                        pane,
+                        &dir,
+                        focus_name.as_deref(),
+                        &mut git_lru,
+                        &pane_gens,
+                        &mut pane_workers,
+                        &bg_queue,
+                        &host.handle,
+                    )
+                    .await;
                 }
                 AppEffect::RefreshBothPanes => {
-                    gitcore::dir_status::invalidate_repo_status_cache();
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    let lf = host.root.panels.left.refresh_focus_name();
+                    let rf = host.root.panels.right.refresh_focus_name();
+                    schedule_pane_load(&mut host.root, 0, &ld, lf.as_deref(), &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
+                    schedule_pane_load(&mut host.root, 1, &rd, rf.as_deref(), &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
                 }
                 AppEffect::OpenEditor { path } => {
-                    host.root.editor = Some(Editor::open(path, false).await);
+                    let mut ed = Editor::open(path.clone(), false).await;
+                    if let Some(head_bytes) =
+                        gitcore::dir_status::head_blob_for_file(&path).await
+                    {
+                        let (head_lines, _) = ui::editor::encoding::decode_bytes(
+                            &head_bytes,
+                            ui::editor::encoding::detect_encoding(&head_bytes),
+                        );
+                        ed.set_diff_sides(head_lines, "HEAD", "working");
+                    }
+                    host.root.editor = Some(ed);
                 }
                 AppEffect::OpenGitNav { pane, dir } => {
                     let nav_limit = (height as usize).saturating_mul(2).max(200);
@@ -1189,21 +1581,34 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     } else {
                         host.root.panels.right.git_nav.as_ref()
                     };
-                    if let Some(nav) = nav_opt {
-                        if let Some((idx, c)) = nav
-                            .commits
+                    let found = nav_opt.and_then(|nav| {
+                        nav.commits
                             .iter()
                             .enumerate()
                             .find(|(_, c)| c.oid_hex == commit_oid)
+                            .map(|(idx, c)| (idx, c.clone()))
+                    });
+                    if let Some((idx, mut commit_copy)) = found {
+                        if commit_copy.added.is_empty()
+                            && commit_copy.updated.is_empty()
+                            && commit_copy.deleted.is_empty()
                         {
-                            host.root.commit_editor =
-                                Some(ui::git_commit_editor::GitCommitEditor::from_commit(
-                                    repo_dir,
-                                    c,
-                                    idx == 0,
-                                    idx + 1,
-                                ));
+                            if let Ok((a, u, d)) =
+                                ui::git_navigator::load_commit_diff_on_demand(&repo_dir, &commit_oid)
+                                    .await
+                            {
+                                commit_copy.added = a;
+                                commit_copy.updated = u;
+                                commit_copy.deleted = d;
+                            }
                         }
+                        host.root.commit_editor =
+                            Some(ui::git_commit_editor::GitCommitEditor::from_commit(
+                                repo_dir,
+                                &commit_copy,
+                                idx == 0,
+                                idx + 1,
+                            ));
                     }
                 }
                 AppEffect::SaveCommitEditor => {
@@ -1229,10 +1634,36 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         }
                     }
                 }
+                AppEffect::SaveAndCloseCommitEditor => {
+                    let mut saved_repo = None;
+                    if let Some(ce) = host.root.commit_editor.as_mut() {
+                        match ce.save_rewrite().await {
+                            Ok(_) => {
+                                saved_repo = Some(ce.repo_dir.clone());
+                            }
+                            Err(e) => {
+                                ce.status_msg = format!("Error: {e}");
+                            }
+                        }
+                    }
+                    if let Some(repo_dir) = saved_repo {
+                        host.root.commit_editor = None;
+                        let active_pane = host.root.panels.active_pane;
+                        let nav_limit = (height as usize).saturating_mul(2).max(200);
+                        if let Ok(nav) =
+                            ui::git_navigator::load_git_nav_state(&repo_dir, nav_limit).await
+                        {
+                            if active_pane == 0 {
+                                host.root.panels.left.enter_git_nav(nav);
+                            } else {
+                                host.root.panels.right.enter_git_nav(nav);
+                            }
+                        }
+                    }
+                }
                 AppEffect::SaveEditor => {
                     if let Some(ed) = host.root.editor.as_mut() {
                         ed.save().await;
-                        gitcore::dir_status::invalidate_repo_status_cache();
                     }
                 }
                 AppEffect::SaveAndCloseEditor => {
@@ -1268,8 +1699,8 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         host.root.shell.finish_block(bid, res.exit_code);
                         let ld = host.root.panels.left.dir.clone();
                         let rd = host.root.panels.right.dir.clone();
-                        refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                        refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                        schedule_pane_load(&mut host.root, 0, &ld, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
+                        schedule_pane_load(&mut host.root, 1, &rd, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
                         host.root.on_shell_command_finished();
                     }
                     if was_standalone {
@@ -1302,18 +1733,17 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             .show_error("Make Directory Failed", format!("{target}: {e}"));
                     }
                     let active_pane = host.root.panels.active_pane;
-                    refresh_pane_and_git(&mut host.root, active_pane, &dir).await;
+                    schedule_pane_load(&mut host.root, active_pane, &dir, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
                 }
                 AppEffect::CopyToClipboard(text) => {
                     host.handle.copy_to_clipboard(text);
                 }
                 AppEffect::CancelFileOp => {
                     active_file_op = None;
-                    gitcore::dir_status::invalidate_repo_status_cache();
                     let ld = host.root.panels.left.dir.clone();
                     let rd = host.root.panels.right.dir.clone();
-                    refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                    refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                    schedule_pane_load(&mut host.root, 0, &ld, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
+                    schedule_pane_load(&mut host.root, 1, &rd, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
                 }
                 AppEffect::FileOpCollision { action } => {
                     use ui::dialog::CollisionAction;
@@ -1323,11 +1753,10 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             CollisionAction::Cancel => {
                                 active_file_op = None;
                                 host.root.dialog = None;
-                                gitcore::dir_status::invalidate_repo_status_cache();
                                 let ld = host.root.panels.left.dir.clone();
                                 let rd = host.root.panels.right.dir.clone();
-                                refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                                refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                                schedule_pane_load(&mut host.root, 0, &ld, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
+                                schedule_pane_load(&mut host.root, 1, &rd, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
                                 continue;
                             }
                             CollisionAction::Skip => {
@@ -1353,7 +1782,6 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                                 };
                                 if let Err(e) = res {
                                     active_file_op = None;
-                                    gitcore::dir_status::invalidate_repo_status_cache();
                                     host.root.show_error(
                                         "File Operation Failed",
                                         format!("{src} -> {dst}: {e}"),
@@ -1366,7 +1794,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                                 op.overwrite_all = true;
                             }
                         }
-                        step_file_op(&mut host, &mut active_file_op).await;
+                        step_file_op_once(&mut host, &mut active_file_op, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue).await;
                     }
                 }
                 AppEffect::Copy { sources, dest } => {
@@ -1375,11 +1803,13 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         kind: FileOpKind::Copy,
                         items,
                         index: 0,
+                        done_bytes: 0,
+                        started_at: Instant::now(),
                         skip_all: false,
                         overwrite_all: false,
                         waiting_collision: false,
                     });
-                    step_file_op(&mut host, &mut active_file_op).await;
+                    step_file_op_once(&mut host, &mut active_file_op, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue).await;
                 }
                 AppEffect::Move { sources, dest } => {
                     let items = expand_copy_move_items(sources, &dest, true).await;
@@ -1387,11 +1817,13 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         kind: FileOpKind::Move,
                         items,
                         index: 0,
+                        done_bytes: 0,
+                        started_at: Instant::now(),
                         skip_all: false,
                         overwrite_all: false,
                         waiting_collision: false,
                     });
-                    step_file_op(&mut host, &mut active_file_op).await;
+                    step_file_op_once(&mut host, &mut active_file_op, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue).await;
                 }
                 AppEffect::Delete { targets } => {
                     let items = expand_delete_items(targets).await;
@@ -1399,11 +1831,13 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         kind: FileOpKind::Delete,
                         items,
                         index: 0,
+                        done_bytes: 0,
+                        started_at: Instant::now(),
                         skip_all: false,
                         overwrite_all: false,
                         waiting_collision: false,
                     });
-                    step_file_op(&mut host, &mut active_file_op).await;
+                    step_file_op_once(&mut host, &mut active_file_op, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue).await;
                 }
                 AppEffect::FindFiles {
                     dir,
@@ -1528,6 +1962,7 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                             .shell
                             .push_block(BlockKind::Command, &line, BlockStatus::Active);
                         if let Ok(jid) = rest.trim().parse::<u64>() {
+                            jobs.drain_live_buffered(jid);
                             match jobs.read_output(jid) {
                                 Some((lines, status)) => {
                                     let st = match status {
@@ -1649,8 +2084,8 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                         if outcome.mutated_fs {
                             let ld = host.root.panels.left.dir.clone();
                             let rd = host.root.panels.right.dir.clone();
-                            refresh_pane_and_git(&mut host.root, 0, &ld).await;
-                            refresh_pane_and_git(&mut host.root, 1, &rd).await;
+                            schedule_pane_load(&mut host.root, 0, &ld, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
+                            schedule_pane_load(&mut host.root, 1, &rd, None, &mut git_lru, &pane_gens, &mut pane_workers, &bg_queue, &host.handle).await;
                         }
                         host.root.on_shell_command_finished();
                         continue;
@@ -1712,29 +2147,32 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
         if host.drain_dispatches() {
             needs_redraw = true;
         }
-        // Lazily populate blue panels the first time the user opens them (`Ctrl+O` / `Esc`).
-        if !panels_loaded && host.root.panels_visible {
-            panels_loaded = true;
-            let cur_dir = host.root.shell.cwd.clone();
-            let entries = load_dir_entries(&cur_dir, host.root.show_hidden).await;
-            let clone = entries.clone();
-            host.root.set_pane_entries(0, &cur_dir, entries);
-            host.root.set_pane_entries(1, &cur_dir, clone);
-            // Paint directory entries immediately before running Git badge resolution.
-            let ansi = host.run_frame(width as usize, height as usize);
-            if !ansi.is_empty() {
-                write_all(&mut out, ansi.as_bytes()).await;
-            }
-            if let Some(info) = git::repo_badge_info(&cur_dir).await {
-                host.root.apply_git_badge(&cur_dir, &info);
-            }
-            needs_redraw = true;
-        }
         if needs_redraw && !should_quit {
             let ansi = host.run_frame(width as usize, height as usize);
             if !ansi.is_empty() {
                 write_all(&mut out, ansi.as_bytes()).await;
             }
+        }
+    }
+
+    // Clean exit teardown: close any open panels or fullscreen overlays and render a final
+    // shell-only frame before `finish_exit()` so exiting never leaves blue panels on screen.
+    if host.root.panels_visible
+        || host.root.editor.is_some()
+        || host.root.commit_editor.is_some()
+        || host.root.pager.is_some()
+        || host.root.dialog.is_some()
+        || host.root.wizard.is_some()
+    {
+        host.root.editor = None;
+        host.root.commit_editor = None;
+        host.root.pager = None;
+        host.root.dialog = None;
+        host.root.wizard = None;
+        host.root.set_panels_visible(false);
+        let cleanup_ansi = host.run_frame(width as usize, height as usize);
+        if !cleanup_ansi.is_empty() {
+            write_all(&mut out, cleanup_ansi.as_bytes()).await;
         }
     }
 

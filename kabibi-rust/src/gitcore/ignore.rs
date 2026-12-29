@@ -29,7 +29,9 @@ impl IgnoreRules {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let (negated, mut pat) = if let Some(rest) = trimmed.strip_prefix('!') {
+            let (negated, mut pat) = if trimmed.starts_with("\\#") || trimmed.starts_with("\\!") {
+                (false, &trimmed[1..]) // keep `#` / `!` literal
+            } else if let Some(rest) = trimmed.strip_prefix('!') {
                 (true, rest)
             } else {
                 (false, trimmed)
@@ -105,7 +107,16 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) && p[pi] != '*' {
+        if pi < p.len() && p[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(&p[pi..], t[ti]) {
+                if matched {
+                    pi += next_pi;
+                    ti += 1;
+                    continue;
+                }
+            }
+        }
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) && p[pi] != '*' && p[pi] != '[' {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -141,4 +152,35 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Matches a gitignore `[abc]` / `[a-z]` / `[!a-z]` character class starting at `p[0] == '['`.
+/// Returns `Some((matched, consumed_chars))` if a closing `]` is found.
+fn match_char_class(p: &[char], ch: char) -> Option<(bool, usize)> {
+    if p.first() != Some(&'[') || ch == '/' {
+        return None;
+    }
+    let mut i = 1usize;
+    let negate = matches!(p.get(i), Some('!' | '^'));
+    if negate {
+        i += 1;
+    }
+    let mut hit = false;
+    while i < p.len() {
+        if p[i] == ']' && i > 1 + usize::from(negate) {
+            return Some((if negate { !hit } else { hit }, i + 1));
+        }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if ch >= p[i] && ch <= p[i + 2] {
+                hit = true;
+            }
+            i += 3;
+        } else {
+            if ch == p[i] {
+                hit = true;
+            }
+            i += 1;
+        }
+    }
+    None
 }

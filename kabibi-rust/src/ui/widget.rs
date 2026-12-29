@@ -70,6 +70,17 @@ pub struct HostInbox {
     pub scrollback: VecDeque<String>,
     pub clipboard: VecDeque<String>,
     pub dispatches: VecDeque<Box<dyn FnOnce()>>,
+    pub notified: bool,
+    pub waker: Option<std::task::Waker>,
+}
+
+impl HostInbox {
+    fn wake(&mut self) {
+        self.notified = true;
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
+    }
 }
 
 /// Cloneable handle to the owning `Host`'s coordinator inbox.
@@ -88,7 +99,9 @@ impl HostHandle {
 
     /// Requests a host redraw.
     pub fn invalidate(&self) {
-        self.inbox.borrow_mut().dirty = true;
+        let mut guard = self.inbox.borrow_mut();
+        guard.dirty = true;
+        guard.wake();
     }
 
     /// Queues a callback to run on the host loop and requests a redraw.
@@ -96,6 +109,7 @@ impl HostHandle {
         let mut guard = self.inbox.borrow_mut();
         guard.dispatches.push_back(Box::new(f));
         guard.dirty = true;
+        guard.wake();
     }
 
     /// Queues a scrollback archival chunk.
@@ -103,16 +117,35 @@ impl HostHandle {
         let mut guard = self.inbox.borrow_mut();
         guard.scrollback.push_back(text.into());
         guard.dirty = true;
+        guard.wake();
     }
 
     /// Queues an OSC 52 clipboard write.
     pub fn copy_to_clipboard(&self, text: impl Into<String>) {
-        self.inbox.borrow_mut().clipboard.push_back(text.into());
+        let mut guard = self.inbox.borrow_mut();
+        guard.clipboard.push_back(text.into());
+        guard.wake();
     }
 
     /// Signals the host loop to exit cleanly.
     pub fn stop(&self) {
-        self.inbox.borrow_mut().stopped = true;
+        let mut guard = self.inbox.borrow_mut();
+        guard.stopped = true;
+        guard.wake();
+    }
+
+    /// Resolves asynchronously whenever a background task calls `dispatch`, `invalidate`, or `stop`.
+    pub fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            let mut guard = self.inbox.borrow_mut();
+            if guard.notified || !guard.dispatches.is_empty() || guard.stopped {
+                guard.notified = false;
+                std::task::Poll::Ready(())
+            } else {
+                guard.waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
     }
 
     /// Reports whether `stop()` was requested.
@@ -342,6 +375,8 @@ pub enum Event {
     Resize(usize, usize),
     FocusGained,
     FocusLost,
+    /// Terminal OSC 10 (foreground) or OSC 11 (background) RGB color reply.
+    OscTheme { is_bg: bool, color: Color },
 }
 
 /// Core layout, rendering, and event contract ported from Go `kabibi/ui/widget.go`.
@@ -356,16 +391,103 @@ pub trait Widget {
     fn handle_event(&mut self, ev: &Event) -> bool;
 }
 
-/// Decodes a raw byte stream from a PTY/stdin into canonical `Event`s,
+/// Stateful cross-read input decoder (port of Go `oscCoalescingReader`) that buffers
+/// incomplete trailing escape/CSI/OSC/bracketed-paste/UTF-8 sequences across `stdin.read` chunks.
+#[derive(Default, Debug)]
+pub struct InputDecoder {
+    pending: Vec<u8>,
+}
+
+impl InputDecoder {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    /// Feeds a raw byte chunk and returns all complete events, retaining any incomplete
+    /// trailing CSI/SS3/OSC/bracketed-paste/UTF-8 prefix for the next chunk.
+    /// A lone standalone `0x1B` chunk is emitted immediately as `KeyCode::Esc` for zero-latency Esc.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
+        if self.pending.is_empty() && bytes == [0x1B] {
+            return vec![Event::Key(KeyEvent::special(KeyCode::Esc))];
+        }
+        self.pending.extend_from_slice(bytes);
+        let (events, consumed) = decode_events_impl(&self.pending, false);
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        events
+    }
+
+    /// Flushes any buffered trailing bytes (e.g. a lone `Esc` key when no follow-up byte arrived).
+    pub fn flush(&mut self) -> Vec<Event> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let (events, consumed) = decode_events_impl(&self.pending, true);
+        if consumed >= self.pending.len() {
+            self.pending.clear();
+        } else if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        events
+    }
+}
+
+/// Decodes a complete raw byte slice into canonical `Event`s,
 /// supporting VT/ANSI CSI/SS3 sequences, Kitty keyboard CSI-u, Alt+key,
-/// bracketed paste (`\x1b[200~...\x1b[201~`), and UTF-8.
+/// bracketed paste (`\x1b[200~...\x1b[201~`), OSC 10/11 replies, and UTF-8.
 pub fn decode_events(bytes: &[u8]) -> Vec<Event> {
+    let (events, _) = decode_events_impl(bytes, true);
+    events
+}
+
+fn parse_osc_theme(body: &[u8]) -> Option<Event> {
+    let s = core::str::from_utf8(body).ok()?;
+    let (code, rest) = s.split_once(';')?;
+    let is_bg = match code {
+        "10" => false,
+        "11" => true,
+        _ => return None,
+    };
+    let rgb = rest.strip_prefix("rgb:")?;
+    let mut parts = rgb.split('/');
+    let parse_chan = |p: &str| -> Option<u8> {
+        let v = u16::from_str_radix(p, 16).ok()?;
+        Some(if p.len() >= 4 { (v >> 8) as u8 } else { v as u8 })
+    };
+    let r = parse_chan(parts.next()?)?;
+    let g = parse_chan(parts.next()?)?;
+    let b = parse_chan(parts.next()?)?;
+    Some(Event::OscTheme {
+        is_bg,
+        color: Color::rgb(r, g, b),
+    })
+}
+
+fn utf8_expected_len(first: u8) -> usize {
+    if (0xC2..=0xDF).contains(&first) {
+        2
+    } else if (0xE0..=0xEF).contains(&first) {
+        3
+    } else if (0xF0..=0xF4).contains(&first) {
+        4
+    } else {
+        1
+    }
+}
+
+fn decode_events_impl(bytes: &[u8], flush_incomplete: bool) -> (Vec<Event>, usize) {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if b == 0x1B {
             if i + 1 >= bytes.len() {
+                if !flush_incomplete {
+                    break;
+                }
                 out.push(Event::Key(KeyEvent::special(KeyCode::Esc)));
                 i += 1;
                 continue;
@@ -380,21 +502,42 @@ pub fn decode_events(bytes: &[u8]) -> Vec<Event> {
                     i = start + rel_end + 6;
                     continue;
                 }
-            }
-            // OSC sequence (\x1b]...(\x07|\x1b\\)): consume silently (e.g. OSC 10/11 replies).
-            if next == b']' {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
+                if !flush_incomplete {
+                    break;
                 }
+            }
+            // OSC sequence (\x1b]...(\x07|\x1b\\)): parse OSC 10/11 theme replies, consume others.
+            if next == b']' {
+                let start = i + 2;
+                let mut j = start;
+                let mut terminated = false;
+                let mut end_body = start;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        end_body = j;
+                        j += 1;
+                        terminated = true;
+                        break;
+                    }
+                    if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        end_body = j;
+                        j += 2;
+                        terminated = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !terminated {
+                    if !flush_incomplete {
+                        break;
+                    }
+                    i = bytes.len();
+                    continue;
+                }
+                if let Some(ev) = parse_osc_theme(&bytes[start..end_body]) {
+                    out.push(ev);
+                }
+                i = j;
                 continue;
             }
             // CSI sequence: \x1b[ ...
@@ -413,29 +556,38 @@ pub fn decode_events(bytes: &[u8]) -> Vec<Event> {
                     i = end + 1;
                     continue;
                 }
+                if !flush_incomplete {
+                    break;
+                }
                 out.push(Event::Key(KeyEvent::special(KeyCode::Esc)));
                 i += 1;
                 continue;
             }
             // SS3 sequence: \x1bO <ch>
-            if next == b'O' && i + 2 < bytes.len() {
-                let code = match bytes[i + 2] {
-                    b'A' => Some(KeyCode::Up),
-                    b'B' => Some(KeyCode::Down),
-                    b'C' => Some(KeyCode::Right),
-                    b'D' => Some(KeyCode::Left),
-                    b'H' => Some(KeyCode::Home),
-                    b'F' => Some(KeyCode::End),
-                    b'P' => Some(KeyCode::F(1)),
-                    b'Q' => Some(KeyCode::F(2)),
-                    b'R' => Some(KeyCode::F(3)),
-                    b'S' => Some(KeyCode::F(4)),
-                    _ => None,
-                };
-                if let Some(c) = code {
-                    out.push(Event::Key(KeyEvent::special(c)));
-                    i += 3;
-                    continue;
+            if next == b'O' {
+                if i + 2 >= bytes.len() {
+                    if !flush_incomplete {
+                        break;
+                    }
+                } else {
+                    let code = match bytes[i + 2] {
+                        b'A' => Some(KeyCode::Up),
+                        b'B' => Some(KeyCode::Down),
+                        b'C' => Some(KeyCode::Right),
+                        b'D' => Some(KeyCode::Left),
+                        b'H' => Some(KeyCode::Home),
+                        b'F' => Some(KeyCode::End),
+                        b'P' => Some(KeyCode::F(1)),
+                        b'Q' => Some(KeyCode::F(2)),
+                        b'R' => Some(KeyCode::F(3)),
+                        b'S' => Some(KeyCode::F(4)),
+                        _ => None,
+                    };
+                    if let Some(c) = code {
+                        out.push(Event::Key(KeyEvent::special(c)));
+                        i += 3;
+                        continue;
+                    }
                 }
             }
             // Alt + printable ASCII or Ctrl
@@ -488,6 +640,10 @@ pub fn decode_events(bytes: &[u8]) -> Vec<Event> {
                 i += 1;
             }
             _ => {
+                let expected = utf8_expected_len(b);
+                if expected > 1 && i + expected > bytes.len() && !flush_incomplete {
+                    break;
+                }
                 if let Ok(s) = core::str::from_utf8(&bytes[i..]) {
                     if let Some(ch) = s.chars().next() {
                         out.push(Event::Key(KeyEvent::char(ch)));
@@ -499,7 +655,7 @@ pub fn decode_events(bytes: &[u8]) -> Vec<Event> {
             }
         }
     }
-    out
+    (out, i)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -588,11 +744,17 @@ fn parse_csi_event(params: &[u8], final_b: u8) -> Option<Event> {
             return None;
         }
         let mods = parse_csi_mods(mod_num);
-        let cp = key_part
-            .split(':')
-            .next()
-            .and_then(|v| v.parse::<u32>().ok())?;
-        let code = match cp {
+        let mut kp = key_part.split(':');
+        let primary_cp = kp.next().and_then(|v| v.parse::<u32>().ok())?;
+        let shifted_cp = kp.next().and_then(|v| v.parse::<u32>().ok());
+        let base_cp = kp.next().and_then(|v| v.parse::<u32>().ok());
+        // On non-ASCII layouts with Ctrl/Alt modifiers, fall back to the Kitty base layout key.
+        let effective_cp = if (mods.ctrl || mods.alt) && primary_cp > 0x7F {
+            base_cp.unwrap_or(primary_cp)
+        } else {
+            primary_cp
+        };
+        let code = match effective_cp {
             9 => {
                 if mods.shift {
                     KeyCode::BackTab
@@ -603,10 +765,19 @@ fn parse_csi_event(params: &[u8], final_b: u8) -> Option<Event> {
             13 => KeyCode::Enter,
             27 => KeyCode::Esc,
             127 => KeyCode::Backspace,
-            _ => KeyCode::Char(char::from_u32(cp)?),
+            _ => KeyCode::Char(char::from_u32(effective_cp)?),
         };
         let text = match code {
-            KeyCode::Char(c) if !mods.ctrl && !mods.alt => c.to_string(),
+            KeyCode::Char(c) if !mods.ctrl && !mods.alt => {
+                if mods.shift {
+                    shifted_cp
+                        .and_then(char::from_u32)
+                        .unwrap_or(c)
+                        .to_string()
+                } else {
+                    c.to_string()
+                }
+            }
             _ => String::new(),
         };
         return Some(Event::Key(KeyEvent { code, mods, text }));

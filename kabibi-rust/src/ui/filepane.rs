@@ -266,16 +266,12 @@ fn entry_indicators(item: &PaneEntry) -> Vec<char> {
             _ => None,
         };
         if let Some(g) = glyph {
-            if !ind.is_empty() {
-                ind.push(' ');
-            }
+            ind.push(' ');
             ind.push(g);
         }
     }
     if item.selected {
-        if !ind.is_empty() {
-            ind.push(' ');
-        }
+        ind.push(' ');
         ind.push(GLYPH_MARKED);
     }
     ind
@@ -305,10 +301,18 @@ fn pane_cell(ch: char, item: &PaneEntry, is_selected: bool) -> Cell {
     make_cell(ch, COLOR_CYAN, COLOR_BLUE, false)
 }
 
-fn pane_indicator_cell(ch: char, is_selected: bool) -> Cell {
+fn pane_indicator_cell(ch: char, is_selected: bool, git_faded: bool) -> Cell {
     let bg = if is_selected { COLOR_YELLOW } else { COLOR_BLUE };
     let fg = if is_selected {
         COLOR_MUTED_NAVY
+    } else if git_faded && matches!(ch, GLYPH_ADDED | GLYPH_MODIFIED | GLYPH_RENAMED | GLYPH_DELETED) {
+        match ch {
+            GLYPH_ADDED => COLOR_FADED_GREEN,
+            GLYPH_MODIFIED => COLOR_FADED_YELLOW,
+            GLYPH_RENAMED => COLOR_FADED_META,
+            GLYPH_DELETED => COLOR_FADED_RED,
+            _ => COLOR_FADED_META,
+        }
     } else {
         match ch {
             GLYPH_EXEC => COLOR_MUTED_GREEN,
@@ -321,6 +325,17 @@ fn pane_indicator_cell(ch: char, is_selected: bool) -> Cell {
         }
     };
     make_cell(ch, fg, bg, false)
+}
+
+/// Incremental metadata update delivered by the background stat worker.
+#[derive(Clone, Debug)]
+pub struct PaneStatUpdate {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_exec: bool,
+    pub size: u64,
+    pub mode: u32,
+    pub mod_time_str: String,
 }
 
 /// Action emitted by `FilePaneWidget::handle_event`.
@@ -345,8 +360,12 @@ pub struct FilePaneWidget {
     pub selected_idx: usize,
     pub first_visible_col: usize,
     pub stats_done: bool,
+    pub git_faded: bool,
+    pub last_total_bytes: u64,
+    pub has_last_total: bool,
     pub show_hidden: bool,
     pub searching: bool,
+    pub search_start: usize,
     pub search_text: String,
     pub search_cursor: usize,
     pub last_width: usize,
@@ -365,8 +384,12 @@ impl FilePaneWidget {
             selected_idx: 0,
             first_visible_col: 0,
             stats_done: true,
+            git_faded: false,
+            last_total_bytes: 0,
+            has_last_total: false,
             show_hidden: true,
             searching: false,
+            search_start: 0,
             search_text: String::new(),
             search_cursor: 0,
             last_width: 40,
@@ -405,18 +428,87 @@ impl FilePaneWidget {
     }
 
     pub fn set_entries(&mut self, dir: &str, entries: Vec<PaneEntry>) {
+        self.set_entries_focus(dir, entries, None, true);
+    }
+
+    /// Replaces pane entries, focusing `focus_name` when present (matching Go `LoadDirFocus`),
+    /// retaining prior footer totals while async stats are in flight, and ensuring the
+    /// selected column is visible.
+    pub fn set_entries_focus(
+        &mut self,
+        dir: &str,
+        entries: Vec<PaneEntry>,
+        focus_name: Option<&str>,
+        stats_done: bool,
+    ) {
+        if self.stats_done && !self.dir.is_empty() {
+            let total: u64 = self
+                .items
+                .iter()
+                .filter(|i| i.name != ".." && !i.is_dir)
+                .map(|i| i.size)
+                .sum();
+            self.last_total_bytes = total;
+            self.has_last_total = true;
+        }
         self.dir = dir.to_string();
         self.title = dir_title_name(dir);
         self.items = entries;
-        if self.selected_idx >= self.items.len() {
-            self.selected_idx = self.items.len().saturating_sub(1);
-        }
+        self.selected_idx = 0;
         self.first_visible_col = 0;
-        self.stats_done = true;
+        self.git_faded = false;
+        if let Some(target) = focus_name {
+            if let Some(pos) = self.items.iter().position(|it| it.name == target) {
+                self.selected_idx = pos;
+            }
+        }
+        let grid = pane_grid_metrics(self.last_width, self.last_height, &self.items);
+        self.first_visible_col = ensure_selected_col_visible(
+            self.first_visible_col,
+            self.selected_idx,
+            self.items.len(),
+            grid.num_cols,
+            grid.items_per_col,
+        );
+        self.stats_done = stats_done;
+    }
+
+    /// Applies an incremental batch of background stat updates when the pane is still on `dir`.
+    pub fn apply_stat_batch(&mut self, dir: &str, updates: &[PaneStatUpdate], complete: bool) {
+        if self.dir != dir || self.git_snapshot.is_some() {
+            return;
+        }
+        for upd in updates {
+            if let Some(it) = self.items.iter_mut().find(|i| i.name == upd.name) {
+                it.is_dir = upd.is_dir;
+                it.is_exec = upd.is_exec;
+                it.size = upd.size;
+                it.mode = upd.mode;
+                it.mod_time_str = upd.mod_time_str.clone();
+                it.meta_loaded = true;
+            }
+        }
+        if complete {
+            self.stats_done = true;
+            let total: u64 = self
+                .items
+                .iter()
+                .filter(|i| i.name != ".." && !i.is_dir)
+                .map(|i| i.size)
+                .sum();
+            self.last_total_bytes = total;
+            self.has_last_total = true;
+        }
     }
 
     /// Applies live `RepoBadgeInfo` to the `.git` entry and top-level changed entries.
     pub fn apply_git_badge(&mut self, info: &RepoBadgeInfo) {
+        self.apply_git_badge_styled(info, false);
+    }
+
+    /// Applies `RepoBadgeInfo` with optional `faded` styling for stale-while-revalidate LRU hits.
+    pub fn apply_git_badge_styled(&mut self, info: &RepoBadgeInfo, faded: bool) {
+        self.git_faded = faded;
         let badge = format_git_badge(info);
         for item in &mut self.items {
             if item.name == ".git" {
@@ -433,6 +525,13 @@ impl FilePaneWidget {
 
     pub fn selected_item(&self) -> Option<&PaneEntry> {
         self.items.get(self.selected_idx)
+    }
+
+    /// Returns the currently selected non-`..` entry name so `Refresh` preserves focus.
+    pub fn refresh_focus_name(&self) -> Option<String> {
+        self.selected_item()
+            .filter(|i| i.name != "..")
+            .map(|i| i.name.clone())
     }
 
     pub fn marked_names(&self) -> Vec<String> {
@@ -567,8 +666,35 @@ impl FilePaneWidget {
             return buf;
         }
 
+        // Optional Git Snapshot Mode banner row (`@<short_oid> <summary>  [F4: Edit]`)
+        let banner_rows = if let Some(ref snap) = self.git_snapshot {
+            if inner_h >= 4 {
+                let short = &snap.commit_oid[..snap.commit_oid.len().min(7)];
+                let sub = if snap.sub_path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" /{}", snap.sub_path)
+                };
+                let banner = format!("@{short}{sub}  {}  [F4: Edit]", snap.commit_summary);
+                let trunc = truncate_to_width(&banner, inner_w);
+                let mut cx = 1usize;
+                for ch in trunc.chars() {
+                    if cx >= width - 1 {
+                        break;
+                    }
+                    buf.set(cx as i32, 1, make_cell(ch, COLOR_YELLOW, COLOR_BLUE, true));
+                    cx += char_display_width(ch).max(1);
+                }
+                1usize
+            } else {
+                0usize
+            }
+        } else {
+            0usize
+        };
+
         // Multi-column file grid
-        let grid = pane_grid_metrics(width, height, &self.items);
+        let grid = pane_grid_metrics(width, height.saturating_sub(banner_rows), &self.items);
         self.first_visible_col = ensure_selected_col_visible(
             self.first_visible_col,
             self.selected_idx,
@@ -586,11 +712,12 @@ impl FilePaneWidget {
                 render_pane_entry(
                     &mut buf,
                     1 + c * grid.col_width,
-                    1 + r,
+                    1 + banner_rows + r,
                     grid.col_width,
                     width - 1,
                     item,
                     idx == self.selected_idx && focused,
+                    self.git_faded,
                 );
             }
         }
@@ -631,9 +758,17 @@ impl FilePaneWidget {
                 && self
                     .items
                     .iter()
-                    .any(|it| it.name.to_lowercase().starts_with(&needle));
-            let text_fg = if has_match { COLOR_CYAN } else { COLOR_YELLOW };
-            let label = format!("[{}|]", self.search_text);
+                    .any(|it| it.name != ".." && it.name.to_lowercase().starts_with(&needle));
+            let text_fg = if has_match || needle.is_empty() {
+                COLOR_YELLOW
+            } else {
+                COLOR_CYAN
+            };
+            let chars: Vec<char> = self.search_text.chars().collect();
+            let cur = self.search_cursor.min(chars.len());
+            let left: String = chars[..cur].iter().collect();
+            let right: String = chars[cur..].iter().collect();
+            let label = format!("[{left}|{right}]");
             let lw = str_display_width(&label);
             let mut col = width.saturating_sub(1 + lw).max(1);
             for ch in label.chars() {
@@ -655,7 +790,8 @@ impl FilePaneWidget {
     }
 
     fn render_selected_details(&self, buf: &mut CellBuf, detail_y: usize, width: usize) {
-        // Render marked-items totals on the separator row (`├─┤`) if any are marked.
+        // Render right-aligned marked-items totals on the separator row (`├─┤`) with yellow digits
+        // (matching Go `filepane_render.go`).
         if detail_y >= 1 {
             let sep_y = (detail_y - 1) as i32;
             let marked_count = self.items.iter().filter(|i| i.selected && i.name != "..").count();
@@ -666,35 +802,29 @@ impl FilePaneWidget {
                     .filter(|i| i.selected && i.name != ".." && !i.is_dir)
                     .map(|i| i.size)
                     .sum();
-                let mut mx = 2usize;
-                if mx + 4 < width.saturating_sub(1) {
-                    buf.set(mx as i32, sep_y, make_cell(GLYPH_MARKED, COLOR_YELLOW, COLOR_BLUE, true));
-                    mx += 2;
-                    let cnt = format_commas(marked_count as u64);
-                    buf.set(mx as i32, sep_y, make_cell('[', COLOR_GRAY, COLOR_BLUE, false));
-                    mx += 1;
-                    for ch in cnt.chars() {
+                let cnt = format_commas(marked_count as u64);
+                let sz = if marked_bytes > 0 {
+                    format!("──{}b", format_commas(marked_bytes))
+                } else {
+                    String::new()
+                };
+                let label = format!(" {GLYPH_MARKED} [{cnt}]{sz} ");
+                let label_w = str_display_width(&label);
+                if label_w + 2 < width {
+                    let mut mx = width.saturating_sub(2 + label_w);
+                    for ch in label.chars() {
                         if mx >= width - 1 {
                             break;
                         }
-                        let fg = if ch == ',' { COLOR_GRAY } else { COLOR_BRIGHT_CYAN };
-                        buf.set(mx as i32, sep_y, make_cell(ch, fg, COLOR_BLUE, false));
-                        mx += 1;
-                    }
-                    if mx < width - 1 {
-                        buf.set(mx as i32, sep_y, make_cell(']', COLOR_GRAY, COLOR_BLUE, false));
-                        mx += 3;
-                    }
-                    if marked_bytes > 0 {
-                        let sz = format_commas(marked_bytes);
-                        if mx + sz.len() + 1 < width.saturating_sub(1) {
-                            for ch in sz.chars() {
-                                let fg = if ch == ',' { COLOR_GRAY } else { COLOR_BRIGHT_CYAN };
-                                buf.set(mx as i32, sep_y, make_cell(ch, fg, COLOR_BLUE, false));
-                                mx += 1;
-                            }
-                            buf.set(mx as i32, sep_y, make_cell('b', COLOR_GRAY, COLOR_BLUE, false));
-                        }
+                        let (fg, bold) = if ch == GLYPH_MARKED {
+                            (COLOR_YELLOW, true)
+                        } else if ch.is_ascii_digit() {
+                            (COLOR_YELLOW, false)
+                        } else {
+                            (COLOR_GRAY, false)
+                        };
+                        buf.set(mx as i32, sep_y, make_cell(ch, fg, COLOR_BLUE, bold));
+                        mx += char_display_width(ch).max(1);
                     }
                 }
             }
@@ -836,9 +966,14 @@ impl FilePaneWidget {
 
         // Hide `──0b` when directory contains no regular files (matches Go `filepane_render.go:1040-1079`).
         if has_files {
-            let size_str = format_commas(total_bytes);
+            let shown_bytes = if !self.stats_done && total_bytes == 0 && self.has_last_total {
+                self.last_total_bytes
+            } else {
+                total_bytes
+            };
+            let size_str = format_commas(shown_bytes);
             if x + size_str.len() + 1 < width.saturating_sub(1) {
-                let num_color = if total_bytes > 0 {
+                let num_color = if self.stats_done && shown_bytes > 0 {
                     COLOR_BRIGHT_CYAN
                 } else {
                     COLOR_FADED_META
@@ -938,13 +1073,23 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Subsequence match enforcing Go's first-rune rule: the first character of `needle_lower`
+/// must match the first character of `haystack` (case-insensitively).
 fn is_subsequence_ci(needle_lower: &str, haystack: &str) -> bool {
     let mut n_chars = needle_lower.chars();
+    let Some(first_n) = n_chars.next() else {
+        return true;
+    };
+    let h_lower = haystack.to_lowercase();
+    let mut h_chars = h_lower.chars();
+    if h_chars.next() != Some(first_n) {
+        return false;
+    }
     let mut cur = match n_chars.next() {
         Some(c) => c,
         None => return true,
     };
-    for hc in haystack.to_lowercase().chars() {
+    for hc in h_chars {
         if hc == cur {
             match n_chars.next() {
                 Some(next) => cur = next,
@@ -955,7 +1100,8 @@ fn is_subsequence_ci(needle_lower: &str, haystack: &str) -> bool {
     false
 }
 
-/// Normalizes macOS Option-key composed glyphs back to ASCII (matches Go `option_glyphs.go`).
+/// Normalizes macOS Option-key composed glyphs (letters + digits) back to ASCII
+/// (matches Go `option_glyphs.go`).
 pub fn normalize_option_glyph(c: char) -> Option<char> {
     Some(match c {
         'å' | 'Å' => 'a',
@@ -984,6 +1130,16 @@ pub fn normalize_option_glyph(c: char) -> Option<char> {
         '≈' => 'x',
         '¥' => 'y',
         'Ω' => 'z',
+        '¡' => '1',
+        '™' => '2',
+        '£' => '3',
+        '¢' => '4',
+        '∞' => '5',
+        '§' => '6',
+        '¶' => '7',
+        '•' => '8',
+        'ª' => '9',
+        'º' => '0',
         _ => return None,
     })
 }
@@ -996,6 +1152,7 @@ fn render_pane_entry(
     max_x: usize,
     item: &PaneEntry,
     is_selected: bool,
+    git_faded: bool,
 ) {
     let raw_name = item.name.clone();
     let indicators = entry_indicators(item);
@@ -1062,7 +1219,7 @@ fn render_pane_entry(
                                     COLOR_GHOST_NAVY
                                 };
                                 cur_fg = if has_num {
-                                    COLOR_MUTED_GREEN
+                                    if git_faded { COLOR_FADED_GREEN } else { COLOR_MUTED_GREEN }
                                 } else {
                                     COLOR_GHOST_NAVY
                                 };
@@ -1074,7 +1231,7 @@ fn render_pane_entry(
                                     COLOR_GHOST_NAVY
                                 };
                                 cur_fg = if has_num {
-                                    COLOR_MUTED_YELLOW
+                                    if git_faded { COLOR_FADED_YELLOW } else { COLOR_MUTED_YELLOW }
                                 } else {
                                     COLOR_GHOST_NAVY
                                 };
@@ -1086,7 +1243,7 @@ fn render_pane_entry(
                                     COLOR_GHOST_NAVY
                                 };
                                 cur_fg = if has_num {
-                                    COLOR_MUTED_RED
+                                    if git_faded { COLOR_FADED_RED } else { COLOR_MUTED_RED }
                                 } else {
                                     COLOR_GHOST_NAVY
                                 };
@@ -1112,7 +1269,7 @@ fn render_pane_entry(
         let cell = if ch == ' ' {
             pane_cell(' ', item, is_selected)
         } else {
-            pane_indicator_cell(ch, is_selected)
+            pane_indicator_cell(ch, is_selected, git_faded)
         };
         buf.set((x + col_off) as i32, y as i32, cell);
         col_off += char_display_width(ch).max(1);
@@ -1164,12 +1321,18 @@ impl Widget for FilePaneWidget {
         if !ke.mods.ctrl {
             if let KeyCode::Char(c) = ke.code {
                 if ke.mods.alt {
-                    self.searching = true;
+                    if !self.searching {
+                        self.searching = true;
+                        self.search_start = self.selected_idx;
+                    }
                     self.search_insert_char(c);
                     self.apply_instant_search(false);
                     return true;
                 } else if let Some(ascii) = normalize_option_glyph(c) {
-                    self.searching = true;
+                    if !self.searching {
+                        self.searching = true;
+                        self.search_start = self.selected_idx;
+                    }
                     self.search_insert_char(ascii);
                     self.apply_instant_search(false);
                     return true;
@@ -1202,7 +1365,7 @@ impl Widget for FilePaneWidget {
                 KeyCode::Backspace => {
                     self.search_backspace();
                     if self.search_text.is_empty() {
-                        self.searching = false;
+                        self.selected_idx = self.search_start.min(self.items.len().saturating_sub(1));
                     } else {
                         self.apply_instant_search(false);
                     }
@@ -1267,11 +1430,13 @@ impl Widget for FilePaneWidget {
             KeyCode::PageUp => {
                 let page = grid.items_per_col * grid.num_cols;
                 self.selected_idx = self.selected_idx.saturating_sub(page);
+                self.first_visible_col = self.first_visible_col.saturating_sub(grid.num_cols);
                 true
             }
             KeyCode::PageDown => {
                 let page = grid.items_per_col * grid.num_cols;
                 self.selected_idx = (self.selected_idx + page).min(len - 1);
+                self.first_visible_col = self.first_visible_col.saturating_add(grid.num_cols);
                 true
             }
             KeyCode::Insert => {

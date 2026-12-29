@@ -18,6 +18,8 @@ enum ParseState {
     Csi,
     Osc,
     OscEsc,
+    StringSeq,
+    StringEsc,
 }
 
 /// Stateful virtual terminal matching Go `kabibi/ui/terminal.Terminal`.
@@ -34,10 +36,13 @@ pub struct Terminal {
     cursor_x: usize,
     cursor_y: usize,
     saved_cursor: (usize, usize),
+    scroll_top: usize,
+    scroll_bottom: usize,
     pending_wrap: bool,
     cursor_visible: bool,
     alternate: bool,
     lnm_mode: bool,
+    reverse_video: bool,
     style: Style,
     retained_height: usize,
     parse_state: ParseState,
@@ -65,10 +70,13 @@ impl Terminal {
             cursor_x: 0,
             cursor_y: 0,
             saved_cursor: (0, 0),
+            scroll_top: 0,
+            scroll_bottom: h - 1,
             pending_wrap: false,
             cursor_visible: true,
             alternate: false,
             lnm_mode: true,
+            reverse_video: false,
             style: Style::reset_default(),
             retained_height: 0,
             parse_state: ParseState::Ground,
@@ -123,6 +131,8 @@ impl Terminal {
         self.saved_main_grid = vec![blank_cell(); w * h];
         self.width = w;
         self.height = h;
+        self.scroll_top = 0;
+        self.scroll_bottom = h - 1;
         self.cursor_x = self.cursor_x.min(w - 1);
         self.cursor_y = self.cursor_y.min(h - 1);
         self.pending_wrap = false;
@@ -147,10 +157,13 @@ impl Terminal {
         self.cursor_x = 0;
         self.cursor_y = 0;
         self.saved_cursor = (0, 0);
+        self.scroll_top = 0;
+        self.scroll_bottom = h - 1;
         self.pending_wrap = false;
         self.cursor_visible = false;
         self.alternate = false;
         self.lnm_mode = true;
+        self.reverse_video = false;
         self.style = Style::reset_default();
         self.retained_height = 0;
         self.parse_state = ParseState::Ground;
@@ -316,6 +329,16 @@ impl Terminal {
             ParseState::OscEsc => {
                 self.parse_state = ParseState::Ground;
             }
+            ParseState::StringSeq => {
+                if b == 0x07 {
+                    self.parse_state = ParseState::Ground;
+                } else if b == 0x1B {
+                    self.parse_state = ParseState::StringEsc;
+                }
+            }
+            ParseState::StringEsc => {
+                self.parse_state = ParseState::Ground;
+            }
         }
     }
 
@@ -402,6 +425,10 @@ impl Terminal {
             b']' => {
                 self.parse_state = ParseState::Osc;
             }
+            b'P' | b'_' | b'^' | b'X' => {
+                // DCS / APC / PM / SOS string sequences: consume until ST (`ESC \`) or BEL.
+                self.parse_state = ParseState::StringSeq;
+            }
             b'7' => {
                 self.saved_cursor = (self.cursor_x, self.cursor_y);
                 self.parse_state = ParseState::Ground;
@@ -418,8 +445,10 @@ impl Terminal {
                 self.cursor_visible = true;
             }
             b'M' => {
-                // Reverse index
-                if self.cursor_y > 0 {
+                // Reverse index (respects scroll region)
+                if self.cursor_y == self.scroll_top {
+                    self.scroll_region_down(self.scroll_top, self.scroll_bottom, 1);
+                } else if self.cursor_y > 0 {
                     self.cursor_y -= 1;
                 }
                 self.pending_wrap = false;
@@ -441,12 +470,12 @@ impl Terminal {
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
-        let params_raw = core::str::from_utf8(&self.csi_buf).unwrap_or("");
-        let is_private = params_raw.starts_with('?');
+        let params_owned = String::from_utf8_lossy(&self.csi_buf).into_owned();
+        let is_private = params_owned.starts_with('?');
         let body = if is_private {
-            &params_raw[1..]
+            &params_owned[1..]
         } else {
-            params_raw
+            params_owned.as_str()
         };
 
         let mut nums: Vec<usize> = Vec::new();
@@ -459,7 +488,84 @@ impl Terminal {
         let p1 = nums.get(1).copied().unwrap_or(0);
 
         match (is_private, final_byte) {
-            (false, b'm') => self.apply_sgr(&nums),
+            (false, b'm') => self.apply_sgr_raw(body),
+            (false, b'r') => {
+                // DECSTBM: set top and bottom scroll margins (1-indexed, inclusive)
+                let top = if p0 == 0 { 0 } else { (p0 - 1).min(self.height - 1) };
+                let bot = if p1 == 0 {
+                    self.height - 1
+                } else {
+                    (p1 - 1).min(self.height - 1)
+                };
+                if top < bot {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bot;
+                } else {
+                    self.scroll_top = 0;
+                    self.scroll_bottom = self.height - 1;
+                }
+                self.cursor_x = 0;
+                self.cursor_y = 0;
+                self.pending_wrap = false;
+            }
+            (false, b'S') => {
+                // SU: scroll up `n` lines within scroll region
+                let n = p0.max(1);
+                self.scroll_region_up(self.scroll_top, self.scroll_bottom, n, false);
+            }
+            (false, b'T') => {
+                // SD: scroll down `n` lines within scroll region
+                let n = p0.max(1);
+                self.scroll_region_down(self.scroll_top, self.scroll_bottom, n);
+            }
+            (false, b'L') => {
+                // IL: insert `n` blank lines at cursor within scroll region
+                if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
+                    let n = p0.max(1);
+                    self.scroll_region_down(self.cursor_y, self.scroll_bottom, n);
+                }
+            }
+            (false, b'M') => {
+                // DL: delete `n` lines at cursor within scroll region
+                if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
+                    let n = p0.max(1);
+                    self.scroll_region_up(self.cursor_y, self.scroll_bottom, n, false);
+                }
+            }
+            (false, b'@') => {
+                // ICH: insert `n` blank chars at cursor on current row
+                let n = p0.max(1).min(self.width.saturating_sub(self.cursor_x));
+                let row = self.cursor_y * self.width;
+                let blank = Cell {
+                    grapheme: String::from(" "),
+                    style: self.effective_style(),
+                };
+                self.touched[self.cursor_y] = true;
+                for x in (self.cursor_x + n..self.width).rev() {
+                    self.grid[row + x] = self.grid[row + x - n].clone();
+                }
+                for x in self.cursor_x..(self.cursor_x + n).min(self.width) {
+                    self.grid[row + x] = blank.clone();
+                }
+                self.pending_wrap = false;
+            }
+            (false, b'P') => {
+                // DCH: delete `n` chars at cursor on current row
+                let n = p0.max(1).min(self.width.saturating_sub(self.cursor_x));
+                let row = self.cursor_y * self.width;
+                let blank = Cell {
+                    grapheme: String::from(" "),
+                    style: self.effective_style(),
+                };
+                self.touched[self.cursor_y] = true;
+                for x in self.cursor_x..self.width.saturating_sub(n) {
+                    self.grid[row + x] = self.grid[row + x + n].clone();
+                }
+                for x in self.width.saturating_sub(n)..self.width {
+                    self.grid[row + x] = blank.clone();
+                }
+                self.pending_wrap = false;
+            }
             (false, b'A') => {
                 let n = p0.max(1);
                 self.cursor_y = self.cursor_y.saturating_sub(n);
@@ -630,20 +736,118 @@ impl Terminal {
         }
     }
 
-    fn apply_sgr(&mut self, nums: &[usize]) {
-        if nums.is_empty() {
+    fn effective_style(&self) -> Style {
+        if !self.reverse_video {
+            return self.style;
+        }
+        let fg_default = self.style.has_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
+        let bg_default = self.style.has_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
+        let fg = if fg_default {
+            Color::rgb(229, 229, 229)
+        } else {
+            self.style.foreground()
+        };
+        let bg = if bg_default {
+            Color::rgb(0, 0, 0)
+        } else {
+            self.style.background()
+        };
+        self.style
+            .with_foreground(bg)
+            .with_background(fg)
+            .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT)
+            .remove_attribute(CHAR_RESET_BACKGROUND_DEFAULT)
+    }
+
+    fn apply_sgr_raw(&mut self, body: &str) {
+        if body.is_empty() {
             self.style = Style::reset_default();
+            self.reverse_video = false;
             return;
         }
+        let parts: Vec<&str> = body.split(';').collect();
         let mut i = 0usize;
-        while i < nums.len() {
-            match nums[i] {
-                0 => self.style = Style::reset_default(),
+        while i < parts.len() {
+            let part = parts[i];
+            if part.contains(':') {
+                let subs: Vec<Option<usize>> = part
+                    .split(':')
+                    .map(|s| if s.is_empty() { None } else { s.parse::<usize>().ok() })
+                    .collect();
+                match subs.first().copied().flatten() {
+                    Some(4) => {
+                        if subs.get(1).copied().flatten() == Some(0) {
+                            self.style = self.style.remove_attribute(CHAR_UNDERLINE);
+                        } else {
+                            self.style = self.style.add_attribute(CHAR_UNDERLINE);
+                        }
+                    }
+                    Some(code @ (38 | 48)) => {
+                        let is_fg = code == 38;
+                        let mode = subs.get(1).copied().flatten();
+                        let color = match mode {
+                            Some(5) => subs
+                                .get(2)
+                                .copied()
+                                .flatten()
+                                .map(|n| ansi256_to_rgb(n as u8)),
+                            Some(2) => {
+                                // Supports both `38:2:r:g:b` (5 parts) and ITU T.416 `38:2::r:g:b` (6 parts).
+                                if subs.len() >= 6 {
+                                    match (
+                                        subs[3],
+                                        subs[4],
+                                        subs[5],
+                                    ) {
+                                        (Some(r), Some(g), Some(b)) => {
+                                            Some(Color::rgb(r as u8, g as u8, b as u8))
+                                        }
+                                        _ => None,
+                                    }
+                                } else if subs.len() >= 5 {
+                                    match (subs[2], subs[3], subs[4]) {
+                                        (Some(r), Some(g), Some(b)) => {
+                                            Some(Color::rgb(r as u8, g as u8, b as u8))
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(c) = color {
+                            if is_fg {
+                                self.style = self
+                                    .style
+                                    .with_foreground(c)
+                                    .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
+                            } else {
+                                self.style = self
+                                    .style
+                                    .with_background(c)
+                                    .remove_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            let n = part.parse::<usize>().unwrap_or(0);
+            match n {
+                0 => {
+                    self.style = Style::reset_default();
+                    self.reverse_video = false;
+                }
                 1 => self.style = self.style.add_attribute(CHAR_BOLD),
                 2 => self.style = self.style.add_attribute(CHAR_DIM),
                 3 => self.style = self.style.add_attribute(CHAR_ITALIC),
                 4 => self.style = self.style.add_attribute(CHAR_UNDERLINE),
-                5 | 6 | 7 => self.style = self.style.add_attribute(CHAR_BLINK),
+                5 | 6 => self.style = self.style.add_attribute(CHAR_BLINK),
+                7 => self.reverse_video = true,
                 22 => {
                     self.style = self
                         .style
@@ -652,27 +856,33 @@ impl Terminal {
                 }
                 23 => self.style = self.style.remove_attribute(CHAR_ITALIC),
                 24 => self.style = self.style.remove_attribute(CHAR_UNDERLINE),
-                25 | 27 => self.style = self.style.remove_attribute(CHAR_BLINK),
+                25 => self.style = self.style.remove_attribute(CHAR_BLINK),
+                27 => self.reverse_video = false,
                 30..=37 => {
-                    let c = ANSI16_RGB[nums[i] - 30];
+                    let c = ANSI16_RGB[n - 30];
                     self.style = self
                         .style
                         .with_foreground(c)
                         .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
                 }
                 38 => {
-                    if i + 2 < nums.len() && nums[i + 1] == 5 {
-                        let c = ansi256_to_rgb(nums[i + 2] as u8);
+                    let p1 = parts.get(i + 1).and_then(|s| s.parse::<usize>().ok());
+                    if p1 == Some(5) {
+                        if let Some(idx) = parts.get(i + 2).and_then(|s| s.parse::<usize>().ok()) {
+                            let c = ansi256_to_rgb(idx as u8);
+                            self.style = self
+                                .style
+                                .with_foreground(c)
+                                .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
+                            i += 2;
+                        }
+                    } else if p1 == Some(2) && i + 4 < parts.len() {
+                        let r = parts[i + 2].parse::<u8>().unwrap_or(0);
+                        let g = parts[i + 3].parse::<u8>().unwrap_or(0);
+                        let b = parts[i + 4].parse::<u8>().unwrap_or(0);
                         self.style = self
                             .style
-                            .with_foreground(c)
-                            .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
-                        i += 2;
-                    } else if i + 4 < nums.len() && nums[i + 1] == 2 {
-                        let c = Color::rgb(nums[i + 2] as u8, nums[i + 3] as u8, nums[i + 4] as u8);
-                        self.style = self
-                            .style
-                            .with_foreground(c)
+                            .with_foreground(Color::rgb(r, g, b))
                             .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
                         i += 4;
                     }
@@ -684,25 +894,30 @@ impl Terminal {
                         .add_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
                 }
                 40..=47 => {
-                    let c = ANSI16_RGB[nums[i] - 40];
+                    let c = ANSI16_RGB[n - 40];
                     self.style = self
                         .style
                         .with_background(c)
                         .remove_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
                 }
                 48 => {
-                    if i + 2 < nums.len() && nums[i + 1] == 5 {
-                        let c = ansi256_to_rgb(nums[i + 2] as u8);
+                    let p1 = parts.get(i + 1).and_then(|s| s.parse::<usize>().ok());
+                    if p1 == Some(5) {
+                        if let Some(idx) = parts.get(i + 2).and_then(|s| s.parse::<usize>().ok()) {
+                            let c = ansi256_to_rgb(idx as u8);
+                            self.style = self
+                                .style
+                                .with_background(c)
+                                .remove_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
+                            i += 2;
+                        }
+                    } else if p1 == Some(2) && i + 4 < parts.len() {
+                        let r = parts[i + 2].parse::<u8>().unwrap_or(0);
+                        let g = parts[i + 3].parse::<u8>().unwrap_or(0);
+                        let b = parts[i + 4].parse::<u8>().unwrap_or(0);
                         self.style = self
                             .style
-                            .with_background(c)
-                            .remove_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
-                        i += 2;
-                    } else if i + 4 < nums.len() && nums[i + 1] == 2 {
-                        let c = Color::rgb(nums[i + 2] as u8, nums[i + 3] as u8, nums[i + 4] as u8);
-                        self.style = self
-                            .style
-                            .with_background(c)
+                            .with_background(Color::rgb(r, g, b))
                             .remove_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
                         i += 4;
                     }
@@ -714,14 +929,14 @@ impl Terminal {
                         .add_attribute(CHAR_RESET_BACKGROUND_DEFAULT);
                 }
                 90..=97 => {
-                    let c = ANSI16_RGB[8 + (nums[i] - 90)];
+                    let c = ANSI16_RGB[8 + (n - 90)];
                     self.style = self
                         .style
                         .with_foreground(c)
                         .remove_attribute(CHAR_RESET_FOREGROUND_DEFAULT);
                 }
                 100..=107 => {
-                    let c = ANSI16_RGB[8 + (nums[i] - 100)];
+                    let c = ANSI16_RGB[8 + (n - 100)];
                     self.style = self
                         .style
                         .with_background(c)
@@ -733,24 +948,67 @@ impl Terminal {
         }
     }
 
+    fn scroll_region_up(&mut self, top: usize, bottom: usize, n: usize, push_scrollback: bool) {
+        if top > bottom || bottom >= self.height {
+            return;
+        }
+        let region_h = bottom - top + 1;
+        let shift = n.min(region_h);
+        if push_scrollback && top == 0 && bottom + 1 == self.height && !self.alternate {
+            for r in 0..shift {
+                let start = r * self.width;
+                self.scrollback
+                    .push(self.grid[start..start + self.width].to_vec());
+            }
+        }
+        for y in top..=(bottom - shift) {
+            let dst = y * self.width;
+            let src = (y + shift) * self.width;
+            for x in 0..self.width {
+                self.grid[dst + x] = self.grid[src + x].clone();
+            }
+            self.touched[y] = true;
+        }
+        for y in (bottom + 1 - shift)..=bottom {
+            let dst = y * self.width;
+            for x in 0..self.width {
+                self.grid[dst + x] = blank_cell();
+            }
+            self.touched[y] = true;
+        }
+    }
+
+    fn scroll_region_down(&mut self, top: usize, bottom: usize, n: usize) {
+        if top > bottom || bottom >= self.height {
+            return;
+        }
+        let region_h = bottom - top + 1;
+        let shift = n.min(region_h);
+        for y in (top + shift..=bottom).rev() {
+            let dst = y * self.width;
+            let src = (y - shift) * self.width;
+            for x in 0..self.width {
+                self.grid[dst + x] = self.grid[src + x].clone();
+            }
+            self.touched[y] = true;
+        }
+        for y in top..(top + shift) {
+            let dst = y * self.width;
+            for x in 0..self.width {
+                self.grid[dst + x] = blank_cell();
+            }
+            self.touched[y] = true;
+        }
+    }
+
     fn line_feed(&mut self) {
         self.pending_wrap = false;
         self.touched[self.cursor_y] = true;
-        if self.cursor_y + 1 < self.height {
+        if self.cursor_y == self.scroll_bottom {
+            self.scroll_region_up(self.scroll_top, self.scroll_bottom, 1, true);
+        } else if self.cursor_y + 1 < self.height {
             self.cursor_y += 1;
             self.touched[self.cursor_y] = true;
-        } else {
-            if !self.alternate {
-                let top_row = self.grid[0..self.width].to_vec();
-                self.scrollback.push(top_row);
-            }
-            let row_len = self.width;
-            self.grid.rotate_left(row_len);
-            let last_start = (self.height - 1) * row_len;
-            for c in &mut self.grid[last_start..] {
-                *c = blank_cell();
-            }
-            self.touched[self.height - 1] = true;
         }
     }
 
@@ -800,15 +1058,16 @@ impl Terminal {
         }
 
         let idx = self.cursor_y * self.width + self.cursor_x;
+        let eff = self.effective_style();
         self.touched[self.cursor_y] = true;
         self.grid[idx] = Cell {
             grapheme: ch.to_string(),
-            style: self.style,
+            style: eff,
         };
         if w == 2 && self.cursor_x + 1 < self.width {
             self.grid[idx + 1] = Cell {
                 grapheme: String::new(),
-                style: self.style,
+                style: eff,
             };
         }
 

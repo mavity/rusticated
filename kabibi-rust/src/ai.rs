@@ -566,9 +566,34 @@ pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String,
     };
 
     let text = String::from_utf8_lossy(&raw_response);
-    let body = match text.find("\r\n\r\n") {
-        Some(idx) => &text[idx + 4..],
-        None => text.as_ref(),
+    let (headers_str, raw_body) = match text.find("\r\n\r\n") {
+        Some(idx) => (&text[..idx], &text[idx + 4..]),
+        None => ("", text.as_ref()),
+    };
+    if let Some(status_line) = headers_str.lines().next() {
+        let mut parts = status_line.split_whitespace();
+        let _proto = parts.next();
+        if let Some(code_s) = parts.next() {
+            if let Ok(code) = code_s.parse::<u16>() {
+                if code >= 400 {
+                    let snippet: String = raw_body.chars().take(200).collect();
+                    return Err(format!("HTTP {code}: {snippet}"));
+                }
+            }
+        }
+    }
+    let is_chunked = headers_str
+        .to_lowercase()
+        .contains("transfer-encoding: chunked");
+    let decoded_owned = if is_chunked {
+        decode_http_chunked(raw_body)
+    } else {
+        String::new()
+    };
+    let body = if is_chunked {
+        decoded_owned.as_str()
+    } else {
+        raw_body
     };
     let mut assembled = String::new();
     for line in body.lines() {
@@ -589,18 +614,62 @@ pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String,
     Ok(assembled)
 }
 
+/// Decodes an HTTP `Transfer-Encoding: chunked` body into plain payload text.
+pub fn decode_http_chunked(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(bytes.len());
+    while pos < bytes.len() {
+        let Some(rel_crlf) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = core::str::from_utf8(&bytes[pos..pos + rel_crlf])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_line, 16) else {
+            break;
+        };
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = (pos + chunk_len).min(bytes.len());
+        out.extend_from_slice(&bytes[pos..end]);
+        pos = end;
+        if bytes.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Computes a deterministic 4-hex-digit `hashline` content anchor for a line.
+pub fn hashline_tag(line: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in line.trim_end_matches('\r').as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{:04x}", (h ^ (h >> 16)) & 0xFFFF)
+}
+
 /// The 5-tool Kabibi AI agent surface matching Go `kabibi/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiTool {
     Run { command: String },
     RunRead { job_id: u64 },
     RunSend { job_id: u64, input: String },
-    FileRead { path: String },
+    FileRead { path: String, range: Option<(usize, usize)> },
     FileWrite { path: String, content: String },
+    FileEdit { path: String, line_no: usize, expected_hash: String, new_line: String },
 }
 
 /// Parses an explicit tool invocation directive (`run <cmd>`, `run_read <id>`,
-/// `run_send <id> <text>`, `file_read <path>`, `file_write <path> <content>`).
+/// `run_send <id> <text>`, `file_read <path> [start-end]`, `file_write <path> <content>`,
+/// `file_edit <path> <line>#<hash> <new_line>`).
 pub fn parse_tool_call(line: &str) -> Option<AiTool> {
     let trimmed = line.trim();
     let (name, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
@@ -621,9 +690,15 @@ pub fn parse_tool_call(line: &str) -> Option<AiTool> {
                 input: format!("{inp}\n"),
             })
         }
-        "file_read" if !rest.is_empty() => Some(AiTool::FileRead {
-            path: rest.to_string(),
-        }),
+        "file_read" if !rest.is_empty() => {
+            let mut parts = rest.split_whitespace();
+            let path = parts.next()?.to_string();
+            let range = parts.next().and_then(|r| {
+                let (a, b) = r.split_once('-')?;
+                Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+            });
+            Some(AiTool::FileRead { path, range })
+        }
         "file_write" => {
             let (path, content) = rest.split_once(' ')?;
             if path.is_empty() {
@@ -632,6 +707,20 @@ pub fn parse_tool_call(line: &str) -> Option<AiTool> {
             Some(AiTool::FileWrite {
                 path: path.to_string(),
                 content: content.to_string(),
+            })
+        }
+        "file_edit" => {
+            let mut parts = rest.splitn(3, ' ');
+            let path = parts.next()?.to_string();
+            let anchor = parts.next()?;
+            let new_line = parts.next()?.to_string();
+            let (ln_s, hash_s) = anchor.split_once('#')?;
+            let line_no = ln_s.trim_start_matches('L').parse::<usize>().ok()?;
+            Some(AiTool::FileEdit {
+                path,
+                line_no,
+                expected_hash: hash_s.to_lowercase(),
+                new_line,
             })
         }
         _ => None,
@@ -655,7 +744,8 @@ pub fn extract_tool_directives(reply: &str) -> Vec<AiTool> {
     tools
 }
 
-/// Runs an autonomous LLM -> tool-call -> LLM loop (up to 4 tool rounds) strictly asynchronously.
+/// Runs an autonomous LLM -> tool-call -> LLM loop (up to 4 tool rounds) strictly asynchronously,
+/// including compacted prior conversation `history` so multi-turn context is preserved.
 pub async fn run_agent_turn(
     cfg: &ModelConfig,
     user_prompt: &str,
@@ -663,10 +753,20 @@ pub async fn run_agent_turn(
     cwd: &str,
     jobs: &mut JobTable,
 ) -> String {
+    let mut hist_lines: Vec<String> = history
+        .iter()
+        .map(|(role, content)| format!("{role}: {content}"))
+        .collect();
+    compact_history(&mut hist_lines, 8_000);
     history.push((String::from("user"), user_prompt.to_string()));
     let mut transcript = String::new();
+    let history_ctx = if hist_lines.is_empty() {
+        String::new()
+    } else {
+        format!("Conversation so far:\n{}\n\n", hist_lines.join("\n"))
+    };
     let mut prompt = format!(
-        "You are Kabibi AI in directory {cwd}. To invoke a tool, output a line starting with `TOOL: run <cmd>`, `TOOL: file_read <path>`, `TOOL: file_write <path> <content>`, `TOOL: run_read <id>`, or `TOOL: run_send <id> <input>`.\nUser: {user_prompt}"
+        "You are Kabibi AI in directory {cwd}. To invoke a tool, output a line starting with `TOOL: run <cmd>`, `TOOL: file_read <path>`, `TOOL: file_write <path> <content>`, `TOOL: run_read <id>`, or `TOOL: run_send <id> <input>`.\n{history_ctx}User: {user_prompt}"
     );
 
     for _round in 0..4 {
@@ -734,29 +834,47 @@ pub async fn execute_tool(tool: AiTool, cwd: &str, jobs: &mut JobTable) -> Strin
             let joined = res.lines.join("\n");
             format!("[job #{jid} exit {}] {}", res.exit_code, joined.trim_end())
         }
-        AiTool::RunRead { job_id } => match jobs.read_output(job_id) {
-            Some((lines, status)) => {
-                let st = match status {
-                    Some(c) => format!("exit {c}"),
-                    None => String::from("running"),
-                };
-                if lines.is_empty() {
-                    format!("[job #{job_id} {st}] (no new output)")
-                } else {
-                    format!("[job #{job_id} {st}]\n{}", lines.join("\n"))
+        AiTool::RunRead { job_id } => {
+            jobs.drain_live_buffered(job_id);
+            match jobs.read_output(job_id) {
+                Some((lines, status)) => {
+                    let st = match status {
+                        Some(c) => format!("exit {c}"),
+                        None => String::from("running"),
+                    };
+                    if lines.is_empty() {
+                        format!("[job #{job_id} {st}] (no new output)")
+                    } else {
+                        format!("[job #{job_id} {st}]\n{}", lines.join("\n"))
+                    }
                 }
+                None => format!("[error] unknown job #{job_id}"),
             }
-            None => format!("[error] unknown job #{job_id}"),
-        },
+        }
         AiTool::RunSend { job_id, input } => {
-            if jobs.send_input(job_id, input) {
-                format!("[job #{job_id}] input queued")
+            if jobs.send_input_live(job_id, input).await {
+                format!("[job #{job_id}] input sent")
             } else {
                 format!("[error] job #{job_id} not accepting input")
             }
         }
-        AiTool::FileRead { path } => match std::fs::read_to_string(&path).await {
-            Ok(content) => content.chars().take(4096).collect(),
+        AiTool::FileRead { path, range } => match std::fs::read_to_string(&path).await {
+            Ok(content) => {
+                if let Some((start, end)) = range {
+                    let s = start.max(1);
+                    let e = end.max(s);
+                    let mut out = String::new();
+                    for (idx, line) in content.lines().enumerate() {
+                        let ln = idx + 1;
+                        if ln >= s && ln <= e {
+                            out.push_str(&format!("L{ln}#{}: {line}\n", hashline_tag(line)));
+                        }
+                    }
+                    out
+                } else {
+                    content.chars().take(4096).collect()
+                }
+            }
             Err(e) => format!("[file_read error] {path}: {e:?}"),
         },
         AiTool::FileWrite { path, content } => {
@@ -765,6 +883,35 @@ pub async fn execute_tool(tool: AiTool, cwd: &str, jobs: &mut JobTable) -> Strin
                 Err(e) => format!("[file_write error] {path}: {e:?}"),
             }
         }
+        AiTool::FileEdit {
+            path,
+            line_no,
+            expected_hash,
+            new_line,
+        } => match std::fs::read_to_string(&path).await {
+            Ok(content) => {
+                let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
+                if line_no == 0 || line_no > lines.len() {
+                    return format!("[file_edit error] line {line_no} out of range (1..={})", lines.len());
+                }
+                let actual = hashline_tag(&lines[line_no - 1]);
+                if actual != expected_hash {
+                    return format!(
+                        "[file_edit hash mismatch] L{line_no} expected #{expected_hash}, found #{actual}"
+                    );
+                }
+                lines[line_no - 1] = new_line;
+                let mut updated = lines.join("\n");
+                if content.ends_with('\n') {
+                    updated.push('\n');
+                }
+                match std::fs::write(&path, updated.as_bytes()).await {
+                    Ok(()) => format!("[file_edit ok] updated L{line_no} in {path}"),
+                    Err(e) => format!("[file_edit error] {path}: {e:?}"),
+                }
+            }
+            Err(e) => format!("[file_edit error] {path}: {e:?}"),
+        },
     }
 }
 
@@ -821,7 +968,24 @@ mod tests {
         assert_eq!(
             parse_tool_call("file_read Cargo.toml"),
             Some(AiTool::FileRead {
-                path: String::from("Cargo.toml")
+                path: String::from("Cargo.toml"),
+                range: None,
+            })
+        );
+        assert_eq!(
+            parse_tool_call("file_read Cargo.toml 5-12"),
+            Some(AiTool::FileRead {
+                path: String::from("Cargo.toml"),
+                range: Some((5, 12)),
+            })
+        );
+        assert_eq!(
+            parse_tool_call("file_edit out.txt L2#abcd updated line"),
+            Some(AiTool::FileEdit {
+                path: String::from("out.txt"),
+                line_no: 2,
+                expected_hash: String::from("abcd"),
+                new_line: String::from("updated line"),
             })
         );
         assert_eq!(
@@ -899,7 +1063,7 @@ mod tests {
                 &mut jobs,
             )
             .await;
-            assert!(sd.contains("input queued"), "unexpected run_send: {sd}");
+            assert!(sd.contains("input sent"), "unexpected run_send: {sd}");
         });
     }
 
@@ -926,7 +1090,8 @@ mod tests {
         assert_eq!(
             tools[1],
             AiTool::FileRead {
-                path: String::from("Cargo.toml")
+                path: String::from("Cargo.toml"),
+                range: None,
             }
         );
     }

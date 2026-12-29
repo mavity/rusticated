@@ -10,6 +10,7 @@ pub enum CliAction {
     Version,
     Help,
     Command(String),
+    Prompt(String),
     Edit(String),
     Script(String),
     Piped,
@@ -27,6 +28,7 @@ pub fn parse_args(args: &[String]) -> Result<CliConfig, String> {
     let mut verbose = false;
     let mut disable_ai = false;
     let mut command: Option<String> = None;
+    let mut prompt: Option<String> = None;
     let mut edit_path: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1usize; // skip argv[0]
@@ -61,6 +63,20 @@ pub fn parse_args(args: &[String]) -> Result<CliConfig, String> {
                 }
                 command = Some(args[i].clone());
             }
+            "-p" | "--prompt" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(String::from("missing argument for -p/--prompt"));
+                }
+                prompt = Some(args[i].clone());
+            }
+            "--check-update" | "--update" | "--force-update" => {
+                return Ok(CliConfig {
+                    action: CliAction::Version,
+                    verbose,
+                    disable_ai,
+                });
+            }
             "--edit" | "edit" => {
                 i += 1;
                 if i >= args.len() {
@@ -84,6 +100,8 @@ pub fn parse_args(args: &[String]) -> Result<CliConfig, String> {
 
     let action = if let Some(cmd) = command {
         CliAction::Command(cmd)
+    } else if let Some(p) = prompt {
+        CliAction::Prompt(p)
     } else if let Some(path) = edit_path {
         CliAction::Edit(path)
     } else if !positional.is_empty() {

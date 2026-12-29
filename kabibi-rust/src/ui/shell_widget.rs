@@ -276,12 +276,18 @@ pub struct ShellWidget {
     pub disable_ai: bool,
     pub running: bool,
     pub footer_hint: String,
+    pub completion_items: Vec<String>,
+    pub completion_idx: usize,
+    pub completion_replace: (usize, usize),
     pub bottom_aligned: bool,
     pub previously_ejected: usize,
     pub peak_occupied_height: usize,
     pub pending_actions: Vec<ShellAction>,
     next_block_id: u64,
     compositor: Terminal,
+    block_cache: std::cell::RefCell<
+        std::collections::HashMap<u64, (usize, usize, usize, BlockStatus, CellBuf)>,
+    >,
 }
 
 impl ShellWidget {
@@ -303,13 +309,49 @@ impl ShellWidget {
             disable_ai,
             running: false,
             footer_hint: String::new(),
+            completion_items: Vec::new(),
+            completion_idx: 0,
+            completion_replace: (0, 0),
             bottom_aligned: false,
             previously_ejected: 0,
             peak_occupied_height: 0,
             pending_actions: Vec::new(),
             next_block_id: 1,
             compositor: Terminal::new(1, 1),
+            block_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Populates the interactive completion menu and selects the first candidate.
+    pub fn set_completions(&mut self, items: Vec<String>, replace_start: usize, replace_end: usize) {
+        self.completion_items = items;
+        self.completion_idx = 0;
+        self.completion_replace = (replace_start, replace_end);
+        self.footer_hint.clear();
+    }
+
+    /// Dismisses any open completion menu.
+    pub fn clear_completions(&mut self) {
+        self.completion_items.clear();
+        self.completion_idx = 0;
+    }
+
+    /// Accepts the currently highlighted completion candidate into `self.input`.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(cand) = self.completion_items.get(self.completion_idx).cloned() else {
+            return false;
+        };
+        let val = self.input.value();
+        let (s, e) = self.completion_replace;
+        let s = s.min(val.len());
+        let e = e.min(val.len()).max(s);
+        let mut new_val = String::with_capacity(val.len() + cand.len());
+        new_val.push_str(&val[..s]);
+        new_val.push_str(&cand);
+        new_val.push_str(&val[e..]);
+        self.input.set_value(&new_val);
+        self.clear_completions();
+        true
     }
 
     /// Updates the shell working directory and refreshes the prompt prefix.
@@ -377,10 +419,24 @@ impl ShellWidget {
         core::mem::take(&mut self.pending_actions)
     }
 
+    /// Renders a single block using the per-block `CellBuf` cache so historical blocks
+    /// are never re-parsed through `Terminal` on every keystroke.
+    fn cached_block_buf(&self, b: &ShellBlock, width: usize) -> CellBuf {
+        let mut cache = self.block_cache.borrow_mut();
+        if let Some((cw, olen, alen, st, buf)) = cache.get(&b.id) {
+            if *cw == width && *olen == b.output.len() && *alen == b.anim_line.len() && *st == b.status {
+                return buf.clone();
+            }
+        }
+        let buf = b.render_buf(width);
+        cache.insert(b.id, (width, b.output.len(), b.anim_line.len(), b.status, buf.clone()));
+        buf
+    }
+
     /// Builds the combined visual buffer of all blocks at `width`.
     fn render_all_blocks(&self, width: usize) -> CellBuf {
         let w = width.max(1);
-        let rendered: Vec<CellBuf> = self.blocks.iter().map(|b| b.render_buf(w)).collect();
+        let rendered: Vec<CellBuf> = self.blocks.iter().map(|b| self.cached_block_buf(b, w)).collect();
         let total_h: usize = rendered.iter().map(|b| b.height).sum();
         let mut combined = CellBuf::new(w, total_h);
         let mut y = 0i32;
@@ -399,7 +455,7 @@ impl Widget for ShellWidget {
         if self.bottom_aligned {
             return Size { w, h: h_term };
         }
-        let blocks_h: usize = self.blocks.iter().map(|b| b.render_buf(w).height).sum();
+        let blocks_h: usize = self.blocks.iter().map(|b| self.cached_block_buf(b, w).height).sum();
         let unejected = blocks_h.saturating_sub(self.previously_ejected);
         let input_h = self
             .input
@@ -471,35 +527,56 @@ impl Widget for ShellWidget {
         }
 
         let input_y = top_offset + visible_block_rows;
-        let input_ansi = self.input.render(
-            Rect {
-                x: 0,
-                y: 0,
-                w: w as i32,
-                h: input_h as i32,
-            },
-            ctx,
-        );
-        let cursor = ctx.composite_ansi(
-            &mut buf,
-            &mut self.compositor,
-            Rect {
-                x: 0,
-                y: input_y as i32,
-                w: w as i32,
-                h: input_h as i32,
-            },
-            &input_ansi,
-        );
+        let cursor = if self.running {
+            crate::ui::terminal::CursorPos::default()
+        } else {
+            let input_ansi = self.input.render(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: w as i32,
+                    h: input_h as i32,
+                },
+                ctx,
+            );
+            ctx.composite_ansi(
+                &mut buf,
+                &mut self.compositor,
+                Rect {
+                    x: 0,
+                    y: input_y as i32,
+                    w: w as i32,
+                    h: input_h as i32,
+                },
+                &input_ansi,
+            )
+        };
 
         let footer_y = input_y + input_h;
-        if footer_y < out_h && !self.footer_hint.is_empty() {
-            let hint_style = Style::new(
-                Color(0x8A95A5),
-                Color(0),
-                CHAR_RESET_BACKGROUND_DEFAULT,
-            );
-            buf.write_str(0, footer_y, &self.footer_hint, hint_style);
+        if footer_y < out_h {
+            if !self.completion_items.is_empty() {
+                let normal_st = Style::new(Color(0x8A95A5), Color(0), CHAR_RESET_BACKGROUND_DEFAULT);
+                let sel_st = Style::new(Color(0x000040), Color(0xFFD700), CHAR_BOLD);
+                let mut x = 1usize;
+                let window_start = self.completion_idx.saturating_sub(3);
+                for (i, cand) in self.completion_items.iter().enumerate().skip(window_start) {
+                    let chip = format!(" {cand} ");
+                    let cw = chip.chars().count();
+                    if x + cw >= w {
+                        break;
+                    }
+                    let st = if i == self.completion_idx { sel_st } else { normal_st };
+                    buf.write_str(x, footer_y, &chip, st);
+                    x += cw + 1;
+                }
+            } else if !self.footer_hint.is_empty() {
+                let hint_style = Style::new(
+                    Color(0x8A95A5),
+                    Color(0),
+                    CHAR_RESET_BACKGROUND_DEFAULT,
+                );
+                buf.write_str(0, footer_y, &self.footer_hint, hint_style);
+            }
         }
 
         ansi_frame(&buf, cursor)
@@ -507,6 +584,31 @@ impl Widget for ShellWidget {
 
     fn handle_event(&mut self, ev: &Event) -> bool {
         if let Event::Key(ke) = ev {
+            // Interactive completion menu navigation when open
+            if !self.completion_items.is_empty() {
+                match ke.code {
+                    KeyCode::Esc => {
+                        self.clear_completions();
+                        return true;
+                    }
+                    KeyCode::Tab | KeyCode::Down | KeyCode::Right => {
+                        self.completion_idx = (self.completion_idx + 1) % self.completion_items.len();
+                        return true;
+                    }
+                    KeyCode::BackTab | KeyCode::Up | KeyCode::Left => {
+                        let len = self.completion_items.len();
+                        self.completion_idx = (self.completion_idx + len - 1) % len;
+                        return true;
+                    }
+                    KeyCode::Enter => {
+                        self.accept_completion();
+                        return true;
+                    }
+                    _ => {
+                        self.clear_completions();
+                    }
+                }
+            }
             if ke.mods.ctrl && !ke.mods.alt {
                 match ke.code {
                     KeyCode::Char('c') => {

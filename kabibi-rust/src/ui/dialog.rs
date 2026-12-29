@@ -571,9 +571,29 @@ impl ModalDialog {
         d
     }
 
+    /// Middle-elides a long filesystem path to fit within `max_w` columns (`prefix…suffix`).
+    pub fn elide_middle_path(path: &str, max_w: usize) -> String {
+        let chars: Vec<char> = path.chars().collect();
+        if chars.len() <= max_w || max_w < 5 {
+            return path.to_string();
+        }
+        let head = (max_w - 1) / 2;
+        let tail = max_w - 1 - head;
+        let mut out = String::with_capacity(max_w + 3);
+        for &c in &chars[..head] {
+            out.push(c);
+        }
+        out.push('…');
+        for &c in &chars[chars.len() - tail..] {
+            out.push(c);
+        }
+        out
+    }
+
     /// `Progress` dialog with optional collision prompt (`Skip`/`Overwrite`/`Skip all`/`Overwrite all`/`Cancel`).
     pub fn progress(title: impl Into<String>, current_item: impl Into<String>, fraction: f64) -> Self {
         let title_s = title.into();
+        let item_s = Self::elide_middle_path(&current_item.into(), 64);
         let buttons = ButtonRow::new(vec![Button::new("cancel", "Cancel", Some('c'))]);
         let mut d = Self::base(
             DialogKind::Progress {
@@ -583,7 +603,7 @@ impl ModalDialog {
             title_s,
             52,
             76,
-            current_item,
+            item_s,
             buttons,
         );
         let mut pb = ProgressBar::default();
@@ -593,9 +613,48 @@ impl ModalDialog {
         d
     }
 
+    /// `Progress` dialog displaying live transfer throughput (`bytes/s`) and item counts.
+    pub fn progress_with_stats(
+        title: impl Into<String>,
+        current_item: impl Into<String>,
+        done_items: usize,
+        total_items: usize,
+        done_bytes: u64,
+        bytes_per_sec: u64,
+    ) -> Self {
+        let frac = if total_items == 0 {
+            1.0
+        } else {
+            done_items as f64 / total_items as f64
+        };
+        let mut d = Self::progress(title, current_item, frac);
+        let speed_str = if bytes_per_sec >= 1024 * 1024 {
+            format!("{:.1} MB/s", bytes_per_sec as f64 / (1024.0 * 1024.0))
+        } else if bytes_per_sec >= 1024 {
+            format!("{:.1} KB/s", bytes_per_sec as f64 / 1024.0)
+        } else {
+            format!("{bytes_per_sec} B/s")
+        };
+        let info = format!("{done_items}/{total_items} items · {done_bytes} B · {speed_str}");
+        let mut body = TextBlock::new(info);
+        body.style = make_style(COLOR_DLG_TEXT, COLOR_DLG_BG, false);
+        d.body = Some(body);
+        d
+    }
+
+    /// Clears a collision prompt and restores the single `Cancel` progress button.
+    pub fn clear_collision(&mut self) {
+        if let DialogKind::Progress { collision, .. } = &mut self.kind {
+            *collision = None;
+        }
+        self.body = None;
+        self.buttons = ButtonRow::new(vec![Button::new("cancel", "Cancel", Some('c'))]);
+        self.focus_index = self.button_slot();
+    }
+
     /// Switches a `Progress` dialog into collision-resolution mode.
     pub fn set_collision(&mut self, conflict_path: impl Into<String>) {
-        let path_s = conflict_path.into();
+        let path_s = Self::elide_middle_path(&conflict_path.into(), 64);
         if let DialogKind::Progress { collision, .. } = &mut self.kind {
             *collision = Some(path_s.clone());
         }

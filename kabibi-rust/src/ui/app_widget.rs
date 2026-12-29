@@ -29,7 +29,11 @@ pub enum AppEffect {
     InterruptShell,
     EjectShellBackground,
     RequestCompletion,
-    LoadPaneDir { pane: usize, dir: String },
+    LoadPaneDir {
+        pane: usize,
+        dir: String,
+        focus_name: Option<String>,
+    },
     RefreshBothPanes,
     OpenEditor { path: String },
     OpenGitNav { pane: usize, dir: String },
@@ -52,6 +56,7 @@ pub enum AppEffect {
         commit_oid: String,
     },
     SaveCommitEditor,
+    SaveAndCloseCommitEditor,
     InspectGit { dir: String },
     Mkdir { dir: String, name: String },
     Copy { sources: Vec<String>, dest: String },
@@ -143,22 +148,43 @@ impl AppWidget {
         self.set_panels_visible(!self.panels_visible);
     }
 
+    /// Updates entries in pane `0` (left) or `1` (right), focusing `focus_name` if provided.
+    pub fn set_pane_entries_focus(
+        &mut self,
+        pane: usize,
+        dir: &str,
+        entries: Vec<PaneEntry>,
+        focus_name: Option<&str>,
+        stats_done: bool,
+    ) {
+        if pane == 0 {
+            self.panels
+                .left
+                .set_entries_focus(dir, entries, focus_name, stats_done);
+        } else {
+            self.panels
+                .right
+                .set_entries_focus(dir, entries, focus_name, stats_done);
+        }
+    }
+
     /// Updates entries in pane `0` (left) or `1` (right).
     pub fn set_pane_entries(&mut self, pane: usize, dir: &str, entries: Vec<PaneEntry>) {
-        if pane == 0 {
-            self.panels.left.set_entries(dir, entries);
-        } else {
-            self.panels.right.set_entries(dir, entries);
-        }
+        self.set_pane_entries_focus(pane, dir, entries, None, true);
     }
 
     /// Applies live `.git` badge counts to any pane currently viewing `dir`.
     pub fn apply_git_badge(&mut self, dir: &str, info: &RepoBadgeInfo) {
+        self.apply_git_badge_styled(dir, info, false);
+    }
+
+    /// Applies `.git` badge counts with optional `faded` styling for stale-while-revalidate LRU hits.
+    pub fn apply_git_badge_styled(&mut self, dir: &str, info: &RepoBadgeInfo, faded: bool) {
         if self.panels.left.dir == dir {
-            self.panels.left.apply_git_badge(info);
+            self.panels.left.apply_git_badge_styled(info, faded);
         }
         if self.panels.right.dir == dir {
-            self.panels.right.apply_git_badge(info);
+            self.panels.right.apply_git_badge_styled(info, faded);
         }
     }
 
@@ -293,13 +319,26 @@ impl AppWidget {
 
     fn insert_into_prompt(&mut self, token: &str) {
         let quoted = shell_quote_token(token);
-        let mut cur = self.shell.input.value();
-        if !cur.is_empty() && !cur.ends_with(' ') {
-            cur.push(' ');
+        let cur = self.shell.input.value();
+        let chars: Vec<char> = cur.chars().collect();
+        let pos = self.shell.input.cursor_pos().min(chars.len());
+        let mut insert = String::new();
+        if pos > 0 && !chars[pos - 1].is_whitespace() {
+            insert.push(' ');
         }
-        cur.push_str(&quoted);
-        cur.push(' ');
-        self.shell.input.set_value(&cur);
+        insert.push_str(&quoted);
+        if pos == chars.len() || !chars[pos].is_whitespace() {
+            insert.push(' ');
+        }
+        let mut out = String::with_capacity(cur.len() + insert.len());
+        for &c in &chars[..pos] {
+            out.push(c);
+        }
+        out.push_str(&insert);
+        for &c in &chars[pos..] {
+            out.push(c);
+        }
+        self.shell.input.set_value(&out);
     }
 
     fn open_selected_in_editor(&mut self) {
@@ -367,15 +406,23 @@ impl AppWidget {
         for act in self.panels.drain_active_actions() {
             match act {
                 PaneAction::EnterDir(name) => {
-                    let next = if name == ".." {
-                        parent_path(&cur_dir)
+                    let (next, focus_name) = if name == ".." {
+                        let prev_name = crate::ui::filepane::dir_title_name(&cur_dir);
+                        let p = parent_path(&cur_dir);
+                        let focus = if p != cur_dir && !prev_name.is_empty() && prev_name != "/" {
+                            Some(prev_name)
+                        } else {
+                            None
+                        };
+                        (p, focus)
                     } else {
-                        crate::file_ops::join_path(&cur_dir, &name)
+                        (crate::file_ops::join_path(&cur_dir, &name), None)
                     };
                     self.shell.set_cwd(&next);
                     self.pending_effects.push(AppEffect::LoadPaneDir {
                         pane: active_idx,
                         dir: next,
+                        focus_name,
                     });
                 }
                 PaneAction::OpenFile(name) => {
@@ -401,6 +448,7 @@ impl AppWidget {
                         self.pending_effects.push(AppEffect::LoadPaneDir {
                             pane: active_idx,
                             dir: cur_dir.clone(),
+                            focus_name: Some(String::from(".git")),
                         });
                     }
                     GitNavAction::OpenSnapshot {
@@ -705,6 +753,9 @@ impl Widget for AppWidget {
                 CommitEditorOutcome::SaveRewrite => {
                     self.pending_effects.push(AppEffect::SaveCommitEditor);
                 }
+                CommitEditorOutcome::SaveAndClose => {
+                    self.pending_effects.push(AppEffect::SaveAndCloseCommitEditor);
+                }
                 CommitEditorOutcome::OpenFileDiff {
                     repo_dir,
                     commit_oid,
@@ -910,7 +961,7 @@ impl Widget for AppWidget {
                 self.toggle_panels();
                 return true;
             }
-            if (ke.mods.ctrl && !ke.mods.alt && ke.code == KeyCode::Char('f'))
+            if (self.panels_visible && ke.mods.ctrl && !ke.mods.alt && ke.code == KeyCode::Char('f'))
                 || ((ke.mods.alt || ke.mods.ctrl) && ke.code == KeyCode::F(7))
             {
                 self.open_find_files_dialog();

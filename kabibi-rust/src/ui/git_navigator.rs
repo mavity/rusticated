@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use gix_fs::AsyncIterator;
 use gix_object::FindExt;
+use gix_odb::HeaderExt;
 use gix_ref::file::ReferenceExt;
 
 use crate::ui::filepane::{
@@ -627,6 +628,10 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
         None
     };
 
+    let mut walk_tips: Vec<gix_hash::ObjectId> = Vec::new();
+    if let Some(tip) = head_oid {
+        walk_tips.push(tip);
+    }
     if let Ok(platform) = refs.iter() {
         if let Ok(mut iter) = platform.all().await {
             while let Some(Ok(mut r)) = iter.next().await {
@@ -639,19 +644,23 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
                     continue;
                 };
                 if let Ok(id) = r.peel_to_id(&refs, &odb).await {
+                    if kind == GitRefKind::Branch && !walk_tips.contains(&id) {
+                        walk_tips.push(id);
+                    }
                     ref_map.entry(id.to_string()).or_default().push(GitRefChip { name: short, kind });
                 }
             }
         }
     }
 
-    let Some(tip) = head_oid else {
+    if walk_tips.is_empty() {
         return Ok(GitNavState::new(repo_dir.to_string(), Vec::new()));
-    };
+    }
 
     let mut commits = Vec::new();
-    let mut walk = gix_traverse::commit::Simple::new([tip], &odb);
+    let mut walk = gix_traverse::commit::Simple::new(walk_tips, &odb);
     let mut buf = Vec::new();
+    let mut active_lanes: Vec<Option<String>> = Vec::new();
     while commits.len() < max_commits {
         let Some(Ok(info)) = walk.next().await else {
             break;
@@ -673,7 +682,7 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
             Ok(a) => (
                 String::from_utf8_lossy(a.name).into_owned(),
                 String::from_utf8_lossy(a.email).into_owned(),
-                a.time().map(|t| format!("{}", t.seconds)).unwrap_or_default(),
+                a.time().map(format_git_time).unwrap_or_default(),
             ),
             Err(_) => (String::new(), String::new(), String::new()),
         };
@@ -681,25 +690,51 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
             Ok(c) => (
                 String::from_utf8_lossy(c.name).into_owned(),
                 String::from_utf8_lossy(c.email).into_owned(),
-                c.time().map(|t| format!("{}", t.seconds)).unwrap_or_default(),
+                c.time().map(format_git_time).unwrap_or_default(),
             ),
             Err(_) => (String::new(), String::new(), String::new()),
         };
 
-        // Diff commit tree vs first parent tree, pruning identical subtrees by OID
-        // so entering `.git` only reads trees that actually changed in each commit.
-        let parent_tree = if let Some(pid) = first_parent {
-            let mut pbuf = Vec::new();
-            odb.find_commit(&pid, &mut pbuf).await.ok().map(|pc| pc.tree())
-        } else {
-            None
-        };
+        // Only eagerly diff the first 16 commits so entering `.git` stays fast;
+        // older commits can be inspected via snapshot/diff on demand.
         let mut added = Vec::new();
         let mut updated = Vec::new();
         let mut deleted = Vec::new();
-        diff_trees(&odb, parent_tree, Some(tree_id), &mut added, &mut updated, &mut deleted).await;
+        if commits.len() < 16 {
+            let parent_tree = if let Some(pid) = first_parent {
+                let mut pbuf = Vec::new();
+                odb.find_commit(&pid, &mut pbuf).await.ok().map(|pc| pc.tree())
+            } else {
+                None
+            };
+            diff_trees(&odb, parent_tree, Some(tree_id), &mut added, &mut updated, &mut deleted).await;
+        }
 
-        let lane = if parents.len() > 1 { 1 } else { 0 };
+        // Assign multi-lane DAG column for this commit and advance lane expectations to its parents.
+        let lane = if let Some(pos) = active_lanes.iter().position(|slot| slot.as_deref() == Some(oid_hex.as_str())) {
+            pos
+        } else if let Some(empty) = active_lanes.iter().position(|slot| slot.is_none()) {
+            empty
+        } else {
+            active_lanes.push(None);
+            active_lanes.len() - 1
+        };
+        for (i, slot) in active_lanes.iter_mut().enumerate() {
+            if i != lane && slot.as_deref() == Some(oid_hex.as_str()) {
+                *slot = None;
+            }
+        }
+        active_lanes[lane] = parents.first().cloned();
+        for p in parents.iter().skip(1) {
+            if !active_lanes.iter().any(|s| s.as_deref() == Some(p.as_str())) {
+                if let Some(empty) = active_lanes.iter().position(|s| s.is_none()) {
+                    active_lanes[empty] = Some(p.clone());
+                } else if active_lanes.len() < 6 {
+                    active_lanes.push(Some(p.clone()));
+                }
+            }
+        }
+
         let chips = ref_map.remove(&oid_hex).unwrap_or_default();
         commits.push(GitNavCommit {
             oid_hex,
@@ -722,6 +757,31 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
     }
 
     Ok(GitNavState::new(repo_dir.to_string(), commits))
+}
+
+/// Formats a `gix_date::Time` as `YYYY-MM-DD HH:MM:SS ±HHMM` (matching Go `git_navigator.go`).
+fn format_git_time(t: gix_date::Time) -> String {
+    let local_secs = t.seconds + (t.offset as i64);
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let sign = if t.offset < 0 { '-' } else { '+' };
+    let abs_off = t.offset.unsigned_abs();
+    let oh = abs_off / 3600;
+    let om = (abs_off % 3600) / 60;
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} {sign}{oh:02}{om:02}")
 }
 
 /// Diffs two Git trees iteratively, immediately skipping any subtree whose `ObjectId`
@@ -861,27 +921,44 @@ pub async fn load_snapshot_entries(
         cur_tree = found.ok_or_else(|| format!("tree path not found: {sub_path}"))?;
     }
 
+    let commit_time_str = commit
+        .author()
+        .ok()
+        .and_then(|a| a.time().ok())
+        .map(format_git_time)
+        .unwrap_or_default();
     let mut tbuf = Vec::new();
     let tree_iter = odb
         .find_tree_iter(&cur_tree, &mut tbuf)
         .await
         .map_err(|e| format!("read tree: {e}"))?;
+    let mut raw_entries: Vec<(String, bool, u32, gix_hash::ObjectId)> = Vec::new();
+    for ent in tree_iter.flatten() {
+        let name = String::from_utf8_lossy(ent.filename).into_owned();
+        raw_entries.push((name, ent.mode.is_tree(), ent.mode.value() as u32, ent.oid.to_owned()));
+    }
     let mut entries = vec![PaneEntry::parent_dir()];
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for ent in tree_iter.flatten() {
-        let name = String::from_utf8_lossy(ent.filename).into_owned();
-        let is_dir = ent.mode.is_tree();
-        let mode_val = ent.mode.value() as u32;
+    for (name, is_dir, mode_val, ent_oid) in raw_entries {
         let is_exec = !is_dir && (mode_val & 0o111) != 0;
+        let size = if is_dir {
+            0
+        } else {
+            odb.header(&ent_oid)
+                .await
+                .ok()
+                .map(|h| h.size())
+                .unwrap_or(0)
+        };
         let item = PaneEntry {
             name,
             is_dir,
             is_exec,
-            size: 0,
+            size,
             mode: mode_val & 0o777,
             meta_loaded: true,
-            mod_time_str: String::new(),
+            mod_time_str: commit_time_str.clone(),
             selected: false,
             git_change: None,
             git_badge: None,
@@ -954,4 +1031,47 @@ pub async fn read_commit_blob(
         }
     }
     None
+}
+
+/// Computes changed files (`added`, `updated`, `deleted`) for a single commit on demand
+/// (used when inspecting or editing commits beyond the upfront eager diff window).
+pub async fn load_commit_diff_on_demand(
+    repo_dir: &str,
+    commit_oid: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
+    let (git_path, _) = gix_discover::upwards(std::path::Path::new(repo_dir))
+        .await
+        .map_err(|e| format!("open repo: {e}"))?;
+    let git_dir = git_path.as_ref().to_path_buf();
+    let store = gix_odb::Store::at_opts(
+        git_dir.join("objects"),
+        gix_hash::Kind::Sha1,
+        &mut std::iter::empty(),
+        gix_odb::store::init::Options {
+            current_dir: Some(std::path::PathBuf::from(repo_dir)),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("open odb: {e}"))?;
+    let odb: gix_odb::Handle = Rc::new(store).to_handle().into();
+    let oid = gix_hash::ObjectId::from_hex(commit_oid.as_bytes())
+        .map_err(|e| format!("invalid oid: {e}"))?;
+    let mut buf = Vec::new();
+    let commit = odb
+        .find_commit(&oid, &mut buf)
+        .await
+        .map_err(|e| format!("find commit: {e}"))?;
+    let tree_id = commit.tree();
+    let parent_tree = if let Some(pid) = commit.parents().next() {
+        let mut pbuf = Vec::new();
+        odb.find_commit(&pid, &mut pbuf).await.ok().map(|pc| pc.tree())
+    } else {
+        None
+    };
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    let mut deleted = Vec::new();
+    diff_trees(&odb, parent_tree, Some(tree_id), &mut added, &mut updated, &mut deleted).await;
+    Ok((added, updated, deleted))
 }

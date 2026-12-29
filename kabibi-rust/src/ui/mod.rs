@@ -39,8 +39,8 @@ pub use terminal::{
 };
 #[allow(unused_imports)]
 pub use widget::{
-    Constraints, Event, HostHandle, KeyCode, KeyEvent, KeyMod, RenderContext, Size, Theme, Widget,
-    ansi_frame, decode_events,
+    Constraints, Event, HostHandle, InputDecoder, KeyCode, KeyEvent, KeyMod, RenderContext, Size,
+    Theme, Widget, ansi_frame, decode_events,
 };
 #[allow(unused_imports)]
 pub use widgets::{

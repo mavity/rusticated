@@ -11,43 +11,7 @@ use crate::gitcore::ignore::IgnoreRules;
 use crate::gitcore::index::Index;
 use crate::gitcore::oid::Oid;
 use crate::gitcore::store::Repository;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-
-struct CachedRepoStatus {
-    workdir: String,
-    index_mtime_ns: i64,
-    index_size: u64,
-    cached_at: std::time::Instant,
-    branch: String,
-    added: usize,
-    modified: usize,
-    deleted: usize,
-    /// Full repo-relative file path -> `'A'` / `'M'` / `'R'`
-    all_changes: Vec<(String, char)>,
-}
-
-/// Maximum age of the cached repo-wide status before re-statting working-tree files.
-const REPO_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
-
-thread_local! {
-    static REPO_STATUS_CACHE: RefCell<Option<CachedRepoStatus>> = const { RefCell::new(None) };
-}
-
-/// Invalidates the repo-wide status cache (called after mutating file ops, saves, or shell commands).
-pub fn invalidate_repo_status_cache() {
-    REPO_STATUS_CACHE.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
-}
-
-fn scope_changes(all_changes: &[(String, char)], rel_dir: &str) -> Vec<(String, char)> {
-    let mut entry_changes: HashMap<String, char> = HashMap::new();
-    for (rel_path, kind) in all_changes {
-        mark_child_entry(&mut entry_changes, rel_dir, rel_path, *kind);
-    }
-    entry_changes.into_iter().collect()
-}
 
 /// Live repository badge info matching Go `kabibi/gitcore.RepoBadgeInfo`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,48 +25,50 @@ pub struct RepoBadgeInfo {
     pub entry_changes: Vec<(String, char)>,
 }
 
-/// Computes `RepoBadgeInfo` and per-entry change markers for `dir` strictly
-/// asynchronously using only in-process `.git` parsing, reusing a repo-scoped
-/// cache when navigating between directories in the same repository.
-pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
-    let mut repo = Repository::discover(dir).await?;
+/// Fast `.git/HEAD`-only branch lookup returning `loaded: false` so the pane can
+/// immediately display Go's ghost placeholder badge (`main   ✚   ◈   ✕`) while
+/// the full status scan runs asynchronously in the background.
+pub async fn quick_branch_placeholder(dir: &str) -> Option<RepoBadgeInfo> {
+    let repo = Repository::discover(dir).await?;
     let branch = repo.head_branch_name().await;
+    Some(RepoBadgeInfo {
+        branch,
+        added: 0,
+        modified: 0,
+        deleted: 0,
+        loaded: false,
+        entry_changes: Vec::new(),
+    })
+}
+
+/// Computes `RepoBadgeInfo` and per-entry change markers for `dir` strictly
+/// asynchronously using only in-process `.git` parsing.
+pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
+    repo_badge_info_cancellable(dir, || false).await
+}
+
+/// Cancellable variant of [`repo_badge_info`] that aborts promptly when `is_cancelled()`
+/// returns `true` (e.g. when the user navigates to a different directory mid-scan).
+pub async fn repo_badge_info_cancellable<F: Fn() -> bool>(
+    dir: &str,
+    is_cancelled: F,
+) -> Option<RepoBadgeInfo> {
+    if is_cancelled() {
+        return None;
+    }
+    let mut repo = Repository::discover(dir).await?;
+    if is_cancelled() {
+        return None;
+    }
+    let branch = repo.head_branch_name().await;
+
     let rel_dir = repo_relative_path(&repo.workdir, dir);
-
-    let index_path = join_path(&repo.git_dir, "index");
-    let (index_mtime_ns, index_size) = match std::fs::metadata(&index_path).await {
-        Ok(m) => (m.modified_ns(), m.len()),
-        Err(_) => (0, 0),
-    };
-
-    // Fast path: reuse cached repo-wide status when navigating subdirectories
-    // within the same repository within the short TTL and `.git/index` + branch are unchanged.
-    let cached_hit = REPO_STATUS_CACHE.with(|cell| {
-        let borrow = cell.borrow();
-        let c = borrow.as_ref()?;
-        if c.workdir == repo.workdir
-            && c.branch == branch
-            && c.index_mtime_ns == index_mtime_ns
-            && c.index_size == index_size
-            && c.cached_at.elapsed() < REPO_STATUS_CACHE_TTL
-        {
-            Some(RepoBadgeInfo {
-                branch: c.branch.clone(),
-                added: c.added,
-                modified: c.modified,
-                deleted: c.deleted,
-                loaded: true,
-                entry_changes: scope_changes(&c.all_changes, &rel_dir),
-            })
-        } else {
-            None
-        }
-    });
-    if let Some(info) = cached_hit {
-        return Some(info);
+    // Never scan inside `.git` itself.
+    if rel_dir == ".git" || rel_dir.starts_with(".git/") {
+        return None;
     }
 
-    let index_bytes = std::fs::read(&index_path).await.ok();
+    let index_bytes = std::fs::read(&join_path(&repo.git_dir, "index")).await.ok();
     let index = index_bytes
         .as_deref()
         .and_then(Index::parse)
@@ -110,23 +76,46 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
 
     let head_files = repo.head_files().await;
 
+    // Git ignore precedence: core.excludesFile (or XDG global ignore) -> info/exclude -> .gitignore.
     let mut ignore = IgnoreRules::new();
-    if let Ok(excl) = std::fs::read_to_string(&join_path(&repo.common_dir, "info/exclude")).await {
-        ignore.add_file("", &excl);
-    }
-    if let Some(ref global_excl) = repo.config.excludes_file {
+    let global_excl_path = repo
+        .config
+        .excludes_file
+        .as_deref()
+        .map(expand_tilde_path)
+        .or_else(default_xdg_excludes_path);
+    if let Some(ref global_excl) = global_excl_path {
         if let Ok(text) = std::fs::read_to_string(global_excl).await {
             ignore.add_file("", &text);
         }
     }
+    if let Ok(excl) = std::fs::read_to_string(&join_path(&repo.common_dir, "info/exclude")).await {
+        ignore.add_file("", &excl);
+    }
     if let Ok(root_gi) = std::fs::read_to_string(&join_path(&repo.workdir, ".gitignore")).await {
         ignore.add_file("", &root_gi);
+    }
+    // Load ancestor `.gitignore` files when inspecting a subdirectory.
+    if !rel_dir.is_empty() {
+        let mut accum = String::new();
+        for part in rel_dir.split('/') {
+            if !accum.is_empty() {
+                accum.push('/');
+            }
+            accum.push_str(part);
+            let gi_path = join_path(&join_path(&repo.workdir, &accum), ".gitignore");
+            if let Ok(gi) = std::fs::read_to_string(&gi_path).await {
+                ignore.add_file(&accum, &gi);
+            }
+        }
     }
 
     let mut added = 0usize;
     let mut modified = 0usize;
     let mut deleted = 0usize;
-    let mut all_changes: Vec<(String, char)> = Vec::new();
+    let mut entry_changes: HashMap<String, char> = HashMap::new();
+    let mut deleted_oids: HashSet<Oid> = HashSet::new();
+    let mut added_candidates: Vec<(String, Option<Oid>)> = Vec::new();
 
     let mut tracked_paths: HashSet<&str> = HashSet::new();
     for p in head_files.keys() {
@@ -136,20 +125,40 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
         tracked_paths.insert(p.as_str());
     }
 
-    // 1. Compare HEAD vs index vs working tree (with stat-cache fast path).
+    let is_subdir_scope = !rel_dir.is_empty();
+    let subdir_prefix = if is_subdir_scope {
+        format!("{rel_dir}/")
+    } else {
+        String::new()
+    };
+
+    // 1. Compare HEAD vs index vs working tree (with stat-cache fast path & directory scoping).
     for &rel_path in &tracked_paths {
+        if is_cancelled() {
+            return None;
+        }
+        if is_subdir_scope && !rel_path.starts_with(&subdir_prefix) {
+            continue;
+        }
         let head_ent = head_files.get(rel_path);
         let idx_ent = index.entries.get(rel_path);
         let disk_path = join_path(&repo.workdir, rel_path);
 
         let kind = match (head_ent, idx_ent) {
-            (None, Some(_)) => {
+            (None, Some(ie)) => {
                 added += 1;
+                added_candidates.push((rel_path.to_string(), Some(ie.oid)));
                 Some('A')
             }
-            (Some(_), None) => {
+            (Some((_, head_oid)), None) => {
                 deleted += 1;
-                None
+                deleted_oids.insert(*head_oid);
+                // Deleted file inside a subdirectory marks the parent directory modified (`'M'`).
+                if is_nested_under(&rel_dir, rel_path) {
+                    Some('M')
+                } else {
+                    None
+                }
             }
             (Some((_, head_oid)), Some(ie)) => {
                 let staged_changed = *head_oid != ie.oid;
@@ -159,7 +168,12 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
                 match worktree_state {
                     WorktreeState::Deleted => {
                         deleted += 1;
-                        None
+                        deleted_oids.insert(*head_oid);
+                        if is_nested_under(&rel_dir, rel_path) {
+                            Some('M')
+                        } else {
+                            None
+                        }
                     }
                     WorktreeState::Modified => {
                         modified += 1;
@@ -176,19 +190,22 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
         };
 
         if let Some(ch) = kind {
-            all_changes.push((rel_path.to_string(), ch));
+            mark_child_entry(&mut entry_changes, &rel_dir, rel_path, ch);
         }
     }
 
-    // 2. Scan untracked files (pruning ignored directories).
-    let mut untracked_stack: Vec<String> = vec![String::new()];
+    // 2. Scan untracked files scoped to `rel_dir` (pruning ignored dirs and nested `.git` repos).
+    let mut untracked_stack: Vec<String> = vec![rel_dir.clone()];
     while let Some(sub_rel) = untracked_stack.pop() {
+        if is_cancelled() {
+            return None;
+        }
         let abs_sub = if sub_rel.is_empty() {
             repo.workdir.clone()
         } else {
             join_path(&repo.workdir, &sub_rel)
         };
-        if !sub_rel.is_empty() {
+        if !sub_rel.is_empty() && sub_rel != rel_dir {
             let gi_path = join_path(&abs_sub, ".gitignore");
             if let Ok(gi) = std::fs::read_to_string(&gi_path).await {
                 ignore.add_file(&sub_rel, &gi);
@@ -212,28 +229,47 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
                 continue;
             }
             if is_dir {
+                // Stop untracked walk at nested `.git` repositories.
+                let nested_git = join_path(&join_path(&repo.workdir, &child_rel), ".git");
+                if std::fs::metadata(&nested_git).await.is_ok() {
+                    continue;
+                }
                 untracked_stack.push(child_rel);
             } else if !tracked_paths.contains(child_rel.as_str()) {
                 added += 1;
-                all_changes.push((child_rel, 'A'));
+                if !deleted_oids.is_empty() {
+                    added_candidates.push((child_rel.clone(), None));
+                }
+                mark_child_entry(&mut entry_changes, &rel_dir, &child_rel, 'A');
             }
         }
     }
 
-    let changes_vec = scope_changes(&all_changes, &rel_dir);
-    REPO_STATUS_CACHE.with(|cell| {
-        *cell.borrow_mut() = Some(CachedRepoStatus {
-            workdir: repo.workdir,
-            index_mtime_ns,
-            index_size,
-            cached_at: std::time::Instant::now(),
-            branch: branch.clone(),
-            added,
-            modified,
-            deleted,
-            all_changes,
-        });
-    });
+    // 3. Rename detection (`'R'`): match added/untracked blobs against deleted tracked OIDs.
+    if !deleted_oids.is_empty() && !added_candidates.is_empty() {
+        for (rel_path, opt_oid) in added_candidates {
+            if is_cancelled() {
+                return None;
+            }
+            let oid = match opt_oid {
+                Some(o) => Some(o),
+                None => {
+                    let disk_path = join_path(&repo.workdir, &rel_path);
+                    std::fs::read(&disk_path)
+                        .await
+                        .ok()
+                        .map(|b| Oid::hash_blob(&b))
+                }
+            };
+            if let Some(o) = oid {
+                if deleted_oids.contains(&o) {
+                    mark_child_entry(&mut entry_changes, &rel_dir, &rel_path, 'R');
+                }
+            }
+        }
+    }
+
+    let changes_vec: Vec<(String, char)> = entry_changes.into_iter().collect();
     Some(RepoBadgeInfo {
         branch,
         added,
@@ -242,6 +278,50 @@ pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
         loaded: true,
         entry_changes: changes_vec,
     })
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+        {
+            return join_path(&home, rest);
+        }
+    }
+    raw.to_string()
+}
+
+fn default_xdg_excludes_path() -> Option<String> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(join_path(&xdg, "git/ignore"));
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))?;
+    Some(join_path(&home, ".config/git/ignore"))
+}
+
+/// Reads the `HEAD` blob contents for `file_path` (when inside a Git repository)
+/// so `Editor` can automatically populate its Git `HEAD` vs working-tree diff base.
+pub async fn head_blob_for_file(file_path: &str) -> Option<Vec<u8>> {
+    let parent = match file_path.rfind(['/', '\\']) {
+        Some(pos) if pos > 0 => &file_path[..pos],
+        _ => ".",
+    };
+    let mut repo = Repository::discover(parent).await?;
+    let rel = repo_relative_path(&repo.workdir, file_path);
+    if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
+        return None;
+    }
+    let head_files = repo.head_files().await;
+    let (_, oid) = head_files.get(&rel)?;
+    let obj = repo.read_object(*oid).await?;
+    Some(obj.data)
 }
 
 /// Returns per-entry `'A'`/`'M'`/`'R'` change markers scoped to `dir`.
@@ -330,6 +410,20 @@ fn repo_relative_path(workdir: &str, dir: &str) -> String {
         }
     }
     String::new()
+}
+
+fn is_nested_under(rel_dir: &str, rel_file: &str) -> bool {
+    let scoped = if rel_dir.is_empty() {
+        rel_file
+    } else if let Some(rest) = rel_file.strip_prefix(rel_dir) {
+        match rest.strip_prefix('/') {
+            Some(after) => after,
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+    scoped.contains('/')
 }
 
 fn mark_child_entry(

@@ -4,7 +4,10 @@
 use crate::file_ops::join_path;
 use crate::gitcore::oid::Oid;
 use miniz_oxide::inflate::decompress_to_vec_zlib;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+const MAX_CACHE_ENTRIES: usize = 2048;
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Git object kind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -149,12 +152,15 @@ pub struct Repository {
     pub config: RepoConfig,
     packs: Vec<PackRef>,
     cache: HashMap<Oid, GitObject>,
+    cache_order: VecDeque<Oid>,
+    cache_bytes: usize,
 }
 
 struct PackRef {
     idx_path: String,
     pack_path: String,
     idx_bytes: Vec<u8>,
+    pack_bytes: Option<Vec<u8>>,
 }
 
 impl Repository {
@@ -165,10 +171,32 @@ impl Repository {
             Ok(rel) if !rel.trim().is_empty() => join_path(&git_dir, rel.trim()),
             _ => git_dir.clone(),
         };
-        let config = match std::fs::read_to_string(&join_path(&common_dir, "config")).await {
-            Ok(text) => RepoConfig::parse(&text),
-            Err(_) => RepoConfig::default(),
-        };
+        let mut config = RepoConfig::default();
+        if let Some(home) = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+        {
+            if let Ok(global_text) = std::fs::read_to_string(&join_path(&home, ".gitconfig")).await
+            {
+                let g = RepoConfig::parse(&global_text);
+                if g.autocrlf {
+                    config.autocrlf = true;
+                }
+                if g.excludes_file.is_some() {
+                    config.excludes_file = g.excludes_file;
+                }
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&join_path(&common_dir, "config")).await {
+            let local = RepoConfig::parse(&text);
+            if local.autocrlf {
+                config.autocrlf = true;
+            }
+            if local.excludes_file.is_some() {
+                config.excludes_file = local.excludes_file;
+            }
+        }
         let packs = discover_packs(&common_dir).await;
         Some(Self {
             workdir,
@@ -177,6 +205,8 @@ impl Repository {
             config,
             packs,
             cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            cache_bytes: 0,
         })
     }
 
@@ -226,10 +256,10 @@ impl Repository {
         None
     }
 
-    /// Reads and decodes a Git object by `Oid` (LRU-ish bounded cache, loose, then pack v2).
+    /// Reads and decodes a Git object by `Oid` (byte-bounded LRU cache, loose, then cached pack v2).
     pub async fn read_object(&mut self, oid: Oid) -> Option<GitObject> {
-        if let Some(cached) = self.cache.get(&oid) {
-            return Some(cached.clone());
+        if let Some(cached) = self.cache.get(&oid).cloned() {
+            return Some(cached);
         }
         if let Some(obj) = self.read_loose_object(oid).await {
             self.cache_insert(oid, obj.clone());
@@ -237,10 +267,16 @@ impl Repository {
         }
         for i in 0..self.packs.len() {
             if let Some(offset) = idx_v2_find_offset(&self.packs[i].idx_bytes, oid) {
-                let pack_path = self.packs[i].pack_path.clone();
-                let idx_bytes = self.packs[i].idx_bytes.clone();
-                if let Ok(pack_bytes) = std::fs::read(&pack_path).await {
-                    if let Some(obj) = read_pack_object_at(&pack_bytes, &idx_bytes, offset, 0) {
+                if self.packs[i].pack_bytes.is_none() {
+                    let pack_path = self.packs[i].pack_path.clone();
+                    if let Ok(bytes) = std::fs::read(&pack_path).await {
+                        self.packs[i].pack_bytes = Some(bytes);
+                    }
+                }
+                if let Some(pack_bytes) = self.packs[i].pack_bytes.as_deref() {
+                    if let Some(obj) =
+                        read_pack_object_at(pack_bytes, &self.packs[i].idx_bytes, offset, 0)
+                    {
                         self.cache_insert(oid, obj.clone());
                         return Some(obj);
                     }
@@ -251,10 +287,23 @@ impl Repository {
     }
 
     fn cache_insert(&mut self, oid: Oid, obj: GitObject) {
-        if self.cache.len() > 256 {
-            self.cache.clear();
+        let obj_bytes = obj.data.len() + 64;
+        if let Some(old) = self.cache.remove(&oid) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.data.len() + 64);
         }
+        while (self.cache.len() >= MAX_CACHE_ENTRIES
+            || self.cache_bytes + obj_bytes > MAX_CACHE_BYTES)
+            && !self.cache_order.is_empty()
+        {
+            if let Some(evict) = self.cache_order.pop_front() {
+                if let Some(old) = self.cache.remove(&evict) {
+                    self.cache_bytes = self.cache_bytes.saturating_sub(old.data.len() + 64);
+                }
+            }
+        }
+        self.cache_bytes += obj_bytes;
         self.cache.insert(oid, obj);
+        self.cache_order.push_back(oid);
     }
 
     async fn read_loose_object(&self, oid: Oid) -> Option<GitObject> {
@@ -380,6 +429,7 @@ async fn discover_packs(common_dir: &str) -> Vec<PackRef> {
                         idx_path,
                         pack_path,
                         idx_bytes,
+                        pack_bytes: None,
                     });
                 }
             }

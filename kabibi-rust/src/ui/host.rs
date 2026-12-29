@@ -58,8 +58,24 @@ impl<W: Widget> Host<W> {
         }
     }
 
+    /// Updates `self.theme` from a terminal OSC 10 (fg) or OSC 11 (bg) RGB reply.
+    pub fn apply_osc_theme(&mut self, is_bg: bool, color: crate::ui::terminal::Color) {
+        if is_bg {
+            self.theme.default_background = color;
+            self.theme.has_default_bg = true;
+        } else {
+            self.theme.default_foreground = color;
+            self.theme.has_default_fg = true;
+        }
+        self.handle.invalidate();
+    }
+
     /// Delivers an input `Event` to the root widget, returning `true` if a redraw is needed.
     pub fn handle_event(&mut self, ev: &Event) -> bool {
+        if let Event::OscTheme { is_bg, color } = *ev {
+            self.apply_osc_theme(is_bg, color);
+            return true;
+        }
         let consumed = self.root.handle_event(ev);
         if consumed {
             self.handle.invalidate();
@@ -136,15 +152,8 @@ impl<W: Widget> Host<W> {
         }
         let mut buf_h = self.alloc_height.max(occ_h);
 
-        let sb_lines: Vec<String> = self
-            .handle
-            .with_inbox_mut(|inbox| inbox.scrollback.drain(..).collect());
-        if !sb_lines.is_empty() {
-            return self.flush_scrollback_and_frame(width, occ_h, buf_h, &rendered, &sb_lines);
-        }
-
         let mut out = String::new();
-        // Drain any pending OSC 52 clipboard writes.
+        // Drain any pending OSC 52 clipboard writes before any scrollback early return.
         let clip_items: Vec<String> = self
             .handle
             .with_inbox_mut(|inbox| inbox.clipboard.drain(..).collect());
@@ -152,6 +161,14 @@ impl<W: Widget> Host<W> {
             out.push_str("\x1b]52;c;");
             out.push_str(&base64_encode(text.as_bytes()));
             out.push('\x07');
+        }
+
+        let sb_lines: Vec<String> = self
+            .handle
+            .with_inbox_mut(|inbox| inbox.scrollback.drain(..).collect());
+        if !sb_lines.is_empty() {
+            out.push_str(&self.flush_scrollback_and_frame(width, occ_h, buf_h, &rendered, &sb_lines));
+            return out;
         }
         let width_changed = self.curr_buf.width != width;
         let mut force_full = !self.has_rendered_once || width_changed;

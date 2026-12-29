@@ -1,7 +1,7 @@
 //! Myers O(ND) line diff, unified & side-by-side row builders, hunk indexing,
 //! and word-level intraline diff ranges ported from Go `kabibi/ui/editor/diff.go`.
 
-const MAX_MYERS_EDIT_DISTANCE: usize = 2000;
+const MAX_MYERS_EDIT_DISTANCE: usize = 4000;
 
 /// Kind of a diff row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +196,41 @@ pub fn compute_diff(old_lines: &[String], new_lines: &[String]) -> DiffResult {
 }
 
 fn myers_diff_ops(a: &[String], b: &[String]) -> Vec<EditOp> {
+    // Strip identical leading/trailing lines first (matching Go `editor/diff.go`)
+    // so small edits in large files execute in O(changed) time.
+    let mut prefix = 0usize;
+    let min_len = a.len().min(b.len());
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < min_len && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for i in 0..prefix {
+        out.push(EditOp::Equal(i, i));
+    }
+    for op in myers_diff_core(a_mid, b_mid) {
+        match op {
+            EditOp::Equal(oi, ni) => out.push(EditOp::Equal(oi + prefix, ni + prefix)),
+            EditOp::Delete(oi) => out.push(EditOp::Delete(oi + prefix)),
+            EditOp::Add(ni) => out.push(EditOp::Add(ni + prefix)),
+        }
+    }
+    for s in 0..suffix {
+        out.push(EditOp::Equal(
+            a.len() - suffix + s,
+            b.len() - suffix + s,
+        ));
+    }
+    out
+}
+
+fn myers_diff_core(a: &[String], b: &[String]) -> Vec<EditOp> {
     let n = a.len();
     let m = b.len();
     if n == 0 {

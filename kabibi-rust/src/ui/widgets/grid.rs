@@ -57,6 +57,31 @@ struct ResolvedGridLayout {
     size: Size,
 }
 
+fn squeeze_auto_tracks(sizes: &mut [usize], tracks: &[Track], max_total: usize) {
+    let total: usize = sizes.iter().sum();
+    if total <= max_total {
+        return;
+    }
+    let mut excess = total - max_total;
+    while excess > 0 {
+        let mut best_idx = None;
+        let mut best_size = 0usize;
+        for (i, t) in tracks.iter().enumerate() {
+            if t.kind == TrackKind::Auto && sizes[i] > best_size {
+                best_size = sizes[i];
+                best_idx = Some(i);
+            }
+        }
+        match best_idx {
+            Some(i) if sizes[i] > 0 => {
+                sizes[i] -= 1;
+                excess -= 1;
+            }
+            _ => break,
+        }
+    }
+}
+
 fn distribute_fractions(sizes: &mut [usize], tracks: &[Track], remaining: usize) {
     let frac_sum: usize = tracks
         .iter()
@@ -149,7 +174,8 @@ impl Grid {
         }
         let prov_w = if c.max_w > 0 { c.max_w.saturating_sub(fixed_w).max(1) } else { 0 };
         for ch in &self.children {
-            if ch.col_span.max(1) == 1
+            let span = ch.col_span.max(1);
+            if span == 1
                 && (cols[ch.col].kind == TrackKind::Auto
                     || (c.max_w == 0 && cols[ch.col].kind == TrackKind::Fraction))
             {
@@ -157,7 +183,34 @@ impl Grid {
                 col_widths[ch.col] = col_widths[ch.col].max(sz.w);
             }
         }
+        // Multi-span column deficit distribution across spanned Auto tracks.
+        for ch in &self.children {
+            let span = ch.col_span.max(1);
+            if span > 1 {
+                let end = (ch.col + span).min(num_cols);
+                let auto_indices: Vec<usize> = (ch.col..end)
+                    .filter(|&i| {
+                        cols[i].kind == TrackKind::Auto
+                            || (c.max_w == 0 && cols[i].kind == TrackKind::Fraction)
+                    })
+                    .collect();
+                if !auto_indices.is_empty() {
+                    let sz = ch.child.measure(Constraints { max_w: prov_w, max_h: c.max_h });
+                    let cur: usize = col_widths[ch.col..end].iter().sum();
+                    if sz.w > cur {
+                        let mut deficit = sz.w - cur;
+                        let mut idx = 0usize;
+                        while deficit > 0 {
+                            col_widths[auto_indices[idx % auto_indices.len()]] += 1;
+                            deficit -= 1;
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
         if c.max_w > 0 {
+            squeeze_auto_tracks(&mut col_widths, &cols, c.max_w);
             let used: usize = col_widths.iter().sum();
             distribute_fractions(&mut col_widths, &cols, c.max_w.saturating_sub(used));
         }
@@ -172,7 +225,8 @@ impl Grid {
         }
         let prov_h = if c.max_h > 0 { c.max_h.saturating_sub(fixed_h).max(1) } else { 0 };
         for ch in &self.children {
-            if ch.row_span.max(1) == 1
+            let span = ch.row_span.max(1);
+            if span == 1
                 && (rows[ch.row].kind == TrackKind::Auto
                     || (c.max_h == 0 && rows[ch.row].kind == TrackKind::Fraction))
             {
@@ -181,7 +235,35 @@ impl Grid {
                 row_heights[ch.row] = row_heights[ch.row].max(sz.h);
             }
         }
+        // Multi-span row deficit distribution across spanned Auto tracks.
+        for ch in &self.children {
+            let span = ch.row_span.max(1);
+            if span > 1 {
+                let end = (ch.row + span).min(num_rows);
+                let auto_indices: Vec<usize> = (ch.row..end)
+                    .filter(|&i| {
+                        rows[i].kind == TrackKind::Auto
+                            || (c.max_h == 0 && rows[i].kind == TrackKind::Fraction)
+                    })
+                    .collect();
+                if !auto_indices.is_empty() {
+                    let cw: usize = col_widths.iter().skip(ch.col).take(ch.col_span.max(1)).sum();
+                    let sz = ch.child.measure(Constraints { max_w: cw, max_h: prov_h });
+                    let cur: usize = row_heights[ch.row..end].iter().sum();
+                    if sz.h > cur {
+                        let mut deficit = sz.h - cur;
+                        let mut idx = 0usize;
+                        while deficit > 0 {
+                            row_heights[auto_indices[idx % auto_indices.len()]] += 1;
+                            deficit -= 1;
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
         if c.max_h > 0 {
+            squeeze_auto_tracks(&mut row_heights, &rows, c.max_h);
             let used: usize = row_heights.iter().sum();
             distribute_fractions(&mut row_heights, &rows, c.max_h.saturating_sub(used));
         }

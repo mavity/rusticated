@@ -88,61 +88,150 @@ pub fn has_shell_head(trimmed: &str, first: &str) -> bool {
 }
 
 /// Returns `true` if `input` has unclosed quotes, an unescaped trailing `\`,
-/// a trailing pipe/logical operator, or unclosed compound blocks.
+/// a trailing pipe/logical operator, unclosed heredocs (`<<EOF`), unclosed `[[ ]]` / `$(( ))`,
+/// or unclosed compound blocks (`if`/`for`/`while`/`until`/`case`), ignoring `#` comments.
 pub fn is_incomplete_shell(input: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut paren_depth: i32 = 0;
     let mut brace_depth: i32 = 0;
+    let mut double_bracket_depth: i32 = 0;
     let mut block_depth: i32 = 0;
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new(); // (delimiter, strip_tabs)
 
-    let chars: Vec<char> = input.chars().collect();
-    for &ch in &chars {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && !in_single {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double {
-            match ch {
-                '(' => paren_depth += 1,
-                ')' => paren_depth -= 1,
-                '{' => brace_depth += 1,
-                '}' => brace_depth -= 1,
-                _ => {}
+    let lines: Vec<&str> = input.split('\n').collect();
+    for (line_idx, line) in lines.iter().enumerate() {
+        // If we are inside a heredoc body, check whether this line closes it.
+        if let Some((delim, strip_tabs)) = pending_heredocs.first() {
+            let candidate = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if candidate == delim.as_str() {
+                pending_heredocs.remove(0);
             }
+            continue;
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if ch == '\\' && !in_single {
+                if i + 1 == chars.len() && line_idx + 1 == lines.len() {
+                    escaped = true;
+                } else {
+                    escaped = true;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if !in_single && !in_double {
+                if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+                    break;
+                }
+                // Heredoc start: `<<` (not `<<<` here-string)
+                if ch == '<'
+                    && i + 1 < chars.len()
+                    && chars[i + 1] == '<'
+                    && chars.get(i + 2) != Some(&'<')
+                {
+                    let mut j = i + 2;
+                    let strip_tabs = if chars.get(j) == Some(&'-') {
+                        j += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    let mut delim = String::new();
+                    while j < chars.len()
+                        && !chars[j].is_whitespace()
+                        && !matches!(chars[j], ';' | '|' | '&' | ')' | '>')
+                    {
+                        if !matches!(chars[j], '\'' | '"' | '\\') {
+                            delim.push(chars[j]);
+                        }
+                        j += 1;
+                    }
+                    if !delim.is_empty() {
+                        pending_heredocs.push((delim, strip_tabs));
+                    }
+                    i = j;
+                    continue;
+                }
+                // `[[` and `]]`
+                if ch == '[' && chars.get(i + 1) == Some(&'[') {
+                    double_bracket_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if ch == ']' && chars.get(i + 1) == Some(&']') && double_bracket_depth > 0 {
+                    double_bracket_depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -= 1,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        // A trailing backslash before a newline is a line continuation, not an open escape.
+        if escaped && line_idx + 1 < lines.len() {
+            escaped = false;
         }
     }
 
-    if in_single || in_double || escaped || paren_depth > 0 || brace_depth > 0 {
-        return true;
-    }
-
-    let trimmed = input.trim_end();
-    if trimmed.ends_with('|')
-        || trimmed.ends_with("&&")
-        || trimmed.ends_with("||")
-        || trimmed.ends_with("then")
-        || trimmed.ends_with("do")
-        || trimmed.ends_with("else")
-        || trimmed.ends_with("elif")
+    if in_single
+        || in_double
+        || escaped
+        || paren_depth > 0
+        || brace_depth > 0
+        || double_bracket_depth > 0
+        || !pending_heredocs.is_empty()
     {
         return true;
     }
 
-    for word in split_shell_words(trimmed) {
+    // Strip trailing comment on the last line before checking trailing operators.
+    let last_line = lines.last().copied().unwrap_or("");
+    let code_tail = strip_unquoted_comment(last_line).trim_end();
+    if code_tail.ends_with('|')
+        || code_tail.ends_with("&&")
+        || code_tail.ends_with("||")
+        || code_tail.ends_with("then")
+        || code_tail.ends_with("do")
+        || code_tail.ends_with("else")
+        || code_tail.ends_with("elif")
+    {
+        return true;
+    }
+
+    for word in split_shell_words(input.trim_end()) {
         match word {
             "if" | "for" | "while" | "until" | "case" => block_depth += 1,
             "fi" | "done" | "esac" => block_depth -= 1,
@@ -150,6 +239,34 @@ pub fn is_incomplete_shell(input: &str) -> bool {
         }
     }
     block_depth > 0
+}
+
+fn strip_unquoted_comment(line: &str) -> &str {
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        if esc {
+            esc = false;
+            prev_ws = false;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            esc = true;
+            prev_ws = false;
+            continue;
+        }
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+        } else if ch == '"' && !in_s {
+            in_d = !in_d;
+        } else if ch == '#' && !in_s && !in_d && prev_ws {
+            return &line[..idx];
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    line
 }
 
 fn first_word(s: &str) -> &str {

@@ -633,6 +633,9 @@ pub async fn run_git(cwd: &str, args: &[String]) -> GitOutput {
         "replace" => cmd_replace(&effective_cwd, rest).await,
         "bisect" => cmd_bisect(&effective_cwd, rest).await,
         "filter-branch" => cmd_filter_branch(&effective_cwd, rest).await,
+        "reflog" => cmd_reflog(&effective_cwd, rest).await,
+        "restore" => cmd_restore(&effective_cwd, rest).await,
+        "blame" => cmd_blame(&effective_cwd, rest).await,
         other => Err(format!("git: '{other}' is not a git command.")),
     };
 
@@ -645,6 +648,113 @@ pub async fn run_git(cwd: &str, args: &[String]) -> GitOutput {
 // ---------------------------------------------------------------------------
 // Command implementations
 // ---------------------------------------------------------------------------
+
+async fn cmd_reflog(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
+    let repo = Repo::discover(cwd).await?;
+    let mut limit = 30usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "-n" && i + 1 < args.len() {
+            limit = args[i + 1].parse::<usize>().unwrap_or(30);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let log_path = repo.git_dir.join("logs/HEAD");
+    let Ok(text) = std::fs::read_to_string(log_path.as_str()).await else {
+        return Ok(GitOutput::ok(""));
+    };
+    let mut out = String::new();
+    for (idx, line) in text.lines().rev().take(limit).enumerate() {
+        if let Some((meta, msg)) = line.split_once('\t') {
+            let mut cols = meta.split_whitespace();
+            let _old = cols.next();
+            let new_sha = cols.next().unwrap_or("0000000");
+            let short = &new_sha[..new_sha.len().min(7)];
+            out.push_str(&format!("{short} HEAD@{{{idx}}}: {}\n", msg.trim()));
+        }
+    }
+    Ok(GitOutput::ok(out))
+}
+
+async fn cmd_restore(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
+    let repo = Repo::discover(cwd).await?;
+    let mut source_rev = String::from("HEAD");
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if (args[i] == "--source" || args[i] == "-s") && i + 1 < args.len() {
+            source_rev = args[i + 1].clone();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--" {
+            paths.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        if !args[i].starts_with('-') {
+            paths.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        return Err("fatal: you must specify path(s) to restore".to_string());
+    }
+    let rev_oid = repo.resolve_rev(&source_rev).await?;
+    let tree_map = repo.read_tree_map(rev_oid).await?;
+    let mut restored = 0usize;
+    for p in &paths {
+        let rel = p.trim_start_matches("./").replace('\\', "/");
+        if let Some((_, blob_oid)) = tree_map.get(&rel) {
+            let mut buf = Vec::new();
+            let blob = repo
+                .odb
+                .find_blob(blob_oid, &mut buf)
+                .await
+                .map_err(|e| format!("fatal: cannot read blob for {rel}: {e}"))?;
+            let disk = repo.work_dir.join(&rel);
+            std::fs::write(disk.as_str(), blob.data)
+                .await
+                .map_err(|e| format!("fatal: cannot write {rel}: {e}"))?;
+            restored += 1;
+        } else {
+            return Err(format!("error: pathspec '{p}' did not match any file(s) in {source_rev}"));
+        }
+    }
+    Ok(GitOutput::ok(format!("Restored {restored} path(s) from {source_rev}\n")))
+}
+
+async fn cmd_blame(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
+    let repo = Repo::discover(cwd).await?;
+    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+        return Err("usage: git blame <file>".to_string());
+    };
+    let rel = target.trim_start_matches("./").replace('\\', "/");
+    let (_, Some(head_oid)) = repo.head_info().await? else {
+        return Err("fatal: unborn HEAD".to_string());
+    };
+    let disk_path = repo.work_dir.join(&rel);
+    let content = std::fs::read_to_string(disk_path.as_str())
+        .await
+        .map_err(|e| format!("fatal: cannot read '{rel}': {e}"))?;
+    let mut cbuf = Vec::new();
+    let head_commit = repo
+        .odb
+        .find_commit(&head_oid, &mut cbuf)
+        .await
+        .map_err(|e| format!("fatal: cannot read HEAD commit: {e}"))?;
+    let short = head_oid.to_hex_with_len(8).to_string();
+    let author = head_commit
+        .author()
+        .map(|a| String::from_utf8_lossy(a.name).into_owned())
+        .unwrap_or_else(|_| String::from("Unknown"));
+    let mut out = String::new();
+    for (idx, line) in content.lines().enumerate() {
+        out.push_str(&format!("{short} ({author:<14} {:>4}) {line}\n", idx + 1));
+    }
+    Ok(GitOutput::ok(out))
+}
 
 async fn cmd_init(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     let mut bare = false;

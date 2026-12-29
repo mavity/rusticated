@@ -180,18 +180,37 @@ pub fn parse_porcelain_status(branch: String, porcelain: &str) -> RepoBadgeInfo 
     info
 }
 
-/// Computes live `.git` branch and working-tree change counts strictly asynchronously
-/// using the embedded pure-Rust `gitcore` engine (zero external `git` subprocess).
-pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
-    let info = crate::gitcore::repo_badge_info(dir).await?;
-    Some(RepoBadgeInfo {
+fn from_gitcore_badge(info: crate::gitcore::RepoBadgeInfo) -> RepoBadgeInfo {
+    RepoBadgeInfo {
         branch: info.branch,
         added: info.added,
         modified: info.modified,
         deleted: info.deleted,
         loaded: info.loaded,
         entry_changes: info.entry_changes,
-    })
+    }
+}
+
+/// Fast `.git/HEAD`-only placeholder (`loaded: false`) shown while full status is loading.
+pub async fn quick_branch_placeholder(dir: &str) -> Option<RepoBadgeInfo> {
+    let info = crate::gitcore::dir_status::quick_branch_placeholder(dir).await?;
+    Some(from_gitcore_badge(info))
+}
+
+/// Computes live `.git` branch and working-tree change counts strictly asynchronously
+/// using the embedded pure-Rust `gitcore` engine (zero external `git` subprocess).
+pub async fn repo_badge_info(dir: &str) -> Option<RepoBadgeInfo> {
+    let info = crate::gitcore::repo_badge_info(dir).await?;
+    Some(from_gitcore_badge(info))
+}
+
+/// Cancellable variant of [`repo_badge_info`] for background pane refresh workers.
+pub async fn repo_badge_info_cancellable<F: Fn() -> bool>(
+    dir: &str,
+    is_cancelled: F,
+) -> Option<RepoBadgeInfo> {
+    let info = crate::gitcore::dir_status::repo_badge_info_cancellable(dir, is_cancelled).await?;
+    Some(from_gitcore_badge(info))
 }
 
 /// Dispatches `/git [log|status|diff|commit <msg>]` strictly asynchronously.
