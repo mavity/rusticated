@@ -1,6 +1,6 @@
 [package]
 name = "rusticated-test"
-version = "0.10.5"
+version = "0.10.8"
 edition = "2024"
 publish = false
 
@@ -10,3 +10,10 @@ publish = false
 name = "test"
 bench = false
 doctest = false
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+

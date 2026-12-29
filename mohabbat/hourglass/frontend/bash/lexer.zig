@@ -9,6 +9,7 @@ pub const TokenKind = enum(u8) {
     word,
     newline,
     semi, // ;
+    dsemi, // ;;
     amp, // &
     pipe, // |
     and_if, // &&
@@ -18,6 +19,8 @@ pub const TokenKind = enum(u8) {
     redir_out, // >
     redir_append, // >>
     redir_in, // <
+    redir_heredoc, // <<
+    redir_heredoc_strip, // <<-
     redir_err, // 2>
     redir_err_append, // 2>>
     redir_err_to_out, // 2>&1
@@ -71,6 +74,10 @@ pub const Lexer = struct {
         }
         if (c == ';') {
             self.pos += 1;
+            if (self.pos < self.src.len and self.src[self.pos] == ';') {
+                self.pos += 1;
+                return .{ .kind = .dsemi, .text = self.src[start..self.pos] };
+            }
             return .{ .kind = .semi, .text = self.src[start..self.pos] };
         }
         if (c == '(') {
@@ -107,6 +114,14 @@ pub const Lexer = struct {
         }
         if (c == '<') {
             self.pos += 1;
+            if (self.pos < self.src.len and self.src[self.pos] == '<') {
+                self.pos += 1;
+                if (self.pos < self.src.len and self.src[self.pos] == '-') {
+                    self.pos += 1;
+                    return .{ .kind = .redir_heredoc_strip, .text = self.src[start..self.pos] };
+                }
+                return .{ .kind = .redir_heredoc, .text = self.src[start..self.pos] };
+            }
             return .{ .kind = .redir_in, .text = self.src[start..self.pos] };
         }
         if (c == '2' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '>') {

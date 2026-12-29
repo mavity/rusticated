@@ -10,6 +10,7 @@ const linux_abi = @import("linux_abi_adapter.zig");
 const elf_loader = @import("../frontend/arm64/elf_loader.zig");
 const bash_parser = @import("../frontend/bash/parser.zig");
 const bash_runtime = @import("../frontend/bash/runtime.zig");
+const js_node = @import("../frontend/js/node_host.zig");
 const jit_code_cache = @import("../jit/code_cache.zig");
 
 pub const StdioKind = enum(u8) {
@@ -163,6 +164,33 @@ pub fn isBuiltinShellProgram(prog: []const u8) bool {
         std.mem.eql(u8, prog, "/usr/bin/bash") or
         std.mem.eql(u8, prog, "sh") or
         std.mem.eql(u8, prog, "bash");
+}
+
+fn pathEqlPosix(prog: []const u8, target: []const u8) bool {
+    if (prog.len != target.len) return false;
+    for (0..prog.len) |i| {
+        if (target[i] == '/') {
+            if (prog[i] != '/' and prog[i] != '\\') return false;
+        } else if (prog[i] != target[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn isBuiltinNodeProgram(prog: []const u8) bool {
+    return std.mem.eql(u8, prog, "node") or
+        pathEqlPosix(prog, "/bin/node") or
+        pathEqlPosix(prog, "/usr/bin/node") or
+        pathEqlPosix(prog, "/.mohabbat/bin/node") or
+        std.mem.eql(u8, prog, "npm") or
+        pathEqlPosix(prog, "/bin/npm") or
+        pathEqlPosix(prog, "/usr/bin/npm") or
+        pathEqlPosix(prog, "/.mohabbat/bin/npm") or
+        std.mem.eql(u8, prog, "npx") or
+        pathEqlPosix(prog, "/bin/npx") or
+        pathEqlPosix(prog, "/usr/bin/npx") or
+        pathEqlPosix(prog, "/.mohabbat/bin/npx");
 }
 
 const ProbeState = enum(u8) {
@@ -371,6 +399,96 @@ const ChildBashProc = struct {
 const ChildEntry = union(enum) {
     linux: *ChildLinuxProc,
     bash: *ChildBashProc,
+    js: *ChildJsProc,
+};
+
+const PendingPalWrite = struct {
+    ov: pal_abi.Overlapped = .{},
+    buf: []u8 = &.{},
+};
+
+const ChildJsProc = struct {
+    guest: *js_node.NodeGuest,
+    vio: *virtual_io.VirtualIoTable,
+    arena: *arena_mod.PalArena,
+    abi: *const pal_abi.PalAbiTable,
+    in_read_h: u64 = 0,
+    out_write_h: u64 = 0,
+    err_write_h: u64 = 0,
+    out_pal_h: u64 = 0,
+    err_pal_h: u64 = 0,
+    out_null: bool = false,
+    err_null: bool = false,
+    pending_writes: arena_mod.PalVec(*PendingPalWrite) = .{},
+    wait_ov: ?*pal_abi.Overlapped = null,
+    finished_notified: bool = false,
+
+    fn submitPalWrite(self: *ChildJsProc, h: u64, data: []const u8) void {
+        const pw = self.arena.create(PendingPalWrite) orelse return;
+        const copy = self.arena.allocSlice(u8, data.len) orelse {
+            self.arena.destroy(pw);
+            return;
+        };
+        @memcpy(copy, data);
+        pw.* = .{ .buf = copy };
+        if (!self.pending_writes.append(self.arena, pw)) {
+            self.arena.freeSlice(copy);
+            self.arena.destroy(pw);
+            return;
+        }
+        self.abi.write(&pw.ov, h, copy.ptr, copy.len);
+    }
+
+    fn drainCompletedWrites(self: *ChildJsProc) void {
+        var i: usize = 0;
+        while (i < self.pending_writes.items.len) {
+            const pw = self.pending_writes.items[i];
+            const flags = @atomicLoad(u32, &pw.ov.flags, .acquire);
+            if ((flags & pal_abi.FLAG_COMPLETED) != 0) {
+                self.arena.freeSlice(pw.buf);
+                self.arena.destroy(pw);
+                const last = self.pending_writes.items.len - 1;
+                self.pending_writes.items[i] = self.pending_writes.items[last];
+                self.pending_writes.items.len = last;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn onJsOutput(ctx: ?*anyopaque, is_stderr: bool, data: []const u8) void {
+        const self: *ChildJsProc = @ptrCast(@alignCast(ctx.?));
+        if (data.len == 0) return;
+        if (is_stderr) {
+            if (self.err_null) return;
+            if (self.err_write_h != 0) {
+                var tmp_ov: pal_abi.Overlapped = .{};
+                _ = self.vio.write(self.arena, &tmp_ov, self.err_write_h, data);
+                return;
+            }
+            if (self.err_pal_h != 0) {
+                self.submitPalWrite(self.err_pal_h, data);
+                return;
+            }
+        } else {
+            if (self.out_null) return;
+            if (self.out_write_h != 0) {
+                var tmp_ov: pal_abi.Overlapped = .{};
+                _ = self.vio.write(self.arena, &tmp_ov, self.out_write_h, data);
+                return;
+            }
+            if (self.out_pal_h != 0) {
+                self.submitPalWrite(self.out_pal_h, data);
+                return;
+            }
+        }
+    }
+
+    fn onJsStdinRead(ctx: ?*anyopaque, ov: *pal_abi.Overlapped, out: []u8) bool {
+        const self: *ChildJsProc = @ptrCast(@alignCast(ctx.?));
+        if (self.in_read_h == 0) return false;
+        return self.vio.read(self.arena, ov, self.in_read_h, out);
+    }
 };
 
 const ChildLinuxProc = struct {
@@ -431,6 +549,15 @@ pub const ChildProcManager = struct {
                         b.deinit(arena);
                         arena.destroy(b);
                     },
+                    .js => |j| {
+                        for (j.pending_writes.items) |pw| {
+                            arena.freeSlice(pw.buf);
+                            arena.destroy(pw);
+                        }
+                        j.pending_writes.deinit(arena);
+                        j.guest.deinit();
+                        arena.destroy(j);
+                    },
                 }
             }
         }
@@ -452,6 +579,10 @@ pub const ChildProcManager = struct {
         const prog = cfg[0..nul];
         if (isBuiltinShellProgram(prog)) {
             self.launchBashChild(arena, parent_ov, cfg, null);
+            return;
+        }
+        if (isBuiltinNodeProgram(prog)) {
+            self.launchJsChild(arena, abi, parent_ov, cfg);
             return;
         }
         // Fast path: only probe paths containing '/' or '\' (bare names go straight to OS PATH).
@@ -512,6 +643,13 @@ pub const ChildProcManager = struct {
                     b.wait_ov = ov;
                 }
             },
+            .js => |j| {
+                if (j.guest.exited) {
+                    virtual_io.completeOverlapped(ov, 0, 0, @as(u64, @as(u32, @bitCast(j.guest.exit_code))));
+                } else {
+                    j.wait_ov = ov;
+                }
+            },
         }
         return true;
     }
@@ -533,7 +671,7 @@ pub const ChildProcManager = struct {
                         }
                     }
                 },
-                .bash => {},
+                .bash, .js => {},
             }
         }
         return false;
@@ -557,6 +695,13 @@ pub const ChildProcManager = struct {
                             if (b.exited) {
                                 b.deinit(arena);
                                 arena.destroy(b);
+                                self.children.items[idx] = null;
+                            }
+                        },
+                        .js => |j| {
+                            if (j.guest.exited) {
+                                j.guest.deinit();
+                                arena.destroy(j);
                                 self.children.items[idx] = null;
                             }
                         },
@@ -711,6 +856,163 @@ pub const ChildProcManager = struct {
         }
 
         parent_ov.child_handle = child_h;
+        parent_ov.in_handle = in_h_parent;
+        parent_ov.out_handle = out_h_parent;
+        parent_ov.err_handle = err_h_parent;
+        parent_ov.pty_handle = pty_h_parent;
+        virtual_io.completeOverlapped(&parent_ov.header, 0, 0, child_h);
+        self.did_progress = true;
+    }
+
+    fn launchJsChild(
+        self: *ChildProcManager,
+        arena: *arena_mod.PalArena,
+        abi: *const pal_abi.PalAbiTable,
+        parent_ov: *pal_abi.ProcessSpawnOverlapped,
+        cfg: []const u8,
+    ) void {
+        const child = arena.create(ChildJsProc) orelse {
+            virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        const guest = js_node.NodeGuest.init(arena, abi, arena.backing, 8 * 1024 * 1024) orelse {
+            arena.destroy(child);
+            virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        };
+        child.* = .{
+            .guest = guest,
+            .vio = &self.vio,
+            .arena = arena,
+            .abi = abi,
+        };
+        guest.rt.output_ctx = child;
+        guest.rt.output_fn = ChildJsProc.onJsOutput;
+
+        var parsed = parseSpawnConfig(arena, cfg) orelse {
+            guest.deinit();
+            arena.destroy(child);
+            virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_INVALID, 0, 0);
+            return;
+        };
+        defer parsed.deinit(arena);
+
+        const child_h = virtual_io.CHILD_PROC_TAG | @as(u64, @intCast(self.children.items.len));
+        var in_h_parent: u64 = 0;
+        var out_h_parent: u64 = 0;
+        var err_h_parent: u64 = 0;
+        var pty_h_parent: u64 = 0;
+
+        if (parsed.stdio[0].kind == .pty or parsed.stdio[1].kind == .pty) {
+            const in_pair = self.vio.createPipe(arena) orelse {
+                guest.deinit();
+                arena.destroy(child);
+                virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            const out_pair = self.vio.createPipe(arena) orelse {
+                _ = self.vio.close(arena, in_pair.read_h);
+                _ = self.vio.close(arena, in_pair.write_h);
+                guest.deinit();
+                arena.destroy(child);
+                virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            const pty_master = self.vio.createPtyMaster(arena, out_pair.read_h, in_pair.write_h) orelse {
+                _ = self.vio.close(arena, in_pair.read_h);
+                _ = self.vio.close(arena, in_pair.write_h);
+                _ = self.vio.close(arena, out_pair.read_h);
+                _ = self.vio.close(arena, out_pair.write_h);
+                guest.deinit();
+                arena.destroy(child);
+                virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+                return;
+            };
+            child.in_read_h = in_pair.read_h;
+            child.out_write_h = out_pair.write_h;
+            child.err_write_h = out_pair.write_h;
+            pty_h_parent = pty_master;
+            out_h_parent = pty_master;
+            guest.stdin_is_tty = true;
+            guest.tty_cols = parsed.stdio[0].pty_cols;
+            guest.tty_rows = parsed.stdio[0].pty_rows;
+            guest.stdin_ctx = child;
+            guest.stdin_read_fn = ChildJsProc.onJsStdinRead;
+        } else {
+            switch (parsed.stdio[0].kind) {
+                .pipe => {
+                    if (self.vio.createPipe(arena)) |pp| {
+                        in_h_parent = pp.write_h;
+                        child.in_read_h = pp.read_h;
+                    }
+                    guest.stdin_is_tty = false;
+                    guest.stdin_ctx = child;
+                    guest.stdin_read_fn = ChildJsProc.onJsStdinRead;
+                },
+                .null_stream => {
+                    guest.stdin_is_tty = false;
+                    guest.stdin_ctx = child;
+                    guest.stdin_read_fn = ChildJsProc.onJsStdinRead;
+                },
+                else => {},
+            }
+            switch (parsed.stdio[1].kind) {
+                .pipe => {
+                    if (self.vio.createPipe(arena)) |pp| {
+                        out_h_parent = pp.read_h;
+                        child.out_write_h = pp.write_h;
+                    }
+                },
+                .fd => child.out_pal_h = parsed.stdio[1].fd_handle,
+                .inherit => child.out_pal_h = 1,
+                .null_stream => child.out_null = true,
+                .pty => {},
+            }
+            switch (parsed.stdio[2].kind) {
+                .pipe => {
+                    if (self.vio.createPipe(arena)) |pp| {
+                        err_h_parent = pp.read_h;
+                        child.err_write_h = pp.write_h;
+                    }
+                },
+                .fd => child.err_pal_h = parsed.stdio[2].fd_handle,
+                .inherit => child.err_pal_h = 2,
+                .null_stream => child.err_null = true,
+                .pty => {},
+            }
+        }
+
+        if (!self.children.append(arena, .{ .js = child })) {
+            guest.deinit();
+            arena.destroy(child);
+            virtual_io.completeOverlapped(&parent_ov.header, pal_abi.ERROR_NOMEM, 0, 0);
+            return;
+        }
+
+        var argv_buf: [64][]const u8 = undefined;
+        argv_buf[0] = parsed.program;
+        const extra = @min(parsed.args.items.len, argv_buf.len - 1);
+        for (0..extra) |i| argv_buf[i + 1] = parsed.args.items[i];
+        guest.start(argv_buf[0 .. 1 + extra], parsed.env_vars.items);
+        if (guest.exited) {
+            child.finished_notified = true;
+            if (child.in_read_h != 0) {
+                _ = self.vio.close(arena, child.in_read_h);
+                child.in_read_h = 0;
+            }
+            const closed_out = child.out_write_h;
+            if (child.out_write_h != 0) {
+                _ = self.vio.close(arena, child.out_write_h);
+                child.out_write_h = 0;
+            }
+            if (child.err_write_h != 0) {
+                if (child.err_write_h != closed_out) {
+                    _ = self.vio.close(arena, child.err_write_h);
+                }
+                child.err_write_h = 0;
+            }
+        }
+
         parent_ov.in_handle = in_h_parent;
         parent_ov.out_handle = out_h_parent;
         parent_ov.err_handle = err_h_parent;
@@ -1114,6 +1416,10 @@ pub const ChildProcManager = struct {
                         }
                     }
                 },
+                .js => |j| {
+                    if (j.guest.exited and !j.finished_notified) return true;
+                    if (!j.guest.exited) return true;
+                },
             }
         }
         return false;
@@ -1233,12 +1539,47 @@ pub const ChildProcManager = struct {
                 .linux => |c| {
                     if (!c.guest.exited) {
                         var slices: u32 = 0;
-                        while (!c.guest.exited and slices < 16) : (slices += 1) {
-                            const st = c.guest.step(4096);
+                        while (!c.guest.exited and slices < 32) : (slices += 1) {
+                            const st = c.guest.step(8192);
                             if (st == .exited or st == .yielded or st == .trapped) {
                                 self.did_progress = true;
                             }
                             if (st == .trapped) {
+                                var tbuf: [96]u8 = undefined;
+                                var tlen: usize = 0;
+                                const pfx = "[hourglass trap err=";
+                                @memcpy(tbuf[tlen .. tlen + pfx.len], pfx);
+                                tlen += pfx.len;
+                                const emsg = c.guest.last_error.message();
+                                const em_n = @min(emsg.len, 24);
+                                @memcpy(tbuf[tlen .. tlen + em_n], emsg[0..em_n]);
+                                tlen += em_n;
+                                const hex = "0123456789abcdef";
+                                const pc_pfx = " pc=0x";
+                                @memcpy(tbuf[tlen .. tlen + pc_pfx.len], pc_pfx);
+                                tlen += pc_pfx.len;
+                                const tpc = if (c.guest.last_trap_pc != 0) c.guest.last_trap_pc else c.guest.cpu[32];
+                                var sh: u6 = 60;
+                                while (true) {
+                                    tbuf[tlen] = hex[@as(usize, @intCast((tpc >> sh) & 0xF))];
+                                    tlen += 1;
+                                    if (sh == 0) break;
+                                    sh -= 4;
+                                }
+                                const w_pfx = " word=0x";
+                                @memcpy(tbuf[tlen .. tlen + w_pfx.len], w_pfx);
+                                tlen += w_pfx.len;
+                                var wsh: u5 = 28;
+                                while (true) {
+                                    tbuf[tlen] = hex[@as(usize, @intCast((c.guest.last_trap_word >> wsh) & 0xF))];
+                                    tlen += 1;
+                                    if (wsh == 0) break;
+                                    wsh -= 4;
+                                }
+                                tbuf[tlen] = ']';
+                                tbuf[tlen + 1] = '\n';
+                                tlen += 2;
+                                _ = c.guest.writeToFd(2, tbuf[0..tlen]);
                                 c.guest.exited = true;
                                 c.guest.exit_code = 139; // SIGSEGV
                                 break;
@@ -1384,6 +1725,41 @@ pub const ChildProcManager = struct {
                         if (b.wait_ov) |wov| {
                             b.wait_ov = null;
                             virtual_io.completeOverlapped(wov, 0, 0, @as(u64, @as(u32, @bitCast(b.exit_code))));
+                        }
+                        self.did_progress = true;
+                    }
+                },
+                .js => |j| {
+                    j.drainCompletedWrites();
+                    if (!j.guest.exited) {
+                        var slices: u32 = 0;
+                        while (!j.guest.exited and slices < 16) : (slices += 1) {
+                            const st = j.guest.step(64);
+                            if (st == .exited or st == .yielded or st == .trapped) self.did_progress = true;
+                            if (st != .yielded) break;
+                        }
+                    }
+                    j.drainCompletedWrites();
+                    if (j.guest.exited and !j.finished_notified and j.pending_writes.items.len == 0) {
+                        j.finished_notified = true;
+                        if (j.in_read_h != 0) {
+                            _ = self.vio.close(arena, j.in_read_h);
+                            j.in_read_h = 0;
+                        }
+                        const closed_out = j.out_write_h;
+                        if (j.out_write_h != 0) {
+                            _ = self.vio.close(arena, j.out_write_h);
+                            j.out_write_h = 0;
+                        }
+                        if (j.err_write_h != 0) {
+                            if (j.err_write_h != closed_out) {
+                                _ = self.vio.close(arena, j.err_write_h);
+                            }
+                            j.err_write_h = 0;
+                        }
+                        if (j.wait_ov) |wov| {
+                            j.wait_ov = null;
+                            virtual_io.completeOverlapped(wov, 0, 0, @as(u64, @as(u32, @bitCast(j.guest.exit_code))));
                         }
                         self.did_progress = true;
                     }

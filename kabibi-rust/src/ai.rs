@@ -1,0 +1,772 @@
+//! Async AI runner, `/model` configuration, strictly-async HTTP/HTTPS (TLS) SSE
+//! streaming client, context compaction, and the 5-tool agent surface
+//! (`run`, `run_read`, `run_send`, `file_read`, `file_write`).
+
+use crate::coreutil_ctx;
+use crate::shell::JobTable;
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    client::{
+        UnbufferedClientConnection,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
+    time_provider::TimeProvider,
+    unbuffered::{ConnectionState, UnbufferedStatus},
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use std::collections::HashMap;
+use std::io::{AsyncRead, AsyncWrite};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::sync::{Arc, Mutex};
+
+fn rusticated_getrandom(buf: &mut [u8]) -> Result<(), getrandom::Error> {
+    if !buf.is_empty() {
+        unsafe {
+            std::abi::imports::get_random(buf.as_mut_ptr(), buf.len() as u32);
+        }
+    }
+    Ok(())
+}
+
+getrandom::register_custom_getrandom!(rusticated_getrandom);
+
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    fn net_lookup(
+        overlapped: *mut std::abi::Overlapped,
+        host_ptr: *const u8,
+        host_len: u32,
+        out_ptr: *mut u8,
+        out_len: u32,
+    );
+    fn net_cert_verify(
+        overlapped: *mut std::abi::Overlapped,
+        name_ptr: *const u8,
+        name_len: u32,
+        chain_ptr: *const u8,
+        chain_len: u32,
+    );
+}
+
+#[derive(Debug)]
+struct RusticatedTimeProvider;
+
+impl TimeProvider for RusticatedTimeProvider {
+    fn current_time(&self) -> Option<UnixTime> {
+        let ns = unsafe { std::abi::imports::get_time() };
+        Some(UnixTime::since_unix_epoch(core::time::Duration::from_nanos(ns)))
+    }
+}
+
+#[derive(Debug)]
+struct CapturingCertVerifier {
+    captured: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    verify_algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for CapturingCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let mut chain = Vec::with_capacity(1 + intermediates.len());
+        chain.push(end_entity.as_ref().to_vec());
+        for cert in intermediates {
+            chain.push(cert.as_ref().to_vec());
+        }
+        *self.captured.lock() = Some(chain);
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.verify_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.verify_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.verify_algs.supported_schemes()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelConfig {
+    pub provider: String,
+    pub model: String,
+    pub endpoint: String,
+    pub api_key: String,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            provider: String::from("gemini"),
+            model: String::from("gemini-2.5-flash"),
+            endpoint: String::from("https://generativelanguage.googleapis.com/v1beta"),
+            api_key: String::new(),
+        }
+    }
+}
+
+impl ModelConfig {
+    pub fn parse_command(args: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = args.split_whitespace().collect();
+        if parts.is_empty() {
+            return Err(String::from(
+                "Usage: /model <provider> <model> [endpoint] [api_key]",
+            ));
+        }
+        let provider = parts[0].to_string();
+        let model = parts
+            .get(1)
+            .copied()
+            .unwrap_or("gemini-2.5-flash")
+            .to_string();
+        let endpoint = parts
+            .get(2)
+            .copied()
+            .unwrap_or_else(|| match provider.as_str() {
+                "openai" => "https://api.openai.com/v1",
+                "anthropic" => "https://api.anthropic.com/v1",
+                "ollama" => "http://127.0.0.1:11434/v1",
+                _ => "https://generativelanguage.googleapis.com/v1beta",
+            })
+            .to_string();
+        let api_key = parts.get(3).copied().unwrap_or("").to_string();
+        Ok(Self {
+            provider,
+            model,
+            endpoint,
+            api_key,
+        })
+    }
+
+    pub fn effective_api_key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return self.api_key.clone();
+        }
+        let env_name = match self.provider.as_str() {
+            "openai" => "OPENAI_API_KEY",
+            "anthropic" => "ANTHROPIC_API_KEY",
+            _ => "GEMINI_API_KEY",
+        };
+        std::env::var(env_name).unwrap_or_default()
+    }
+
+    pub fn can_stream_live(&self) -> bool {
+        !self.effective_api_key().is_empty() || self.endpoint.starts_with("http://")
+    }
+
+    pub fn summary(&self) -> String {
+        let key_status = if self.effective_api_key().is_empty() {
+            "no key"
+        } else {
+            "key set"
+        };
+        format!("{}/{} ({}, {})", self.provider, self.model, self.endpoint, key_status)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+}
+
+pub fn parse_endpoint_url(url: &str) -> Result<ParsedUrl, String> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("Unsupported URL scheme: {url}"));
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| format!("Invalid port: {p}"))?,
+        ),
+        None => (host_port.to_string(), if https { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err(String::from("Empty host in endpoint URL"));
+    }
+    Ok(ParsedUrl {
+        https,
+        host,
+        port,
+        base_path: path.trim_end_matches('/').to_string(),
+    })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds the HTTP/1.1 request bytes for streaming LLM completions.
+pub fn build_http_request(
+    cfg: &ModelConfig,
+    parsed: &ParsedUrl,
+    prompt: &str,
+) -> Vec<u8> {
+    let key = cfg.effective_api_key();
+    let esc_prompt = json_escape(prompt);
+    let esc_model = json_escape(&cfg.model);
+
+    let (path, body, auth_header) = match cfg.provider.as_str() {
+        "anthropic" => (
+            format!("{}/messages", parsed.base_path),
+            format!(
+                "{{\"model\":\"{esc_model}\",\"max_tokens\":1024,\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"{esc_prompt}\"}}]}}"
+            ),
+            format!("x-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n"),
+        ),
+        "openai" | "ollama" => (
+            format!("{}/chat/completions", parsed.base_path),
+            format!(
+                "{{\"model\":\"{esc_model}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"{esc_prompt}\"}}]}}"
+            ),
+            if key.is_empty() {
+                String::new()
+            } else {
+                format!("Authorization: Bearer {key}\r\n")
+            },
+        ),
+        _ => (
+            format!(
+                "{}/models/{}:streamGenerateContent?alt=sse&key={}",
+                parsed.base_path, cfg.model, key
+            ),
+            format!(
+                "{{\"contents\":[{{\"parts\":[{{\"text\":\"{esc_prompt}\"}}]}}]}}"
+            ),
+            String::new(),
+        ),
+    };
+
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\n{auth_header}Content-Length: {}\r\n\r\n{body}",
+        parsed.host,
+        body.len()
+    );
+    req.into_bytes()
+}
+
+/// Extracts a JSON string value immediately following `"<key>":` in an SSE data payload.
+fn extract_json_string_field(json: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\"");
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+/// Parses a single SSE line (`data: ...`) from Gemini, OpenAI, or Anthropic into text delta.
+pub fn parse_sse_line(provider: &str, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    match provider {
+        "openai" | "ollama" => extract_json_string_field(data, "content"),
+        "anthropic" => extract_json_string_field(data, "text"),
+        _ => extract_json_string_field(data, "text"),
+    }
+}
+
+async fn resolve_host_v4(host: &str) -> Result<Ipv4Addr, String> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4 {
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            parts[0].parse::<u8>(),
+            parts[1].parse::<u8>(),
+            parts[2].parse::<u8>(),
+            parts[3].parse::<u8>(),
+        ) {
+            return Ok(Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    let host_bytes = host.as_bytes().to_vec();
+    let mut out_buf = vec![0u8; 64];
+    let out_ptr = out_buf.as_mut_ptr();
+    let out_len = out_buf.len() as u32;
+    let h_ptr = host_bytes.as_ptr();
+    let h_len = host_bytes.len() as u32;
+    let (err, _res, written) = std::rt::wasm::OverlappedFuture::new(move |ov| unsafe {
+        net_lookup(ov, h_ptr, h_len, out_ptr, out_len);
+    })
+    .await;
+    if err != 0 || written < 4 {
+        return Err(format!("DNS lookup failed for {host} (err={err})"));
+    }
+    Ok(Ipv4Addr::new(out_buf[0], out_buf[1], out_buf[2], out_buf[3]))
+}
+
+async fn verify_cert_chain(host: &str, chain: &[Vec<u8>]) -> Result<(), String> {
+    let mut packed = Vec::new();
+    for cert in chain {
+        packed.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+        packed.extend_from_slice(cert);
+    }
+    let h_bytes = host.as_bytes().to_vec();
+    let (err, _, _) = std::rt::wasm::OverlappedFuture::new(move |ov| unsafe {
+        net_cert_verify(
+            ov,
+            h_bytes.as_ptr(),
+            h_bytes.len() as u32,
+            packed.as_ptr(),
+            packed.len() as u32,
+        );
+    })
+    .await;
+    if err != 0 {
+        return Err(format!("TLS certificate verification failed (err={err})"));
+    }
+    Ok(())
+}
+
+async fn write_all_tcp(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    let mut buf = data.to_vec();
+    while !buf.is_empty() {
+        let (res, mut ret) = stream.write(buf).await;
+        match res {
+            Ok(0) | Err(_) => return Err(String::from("TCP write closed")),
+            Ok(n) => buf = ret.split_off(n),
+        }
+    }
+    Ok(())
+}
+
+/// Streams a live LLM response over strictly-async HTTP or HTTPS/TLS (`rustls` + PAL).
+pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String, String> {
+    let parsed = parse_endpoint_url(&cfg.endpoint)?;
+    let ip = resolve_host_v4(&parsed.host).await?;
+    let addr = SocketAddr::V4(SocketAddrV4::new(ip, parsed.port));
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("TCP connect {}:{} failed: {e:?}", parsed.host, parsed.port))?;
+
+    let req_bytes = build_http_request(cfg, &parsed, prompt);
+    let raw_response = if !parsed.https {
+        write_all_tcp(&mut stream, &req_bytes).await?;
+        let mut raw = Vec::new();
+        loop {
+            let (res, chunk) = stream.read(Vec::with_capacity(4096)).await;
+            match res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            }
+        }
+        raw
+    } else {
+        let crypto = Arc::new(rustls_rustcrypto::provider());
+        let captured = Arc::new(Mutex::new(None));
+        let verifier = Arc::new(CapturingCertVerifier {
+            captured: Arc::clone(&captured),
+            verify_algs: crypto.signature_verification_algorithms,
+        });
+        let tls_cfg = ClientConfig::builder_with_details(crypto, Arc::new(RusticatedTimeProvider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS config error: {e:?}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|_| format!("Invalid TLS server name: {}", parsed.host))?;
+        let mut conn = UnbufferedClientConnection::new(Arc::new(tls_cfg), server_name)
+            .map_err(|e| format!("TLS init error: {e:?}"))?;
+
+        let mut incoming: Vec<u8> = Vec::new();
+        let mut out_scratch = vec![0u8; 16_384];
+        let mut req_sent = false;
+        let mut cert_verified = false;
+        let mut plaintext = Vec::new();
+
+        for _ in 0..512 {
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut incoming);
+            let mut need_read = false;
+            let mut done = false;
+            match state.map_err(|e| format!("TLS record error: {e:?}"))? {
+                ConnectionState::EncodeTlsData(mut enc) => {
+                    if let Ok(n) = enc.encode(&mut out_scratch) {
+                        write_all_tcp(&mut stream, &out_scratch[..n]).await?;
+                    }
+                }
+                ConnectionState::TransmitTlsData(tx) => {
+                    tx.done();
+                }
+                ConnectionState::BlockedHandshake => {
+                    need_read = true;
+                }
+                ConnectionState::WriteTraffic(mut w) => {
+                    if !cert_verified {
+                        if let Some(chain) = captured.lock().take() {
+                            verify_cert_chain(&parsed.host, &chain).await?;
+                        }
+                        cert_verified = true;
+                    }
+                    if !req_sent {
+                        if let Ok(n) = w.encrypt(&req_bytes, &mut out_scratch) {
+                            write_all_tcp(&mut stream, &out_scratch[..n]).await?;
+                            req_sent = true;
+                        }
+                    } else {
+                        need_read = true;
+                    }
+                }
+                ConnectionState::ReadTraffic(mut rd) => {
+                    while let Some(rec) = rd.next_record() {
+                        if let Ok(rec) = rec {
+                            plaintext.extend_from_slice(rec.payload);
+                        }
+                    }
+                }
+                ConnectionState::Closed => {
+                    done = true;
+                }
+                _ => {
+                    need_read = true;
+                }
+            }
+            if discard > 0 {
+                incoming.drain(..discard);
+            }
+            if done {
+                break;
+            }
+            if need_read {
+                let (res, chunk) = stream.read(Vec::with_capacity(4096)).await;
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => incoming.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+        plaintext
+    };
+
+    let text = String::from_utf8_lossy(&raw_response);
+    let body = match text.find("\r\n\r\n") {
+        Some(idx) => &text[idx + 4..],
+        None => text.as_ref(),
+    };
+    let mut assembled = String::new();
+    for line in body.lines() {
+        if let Some(delta) = parse_sse_line(&cfg.provider, line) {
+            assembled.push_str(&delta);
+        }
+    }
+    if assembled.is_empty() {
+        if let Some(single) = extract_json_string_field(body, "text")
+            .or_else(|| extract_json_string_field(body, "content"))
+        {
+            assembled = single;
+        }
+    }
+    if assembled.is_empty() {
+        return Err(format!("Empty LLM response (body len={})", body.len()));
+    }
+    Ok(assembled)
+}
+
+/// The 5-tool Kabibi AI agent surface matching Go `kabibi/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiTool {
+    Run { command: String },
+    RunRead { job_id: u64 },
+    RunSend { job_id: u64, input: String },
+    FileRead { path: String },
+    FileWrite { path: String, content: String },
+}
+
+/// Parses an explicit tool invocation directive (`run <cmd>`, `run_read <id>`,
+/// `run_send <id> <text>`, `file_read <path>`, `file_write <path> <content>`).
+pub fn parse_tool_call(line: &str) -> Option<AiTool> {
+    let trimmed = line.trim();
+    let (name, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+    let rest = rest.trim();
+    match name {
+        "run" if !rest.is_empty() => Some(AiTool::Run {
+            command: rest.to_string(),
+        }),
+        "run_read" => rest
+            .parse::<u64>()
+            .ok()
+            .map(|job_id| AiTool::RunRead { job_id }),
+        "run_send" => {
+            let (id_s, inp) = rest.split_once(' ')?;
+            let job_id = id_s.parse::<u64>().ok()?;
+            Some(AiTool::RunSend {
+                job_id,
+                input: format!("{inp}\n"),
+            })
+        }
+        "file_read" if !rest.is_empty() => Some(AiTool::FileRead {
+            path: rest.to_string(),
+        }),
+        "file_write" => {
+            let (path, content) = rest.split_once(' ')?;
+            if path.is_empty() {
+                return None;
+            }
+            Some(AiTool::FileWrite {
+                path: path.to_string(),
+                content: content.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Executes one of the 5 agent tools strictly asynchronously against `cwd` and `jobs`.
+pub async fn execute_tool(tool: AiTool, cwd: &str, jobs: &mut JobTable) -> String {
+    match tool {
+        AiTool::Run { command } => {
+            if let Some((name, args)) = coreutil_ctx::parse_simple_coreutil(&command) {
+                let mut env = HashMap::new();
+                env.insert(String::from("PWD"), cwd.to_string());
+                let ctx = coreutil_ctx::CoreutilCtx::new(args.clone(), cwd.to_string(), env);
+                if let Some(code) = coreutil_ctx::run_in_process(&ctx, &name, &args).await {
+                    let out = String::from_utf8_lossy(&ctx.take_stdout()).into_owned();
+                    let err = String::from_utf8_lossy(&ctx.take_stderr()).into_owned();
+                    return format!(
+                        "[exit {code}] {}{}",
+                        out.trim_end(),
+                        if err.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{err}")
+                        }
+                    );
+                }
+            }
+            let jid = jobs.eject(command.clone(), cwd.to_string(), Vec::new());
+            format!("[queued background job #{jid}: {command}]")
+        }
+        AiTool::RunRead { job_id } => match jobs.read_output(job_id) {
+            Some((lines, status)) => {
+                let st = match status {
+                    Some(c) => format!("exit {c}"),
+                    None => String::from("running"),
+                };
+                if lines.is_empty() {
+                    format!("[job #{job_id} {st}] (no new output)")
+                } else {
+                    format!("[job #{job_id} {st}]\n{}", lines.join("\n"))
+                }
+            }
+            None => format!("[error] unknown job #{job_id}"),
+        },
+        AiTool::RunSend { job_id, input } => {
+            if jobs.send_input(job_id, input) {
+                format!("[job #{job_id}] input queued")
+            } else {
+                format!("[error] job #{job_id} not accepting input")
+            }
+        }
+        AiTool::FileRead { path } => match std::fs::read_to_string(&path).await {
+            Ok(content) => content.chars().take(4096).collect(),
+            Err(e) => format!("[file_read error] {path}: {e:?}"),
+        },
+        AiTool::FileWrite { path, content } => {
+            match std::fs::write(&path, content.as_bytes()).await {
+                Ok(()) => format!("[file_write ok] wrote {} bytes to {path}", content.len()),
+                Err(e) => format!("[file_write error] {path}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// Compacts older chat history entries when total character length exceeds `max_chars`,
+/// preserving the newest turns and prepending a compact summary marker.
+pub fn compact_history(messages: &mut Vec<String>, max_chars: usize) -> bool {
+    let total: usize = messages.iter().map(|m| m.len()).sum();
+    if total <= max_chars || messages.len() <= 2 {
+        return false;
+    }
+    let mut dropped = 0usize;
+    while messages.len() > 2 && messages.iter().map(|m| m.len()).sum::<usize>() > max_chars {
+        messages.remove(0);
+        dropped += 1;
+    }
+    if dropped > 0 {
+        messages.insert(
+            0,
+            format!("[compacted {dropped} earlier message(s) to fit context window]"),
+        );
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_model_config_and_tool_parsing() {
+        let cfg = ModelConfig::parse_command("openai gpt-4o").expect("valid model");
+        assert_eq!(cfg.provider, "openai");
+        assert_eq!(cfg.model, "gpt-4o");
+        assert_eq!(cfg.endpoint, "https://api.openai.com/v1");
+
+        assert_eq!(
+            parse_tool_call("run echo hi"),
+            Some(AiTool::Run {
+                command: String::from("echo hi")
+            })
+        );
+        assert_eq!(
+            parse_tool_call("run_read 3"),
+            Some(AiTool::RunRead { job_id: 3 })
+        );
+        assert_eq!(
+            parse_tool_call("run_send 3 yes"),
+            Some(AiTool::RunSend {
+                job_id: 3,
+                input: String::from("yes\n")
+            })
+        );
+        assert_eq!(
+            parse_tool_call("file_read Cargo.toml"),
+            Some(AiTool::FileRead {
+                path: String::from("Cargo.toml")
+            })
+        );
+        assert_eq!(
+            parse_tool_call("file_write out.txt hello world"),
+            Some(AiTool::FileWrite {
+                path: String::from("out.txt"),
+                content: String::from("hello world")
+            })
+        );
+    }
+
+    #[test]
+    fn test_http_request_and_sse_parsing() {
+        let cfg = ModelConfig::parse_command("openai gpt-4o https://api.openai.com/v1 sk-test")
+            .expect("cfg");
+        let parsed = parse_endpoint_url(&cfg.endpoint).expect("url");
+        assert!(parsed.https);
+        assert_eq!(parsed.host, "api.openai.com");
+        assert_eq!(parsed.port, 443);
+
+        let req = String::from_utf8(build_http_request(&cfg, &parsed, "hello\nworld")).expect("utf8");
+        assert!(req.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        assert!(req.contains("Authorization: Bearer sk-test\r\n"));
+        assert!(req.contains("\"stream\":true"));
+        assert!(req.contains("hello\\nworld"));
+
+        let oai_sse = r#"data: {"choices":[{"delta":{"content":"Hello "}}]}"#;
+        assert_eq!(parse_sse_line("openai", oai_sse), Some(String::from("Hello ")));
+        let gem_sse = r#"data: {"candidates":[{"content":{"parts":[{"text":"world!"}]}}]}"#;
+        assert_eq!(parse_sse_line("gemini", gem_sse), Some(String::from("world!")));
+        assert_eq!(parse_sse_line("openai", "data: [DONE]"), None);
+    }
+
+    #[test]
+    fn test_compact_history_preserves_recent_turns() {
+        let mut msgs = vec![
+            String::from("aaaaabbbbb"),
+            String::from("cccccddddd"),
+            String::from("eeeee"),
+            String::from("fffff"),
+        ];
+        assert!(compact_history(&mut msgs, 15));
+        assert!(msgs[0].contains("compacted 2"));
+        assert_eq!(msgs[1], "eeeee");
+        assert_eq!(msgs[2], "fffff");
+    }
+
+    #[test]
+    fn test_execute_tool_run_and_job_control() {
+        std::spawn!(async {
+            let mut jobs = JobTable::new();
+            let out = execute_tool(
+                AiTool::Run {
+                    command: String::from("echo agent_ok"),
+                },
+                "/work",
+                &mut jobs,
+            )
+            .await;
+            assert!(out.contains("agent_ok"), "unexpected run output: {out}");
+
+            let jid = jobs.eject(
+                String::from("long_task"),
+                String::from("/work"),
+                vec![String::from("line1")],
+            );
+            let rd = execute_tool(AiTool::RunRead { job_id: jid }, "/work", &mut jobs).await;
+            assert!(rd.contains("line1"), "unexpected run_read: {rd}");
+            let sd = execute_tool(
+                AiTool::RunSend {
+                    job_id: jid,
+                    input: String::from("go\n"),
+                },
+                "/work",
+                &mut jobs,
+            )
+            .await;
+            assert!(sd.contains("input queued"), "unexpected run_send: {sd}");
+        });
+    }
+}

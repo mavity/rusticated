@@ -104,11 +104,11 @@ impl ShellSession {
     }
 
     /// Starts a command asynchronously on the persistent `/bin/sh` session and returns
-    /// the unique sentinel prefix to pass to `poll_output`.
+    /// the unique OSC-777 sideband frame prefix to pass to `poll_output`.
     pub async fn start_command(&mut self, command: &str, current_cwd: &str) -> Result<String, String> {
         self.seq = self.seq.saturating_add(1);
         let token_id = self.seq;
-        let sentinel_prefix = format!("__KABIBI_DONE_{}_", token_id);
+        let frame_prefix = format!("\x1b]777;kabibi;done;{token_id};");
 
         self.ensure_started(current_cwd).await?;
 
@@ -119,16 +119,16 @@ impl ShellSession {
             payload.push_str("'\n");
         }
         payload.push_str(command);
-        payload.push_str("\necho \"");
-        payload.push_str(&sentinel_prefix);
-        payload.push_str("$?_$PWD__\"\n");
+        payload.push_str(&format!(
+            "\n__ks=$?; printf '\\033]777;kabibi;done;{token_id};%d;%s\\007\\n' \"$__ks\" \"$PWD\"\n"
+        ));
 
         let live = self.live.as_mut().unwrap();
         if write_all_stdin(&mut live.stdin, payload.as_bytes()).await.is_err() {
             self.live = None;
             return Err(String::from("sh: broken stdin pipe"));
         }
-        Ok(sentinel_prefix)
+        Ok(frame_prefix)
     }
 
     /// Polls one async chunk of stdout/stderr from a running command, appending complete
@@ -259,7 +259,7 @@ async fn write_all_stdin(stdin: &mut ChildStdin, bytes: &[u8]) -> Result<(), ()>
 
 fn drain_complete_lines(
     buf: &mut Vec<u8>,
-    sentinel_prefix: &str,
+    frame_prefix: &str,
     out_lines: &mut Vec<String>,
 ) -> Option<(i32, Option<String>)> {
     while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
@@ -270,10 +270,11 @@ fn drain_complete_lines(
             .strip_suffix(b"\r")
             .unwrap_or_else(|| raw_line.strip_suffix(b"\n").unwrap_or(&raw_line));
         let line = String::from_utf8_lossy(trimmed);
-        if let Some(pos) = line.find(sentinel_prefix) {
-            let rest = &line[pos + sentinel_prefix.len()..];
-            if let Some(inner) = rest.strip_suffix("__") {
-                if let Some((code_str, pwd_str)) = inner.split_once('_') {
+        if let Some(pos) = line.find(frame_prefix) {
+            let rest = &line[pos + frame_prefix.len()..];
+            if let Some(bel) = rest.find('\x07') {
+                let inner = &rest[..bel];
+                if let Some((code_str, pwd_str)) = inner.split_once(';') {
                     if pos > 0 {
                         out_lines.push(line[..pos].to_string());
                     }
@@ -305,5 +306,183 @@ fn drain_stderr_lines(buf: &mut Vec<u8>, out_lines: &mut Vec<String>, flush_part
     if flush_partial && !buf.is_empty() {
         let rest: Vec<u8> = buf.drain(..).collect();
         out_lines.push(String::from_utf8_lossy(&rest).into_owned());
+    }
+}
+
+/// An isolated background command ejected from the foreground shell (`run` timeout or `^B`),
+/// addressable by `id` for `run_read` / `run_send` inspection.
+#[derive(Clone, Debug)]
+pub struct EjectedJob {
+    pub id: u64,
+    pub command: String,
+    pub cwd: String,
+    pub output: Vec<String>,
+    pub stdin_queue: Vec<String>,
+    pub exit_code: Option<i32>,
+}
+
+/// Registry of ejected background jobs supporting `run_read` and `run_send`.
+#[derive(Default, Debug)]
+pub struct JobTable {
+    next_id: u64,
+    jobs: Vec<EjectedJob>,
+}
+
+impl JobTable {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            jobs: Vec::new(),
+        }
+    }
+
+    /// Ejects a running command into the background table and returns its assigned job ID.
+    pub fn eject(&mut self, command: String, cwd: String, initial_output: Vec<String>) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.jobs.push(EjectedJob {
+            id,
+            command,
+            cwd,
+            output: initial_output,
+            stdin_queue: Vec::new(),
+            exit_code: None,
+        });
+        id
+    }
+
+    /// Appends streamed output lines to an ejected job.
+    #[allow(dead_code)]
+    pub fn push_output(&mut self, id: u64, lines: Vec<String>) -> bool {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.output.extend(lines);
+            return true;
+        }
+        false
+    }
+
+    /// Drains and returns buffered output lines for `run_read(id)`.
+    pub fn read_output(&mut self, id: u64) -> Option<(Vec<String>, Option<i32>)> {
+        let job = self.jobs.iter_mut().find(|j| j.id == id)?;
+        let drained = core::mem::take(&mut job.output);
+        Some((drained, job.exit_code))
+    }
+
+    /// Queues input text for `run_send(id, text)`.
+    pub fn send_input(&mut self, id: u64, text: String) -> bool {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && j.exit_code.is_none()) {
+            job.stdin_queue.push(text);
+            return true;
+        }
+        false
+    }
+
+    /// Marks an ejected job completed with `exit_code`.
+    #[allow(dead_code)]
+    pub fn mark_done(&mut self, id: u64, exit_code: i32) -> bool {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.exit_code = Some(exit_code);
+            return true;
+        }
+        false
+    }
+
+    /// Lists all active and recently completed ejected jobs.
+    pub fn list(&self) -> &[EjectedJob] {
+        &self.jobs
+    }
+}
+
+const COMPLETION_COMMANDS: &[&str] = &[
+    "/clear", "/git", "/help", "/job", "/jobs", "/model", "/send", "basename", "cat", "cd", "cp",
+    "cut", "dirname", "echo", "env", "exit", "export", "git", "grep", "head", "ls", "mkdir", "mv",
+    "pwd", "rm", "sort", "tail", "touch", "tr", "uniq", "wc",
+];
+
+/// Computes deterministic completion candidates for the token at the end of `prompt`.
+pub fn complete_input(prompt: &str, dir_entries: &[String]) -> Vec<String> {
+    let trimmed_start = prompt.trim_start();
+    if trimmed_start.is_empty() {
+        return Vec::new();
+    }
+    let has_space = trimmed_start.contains(' ');
+    let token = trimmed_start
+        .rsplit(|c: char| c.is_ascii_whitespace())
+        .next()
+        .unwrap_or("");
+    if token.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !has_space {
+        for &cmd in COMPLETION_COMMANDS {
+            if cmd.starts_with(token) && cmd != token {
+                out.push(cmd.to_string());
+            }
+        }
+    }
+    for entry in dir_entries {
+        if entry != ".." && entry.starts_with(token) && entry != token {
+            out.push(entry.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_osc_sideband_frame_parsing() {
+        let mut buf = b"hello_world\npartial\x1b]777;kabibi;done;7;42;/my/dir_with_underscores\x07\n"
+            .to_vec();
+        let mut lines = Vec::new();
+        let res = drain_complete_lines(&mut buf, "\x1b]777;kabibi;done;7;", &mut lines);
+        assert_eq!(res, Some((42, Some(String::from("/my/dir_with_underscores")))));
+        assert_eq!(lines, vec![String::from("hello_world"), String::from("partial")]);
+    }
+
+    #[test]
+    fn test_complete_input_commands_and_files() {
+        let files = vec![
+            String::from(".."),
+            String::from("Cargo.toml"),
+            String::from("src"),
+        ];
+        assert_eq!(complete_input("ec", &files), vec![String::from("echo")]);
+        assert_eq!(
+            complete_input("cat Car", &files),
+            vec![String::from("Cargo.toml")]
+        );
+        assert_eq!(
+            complete_input("/jo", &files),
+            vec![String::from("/job"), String::from("/jobs")]
+        );
+    }
+
+    #[test]
+    fn test_job_table_eject_read_send_and_done() {
+        let mut table = JobTable::new();
+        let id = table.eject(
+            String::from("sleep 10"),
+            String::from("/work"),
+            vec![String::from("started")],
+        );
+        assert_eq!(id, 1);
+        assert!(table.send_input(id, String::from("ping\n")));
+        assert!(table.push_output(id, vec![String::from("pong")]));
+
+        let (lines, status) = table.read_output(id).expect("job exists");
+        assert_eq!(lines, vec![String::from("started"), String::from("pong")]);
+        assert_eq!(status, None);
+
+        assert!(table.mark_done(id, 0));
+        assert!(!table.send_input(id, String::from("late\n")));
+        let (lines2, status2) = table.read_output(id).expect("job exists");
+        assert!(lines2.is_empty());
+        assert_eq!(status2, Some(0));
     }
 }

@@ -32,6 +32,7 @@ pub struct OsString {
 
 /// Borrowed OS string slice.
 #[repr(transparent)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OsStr {
     inner: [u8],
 }
@@ -72,6 +73,16 @@ impl OsString {
         self.inner.as_slice()
     }
 
+    /// Returns the underlying encoded bytes of this OS string.
+    pub fn as_encoded_bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    /// Consumes the `OsString`, returning its underlying encoded bytes.
+    pub fn into_encoded_bytes(self) -> Vec<u8> {
+        self.into_vec()
+    }
+
     /// Converts a wide UTF-16 vector into a platform `OsString` on Windows.
     #[cfg(windows)]
     pub fn from_wide(vec: Vec<u16>) -> Self {
@@ -87,16 +98,85 @@ impl Default for OsString {
     }
 }
 
+impl core::ops::Deref for OsString {
+    type Target = OsStr;
+
+    fn deref(&self) -> &OsStr {
+        self.as_os_str()
+    }
+}
+
+impl From<crate::path::PathBuf> for OsString {
+    fn from(p: crate::path::PathBuf) -> Self {
+        p.into_os_string()
+    }
+}
+
 impl AsRef<OsStr> for OsString {
     fn as_ref(&self) -> &OsStr {
         self.as_os_str()
     }
 }
 
+impl AsRef<OsStr> for OsStr {
+    fn as_ref(&self) -> &OsStr {
+        self
+    }
+}
+
+impl AsRef<OsStr> for str {
+    fn as_ref(&self) -> &OsStr {
+        // SAFETY: `OsStr` is `#[repr(transparent)]` over `[u8]`.
+        unsafe { &*(self.as_bytes() as *const [u8] as *const OsStr) }
+    }
+}
+
+impl AsRef<OsStr> for String {
+    fn as_ref(&self) -> &OsStr {
+        self.as_str().as_ref()
+    }
+}
+
+impl From<String> for OsString {
+    fn from(s: String) -> Self {
+        Self::from_vec(s.into_bytes())
+    }
+}
+
+impl From<&str> for OsString {
+    fn from(s: &str) -> Self {
+        Self::from_vec(s.as_bytes().to_vec())
+    }
+}
+
+impl core::borrow::Borrow<OsStr> for OsString {
+    fn borrow(&self) -> &OsStr {
+        self.as_os_str()
+    }
+}
+
+impl alloc::borrow::ToOwned for OsStr {
+    type Owned = OsString;
+
+    fn to_owned(&self) -> OsString {
+        OsStr::to_owned(self)
+    }
+}
+
 impl OsStr {
+    /// Directly wraps a string slice as an [`OsStr`] slice.
+    pub fn new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &OsStr {
+        s.as_ref()
+    }
+
     /// Returns the underlying bytes of this OS string.
     pub fn as_bytes(&self) -> &[u8] {
         &self.inner
+    }
+
+    /// Yields a `&str` slice if this [`OsStr`] is valid UTF-8.
+    pub fn to_str(&self) -> Option<&str> {
+        core::str::from_utf8(&self.inner).ok()
     }
 
     /// Returns `true` if this OS string is empty.
@@ -114,8 +194,7 @@ impl OsStr {
         String::from_utf8_lossy(self.as_bytes())
     }
 
-    /// Returns the underlying WTF-8 bytes for Windows interop.
-    #[cfg(windows)]
+    /// Returns the underlying encoded bytes of this OS string.
     pub fn as_encoded_bytes(&self) -> &[u8] {
         self.as_bytes()
     }

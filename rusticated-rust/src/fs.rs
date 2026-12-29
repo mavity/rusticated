@@ -314,7 +314,7 @@ impl Permissions {
 // --- WASM Metadata ---
 
 #[cfg(target_family = "wasm")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 /// Metadata payload returned by the WASM host for a path stat request.
 pub struct Metadata {
     pub(crate) stat: crate::abi::AbiStat,
@@ -418,6 +418,25 @@ impl Metadata {
             mode: self.stat.mode,
         }
     }
+
+    /// Returns the file type for this metadata.
+    pub fn file_type(&self) -> FileType {
+        FileType {
+            is_dir: self.is_dir(),
+            is_file: self.is_file(),
+            is_symlink: self.is_symlink(),
+        }
+    }
+
+    /// Returns the last modification time as a `SystemTime`.
+    pub fn modified(&self) -> io::Result<crate::time::SystemTime> {
+        Ok(crate::time::SystemTime(self.stat.modified_ns.max(0) as u64))
+    }
+
+    /// Returns the creation time as a `SystemTime`.
+    pub fn created(&self) -> io::Result<crate::time::SystemTime> {
+        Ok(crate::time::SystemTime(self.stat.created_ns.max(0) as u64))
+    }
 }
 
 // --- File Type ---
@@ -450,6 +469,7 @@ impl FileType {
 // --- DirEntry ---
 
 /// Directory entry returned by `ReadDir` iteration.
+#[derive(Debug)]
 pub struct DirEntry {
     /// The directory entry name.
     pub name: String,
@@ -755,6 +775,7 @@ impl OpenOptions {
 // --- File ---
 
 /// Represents an open filesystem handle.
+#[derive(Debug)]
 pub struct File {
     pub(crate) handle: u64,
 }
@@ -955,7 +976,14 @@ impl File {
         }
         #[cfg(target_family = "windows")]
         {
-            false // TODO
+            #[link(name = "kernel32", kind = "raw-dylib")]
+            unsafe extern "system" {
+                fn GetConsoleMode(hConsoleHandle: usize, lpMode: *mut u32) -> i32;
+            }
+            let mut mode = 0u32;
+            // SAFETY: `self.handle` is a valid Windows handle or invalid handle sentinel;
+            // `GetConsoleMode` returns 0 for non-console/invalid handles.
+            unsafe { GetConsoleMode(self.handle as usize, &mut mode) != 0 }
         }
         #[cfg(not(any(target_family = "unix", target_family = "windows")))]
         {
@@ -1105,38 +1133,43 @@ pub async fn read_dir<P: AsRef<str>>(path: P) -> io::Result<ReadDir> {
 
         unsafe { crate::abi::imports::handle_close(handle) };
 
-        // Format is null-separated UTF-8 strings
+        // Format is `[kind: u8][name UTF-8][0]` (matching `mohabbat/pal/windows/fs_ops.zig`).
         let mut entries = Vec::new();
         let base_path = path.as_ref();
         let mut start = 0;
-        for (i, &b) in all_bytes.iter().enumerate() {
-            if b == 0 {
-                if start < i {
-                    let name = String::from_utf8_lossy(&all_bytes[start..i]).into_owned();
-                    let full_path = if base_path.is_empty() || base_path == "." {
-                        name.clone()
-                    } else if base_path.ends_with('/') || base_path.ends_with('\\') {
-                        format!("{}{}", base_path, name)
-                    } else {
-                        format!("{}/{}", base_path, name)
-                    };
-                    let md = metadata(&full_path).await.ok();
-                    entries.push(DirEntry { name, metadata: md });
-                }
-                start = i + 1;
-            }
-        }
-        if start < all_bytes.len() {
-            let name = String::from_utf8_lossy(&all_bytes[start..]).into_owned();
-            let full_path = if base_path.is_empty() || base_path == "." {
-                name.clone()
-            } else if base_path.ends_with('/') || base_path.ends_with('\\') {
-                format!("{}{}", base_path, name)
-            } else {
-                format!("{}/{}", base_path, name)
+        while start < all_bytes.len() {
+            let kind = all_bytes[start];
+            let name_start = if kind <= 6 { start + 1 } else { start };
+            let nul_rel = all_bytes[name_start..].iter().position(|&b| b == 0);
+            let name_end = match nul_rel {
+                Some(rel) => name_start + rel,
+                None => all_bytes.len(),
             };
-            let md = metadata(&full_path).await.ok();
-            entries.push(DirEntry { name, metadata: md });
+            if name_start < name_end {
+                let name = String::from_utf8_lossy(&all_bytes[name_start..name_end]).into_owned();
+                let full_path = if base_path.is_empty() || base_path == "." {
+                    name.clone()
+                } else if base_path.ends_with('/') || base_path.ends_with('\\') {
+                    format!("{}{}", base_path, name)
+                } else {
+                    format!("{}/{}", base_path, name)
+                };
+                let md = metadata(&full_path).await.ok().or_else(|| {
+                    if kind <= 6 {
+                        let mut stat = crate::abi::AbiStat::default();
+                        stat.kind = kind as u32;
+                        Some(Metadata { stat })
+                    } else {
+                        None
+                    }
+                });
+                entries.push(DirEntry { name, metadata: md });
+            }
+            start = if nul_rel.is_some() {
+                name_end + 1
+            } else {
+                all_bytes.len()
+            };
         }
         Ok(ReadDir { entries, pos: 0 })
     }

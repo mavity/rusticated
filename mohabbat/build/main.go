@@ -319,11 +319,9 @@ func Build(opts Options) (string, error) {
 		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
 	}()
 
-	compileWg.Add(1)
-	go func() {
-		defer compileWg.Done()
-		nodeWasmPath, nodeWasmErr = buildNodeWasm(repoRoot, componentsDir, verbose)
-	}()
+	// Unified ddlj.wasm (built by `zig build hourglass`) delivers both ARM64
+	// emulation and Node.js emulation, replacing the separate Boa node.wasm.
+	_ = buildNodeWasm
 
 	if runnerMode {
 		windowsRunnerExe = filepath.Join(workDir, "MohabbatWindowsRunner.exe")
@@ -566,6 +564,7 @@ func Build(opts Options) (string, error) {
 			PlatformWindowsAarch64: builtBins["platform-windows-aarch64"],
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
+			KwemuWasm:              filepath.Join(nextDir, "zig-out", "hourglass", "ddlj.wasm"),
 			NodeWasm:               nodeWasmPath,
 		}
 		if err := assembleRunner(windowsRunnerExe, runnerAssets, outputPath); err != nil {
@@ -609,7 +608,7 @@ func Build(opts Options) (string, error) {
 			RuntimeX86_64:          builtBins["runtime-x86_64"],
 			RuntimeAarch64:         builtBins["runtime-aarch64"],
 			BrainWasm:              brainWasmPath,
-			KwemuWasm:              filepath.Join(nextDir, "zig-out", "hourglass", "hourglass-wasm32.wasm"),
+			KwemuWasm:              filepath.Join(nextDir, "zig-out", "hourglass", "ddlj.wasm"),
 			NodeWasm:               nodeWasmPath,
 			NodeStarterJs:          filepath.Join(nextDir, "brot", "node", "starter.js"),
 			NodeZstdWasm:           nodeZstdWasmPath,

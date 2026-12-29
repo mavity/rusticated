@@ -19,6 +19,9 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 			return fmt.Errorf("apply boa overlay: %w", err)
 		}
 	}
+	if err := ApplyProjectRustastOverlays(ws, absProjectDir, verbose); err != nil {
+		return fmt.Errorf("apply rustast overlays: %w", err)
+	}
 	vlogf(verbose, "🍆  Building Rust project %s -> WASM\n", absProjectDir)
 
 	meta := GetBuildMetadata(ws)
@@ -32,7 +35,7 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 		"--config", "unstable.json-target-spec=true",
 		"--target", target,
 		"-Z", "unstable-options"}
-	if verbose {
+	if verbose && rustProjectHasFeature(absProjectDir, "verbose") {
 		args = append(args, "--features", "verbose")
 	}
 	cmd := rustCommand("cargo", args...)
@@ -66,7 +69,37 @@ func buildRustProjectWasm(ws, absProjectDir, outputWasm string, verbose bool) er
 	return nil
 }
 
+func rustProjectHasFeature(absProjectDir, feature string) bool {
+	data, err := os.ReadFile(filepath.Join(absProjectDir, "Cargo.toml"))
+	if err != nil {
+		return false
+	}
+	inFeatures := false
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inFeatures = line == "[features]"
+			continue
+		}
+		if !inFeatures {
+			continue
+		}
+		if eq := strings.IndexByte(line, '='); eq > 0 {
+			if strings.TrimSpace(line[:eq]) == feature {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isStaleSysrootCacheError(output string) bool {
+	if strings.Contains(output, "E0463") {
+		return true
+	}
 	if !strings.Contains(output, "E0152") && !strings.Contains(output, "E0460") {
 		return false
 	}

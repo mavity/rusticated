@@ -1,0 +1,9 @@
+[package]
+name = "filetime"
+version = "0.2.30"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "filetime"
+path = "src/lib.rs"

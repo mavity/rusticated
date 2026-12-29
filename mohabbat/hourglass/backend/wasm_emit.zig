@@ -29,6 +29,10 @@ const prove = @import("../jit/prove.zig");
 pub const EmitMode = enum(u8) {
     standalone = 0,
     vmctx = 1,
+    /// Ephemeral JIT module for `kw_host_jit_compile`: imports `"kwemu"."memory"`
+    /// and `"kwemu"."__indirect_function_table"`, installing `"f"` at `slot_idx`
+    /// via an active element segment.
+    kw_jit = 2,
 };
 
 pub const EmitOptions = struct {
@@ -38,6 +42,7 @@ pub const EmitOptions = struct {
     host_import_map: []const u32 = &.{},
     call_indirect_type_map: []const u32 = &.{},
     use_wasm_globals: bool = false,
+    slot_idx: u32 = 0,
 };
 
 const ValType = enum(u8) {
@@ -133,6 +138,13 @@ const WasmOp = struct {
     const i64_ge_s: u8 = 0x59;
     const i64_ge_u: u8 = 0x5A;
 
+    const f64_eq: u8 = 0x61;
+    const f64_ne: u8 = 0x62;
+    const f64_lt: u8 = 0x63;
+    const f64_gt: u8 = 0x64;
+    const f64_le: u8 = 0x65;
+    const f64_ge: u8 = 0x66;
+
     const i32_clz: u8 = 0x67;
     const i32_ctz: u8 = 0x68;
     const i32_popcnt: u8 = 0x69;
@@ -171,9 +183,21 @@ const WasmOp = struct {
     const i64_rotl: u8 = 0x89;
     const i64_rotr: u8 = 0x8A;
 
+    const f64_abs: u8 = 0x99;
+    const f64_neg: u8 = 0x9A;
+    const f64_sqrt: u8 = 0x9F;
+    const f64_add: u8 = 0xA0;
+    const f64_sub: u8 = 0xA1;
+    const f64_mul: u8 = 0xA2;
+    const f64_div: u8 = 0xA3;
+
     const i32_wrap_i64: u8 = 0xA7;
     const i64_extend_i32_s: u8 = 0xAC;
     const i64_extend_i32_u: u8 = 0xAD;
+    const f64_convert_i32_s: u8 = 0xB7;
+    const f64_convert_i64_s: u8 = 0xB9;
+    const i64_reinterpret_f64: u8 = 0xBD;
+    const f64_reinterpret_i64: u8 = 0xBF;
     const i32_extend8_s: u8 = 0xC0;
     const i32_extend16_s: u8 = 0xC1;
     const i64_extend8_s: u8 = 0xC2;
@@ -266,6 +290,7 @@ pub fn canEmitWasm(f: *const func_mod.SrkFunc, mode: EmitMode) bool {
             .const_i64,
             .const_f32,
             .const_f64,
+            .const_dyn,
             .func_addr,
             .local_get,
             .local_set,
@@ -313,6 +338,10 @@ pub fn canEmitWasm(f: *const func_mod.SrkFunc, mode: EmitMode) bool {
             .fcvt_to_uint,
             .fcvt_to_sint_sat,
             .fcvt_to_uint_sat,
+            .box_i32,
+            .unbox_i32,
+            .box_f64,
+            .unbox_f64,
             .icmp_eq,
             .icmp_ne,
             .icmp_slt,
@@ -355,7 +384,7 @@ pub fn canEmitWasm(f: *const func_mod.SrkFunc, mode: EmitMode) bool {
             .trap,
             .ret,
             => true,
-            .tlb_load, .tlb_store => mode == .vmctx,
+            .tlb_load, .tlb_store => mode == .vmctx or mode == .kw_jit,
             else => false,
         };
         if (!ok) return false;
@@ -435,7 +464,8 @@ pub fn emitWasmModule(
         _ = ssa_promote.eliminateDeadCode(arena, f);
     }
 
-    var uses_mem = (opts.mode == .vmctx);
+    const is_vmctx = (opts.mode == .vmctx or opts.mode == .kw_jit);
+    var uses_mem = is_vmctx;
     var uses_tlb = false;
     for (f.insts.items) |inst| {
         switch (inst.op) {
@@ -486,7 +516,7 @@ pub fn emitWasmModule(
     defer param_types.deinit(arena);
 
     var next_local: u32 = 0;
-    if (opts.mode == .vmctx) {
+    if (is_vmctx) {
         // Uniform ABI: (vm_ctx: i32, args_ptr: i32) -> i64
         if (!param_types.append(arena, .i32) or !param_types.append(arena, .i32)) return .out_of_memory;
         next_local = 2;
@@ -508,8 +538,8 @@ pub fn emitWasmModule(
     // Allocate mutable WASM local slots (`local_get`/`local_set`).
     // Infer each local's type from its first `local_get`/`local_set` (default i64 in vmctx, i32 in standalone).
     for (0..n_locals) |k| {
-        var lty: ValType = if (opts.mode == .vmctx) .i64 else .i32;
-        if (opts.mode == .standalone and k < param_types.items.len) {
+        var lty: ValType = if (is_vmctx) .i64 else .i32;
+        if (!is_vmctx and k < param_types.items.len) {
             lty = param_types.items[k];
         } else {
             for (f.insts.items) |inst| {
@@ -573,7 +603,7 @@ pub fn emitWasmModule(
     for (param_types.items) |pt| {
         if (!sec_buf.emitU8(arena, @intFromEnum(pt))) return .out_of_memory;
     }
-    if (opts.mode == .vmctx) {
+    if (is_vmctx) {
         if (!emitUleb32(&sec_buf, arena, 1) or !sec_buf.emitU8(arena, @intFromEnum(ValType.i64))) return .out_of_memory;
     } else if (f.result_type == .void) {
         if (!emitUleb32(&sec_buf, arena, 0)) return .out_of_memory;
@@ -587,21 +617,30 @@ pub fn emitWasmModule(
     }
     if (!emitSection(out, arena, .type_sec, sec_buf.bytes.items)) return .out_of_memory;
 
-    // 3. Import section (`env.memory`, plus optional `env.tlb_fill_slow`)
+    // 3. Import section (`env.memory` or `kwemu.{memory,__indirect_function_table}`, plus optional `env.tlb_fill_slow`)
     const func_idx_self: u32 = if (uses_tlb) 1 else 0;
-    if (uses_mem or uses_tlb) {
+    if (uses_mem or uses_tlb or opts.mode == .kw_jit) {
         sec_buf.bytes.clearRetainingCapacity();
-        const imp_count: u32 = (if (uses_mem) @as(u32, 1) else 0) + (if (uses_tlb) @as(u32, 1) else 0);
+        const imp_ns: []const u8 = if (opts.mode == .kw_jit) "kwemu" else "env";
+        const imp_count: u32 = (if (uses_mem) @as(u32, 1) else 0) + (if (opts.mode == .kw_jit) @as(u32, 1) else 0) + (if (uses_tlb) @as(u32, 1) else 0);
         if (!emitUleb32(&sec_buf, arena, imp_count)) return .out_of_memory;
         if (uses_mem) {
-            if (!emitName(&sec_buf, arena, "env")) return .out_of_memory;
+            if (!emitName(&sec_buf, arena, imp_ns)) return .out_of_memory;
             if (!emitName(&sec_buf, arena, "memory")) return .out_of_memory;
             if (!sec_buf.emitU8(arena, 0x02)) return .out_of_memory; // mem import
             if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // limits: min only
             if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // min 1 page
         }
+        if (opts.mode == .kw_jit) {
+            if (!emitName(&sec_buf, arena, "kwemu")) return .out_of_memory;
+            if (!emitName(&sec_buf, arena, "__indirect_function_table")) return .out_of_memory;
+            if (!sec_buf.emitU8(arena, 0x01)) return .out_of_memory; // table import
+            if (!sec_buf.emitU8(arena, 0x70)) return .out_of_memory; // funcref
+            if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // limits: min only
+            if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // min 1 elem
+        }
         if (uses_tlb) {
-            if (!emitName(&sec_buf, arena, "env")) return .out_of_memory;
+            if (!emitName(&sec_buf, arena, imp_ns)) return .out_of_memory;
             if (!emitName(&sec_buf, arena, "tlb_fill_slow")) return .out_of_memory;
             if (!sec_buf.emitU8(arena, 0x00) or !emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // func of type 1
         }
@@ -619,6 +658,18 @@ pub fn emitWasmModule(
     if (!emitName(&sec_buf, arena, "f")) return .out_of_memory;
     if (!sec_buf.emitU8(arena, 0x00) or !emitUleb32(&sec_buf, arena, func_idx_self)) return .out_of_memory;
     if (!emitSection(out, arena, .export_sec, sec_buf.bytes.items)) return .out_of_memory;
+
+    // 5b. Element section (`.kw_jit` only): install `func_idx_self` into `__indirect_function_table[slot_idx]`.
+    if (opts.mode == .kw_jit) {
+        sec_buf.bytes.clearRetainingCapacity();
+        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // 1 elem segment
+        if (!sec_buf.emitU8(arena, 0x00)) return .out_of_memory; // active, table 0
+        if (!sec_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&sec_buf, arena, @intCast(opts.slot_idx))) return .out_of_memory;
+        if (!sec_buf.emitU8(arena, WasmOp.end)) return .out_of_memory;
+        if (!emitUleb32(&sec_buf, arena, 1)) return .out_of_memory; // 1 func index
+        if (!emitUleb32(&sec_buf, arena, func_idx_self)) return .out_of_memory;
+        if (!emitSection(out, arena, .elem_sec, sec_buf.bytes.items)) return .out_of_memory;
+    }
 
     // 6. Code section: build function body into `body_buf`.
     var body_buf: codebuf.CodeBuf = .{};
@@ -649,7 +700,7 @@ pub fn emitWasmModule(
 
     // Prologue: bind entry parameters into mutable locals (and SSA block params in vmctx mode).
     const b0 = f.blocks.items[0];
-    if (opts.mode == .vmctx) {
+    if (is_vmctx) {
         for (0..f.param_count) |p| {
             // Load 64-bit arg from `[args_ptr + p*8]`.
             if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 1)) return .out_of_memory;
@@ -706,7 +757,7 @@ pub fn emitWasmModule(
             switch (inst.op) {
                 .nop, .block_param => {},
                 .safepoint_poll => {
-                    if (opts.mode == .vmctx) {
+                    if (is_vmctx) {
                         // Decrement `VmCtx.safepoint_countdown` ([vm_ctx + 40]); if <= 0,
                         // store resume `srk_inst_idx` at `[vm_ctx + 56]`, set `trap_code = suspended` (18)
                         // at `[vm_ctx + 104]`, and return 0 so the host/interpreter suspends cleanly.
@@ -745,7 +796,7 @@ pub fn emitWasmModule(
                     }
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
                 },
-                .const_i64 => {
+                .const_i64, .const_dyn => {
                     const v64: i64 = @bitCast(f.const_u64.items[inst.aux]);
                     if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, v64)) return .out_of_memory;
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
@@ -757,6 +808,29 @@ pub fn emitWasmModule(
                 .const_f64 => {
                     const v64: u64 = f.const_u64.items[inst.aux];
                     if (!body_buf.emitU8(arena, WasmOp.f64_const) or !body_buf.emitU64(arena, v64)) return .out_of_memory;
+                    if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
+                },
+                .box_i32 => {
+                    // (0xFFFB << 48) | zext(i32)
+                    if (!body_buf.emitU8(arena, WasmOp.i64_const) or !emitSleb64(&body_buf, arena, @bitCast(@as(u64, 0xFFFB_0000_0000_0000)))) return .out_of_memory;
+                    if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i32)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_extend_i32_u)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_or)) return .out_of_memory;
+                    if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
+                },
+                .unbox_i32 => {
+                    if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i64)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i32_wrap_i64)) return .out_of_memory;
+                    if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
+                },
+                .box_f64 => {
+                    if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .f64)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.i64_reinterpret_f64)) return .out_of_memory;
+                    if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
+                },
+                .unbox_f64 => {
+                    if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i64)) return .out_of_memory;
+                    if (!body_buf.emitU8(arena, WasmOp.f64_reinterpret_i64)) return .out_of_memory;
                     if (dst_loc != 0xFFFF_FFFF and !emitSetLocal(&body_buf, arena, dst_loc)) return .out_of_memory;
                 },
                 .local_get => {
@@ -1323,7 +1397,7 @@ pub fn emitWasmModule(
                     }
                 },
                 .trap => {
-                    if (opts.mode == .vmctx) {
+                    if (is_vmctx) {
                         // Store `VmError.unreachable_trap` (7) at `[vm_ctx + 104]` and return 0.
                         if (!body_buf.emitU8(arena, WasmOp.local_get) or !emitUleb32(&body_buf, arena, 0)) return .out_of_memory;
                         if (!body_buf.emitU8(arena, WasmOp.i32_const) or !emitSleb32(&body_buf, arena, @intFromEnum(errors.VmError.unreachable_trap))) return .out_of_memory;
@@ -1335,7 +1409,7 @@ pub fn emitWasmModule(
                     }
                 },
                 .ret => {
-                    if (opts.mode == .vmctx) {
+                    if (is_vmctx) {
                         if (!inst.arg0.isNone()) {
                             if (!emitGetVal(&body_buf, arena, f, &lmap, inst.arg0, .i64)) return .out_of_memory;
                         } else {

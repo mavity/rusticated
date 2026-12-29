@@ -1,7 +1,11 @@
-//! Freestanding wasm32 entrypoint for the Hourglass Target Backend and
-//! drop-in `kwemu.wasm` replacement (`export fn run() i32`) running unmodified
-//! AArch64 Linux ELF64 binaries inside browser & Node.js hosts with zero JSPI
-//! and zero Asyncify.
+//! Freestanding wasm32 entrypoint for the unified Hourglass DDLJ WASM runtime
+//! (`ddlj.wasm`, `export fn run() i32`).
+//!
+//! Shares one SRK + Cold Interpreter + DDLJ WASM Emitter (`wasm_emit.zig`) core
+//! to deliver both:
+//! - AArch64 Linux ELF64 emulation (`LinuxGuest` + `Sv48Mmu` + `SoftTlb`), and
+//! - Node.js / JS / TypeScript emulation (`NodeGuest` + `JsRuntime` + `GcHeap`)
+//! inside browser and Node.js hosts with zero JSPI, zero Asyncify, and zero WASI.
 
 const std = @import("std");
 const pal_abi = @import("pal_abi");
@@ -15,7 +19,7 @@ var wasm_heap_offset: usize = 0;
 fn wasmBackingAlloc(_: ?*anyopaque, size: usize, align_bytes: usize) ?[*]u8 {
     const base = @intFromPtr(&wasm_scratch_heap);
     const cur = base + wasm_heap_offset;
-    const aligned = @import("std").mem.alignForward(usize, cur, @max(align_bytes, 16));
+    const aligned = std.mem.alignForward(usize, cur, @max(align_bytes, 16));
     const next_off = (aligned - base) + size;
     if (next_off > wasm_scratch_heap.len) return null;
     wasm_heap_offset = next_off;
@@ -108,6 +112,45 @@ export fn hourglass_wasm_emit_factorial() i32 {
     return @intCast(out.bytes.items.len);
 }
 
+/// Compiles a JS/TS numeric function into SRK and emits a Core 2.0 WASM module
+/// via the shared DDLJ `wasm_emit.zig` pipeline into `emitted_wasm_buf`.
+export fn ddlj_wasm_emit_js() i32 {
+    if (!build_options.enable_wasm_jit) return 0;
+    wasm_heap_offset = 0;
+    var arena = hg.arena.PalArena.init(.{
+        .ctx = null,
+        .alloc_fn = wasmBackingAlloc,
+        .free_fn = wasmBackingFree,
+    });
+    defer arena.deinit();
+
+    var atoms = hg.js_atom.AtomTable.init(&arena);
+    defer atoms.deinit();
+    var f: hg.srk_func.SrkFunc = .{};
+    defer f.deinit(&arena);
+
+    const ts_src =
+        \\export function sumTo(n: number): number {
+        \\  let acc: number = 0;
+        \\  for (let i: number = 1; i <= n; i = i + 1) {
+        \\    acc = acc + i;
+        \\  }
+        \\  return acc;
+        \\}
+    ;
+    var p = hg.js_parser.Parser.init(&arena, &atoms, ts_src, &f);
+    defer p.deinit();
+    if (p.compileFunction() != .none) return -50;
+
+    var out: hg.codebuf.CodeBuf = .{};
+    defer out.deinit(&arena);
+    const err = hg.wasm_emit.emitWasmModule(&arena, &f, .{ .mode = .standalone }, &out);
+    if (err != .none) return -100 - @as(i32, @intFromEnum(err));
+    if (out.bytes.items.len > emitted_wasm_buf.len) return -200;
+    @memcpy(emitted_wasm_buf[0..out.bytes.items.len], out.bytes.items);
+    return @intCast(out.bytes.items.len);
+}
+
 var jit_arm64_globals: [hg.arm64_translate.CpuSlots.TOTAL_SLOTS]u64 = @splat(0);
 var jit_arm64_ctx: hg.context.VmCtx = .{ .scratch = undefined };
 
@@ -136,10 +179,6 @@ export fn hourglass_wasm_emit_arm64_loop() i32 {
     });
     defer arena.deinit();
 
-    // Real AArch64 loop:
-    //   0x00: add  x0, x0, x1   (0x8B010000)
-    //   0x04: sub  x1, x1, #1   (0xD1000421)
-    //   0x08: cbnz x1, -8       (0xB5FFFFC1)
     const insns = [_]u32{ 0x8B01_0000, 0xD100_0421, 0xB5FF_FFC1 };
     var phys = hg.sv48_mmu.PhysAlloc.init(wasm_pal.WasmLinearAlloc.vtable(), 4 * 1024 * 1024) orelse return -10;
     defer phys.deinit();
@@ -168,7 +207,7 @@ export fn hourglass_wasm_emit_arm64_loop() i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Stackless Async AArch64 ELF64 Emulator (`export fn run() i32`)
+// Unified Stackless Async AArch64 ELF64 + Node.js/JS Emulator (`export fn run() i32`)
 // ---------------------------------------------------------------------------
 
 const RunnerState = enum(u8) {
@@ -177,25 +216,25 @@ const RunnerState = enum(u8) {
     reading_elf = 2,
     opening_interp = 3,
     reading_interp = 4,
-    running = 5,
-    exited = 6,
+    running_arm64 = 5,
+    running_node = 6,
+    exited = 7,
 };
 
 var g_state: RunnerState = .uninit;
 var g_arena: hg.arena.PalArena = undefined;
-var g_guest: ?*hg.linux_abi.LinuxGuest = null;
+var g_arm64_guest: ?*hg.linux_abi.LinuxGuest = null;
+var g_node_guest: ?*hg.js_node_host.NodeGuest = null;
 var g_ov: pal_abi.Overlapped = .{};
 var g_file_h: u64 = 0;
 var g_elf_buf: hg.arena.PalVec(u8) = .{};
 var g_interp_buf: hg.arena.PalVec(u8) = .{};
 var g_chunk: [16384]u8 = undefined;
-var g_args_raw: [8192]u8 = undefined;
-var g_args_len: usize = 0;
-var g_env_raw: [8192]u8 = undefined;
-var g_env_len: usize = 0;
-var g_argv: [64][]const u8 = undefined;
+var g_args_buf: []u8 = &.{};
+var g_env_buf: []u8 = &.{};
+var g_argv: [128][]const u8 = undefined;
 var g_argv_len: usize = 0;
-var g_envp: [64][]const u8 = undefined;
+var g_envp: [128][]const u8 = undefined;
 var g_envp_len: usize = 0;
 var g_interp_path: [256]u8 = @splat(0);
 var g_exit_code: i32 = 0;
@@ -214,6 +253,39 @@ fn parseNulList(raw: []const u8, out: [][]const u8) usize {
     return n;
 }
 
+fn pathBasename(p: []const u8) []const u8 {
+    var i = p.len;
+    while (i > 0) {
+        i -= 1;
+        if (p[i] == '/' or p[i] == '\\') return p[i + 1 ..];
+    }
+    return p;
+}
+
+fn isSelfModuleName(arg0: []const u8) bool {
+    const b = pathBasename(arg0);
+    return std.mem.eql(u8, b, "ddlj.wasm") or
+        std.mem.eql(u8, b, "kwemu.wasm") or
+        std.mem.eql(u8, b, "hourglass-wasm32.wasm");
+}
+
+fn isNodeCommandName(arg0: []const u8) bool {
+    const b = pathBasename(arg0);
+    return std.mem.eql(u8, b, "node") or
+        std.mem.eql(u8, b, "node.wasm") or
+        std.mem.eql(u8, b, "node.exe") or
+        std.mem.eql(u8, b, "npm") or
+        std.mem.eql(u8, b, "npx");
+}
+
+fn isJsSourcePath(p: []const u8) bool {
+    return std.mem.endsWith(u8, p, ".js") or
+        std.mem.endsWith(u8, p, ".mjs") or
+        std.mem.endsWith(u8, p, ".cjs") or
+        std.mem.endsWith(u8, p, ".ts") or
+        std.mem.endsWith(u8, p, ".mts");
+}
+
 fn finishAndExit(code: i32) i32 {
     g_exit_code = code;
     g_state = .exited;
@@ -221,11 +293,58 @@ fn finishAndExit(code: i32) i32 {
     return code;
 }
 
-fn startGuest() i32 {
+const WasmJitFn = *const fn (*hg.context.VmCtx, [*]const u64) callconv(.c) u64;
+
+fn makeWasmJitStub(comptime id: usize) WasmJitFn {
+    return struct {
+        fn stub(_: *hg.context.VmCtx, _: [*]const u64) callconv(.c) u64 {
+            return id;
+        }
+    }.stub;
+}
+
+const WASM_JIT_SLOT_COUNT = 64;
+const wasm_jit_stubs: [WASM_JIT_SLOT_COUNT]WasmJitFn = blk: {
+    var arr: [WASM_JIT_SLOT_COUNT]WasmJitFn = undefined;
+    for (0..WASM_JIT_SLOT_COUNT) |i| {
+        arr[i] = makeWasmJitStub(i);
+    }
+    break :blk arr;
+};
+var wasm_jit_next_slot: usize = 0;
+
+fn wasmJitCompile(f: *const hg.srk_func.SrkFunc) usize {
+    if (!build_options.enable_wasm_jit) return 0;
+    if (wasm_pal.env.kw_host_jit_caps() == 0) return 0;
+    if (wasm_jit_next_slot >= WASM_JIT_SLOT_COUNT) return 0;
+    // Only tier-up functions that don't require `tlb_fill_slow` import (pure/globals/linear-memory hot loops).
+    for (f.insts.items) |inst| {
+        switch (inst.op) {
+            .tlb_load, .tlb_store, .call_host, .call, .call_indirect => return 0,
+            else => {},
+        }
+    }
+    const slot_idx: usize = @intFromPtr(wasm_jit_stubs[wasm_jit_next_slot]);
+    var out: hg.codebuf.CodeBuf = .{};
+    defer out.deinit(&g_arena);
+    const err = hg.wasm_emit.emitWasmModule(&g_arena, @constCast(f), .{
+        .mode = .kw_jit,
+        .slot_idx = @truncate(slot_idx),
+    }, &out);
+    if (err != .none) return 0;
+    if (wasm_pal.env.kw_host_jit_compile(out.bytes.items.ptr, @truncate(out.bytes.items.len), @truncate(slot_idx), 0) != 0) {
+        return 0;
+    }
+    wasm_jit_next_slot += 1;
+    return slot_idx;
+}
+
+fn startArm64Guest() i32 {
     const guest = g_arena.create(hg.linux_abi.LinuxGuest) orelse return finishAndExit(126);
     const initialized = hg.linux_abi.LinuxGuest.init(&g_arena, wasm_pal.WasmLinearAlloc.vtable(), 16 * 1024 * 1024) orelse return finishAndExit(126);
     guest.* = initialized;
     guest.abi = &wasm_pal.table;
+    guest.wasm_jit_compile_fn = &wasmJitCompile;
     guest.fds[0] = .{ .kind = .pal_file, .host_fd = 0 };
     guest.fds[1] = .{ .kind = .pal_file, .host_fd = 1 };
     guest.fds[2] = .{ .kind = .pal_file, .host_fd = 2 };
@@ -234,40 +353,72 @@ fn startGuest() i32 {
     if (guest.loadElfWithInterp(g_elf_buf.items, interp, g_argv[0..g_argv_len], g_envp[0..g_envp_len]) != .none) {
         return finishAndExit(126);
     }
-    g_guest = guest;
-    g_state = .running;
+    g_arm64_guest = guest;
+    g_state = .running_arm64;
     return -1;
 }
 
-/// Rusticated stackless async entrypoint (drop-in replacement for `kwemu.wasm`).
+fn startNodeGuest() i32 {
+    const guest = hg.js_node_host.NodeGuest.init(&g_arena, &wasm_pal.table, wasm_pal.WasmLinearAlloc.vtable(), 8 * 1024 * 1024) orelse return finishAndExit(126);
+    guest.start(g_argv[0..g_argv_len], g_envp[0..g_envp_len]);
+    g_node_guest = guest;
+    if (guest.exited) return finishAndExit(guest.exit_code);
+    g_state = .running_node;
+    return -1;
+}
+
+/// Rusticated stackless async entrypoint for `ddlj.wasm` (unified ARM64 + Node.js).
 /// Returns `-1` when parked on pending async `Overlapped` I/O, or `>= 0` on exit.
 export fn run() i32 {
     if (g_state == .exited) return g_exit_code;
 
     if (g_state == .uninit) {
         g_arena = hg.arena.PalArena.init(wasm_pal.WasmLinearAlloc.vtable());
-        const an = wasm_pal.env.get_args(&g_args_raw, g_args_raw.len);
-        g_args_len = if (an > 0) @min(@as(usize, @intCast(an)), g_args_raw.len) else 0;
-        const en = wasm_pal.env.get_env(&g_env_raw, g_env_raw.len);
-        g_env_len = if (en > 0) @min(@as(usize, @intCast(en)), g_env_raw.len) else 0;
 
-        var raw_argv: [64][]const u8 = undefined;
-        const raw_argc = parseNulList(g_args_raw[0..g_args_len], &raw_argv);
+        // Dynamically size args and env buffers (no fixed 8 KiB truncation).
+        const need_a = wasm_pal.env.get_args(null, 0);
+        const cap_a: usize = if (need_a > 0) @intCast(need_a + 16) else 8192;
+        g_args_buf = g_arena.allocSlice(u8, cap_a) orelse return finishAndExit(126);
+        const an = wasm_pal.env.get_args(g_args_buf.ptr, @truncate(g_args_buf.len));
+        const args_len: usize = if (an > 0) @min(@as(usize, @intCast(an)), g_args_buf.len) else 0;
+
+        const need_e = wasm_pal.env.get_env(null, 0);
+        const cap_e: usize = if (need_e > 0) @intCast(need_e + 16) else 8192;
+        g_env_buf = g_arena.allocSlice(u8, cap_e) orelse return finishAndExit(126);
+        const en = wasm_pal.env.get_env(g_env_buf.ptr, @truncate(g_env_buf.len));
+        const env_len: usize = if (en > 0) @min(@as(usize, @intCast(en)), g_env_buf.len) else 0;
+
+        var raw_argv: [128][]const u8 = undefined;
+        const raw_argc = parseNulList(g_args_buf[0..args_len], &raw_argv);
         if (raw_argc == 0) return finishAndExit(127);
 
-        // If invoked as `["kwemu.wasm", "<elf>", ...]`, skip argv[0].
         var start_idx: usize = 0;
-        if (raw_argc >= 2 and (std.mem.endsWith(u8, raw_argv[0], "kwemu.wasm") or std.mem.endsWith(u8, raw_argv[0], "hourglass-wasm32.wasm"))) {
+        if (raw_argc >= 2 and isSelfModuleName(raw_argv[0])) {
             start_idx = 1;
         }
         g_argv_len = raw_argc - start_idx;
         for (0..g_argv_len) |i| g_argv[i] = raw_argv[start_idx + i];
-        g_envp_len = parseNulList(g_env_raw[0..g_env_len], &g_envp);
+        g_envp_len = parseNulList(g_env_buf[0..env_len], &g_envp);
 
         const prog = g_argv[0];
-        g_ov = .{};
-        g_state = .opening_elf;
-        wasm_pal.env.path_open(&g_ov, prog.ptr, @truncate(prog.len), 0);
+        if (isNodeCommandName(prog)) {
+            const rc = startNodeGuest();
+            if (rc >= 0) return rc;
+        } else if (isJsSourcePath(prog)) {
+            // Shift argv right to prepend `"node"` so `NodeGuest` runs the script.
+            if (g_argv_len + 1 <= g_argv.len) {
+                var k = g_argv_len;
+                while (k > 0) : (k -= 1) g_argv[k] = g_argv[k - 1];
+                g_argv[0] = "node";
+                g_argv_len += 1;
+            }
+            const rc = startNodeGuest();
+            if (rc >= 0) return rc;
+        } else {
+            g_ov = .{};
+            g_state = .opening_elf;
+            wasm_pal.env.path_open(&g_ov, prog.ptr, @truncate(prog.len), 0);
+        }
     }
 
     var iter: u32 = 0;
@@ -301,7 +452,7 @@ export fn run() i32 {
                         g_state = .opening_interp;
                         wasm_pal.env.path_open(&g_ov, &g_interp_path, @truncate(cp), 0);
                     } else {
-                        const rc = startGuest();
+                        const rc = startArm64Guest();
                         if (rc >= 0) return rc;
                     }
                 }
@@ -327,18 +478,28 @@ export fn run() i32 {
                     wasm_pal.env.read(&g_ov, g_file_h, &g_chunk, g_chunk.len);
                 } else {
                     wasm_pal.env.handle_close(g_file_h);
-                    const rc = startGuest();
+                    const rc = startArm64Guest();
                     if (rc >= 0) return rc;
                 }
             },
-            .running => {
-                const guest = g_guest orelse return finishAndExit(126);
+            .running_arm64 => {
+                const guest = g_arm64_guest orelse return finishAndExit(126);
                 const st = guest.step(64);
                 switch (st) {
                     .yielded => {},
                     .suspended => return -1,
                     .exited => return finishAndExit(guest.exit_code),
                     .trapped => return finishAndExit(139),
+                }
+            },
+            .running_node => {
+                const guest = g_node_guest orelse return finishAndExit(126);
+                const st = guest.step(64);
+                switch (st) {
+                    .yielded => {},
+                    .suspended => return -1,
+                    .exited => return finishAndExit(guest.exit_code),
+                    .trapped => return finishAndExit(1),
                 }
             },
             .exited => return g_exit_code,

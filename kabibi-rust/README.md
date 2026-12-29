@@ -1,12 +1,12 @@
 # `kabibi-rust`
 
-Async Rust port of Kabibi targeting the custom async Rusticated sysroot (`rusticated-rust`) with `ratatui` (`default-features = false`), backed by Mohabbat Hourglass's in-engine Zig Bash frontend (`/bin/sh`) over strictly asynchronous `VirtualPipe` IPC.
+Async Rust port of Kabibi targeting the custom async Rusticated sysroot (`rusticated-rust`), rendered with the unified `ui::Host` + `ui::CellBuf` engine (no `ratatui`, no alternate screen), and backed by Mohabbat Hourglass's in-engine Zig Bash frontend (`/bin/sh`) over strictly asynchronous `VirtualPipe` IPC.
 
 ## Mandated Constraints
 
 - **Strictly asynchronous I/O:** No blocking `Read`/`Write`, no `block_on`, no busy-polling loops, no synchronous thread sleep, no Tokio, and no `reedline`.
 - **Entry & TTY loop (`src/main.rs`):** `fn main()` spawns `async_main()` via `std::spawn!(async_main())`, dispatches CLI/batch/piped modes (`src/cli.rs`), manages raw mode via `RawModeGuard` (`std::tty::enable_raw_mode` / `disable_raw_mode`), and races `size().next()`, `stdin().read(...)`, and live `/bin/sh` output (`src/shell.rs`) with `std::rt::select`.
-- **Rendering (`src/truant.rs`):** In-memory `ratatui::backend::Backend` (`TruantBackend`) flushed asynchronously to `std::tty::stdout`.
+- **Rendering (`src/ui/`):** Unified `ui::Host` + `ui::CellBuf` bottom-gravity compositor (monotonic scrollback ejection, gap-first gravity, relative-cursor span diff) driving inline shell, dual-pane file panels, AI chat sidebar, `F5`–`F8` modals, and the `F4` editor with zero alternate-screen switching.
 
 ## CLI Usage
 

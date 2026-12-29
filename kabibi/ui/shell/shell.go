@@ -546,8 +546,13 @@ func runResolvedCommand(ctx context.Context, hc interp.HandlerContext, program s
 			}()
 
 			waitErr := p.Wait()
+			select {
+			case <-readDone:
+			case <-time.After(200 * time.Millisecond):
+				_ = p.Close()
+				<-readDone
+			}
 			_ = p.Close()
-			<-readDone
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -628,11 +633,25 @@ func createRunnerWithEnv(ctx context.Context, stdin io.Reader, stdout, stderr io
 				if !isScript {
 					f, _ := os.Open(absPath)
 					if f != nil {
-						buf := make([]byte, 2)
-						_, _ = f.Read(buf)
+						buf := make([]byte, 128)
+						n, _ := f.Read(buf)
 						_ = f.Close()
-						if string(buf) == "#!" {
-							isScript = true
+						if n >= 2 && buf[0] == '#' && buf[1] == '!' {
+							line := string(buf[2:n])
+							if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
+								line = line[:nl]
+							}
+							fields := strings.Fields(line)
+							if len(fields) > 0 {
+								interpName := filepath.Base(fields[0])
+								if interpName == "env" && len(fields) > 1 {
+									interpName = filepath.Base(fields[1])
+								}
+								switch strings.ToLower(interpName) {
+								case "sh", "bash", "dash", "ash", "kabibi":
+									isScript = true
+								}
+							}
 						}
 					}
 				}

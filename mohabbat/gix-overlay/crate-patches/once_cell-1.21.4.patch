@@ -1,0 +1,33 @@
+diff --git a/src/imp_std.rs b/src/imp_std.rs
+index 3b9e6d20..a15d4eb8 100644
+--- a/src/imp_std.rs
++++ b/src/imp_std.rs
+@@ -7,9 +7,27 @@ use std::{
+     cell::{Cell, UnsafeCell},
+     panic::{RefUnwindSafe, UnwindSafe},
+     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+-    thread::{self, Thread},
+ };
+ 
++#[cfg(not(target_family = "rusticated"))]
++use std::thread::{self, Thread};
++
++#[cfg(target_family = "rusticated")]
++#[derive(Clone, Copy)]
++struct Thread;
++#[cfg(target_family = "rusticated")]
++impl Thread {
++    fn unpark(self) {}
++}
++#[cfg(target_family = "rusticated")]
++mod thread {
++    use super::Thread;
++    pub(super) fn current() -> Thread {
++        Thread
++    }
++    pub(super) fn park() {}
++}
++
+ #[derive(Debug)]
+ pub(crate) struct OnceCell<T> {
+     // This `queue` field is the core of the implementation. It encodes two

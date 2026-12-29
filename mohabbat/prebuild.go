@@ -34,6 +34,12 @@ func runPrebuild(ws string, verbose bool, scope PrebuildScope) error {
 		if err := ApplyBoaOverlay(ws, verbose); err != nil {
 			return fmt.Errorf("boa overlay: %w", err)
 		}
+		if err := ApplyGixOverlay(ws, verbose); err != nil {
+			return fmt.Errorf("gix overlay: %w", err)
+		}
+		if err := ApplyWorkspaceRustastOverlays(ws, verbose); err != nil {
+			return fmt.Errorf("rustast overlays: %w", err)
+		}
 		if err := buildTargetSpecs(ws, verbose, scope); err != nil {
 			return fmt.Errorf("target spec generation: %w", err)
 		}
@@ -1074,6 +1080,7 @@ func generateGoOverlay(ws, goroot string, verbose bool) error {
 		// runtime signal backend (generated patch)
 		{"src/runtime/os_wasm.go", canon(genOsWasm)},
 		// syscall
+		{"src/syscall/env_unix.go", canon(filepath.Join(overlayDir, "syscall/env_rusticated.go"))},
 		{"src/syscall/fs_wasip1.go", canon(filepath.Join(overlayDir, "syscall/fs_rusticated.go"))},
 		{"src/syscall/syscall_wasip1.go", canon(filepath.Join(overlayDir, "syscall/syscall_rusticated.go"))},
 		{"src/syscall/net_wasip1.go", canon(filepath.Join(overlayDir, "syscall/net_rusticated.go"))},

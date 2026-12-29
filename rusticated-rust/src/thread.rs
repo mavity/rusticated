@@ -2,6 +2,18 @@
 
 use core::marker::PhantomData;
 
+/// An error returned by [`LocalKey::try_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessError;
+
+impl core::fmt::Display for AccessError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("already destroyed")
+    }
+}
+
+impl core::error::Error for AccessError {}
+
 /// A key for accessing thread-local storage, analogous to [`std::thread::LocalKey`].
 ///
 /// Instances are produced exclusively by the [`thread_local!`] macro and must be
@@ -28,6 +40,15 @@ impl<T: 'static> LocalKey<T> {
         // entire lifetime of the calling thread, and `f` cannot outlive this call.
         f(unsafe { &*(self.inner)() })
     }
+
+    /// Acquires a reference to the thread-local value, returning an error if
+    /// the key has been destroyed.
+    pub fn try_with<R>(
+        &'static self,
+        f: impl FnOnce(&T) -> R,
+    ) -> core::result::Result<R, AccessError> {
+        Ok(self.with(f))
+    }
 }
 
 impl<T: Copy + 'static> LocalKey<core::cell::Cell<T>> {
@@ -48,6 +69,9 @@ pub const fn panicking() -> bool {
     false
 }
 
+/// A specialized [`core::result::Result`] type for threads.
+pub type Result<T> = core::result::Result<T, alloc::boxed::Box<dyn core::any::Any + Send + 'static>>;
+
 /// Handle to a spawned OS thread. Dropping it detaches the thread.
 pub struct JoinHandle<T> {
     _phantom: PhantomData<T>,
@@ -55,7 +79,7 @@ pub struct JoinHandle<T> {
 
 impl<T> JoinHandle<T> {
     /// Wait for the thread to finish. Currently unimplemented — returns an error.
-    pub fn join(self) -> Result<T, alloc::boxed::Box<dyn core::any::Any + Send + 'static>> {
+    pub fn join(self) -> Result<T> {
         Err(alloc::boxed::Box::new("thread join not implemented"))
     }
 }
@@ -233,6 +257,10 @@ pub(crate) fn sleep_ms(ms: u64) {
         }
     }
 }
+
+/// Yield the current thread's time slice (no-op on single-threaded WASM).
+#[cfg(target_family = "wasm")]
+pub fn yield_now() {}
 
 /// Yield the current thread's time slice.
 #[cfg(not(target_family = "wasm"))]

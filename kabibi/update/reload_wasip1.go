@@ -39,7 +39,10 @@ func TriggerInProcessReload(entries map[string][]byte, state []byte) error {
 	pal := entries[platName]
 	rt := entries[rtName]
 	wasm := entries["brain.wasm"]
-	kwemu := entries["kwemu.wasm"]
+	kwemu := entries["ddlj.wasm"]
+	if len(kwemu) == 0 {
+		kwemu = entries["kwemu.wasm"]
+	}
 	if len(pal) == 0 || len(rt) == 0 || len(wasm) == 0 {
 		return errors.New("missing required unpacked components for reload")
 	}

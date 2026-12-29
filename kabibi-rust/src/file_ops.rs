@@ -22,11 +22,20 @@ pub fn base_name(path: &str) -> &str {
     }
 }
 
-/// Recursively copies a file or directory using strictly async `std::fs` operations.
+/// Summary returned by recursive checked copy operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopySummary {
+    pub files_copied: usize,
+    pub files_skipped: usize,
+    pub bytes: u64,
+}
+
+/// Recursively copies a file or directory using strictly async `std::fs` operations,
+/// honoring `overwrite` when a destination file already exists.
 /// Uses an explicit stack to avoid recursive `async fn` boxing overhead.
-pub async fn copy_entry(src: &str, dst: &str) -> io::Result<u64> {
+pub async fn copy_entry_checked(src: &str, dst: &str, overwrite: bool) -> io::Result<CopySummary> {
     let mut stack = vec![(src.to_string(), dst.to_string())];
-    let mut total_bytes = 0u64;
+    let mut summary = CopySummary::default();
 
     while let Some((cur_src, cur_dst)) = stack.pop() {
         let meta = std::fs::metadata(&cur_src).await?;
@@ -43,11 +52,16 @@ pub async fn copy_entry(src: &str, dst: &str) -> io::Result<u64> {
                 }
             }
         } else {
-            total_bytes += std::fs::copy(&cur_src, &cur_dst).await?;
+            if !overwrite && std::fs::metadata(&cur_dst).await.is_ok() {
+                summary.files_skipped += 1;
+                continue;
+            }
+            summary.bytes += std::fs::copy(&cur_src, &cur_dst).await?;
+            summary.files_copied += 1;
         }
     }
 
-    Ok(total_bytes)
+    Ok(summary)
 }
 
 /// Recursively deletes a file or directory using strictly async `std::fs` operations.

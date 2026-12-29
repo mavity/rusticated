@@ -1,11 +1,11 @@
 [workspace]
 members = ["rusticated-rust", "demo", "demo/loch", "kabibi-rust", "mohabbat/node"]
-exclude = ["mohabbat/rusticated-jit/boa"]
+exclude = ["mohabbat/rusticated-jit/boa", "mohabbat/rusticated-jit/kabibi-coreutils", "mohabbat/rusticated-jit/gix", "mohabbat/rusticated-jit/gix-patches", "kabibi-rust/coreutils-src", "mohabbat/rustast"]
 resolver = "3"
 
 
 [workspace.package]
-version = "0.10.5"
+version = "0.10.8"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -72,3 +72,13 @@ redundant_pub_crate = "allow"
 result_large_err = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
+
+[patch.crates-io]
+bstr = { path = "mohabbat/rusticated-jit/gix-patches/bstr" }
+smallvec = { path = "mohabbat/rusticated-jit/gix-patches/smallvec" }
+jiff = { path = "mohabbat/rusticated-jit/gix-patches/jiff" }
+once_cell = { path = "mohabbat/rusticated-jit/gix-patches/once_cell" }
+sha1dc = { path = "mohabbat/rusticated-jit/gix-patches/sha1dc" }
+memmap2 = { path = "mohabbat/rusticated-jit/gix-patches/memmap2" }
+filetime = { path = "mohabbat/rusticated-jit/gix-patches/filetime" }
+adler32furious = { path = "mohabbat/rusticated-jit/gix-patches/adler32furious" }

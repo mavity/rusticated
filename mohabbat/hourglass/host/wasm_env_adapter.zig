@@ -228,6 +228,124 @@ pub const WasmEnvAdapter = struct {
         return @ptrCast(@alignCast(bytes.ptr));
     }
 
+    fn isPathKey(key: []const u8, is_windows: bool) bool {
+        if (key.len != 4) return false;
+        if (!is_windows) return std.mem.eql(u8, key, "PATH");
+        return (key[0] == 'P' or key[0] == 'p') and
+            (key[1] == 'A' or key[1] == 'a') and
+            (key[2] == 'T' or key[2] == 't') and
+            (key[3] == 'H' or key[3] == 'h');
+    }
+
+    fn hasMohabbatBinInPath(val: []const u8) bool {
+        return std.mem.indexOf(u8, val, "/.mohabbat/bin") != null or
+            std.mem.indexOf(u8, val, "\\.mohabbat\\bin") != null;
+    }
+
+    fn getEnvWithMohabbatBin(self: *WasmEnvAdapter, a: *const pal_abi.PalAbiTable, dst: []u8) u64 {
+        const ar = self.arena orelse return a.get_env(dst.ptr, dst.len);
+        var dummy: [1]u8 = .{0};
+        const meta = a.get_env(&dummy, 0);
+        const raw_len: usize = @truncate(meta & 0xFFFF_FFFF);
+        if (raw_len == 0) {
+            const fallback = "PATH=/.mohabbat/bin\x00";
+            if (dst.len >= fallback.len) {
+                @memcpy(dst[0..fallback.len], fallback);
+            }
+            return (@as(u64, 1) << 32) | @as(u64, fallback.len);
+        }
+        const raw = ar.allocSlice(u8, raw_len) orelse return a.get_env(dst.ptr, dst.len);
+        defer ar.freeSlice(raw);
+        const got = a.get_env(raw.ptr, raw.len);
+        const actual_len: usize = @min(@as(usize, @truncate(got & 0xFFFF_FFFF)), raw.len);
+
+        var pinfo: pal_abi.AbiPlatformInfo = std.mem.zeroes(pal_abi.AbiPlatformInfo);
+        _ = a.get_platform_info(@ptrCast(&pinfo), @sizeOf(pal_abi.AbiPlatformInfo));
+        const is_windows = (pinfo.os_kind == pal_abi.OS_KIND_WINDOWS);
+        const sep: u8 = if (pinfo.path_list_separator != 0) pinfo.path_list_separator else if (is_windows) ';' else ':';
+        const prefix = "/.mohabbat/bin";
+
+        // Pass 1: measure total output length and entry count.
+        var count: u64 = 0;
+        var needed: usize = 0;
+        var saw_path = false;
+        var pos: usize = 0;
+        while (pos < actual_len) {
+            const nul = std.mem.indexOfScalarPos(u8, raw[0..actual_len], pos, 0) orelse actual_len;
+            const entry = raw[pos..nul];
+            pos = if (nul < actual_len) nul + 1 else actual_len;
+            if (entry.len == 0) continue;
+            count += 1;
+            if (!saw_path) {
+                if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                    if (isPathKey(entry[0..eq], is_windows)) {
+                        saw_path = true;
+                        const val = entry[eq + 1 ..];
+                        if (!hasMohabbatBinInPath(val)) {
+                            needed += eq + 1 + prefix.len + (if (val.len > 0) @as(usize, 1) + val.len else 0) + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            needed += entry.len + 1;
+        }
+        const extra_path_entry = "PATH=/.mohabbat/bin";
+        if (!saw_path) {
+            count += 1;
+            needed += extra_path_entry.len + 1;
+        }
+
+        if (needed > dst.len) {
+            return (count << 32) | @as(u64, @intCast(needed));
+        }
+
+        // Pass 2: write entries into dst.
+        var out_off: usize = 0;
+        var wrote_path = false;
+        pos = 0;
+        while (pos < actual_len) {
+            const nul = std.mem.indexOfScalarPos(u8, raw[0..actual_len], pos, 0) orelse actual_len;
+            const entry = raw[pos..nul];
+            pos = if (nul < actual_len) nul + 1 else actual_len;
+            if (entry.len == 0) continue;
+            if (!wrote_path) {
+                if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                    if (isPathKey(entry[0..eq], is_windows)) {
+                        wrote_path = true;
+                        const val = entry[eq + 1 ..];
+                        if (!hasMohabbatBinInPath(val)) {
+                            @memcpy(dst[out_off..][0 .. eq + 1], entry[0 .. eq + 1]);
+                            out_off += eq + 1;
+                            @memcpy(dst[out_off..][0..prefix.len], prefix);
+                            out_off += prefix.len;
+                            if (val.len > 0) {
+                                dst[out_off] = sep;
+                                out_off += 1;
+                                @memcpy(dst[out_off..][0..val.len], val);
+                                out_off += val.len;
+                            }
+                            dst[out_off] = 0;
+                            out_off += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            @memcpy(dst[out_off..][0..entry.len], entry);
+            out_off += entry.len;
+            dst[out_off] = 0;
+            out_off += 1;
+        }
+        if (!wrote_path) {
+            @memcpy(dst[out_off..][0..extra_path_entry.len], extra_path_entry);
+            out_off += extra_path_entry.len;
+            dst[out_off] = 0;
+            out_off += 1;
+        }
+        return (count << 32) | @as(u64, @intCast(out_off));
+    }
+
     fn despatchCallback(
         ctx_ptr: ?*anyopaque,
         host_id: u16,
@@ -279,7 +397,11 @@ pub const WasmEnvAdapter = struct {
             .get_env => {
                 if (args.len < 2) return .trap;
                 const buf = self.guestSlice(args[0], args[1]) orelse return .trap;
-                out_val.* = if (self.abi) |a| a.get_env(buf.ptr, buf.len) else 0;
+                if (self.abi) |a| {
+                    out_val.* = self.getEnvWithMohabbatBin(a, buf);
+                } else {
+                    out_val.* = 0;
+                }
                 return .completed;
             },
             .get_cwd => {
@@ -329,6 +451,14 @@ pub const WasmEnvAdapter = struct {
                     if (self.arena) |ar| {
                         if (self.child_mgr.vio.read(ar, ov, args[1], buf)) return .completed;
                     }
+                }
+                if (self.linear_mem) |slab| {
+                    var pos_off: u64 = 0;
+                    if (is_pos) {
+                        const pos_sl = slab.slice(args[0] + @sizeOf(pal_abi.Overlapped), 8) orelse return .trap;
+                        pos_off = std.mem.readInt(u64, pos_sl[0..8], .little);
+                    }
+                    if (self.user_mounts.readBuiltinFile(ov, args[1], is_pos, pos_off, buf)) return .completed;
                 }
                 if (self.arena) |ar| {
                     if (self.linear_mem) |slab| {
@@ -396,6 +526,7 @@ pub const WasmEnvAdapter = struct {
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
                 if (self.arena) |ar| {
+                    if (self.user_mounts.openBuiltinMohabbat(ar, ov, path)) return .completed;
                     if (self.user_mounts.isSyntheticAncestor(path)) {
                         self.user_mounts.openSyntheticAncestor(ar, ov, path);
                         return .completed;
@@ -433,6 +564,7 @@ pub const WasmEnvAdapter = struct {
                 const ov = self.guestOverlapped(args[0]) orelse return .trap;
                 const path = self.guestSlice(args[1], args[2]) orelse return .trap;
                 const buf = self.guestSlice(args[4], args[5]) orelse return .trap;
+                if (mount_user.UserMountTable.statBuiltinMohabbat(ov, path, buf)) return .completed;
                 if (self.user_mounts.isSyntheticAncestor(path)) {
                     mount_user.UserMountTable.statSyntheticAncestor(ov, buf);
                     return .completed;

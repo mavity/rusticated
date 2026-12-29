@@ -1,0 +1,24 @@
+[package]
+name = "rustast"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Workspace-wide rust-analyzer async/await wavefront migration and structural rewrite library for Rusticated"
+
+[lib]
+name = "rustast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustast"
+path = "src/main.rs"
+
+[dependencies]
+ra_ap_base_db = "=0.0.340"
+ra_ap_hir = "=0.0.340"
+ra_ap_ide_db = "=0.0.340"
+ra_ap_ide_ssr = "=0.0.340"
+ra_ap_load-cargo = "=0.0.340"
+ra_ap_project_model = "=0.0.340"
+ra_ap_syntax = "=0.0.340"
+ra_ap_vfs = "=0.0.340"

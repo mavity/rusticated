@@ -6501,13 +6501,13 @@ async function unpackMohabbatNextBundle(bytes) {
   new Uint8Array(outBuf).set(brainSlice);
 
   let kwemuBuf = null;
-  const kwemuSlice = entries.get('kwemu.wasm');
+  const kwemuSlice = entries.get('ddlj.wasm') || entries.get('kwemu.wasm');
   if (kwemuSlice && kwemuSlice.length > 0) {
     kwemuBuf = new ArrayBuffer(kwemuSlice.length);
     new Uint8Array(kwemuBuf).set(kwemuSlice);
   }
   let nodeBuf = null;
-  const nodeSlice = entries.get('node.wasm');
+  const nodeSlice = entries.get('node.wasm') || kwemuSlice;
   if (nodeSlice && nodeSlice.length > 0) {
     nodeBuf = new ArrayBuffer(nodeSlice.length);
     new Uint8Array(nodeBuf).set(nodeSlice);

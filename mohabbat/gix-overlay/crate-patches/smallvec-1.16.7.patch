@@ -1,0 +1,41 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2175,7 +2175,7 @@ impl<A: Array> BorrowMut<[A::Item]> for SmallVec<A> {
+     fn borrow_mut(&mut self) -> &mut [A::Item] { self }
+ }
+ 
+-#[cfg(feature = "write")]
++#[cfg(all(feature = "write", not(target_family = "rusticated")))]
+ #[cfg_attr(docsrs, doc(cfg(feature = "write")))]
+ impl<A: Array<Item = u8>> io::Write for SmallVec<A> {
+     #[inline]
+@@ -2193,7 +2193,28 @@ impl<A: Array<Item = u8>> io::Write for SmallVec<A> {
+     #[inline]
+     fn flush(&mut self) -> io::Result<()> { Ok(()) }
+ }
++
++#[cfg(all(feature = "write", target_family = "rusticated"))]
++impl<A: Array<Item = u8>> io::AsyncWrite for SmallVec<A> {
++    #[inline]
++    async fn write(&mut self, buf: alloc::vec::Vec<u8>) -> (io::Result<usize>, alloc::vec::Vec<u8>) {
++        let len = buf.len();
++        self.extend_from_slice(&buf);
++        (Ok(len), buf)
++    }
++
++    #[inline]
++    async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
++        self.extend_from_slice(buf);
++        Ok(())
++    }
++
++    #[inline]
++    async fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
+ 
+ #[cfg(feature = "serde")]
+ #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+ impl<A: Array> Serialize for SmallVec<A>

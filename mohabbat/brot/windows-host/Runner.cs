@@ -143,8 +143,8 @@ internal static class Runner
             string architecture = GetArchitecture();
             byte[] platform = ReadComponent("platform-windows-" + architecture);
             byte[] runtime = ReadComponent("runtime-" + architecture);
-            byte[] kwemu = TryReadComponent("kwemu.wasm");
-            byte[] node = TryReadComponent("node.wasm");
+            byte[] kwemu = TryReadComponent("ddlj.wasm") ?? TryReadComponent("kwemu.wasm");
+            byte[] node = TryReadComponent("node.wasm") ?? kwemu;
 
             platformPin = GCHandle.Alloc(platform, GCHandleType.Pinned);
             runtimePin = GCHandle.Alloc(runtime, GCHandleType.Pinned);

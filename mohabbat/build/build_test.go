@@ -145,7 +145,7 @@ func TestAssembleVegetableBashHandoff(t *testing.T) {
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
 		BrainWasm:              writeAsset("brain.wasm"),
-		KwemuWasm:              writeAsset("kwemu.wasm"),
+		KwemuWasm:              writeAsset("ddlj.wasm"),
 	}
 
 	templatesDir := filepath.Join(workDir, "templates")
@@ -248,7 +248,7 @@ func TestBuildRunnerSharedPoolWithoutBrainWasm(t *testing.T) {
 		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
-		KwemuWasm:              writeAsset("kwemu.wasm"),
+		KwemuWasm:              writeAsset("ddlj.wasm"),
 	}
 
 	compressed, err := buildRunnerSharedPool(assets)
@@ -286,7 +286,7 @@ func TestBuildRunnerSharedPoolWithoutBrainWasm(t *testing.T) {
 		got[name] = string(raw[off : off+length])
 	}
 
-	for _, name := range []string{"platform-windows-x86_64", "platform-windows-aarch64", "runtime-x86_64", "runtime-aarch64", "kwemu.wasm"} {
+	for _, name := range []string{"platform-windows-x86_64", "platform-windows-aarch64", "runtime-x86_64", "runtime-aarch64", "ddlj.wasm"} {
 		if got[name] != "payload-"+name {
 			t.Fatalf("entry %s = %q, want %q", name, got[name], "payload-"+name)
 		}
@@ -325,7 +325,7 @@ func TestAssembleRunner(t *testing.T) {
 		PlatformWindowsAarch64: writeAsset("platform-windows-aarch64"),
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
-		KwemuWasm:              writeAsset("kwemu.wasm"),
+		KwemuWasm:              writeAsset("ddlj.wasm"),
 	}
 
 	outExe := filepath.Join(workDir, "mohabbat-runner.exe")
@@ -508,7 +508,7 @@ func TestAssembleVegetableNodeAndPlatformDispatch(t *testing.T) {
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
 		BrainWasm:              writeAsset("brain.wasm"),
-		KwemuWasm:              writeAsset("kwemu.wasm"),
+		KwemuWasm:              writeAsset("ddlj.wasm"),
 		NodeStarterJs:          writeAsset("starter.js"),
 		NodeZstdWasm:           writeAsset("zstd.wasm"),
 		WashmhostNodeJs:        writeAsset("washmhost-node.js"),
@@ -705,7 +705,7 @@ func TestPolyglotHtmlTokenizer(t *testing.T) {
 		RuntimeX86_64:          writeAsset("runtime-x86_64"),
 		RuntimeAarch64:         writeAsset("runtime-aarch64"),
 		BrainWasm:              writeAsset("brain.wasm"),
-		KwemuWasm:              writeAsset("kwemu.wasm"),
+		KwemuWasm:              writeAsset("ddlj.wasm"),
 		NodeStarterJs:          writeAsset("starter.js"),
 		NodeZstdWasm:           writeAsset("zstd.wasm"),
 	}

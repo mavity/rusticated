@@ -1,0 +1,13 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index bdde36ee..ee4164f5 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -517,7 +517,7 @@ macro_rules! hasher_common {
+             }
+         }
+ 
+-        #[cfg(feature = "std")]
++        #[cfg(all(feature = "std", not(target_family = "rusticated")))]
+         impl std::io::Write for $ty {
+             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                 self.update(buf);

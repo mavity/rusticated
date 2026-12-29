@@ -216,7 +216,7 @@ func (r *testRun) buildHost() {
 		Suite:  "Mohabbat WASM test host",
 		Dir:    r.root,
 		Args: []string{
-			"go", "run", ".", "--runner", "-o", r.hostPath,
+			"go", "run", ".", "--runner", "-v", "-o", r.hostPath,
 		},
 		Parse: outputEvents("build", "native"),
 	}
@@ -494,11 +494,16 @@ func (r *testRun) listTestPackages(module goModule, env []string) ([]wasmTestPac
 		args = append(args, "-mod="+module.Mod)
 	}
 	args = append(args, "-f", `{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}|{{.Dir}}{{end}}`, "./...")
-	cmd := exec.Command("go", args...)
+	listCtx, listCancel := context.WithTimeout(context.Background(), r.idleTimeout)
+	defer listCancel()
+	cmd := exec.CommandContext(listCtx, "go", args...)
 	cmd.Dir = moduleDir
 	cmd.Env = env
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if listCtx.Err() != nil {
+			return nil, fmt.Errorf("go list timed out after %s: %w", r.idleTimeout, listCtx.Err())
+		}
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 	}
 	var packages []wasmTestPackage
@@ -579,6 +584,21 @@ func filterOwnedBySubmodule(filter string) bool {
 			continue
 		}
 		if filter == m.Path || strings.HasPrefix(filter, m.Path+"/") {
+			return true
+		}
+	}
+	for _, p := range rustWorkspacePackages {
+		if filter == p.Name || filter == p.Path || strings.HasPrefix(filter, p.Path+"/") {
+			return true
+		}
+	}
+	for _, z := range zigTestSources {
+		if filter == z.Path || strings.HasPrefix(filter, z.Path+"/") {
+			return true
+		}
+	}
+	for _, n := range nodeTestRoots {
+		if filter == n || strings.HasPrefix(filter, n+"/") {
 			return true
 		}
 	}
@@ -1241,6 +1261,20 @@ func runStreamingCommand(run *testRun, spec commandSpec) error {
 	var terminalErr error
 	idleTimer := timer.C
 	contextDone := ctx.Done()
+	var drainTimer *time.Timer
+	var drainDone <-chan time.Time
+	defer func() {
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+	}()
+	startDrain := func() {
+		if drainTimer == nil {
+			drainTimer = time.NewTimer(5 * time.Second)
+			drainDone = drainTimer.C
+		}
+	}
+streamLoop:
 	for doneStreams < 2 {
 		select {
 		case item := <-chunks:
@@ -1288,12 +1322,21 @@ func runStreamingCommand(run *testRun, spec commandSpec) error {
 			terminalErr = errors.Join(terminalErr, terminate())
 			idleTimer = nil
 			contextDone = nil
+			startDrain()
 		case <-contextDone:
 			terminalErr = fmt.Errorf("suite exceeded %s: %w", run.suiteTimeout, ctx.Err())
 			terminalErr = errors.Join(terminalErr, run.sink.emit(testEvent{Kind: "infra_error", Runner: spec.Runner, Target: spec.Target, Suite: spec.Suite, Detail: terminalErr.Error()}))
 			terminalErr = errors.Join(terminalErr, terminate())
 			contextDone = nil
 			idleTimer = nil
+			startDrain()
+		case <-drainDone:
+			// A grandchild escaped termination and still holds the pipe handles open;
+			// close our read ends and exit rather than deadlocking forever.
+			_ = stdout.Close()
+			_ = stderr.Close()
+			terminalErr = errors.Join(terminalErr, fmt.Errorf("timed out draining stdio pipes after termination"))
+			break streamLoop
 		}
 	}
 

@@ -1,4 +1,5 @@
 use std::io::{AsyncRead, AsyncWrite};
+use crate::classifier::{InputRoute, classify_input};
 use std::process::{Command, Stdio};
 use std::tty::{is_stdin_a_tty, stderr, stdin, stdout, Tty};
 
@@ -153,7 +154,7 @@ pub async fn run_command_batch(cmd: &str) -> i32 {
     }
 }
 
-pub async fn run_piped_stdin() -> i32 {
+pub async fn run_piped_stdin(verbose: bool, disable_ai: bool) -> i32 {
     let mut input = stdin();
     let mut script = Vec::new();
     loop {
@@ -166,6 +167,58 @@ pub async fn run_piped_stdin() -> i32 {
     if script.is_empty() {
         return 0;
     }
-    let text = String::from_utf8_lossy(&script);
-    run_command_batch(&text).await
+    let raw = String::from_utf8_lossy(&script);
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw.as_ref());
+    if verbose {
+        let mut err = stderr();
+        let msg = format!("[kabibi-rust] piped ({} bytes): {:?}\n", script.len(), text);
+        write_tty_all(&mut err, msg.as_bytes()).await;
+    }
+
+    let mut pending = String::new();
+    let mut last_code = 0i32;
+
+    for line in text.lines() {
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(line);
+
+        match classify_input(&pending, disable_ai) {
+            InputRoute::Empty => {
+                pending.clear();
+            }
+            InputRoute::Incomplete => {
+                // Keep accumulating until the compound block or quote closes.
+            }
+            InputRoute::Builtin => {
+                let cmd = core::mem::take(&mut pending);
+                match cmd.trim() {
+                    "exit" | "quit" => return last_code,
+                    _ => {
+                        last_code = run_command_batch(&cmd).await;
+                    }
+                }
+            }
+            InputRoute::Ai => {
+                let msg = format!(
+                    "kabibi-rust: AI route unavailable in headless piped mode: {}\n",
+                    pending.trim()
+                );
+                let mut err = stderr();
+                write_tty_all(&mut err, msg.as_bytes()).await;
+                pending.clear();
+                last_code = 1;
+            }
+            InputRoute::Shell => {
+                let cmd = core::mem::take(&mut pending);
+                last_code = run_command_batch(&cmd).await;
+            }
+        }
+    }
+
+    if !pending.trim().is_empty() {
+        last_code = run_command_batch(&pending).await;
+    }
+    last_code
 }

@@ -47,8 +47,8 @@
     if (!brainWasm) {
       throw new Error('MHBTPOOL missing brain.wasm');
     }
-    const kwemuWasm = entries.get('kwemu.wasm') || null;
-    const nodeWasm = entries.get('node.wasm') || null;
+    const kwemuWasm = entries.get('ddlj.wasm') || entries.get('kwemu.wasm') || null;
+    const nodeWasm = entries.get('node.wasm') || kwemuWasm;
     const dec = new TextDecoder();
 
     const search = global.location && typeof global.location.search === 'string'

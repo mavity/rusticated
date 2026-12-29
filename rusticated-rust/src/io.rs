@@ -35,6 +35,30 @@ pub enum ErrorKind {
     IsADirectory,
     /// Operation would block.
     WouldBlock,
+    /// Out of memory.
+    OutOfMemory,
+    /// Address already in use.
+    AddrInUse,
+    /// Address not available.
+    AddrNotAvailable,
+    /// Connection refused.
+    ConnectionRefused,
+    /// Connection reset.
+    ConnectionReset,
+    /// Connection aborted.
+    ConnectionAborted,
+    /// Not connected.
+    NotConnected,
+    /// Operation timed out.
+    TimedOut,
+    /// Operation unsupported.
+    Unsupported,
+    /// Directory not empty.
+    DirectoryNotEmpty,
+    /// Not a directory.
+    NotADirectory,
+    /// Read-only filesystem.
+    ReadOnlyFilesystem,
     /// Other, unclassified error.
     Other,
 }
@@ -185,6 +209,12 @@ impl Error {
         }
     }
 
+    /// Returns a reference to the inner error payload, if any.
+    #[inline]
+    pub fn get_ref(&self) -> Option<&(dyn core::error::Error + Send + Sync + 'static)> {
+        None
+    }
+
     /// Constructs a synthesised error from any displayable object.
     pub fn error<T: core::fmt::Display>(msg: T) -> Self {
         Self {
@@ -201,11 +231,11 @@ impl Error {
 
     /// Constructs a synthesised error with the specified kind and message.
     #[inline]
-    pub fn new(kind: ErrorKind, msg: &'static str) -> Self {
+    pub fn new<E: core::fmt::Display>(kind: ErrorKind, msg: E) -> Self {
         Self {
             kind,
             code: 0,
-            msg: alloc::borrow::Cow::Borrowed(msg),
+            msg: alloc::borrow::Cow::Owned(alloc::format!("{msg}")),
         }
     }
 
