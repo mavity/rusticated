@@ -1,6 +1,6 @@
 [workspace]
 members = ["rusticated-rust", "demo", "demo/loch", "kabibi-rust", "mohabbat/node"]
-exclude = ["mohabbat/rusticated-jit/boa", "mohabbat/rusticated-jit/kabibi-coreutils", "mohabbat/rusticated-jit/gix", "mohabbat/rusticated-jit/gix-patches", "kabibi-rust/coreutils-src", "mohabbat/rustast"]
+exclude = ["mohabbat/rusticated-jit/boa", "mohabbat/rusticated-jit/kabibi-coreutils", "mohabbat/rusticated-jit/gix", "mohabbat/rusticated-jit/gix-patches", "kabibi-rust/coreutils-src", "mohabbat/rustast", "mohabbat/hourglass/frontend/bash/brush_bridge"]
 resolver = "3"
 
 

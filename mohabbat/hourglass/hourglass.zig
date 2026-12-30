@@ -55,6 +55,7 @@ pub const js_node_host = @import("frontend/js/node_host.zig");
 pub const bash_lexer = @import("frontend/bash/lexer.zig");
 pub const bash_env = @import("frontend/bash/env_state.zig");
 pub const bash_parser = @import("frontend/bash/parser.zig");
+pub const bash_ast_wire = @import("frontend/bash/ast_wire.zig");
 pub const bash_expand = @import("frontend/bash/expand.zig");
 pub const bash_runtime = @import("frontend/bash/runtime.zig");
 pub const linux_abi = @import("host/linux_abi_adapter.zig");
@@ -114,6 +115,7 @@ test {
     _ = bash_lexer;
     _ = bash_env;
     _ = bash_parser;
+    _ = bash_ast_wire;
     _ = bash_expand;
     _ = bash_runtime;
     _ = linux_abi;

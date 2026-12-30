@@ -359,8 +359,10 @@ pub fn build(b: *std.Build) void {
         }
 
         const enable_wasm_jit = b.option(bool, "enable-wasm-jit", "Enable dynamic WASM module emission in hourglass-wasm32") orelse true;
+        const enable_brush_parser = b.option(bool, "enable-brush-parser", "Link Rust brush-parser staticlib into ddlj.wasm for Bash AST parsing") orelse true;
         const hg_opts = b.addOptions();
         hg_opts.addOption(bool, "enable_wasm_jit", enable_wasm_jit);
+        hg_opts.addOption(bool, "enable_brush_parser", enable_brush_parser);
 
         const hg_wasm_mod = b.createModule(.{
             .root_source_file = b.path("hourglass/host/wasm_entry.zig"),
@@ -371,26 +373,61 @@ pub fn build(b: *std.Build) void {
         hg_wasm_mod.addImport("pal_abi", pal_abi_x86);
         hg_wasm_mod.addImport("hourglass", hg_mod);
         hg_wasm_mod.addOptions("build_options", hg_opts);
-        hg_wasm_mod.export_symbol_names = &.{
-            "run",
-            "hourglass_wasm_selfcheck",
-            "hourglass_wasm_emit_ptr",
-            "hourglass_wasm_emit_factorial",
-            "hourglass_wasm_emit_arm64_loop",
-            "hourglass_wasm_arm64_ctx_ptr",
-            "hourglass_wasm_arm64_globals_ptr",
-            "ddlj_wasm_emit_js",
-        };
-        const hg_wasm_exe = b.addExecutable(.{
-            .name = "ddlj",
-            .root_module = hg_wasm_mod,
-        });
-        hg_wasm_exe.entry = .disabled;
-        hg_wasm_exe.export_table = true;
-        const install_ddlj_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/ddlj.wasm");
-        hourglass_step.dependOn(&install_ddlj_wasm.step);
-        runner_step.dependOn(&install_ddlj_wasm.step);
-        b.getInstallStep().dependOn(&install_ddlj_wasm.step);
+        if (enable_brush_parser) {
+            const brush_cmd = b.addSystemCommand(&.{
+                "cargo",
+                "build",
+                "--manifest-path",
+                "hourglass/frontend/bash/brush_bridge/Cargo.toml",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+            });
+            brush_cmd.setCwd(b.path("."));
+            hg_wasm_mod.addObjectFile(b.path("hourglass/frontend/bash/brush_bridge/target/wasm32-unknown-unknown/release/libbrush_bridge.a"));
+            hg_wasm_mod.export_symbol_names = &.{
+                "run",
+                "hourglass_wasm_selfcheck",
+                "hourglass_wasm_emit_ptr",
+                "hourglass_wasm_emit_factorial",
+                "hourglass_wasm_emit_arm64_loop",
+                "hourglass_wasm_arm64_ctx_ptr",
+                "hourglass_wasm_arm64_globals_ptr",
+                "ddlj_wasm_emit_js",
+            };
+            const hg_wasm_exe = b.addExecutable(.{
+                .name = "ddlj",
+                .root_module = hg_wasm_mod,
+            });
+            hg_wasm_exe.step.dependOn(&brush_cmd.step);
+            hg_wasm_exe.entry = .disabled;
+            hg_wasm_exe.export_table = true;
+            const install_ddlj_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/ddlj.wasm");
+            hourglass_step.dependOn(&install_ddlj_wasm.step);
+            runner_step.dependOn(&install_ddlj_wasm.step);
+            b.getInstallStep().dependOn(&install_ddlj_wasm.step);
+        } else {
+            hg_wasm_mod.export_symbol_names = &.{
+                "run",
+                "hourglass_wasm_selfcheck",
+                "hourglass_wasm_emit_ptr",
+                "hourglass_wasm_emit_factorial",
+                "hourglass_wasm_emit_arm64_loop",
+                "hourglass_wasm_arm64_ctx_ptr",
+                "hourglass_wasm_arm64_globals_ptr",
+                "ddlj_wasm_emit_js",
+            };
+            const hg_wasm_exe = b.addExecutable(.{
+                .name = "ddlj",
+                .root_module = hg_wasm_mod,
+            });
+            hg_wasm_exe.entry = .disabled;
+            hg_wasm_exe.export_table = true;
+            const install_ddlj_wasm = b.addInstallFile(hg_wasm_exe.getEmittedBin(), "hourglass/ddlj.wasm");
+            hourglass_step.dependOn(&install_ddlj_wasm.step);
+            runner_step.dependOn(&install_ddlj_wasm.step);
+            b.getInstallStep().dependOn(&install_ddlj_wasm.step);
+        }
 
         // Host-native static C-ABI library exposing `srk_aot_compile` / `srk_aot_free`
         // for in-process AOT linking inside `rustc_codegen_srk`.

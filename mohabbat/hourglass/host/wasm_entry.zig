@@ -235,6 +235,99 @@ var g_bash_script_buf: hg.arena.PalVec(u8) = .{};
 var g_bash_stdin_buf: hg.arena.PalVec(u8) = .{};
 var g_bash_stdin_mode: bool = false;
 var g_bash_stdin_eof: bool = false;
+var g_bash_tty: bool = false;
+var g_bash_line_buf: hg.arena.PalVec(u8) = .{};
+var g_bash_esc_state: u8 = 0; // 0=normal, 1=ESC, 2=CSI
+var g_bash_history: hg.arena.PalVec([]u8) = .{};
+var g_bash_hist_idx: usize = 0;
+
+const BrushParseResult = extern struct {
+    status: u32,
+    out_len: u32,
+    out_ptr: ?[*]u8,
+};
+
+extern fn brush_parse_script(src_ptr: [*]const u8, src_len: u32, flags: u32) BrushParseResult;
+extern fn brush_check_completeness(src_ptr: [*]const u8, src_len: u32, flags: u32) u32;
+extern fn brush_free_buf(ptr: [*]u8, len: u32) void;
+
+fn onWasmBashParseScript(
+    _: ?*anyopaque,
+    arena: *hg.arena.PalArena,
+    script: []const u8,
+    out_backing: *[]u8,
+) ?hg.bash_parser.List {
+    if (!build_options.enable_brush_parser) return null;
+    const empty_ptr: [*]const u8 = "";
+    const res = brush_parse_script(if (script.len > 0) script.ptr else empty_ptr, @truncate(script.len), 0);
+    defer if (res.out_ptr) |p| brush_free_buf(p, res.out_len);
+    if (res.status == hg.bash_ast_wire.STATUS_EMPTY) {
+        out_backing.* = &.{};
+        return .{};
+    }
+    if (res.status != hg.bash_ast_wire.STATUS_COMPLETE) return null;
+    const ptr = res.out_ptr orelse return null;
+    const copy = arena.allocSlice(u8, res.out_len) orelse return null;
+    @memcpy(copy, ptr[0..res.out_len]);
+    const lst = hg.bash_ast_wire.decodeBsh1(arena, copy) orelse {
+        arena.freeSlice(copy);
+        return null;
+    };
+    out_backing.* = copy;
+    return lst;
+}
+
+fn checkWasmBashCompleteness(src: []const u8) hg.bash_parser.Completeness {
+    if (build_options.enable_brush_parser) {
+        const empty_ptr: [*]const u8 = "";
+        const st = brush_check_completeness(if (src.len > 0) src.ptr else empty_ptr, @truncate(src.len), 0);
+        return switch (st) {
+            hg.bash_ast_wire.STATUS_COMPLETE => .complete,
+            hg.bash_ast_wire.STATUS_EMPTY => .empty,
+            hg.bash_ast_wire.STATUS_INCOMPLETE => .incomplete,
+            else => .syntax_error,
+        };
+    }
+    return hg.bash_parser.checkCompleteness(&g_arena, src);
+}
+
+fn writeBashPrompt(continuation: bool) void {
+    if (!g_bash_tty) return;
+    if (continuation) {
+        onWasmBashFlush(null, "> ", &.{});
+    } else {
+        const ps1 = if (g_bash_rt) |rt| (rt.env.getVar("PS1") orelse "$ ") else "$ ";
+        onWasmBashFlush(null, ps1, &.{});
+    }
+}
+
+fn pushBashHistory(line: []const u8) void {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return;
+    if (g_bash_history.items.len > 0) {
+        const last = g_bash_history.items[g_bash_history.items.len - 1];
+        if (std.mem.eql(u8, last, trimmed)) {
+            g_bash_hist_idx = g_bash_history.items.len;
+            return;
+        }
+    }
+    const dup = g_arena.allocSlice(u8, trimmed.len) orelse return;
+    @memcpy(dup, trimmed);
+    if (!g_bash_history.append(&g_arena, dup)) {
+        g_arena.freeSlice(dup);
+        return;
+    }
+    g_bash_hist_idx = g_bash_history.items.len;
+}
+
+fn redrawBashTtyLine(continuation: bool) void {
+    onWasmBashFlush(null, "\r", &.{});
+    writeBashPrompt(continuation);
+    if (g_bash_line_buf.items.len > 0) {
+        onWasmBashFlush(null, g_bash_line_buf.items, &.{});
+    }
+    onWasmBashFlush(null, "\x1b[K", &.{});
+}
 
 const WasmVfsKind = enum(u8) { none = 0, read_open, read_chunk, write_open, write_chunk, stat_op };
 const WasmBashVfs = struct {
@@ -773,6 +866,7 @@ fn startBashGuest() i32 {
         .start_write_fn = onWasmBashStartWrite,
         .start_stat_fn = onWasmBashStartStat,
         .flush_output_fn = onWasmBashFlush,
+        .parse_script_fn = if (build_options.enable_brush_parser) onWasmBashParseScript else null,
     });
     g_bash_rt = rt_ptr;
     g_bash_session = sess_ptr;
@@ -813,7 +907,11 @@ fn startBashGuest() i32 {
     }
     g_bash_stdin_mode = true;
     g_bash_stdin_eof = false;
+    g_bash_tty = (wasm_pal.env.fd_isatty(0) != 0);
     g_bash_stdin_buf.items.len = 0;
+    g_bash_line_buf.items.len = 0;
+    g_bash_esc_state = 0;
+    if (g_bash_tty) writeBashPrompt(false);
     g_ov = .{};
     g_state = .reading_bash_stdin;
     wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
@@ -1009,6 +1107,10 @@ export fn run() i32 {
                 const n: usize = if (g_ov.@"error" == 0) @intCast(@min(g_ov.result_ext, g_chunk.len)) else 0;
                 if (n == 0) {
                     g_bash_stdin_eof = true;
+                    if (g_bash_line_buf.items.len > 0) {
+                        _ = g_bash_stdin_buf.appendSlice(&g_arena, g_bash_line_buf.items);
+                        g_bash_line_buf.items.len = 0;
+                    }
                     const trimmed = std.mem.trim(u8, g_bash_stdin_buf.items, " \t\r\n");
                     if (trimmed.len == 0) {
                         return finishAndExit(sess.last_exit_code);
@@ -1022,29 +1124,111 @@ export fn run() i32 {
                     }
                     g_state = .running_bash;
                 } else {
-                    _ = g_bash_stdin_buf.appendSlice(&g_arena, g_chunk[0..n]);
-                    if (std.mem.lastIndexOfScalar(u8, g_bash_stdin_buf.items, '\n')) |nl| {
-                        const ready = g_bash_stdin_buf.items[0 .. nl + 1];
-                        const trimmed = std.mem.trim(u8, ready, " \t\r\n");
-                        if (trimmed.len == 0) {
-                            const rem_len = g_bash_stdin_buf.items.len - (nl + 1);
-                            if (rem_len > 0) std.mem.copyForwards(u8, g_bash_stdin_buf.items[0..rem_len], g_bash_stdin_buf.items[nl + 1 ..]);
-                            g_bash_stdin_buf.items.len = rem_len;
+                    if (g_bash_tty) {
+                        const is_cont = g_bash_stdin_buf.items.len > 0;
+                        var submitted_line = false;
+                        for (g_chunk[0..n]) |ch| {
+                            if (g_bash_esc_state == 1) {
+                                g_bash_esc_state = if (ch == '[') 2 else 0;
+                                continue;
+                            } else if (g_bash_esc_state == 2) {
+                                g_bash_esc_state = 0;
+                                if (ch == 'A' and g_bash_history.items.len > 0 and g_bash_hist_idx > 0) {
+                                    g_bash_hist_idx -= 1;
+                                    g_bash_line_buf.items.len = 0;
+                                    _ = g_bash_line_buf.appendSlice(&g_arena, g_bash_history.items[g_bash_hist_idx]);
+                                    redrawBashTtyLine(is_cont);
+                                } else if (ch == 'B' and g_bash_hist_idx < g_bash_history.items.len) {
+                                    g_bash_hist_idx += 1;
+                                    g_bash_line_buf.items.len = 0;
+                                    if (g_bash_hist_idx < g_bash_history.items.len) {
+                                        _ = g_bash_line_buf.appendSlice(&g_arena, g_bash_history.items[g_bash_hist_idx]);
+                                    }
+                                    redrawBashTtyLine(is_cont);
+                                }
+                                continue;
+                            }
+                            if (ch == 0x1b) {
+                                g_bash_esc_state = 1;
+                            } else if (ch == 0x03) { // Ctrl-C
+                                onWasmBashFlush(null, "^C\r\n", &.{});
+                                g_bash_line_buf.items.len = 0;
+                                g_bash_stdin_buf.items.len = 0;
+                                writeBashPrompt(false);
+                            } else if (ch == 0x04 and g_bash_line_buf.items.len == 0 and g_bash_stdin_buf.items.len == 0) { // Ctrl-D
+                                onWasmBashFlush(null, "\r\n", &.{});
+                                return finishAndExit(sess.last_exit_code);
+                            } else if (ch == 0x7f or ch == 0x08) { // Backspace
+                                if (g_bash_line_buf.items.len > 0) {
+                                    g_bash_line_buf.items.len -= 1;
+                                    onWasmBashFlush(null, "\x08 \x08", &.{});
+                                }
+                            } else if (ch == '\r' or ch == '\n') {
+                                onWasmBashFlush(null, "\r\n", &.{});
+                                pushBashHistory(g_bash_line_buf.items);
+                                _ = g_bash_stdin_buf.appendSlice(&g_arena, g_bash_line_buf.items);
+                                _ = g_bash_stdin_buf.append(&g_arena, '\n');
+                                g_bash_line_buf.items.len = 0;
+                                submitted_line = true;
+                            } else if (ch >= 0x20 and ch < 0x7f) {
+                                _ = g_bash_line_buf.append(&g_arena, ch);
+                                const one = [_]u8{ch};
+                                onWasmBashFlush(null, &one, &.{});
+                            }
+                        }
+                        if (!submitted_line) {
                             g_ov = .{};
                             wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
-                        } else {
-                            g_bash_script_buf.items.len = 0;
-                            _ = g_bash_script_buf.appendSlice(&g_arena, ready);
-                            if (sess.beginScript(g_bash_script_buf.items)) {
+                            continue;
+                        }
+                    } else {
+                        _ = g_bash_stdin_buf.appendSlice(&g_arena, g_chunk[0..n]);
+                    }
+                    if (std.mem.lastIndexOfScalar(u8, g_bash_stdin_buf.items, '\n')) |nl| {
+                        const ready = g_bash_stdin_buf.items[0 .. nl + 1];
+                        const comp = checkWasmBashCompleteness(ready);
+                        switch (comp) {
+                            .empty => {
                                 const rem_len = g_bash_stdin_buf.items.len - (nl + 1);
                                 if (rem_len > 0) std.mem.copyForwards(u8, g_bash_stdin_buf.items[0..rem_len], g_bash_stdin_buf.items[nl + 1 ..]);
                                 g_bash_stdin_buf.items.len = rem_len;
-                                g_state = .running_bash;
-                            } else {
-                                // Incomplete multi-line construct: keep buffering until more lines or EOF.
+                                writeBashPrompt(false);
                                 g_ov = .{};
                                 wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
-                            }
+                            },
+                            .incomplete => {
+                                writeBashPrompt(true);
+                                g_ov = .{};
+                                wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                            },
+                            .syntax_error => {
+                                onWasmBashFlush(null, &.{}, "sh: syntax error\n");
+                                if (g_bash_rt) |rt| rt.env.last_status = 2;
+                                sess.last_exit_code = 2;
+                                const rem_len = g_bash_stdin_buf.items.len - (nl + 1);
+                                if (rem_len > 0) std.mem.copyForwards(u8, g_bash_stdin_buf.items[0..rem_len], g_bash_stdin_buf.items[nl + 1 ..]);
+                                g_bash_stdin_buf.items.len = rem_len;
+                                writeBashPrompt(false);
+                                g_ov = .{};
+                                wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                            },
+                            .complete => {
+                                g_bash_script_buf.items.len = 0;
+                                _ = g_bash_script_buf.appendSlice(&g_arena, ready);
+                                const rem_len = g_bash_stdin_buf.items.len - (nl + 1);
+                                if (rem_len > 0) std.mem.copyForwards(u8, g_bash_stdin_buf.items[0..rem_len], g_bash_stdin_buf.items[nl + 1 ..]);
+                                g_bash_stdin_buf.items.len = rem_len;
+                                if (sess.beginScript(g_bash_script_buf.items)) {
+                                    g_state = .running_bash;
+                                } else {
+                                    onWasmBashFlush(null, &.{}, "sh: syntax error\n");
+                                    if (g_bash_rt) |rt| rt.env.last_status = 2;
+                                    sess.last_exit_code = 2;
+                                    writeBashPrompt(false);
+                                    g_ov = .{};
+                                    wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);
+                                }
+                            },
                         }
                     } else {
                         g_ov = .{};
@@ -1071,6 +1255,7 @@ export fn run() i32 {
                     },
                     .all_done => {
                         if (g_bash_stdin_mode and !g_bash_stdin_eof and !(g_bash_rt != null and g_bash_rt.?.env.exited)) {
+                            writeBashPrompt(false);
                             g_ov = .{};
                             g_state = .reading_bash_stdin;
                             wasm_pal.env.read(&g_ov, 0, &g_chunk, g_chunk.len);

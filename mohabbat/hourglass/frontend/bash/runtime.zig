@@ -78,6 +78,15 @@ pub const BashAsyncHost = struct {
     start_stat_fn: ?*const fn (ctx: ?*anyopaque, path: []const u8, out_stat: *StatFileResult) AsyncOpResult = null,
     /// Flushes builtin stdout/stderr bytes.
     flush_output_fn: ?*const fn (ctx: ?*anyopaque, stdout_bytes: []const u8, stderr_bytes: []const u8) void = null,
+    /// Optional external AST parser (e.g. `brush-parser` over `BSH1` in `ddlj.wasm`).
+    /// Must return a decoded `parser_mod.List` and populate `out_backing.*` with an
+    /// arena-allocated backing buffer that keeps all slices in the List valid.
+    parse_script_fn: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: *arena_mod.PalArena,
+        script: []const u8,
+        out_backing: *[]u8,
+    ) ?parser_mod.List = null,
 };
 
 pub const FeedKind = enum(u8) {
@@ -758,7 +767,7 @@ pub const BashRuntime = struct {
                 return 0;
             },
             .arith_cmd => {
-                const val = expand_mod.evalArith(&self.env, cmd.arith_expr);
+                const val = expand_mod.evalArithMut(self.arena, &self.env, cmd.arith_expr);
                 return if (val != 0) 0 else 1;
             },
         }
@@ -778,27 +787,33 @@ pub const BashRuntime = struct {
             .cmdsub_fn = cmdSubCallback,
         };
 
-        // Pure variable assignments (`A=1 B=2`)
+        // Pure variable / array assignments (`A=1 B=(x y) C[k]=v A+=2`)
         if (sc.words.items.len == 0) {
             for (sc.assigns.items) |a| {
-                const val = expand_mod.expandWord(&ectx, a.val) orelse return 1;
-                defer self.arena.freeSlice(val);
-                if (!self.env.setVar(self.arena, a.name, val, false)) return 1;
+                if (!self.applyAssignment(&ectx, a.name, a.val, false)) return 1;
             }
             return self.env.last_status;
         }
 
-        // Expand argv
+        // Expand argv (brace expansion followed by parameter/quote expansion)
         var argv: arena_mod.PalVec([]const u8) = .{};
         defer {
             for (argv.items) |a| self.arena.freeSlice(@constCast(a));
             argv.deinit(self.arena);
         }
         for (sc.words.items) |w| {
-            const exp = expand_mod.expandWord(&ectx, w) orelse return 1;
-            if (!argv.append(self.arena, exp)) {
-                self.arena.freeSlice(exp);
-                return 1;
+            var braced: arena_mod.PalVec([]u8) = .{};
+            defer {
+                for (braced.items) |bw| self.arena.freeSlice(bw);
+                braced.deinit(self.arena);
+            }
+            if (!expand_mod.expandBraces(self.arena, w, &braced)) return 1;
+            for (braced.items) |bw| {
+                const exp = expand_mod.expandWord(&ectx, bw) orelse return 1;
+                if (!argv.append(self.arena, exp)) {
+                    self.arena.freeSlice(exp);
+                    return 1;
+                }
             }
         }
         if (argv.items.len == 0) return 0;
@@ -1009,14 +1024,122 @@ pub const BashRuntime = struct {
             }
             return rc;
         }
-        if (std.mem.eql(u8, cmd_name, "local")) {
+        if (std.mem.eql(u8, cmd_name, "local") or std.mem.eql(u8, cmd_name, "declare") or std.mem.eql(u8, cmd_name, "typeset")) {
+            var ectx: expand_mod.ExpandCtx = .{ .arena = self.arena, .env = &self.env };
+            var is_assoc = false;
+            var is_arr = false;
+            var is_ro = false;
+            var is_exp = false;
+            var is_int = false;
             for (cmd_args) |arg| {
+                if (arg.len >= 2 and arg[0] == '-' and std.mem.indexOfScalar(u8, arg, '=') == null) {
+                    for (arg[1..]) |fl| {
+                        if (fl == 'A') is_assoc = true;
+                        if (fl == 'a') is_arr = true;
+                        if (fl == 'r') is_ro = true;
+                        if (fl == 'x') is_exp = true;
+                        if (fl == 'i') is_int = true;
+                    }
+                    continue;
+                }
                 if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
-                    _ = self.env.setVar(self.arena, arg[0..eq], arg[eq + 1 ..], false);
-                } else if (self.env.getVar(arg) == null) {
-                    _ = self.env.setVar(self.arena, arg, "", false);
+                    const lhs = arg[0..eq];
+                    const rhs = arg[eq + 1 ..];
+                    const base = if (std.mem.indexOfScalar(u8, lhs, '[')) |lb| lhs[0..lb] else if (std.mem.endsWith(u8, lhs, "+")) lhs[0 .. lhs.len - 1] else lhs;
+                    if (is_assoc) _ = self.env.declareArray(self.arena, base, true) else if (is_arr) _ = self.env.declareArray(self.arena, base, false);
+                    if (is_int) {
+                        const iv = expand_mod.evalArithMut(self.arena, &self.env, rhs);
+                        var ibuf: arena_mod.PalVec(u8) = .{};
+                        defer ibuf.deinit(self.arena);
+                        appendIntDec(self.arena, &ibuf, iv);
+                        if (!self.env.setVar(self.arena, base, ibuf.items, is_exp)) return 1;
+                    } else {
+                        if (!self.applyAssignment(&ectx, lhs, rhs, is_exp)) return 1;
+                    }
+                    if (is_ro) _ = self.env.setReadonly(self.arena, base);
+                } else {
+                    if (is_assoc) {
+                        _ = self.env.declareArray(self.arena, arg, true);
+                    } else if (is_arr) {
+                        _ = self.env.declareArray(self.arena, arg, false);
+                    } else if (self.env.getVar(arg) == null) {
+                        _ = self.env.setVar(self.arena, arg, "", is_exp);
+                    } else if (is_exp) {
+                        if (self.env.getVar(arg)) |v| _ = self.env.setVar(self.arena, arg, v, true);
+                    }
+                    if (is_ro) _ = self.env.setReadonly(self.arena, arg);
                 }
             }
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd_name, "readonly")) {
+            var ectx: expand_mod.ExpandCtx = .{ .arena = self.arena, .env = &self.env };
+            for (cmd_args) |arg| {
+                if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+                    const lhs = arg[0..eq];
+                    const rhs = arg[eq + 1 ..];
+                    if (!self.applyAssignment(&ectx, lhs, rhs, false)) return 1;
+                    _ = self.env.setReadonly(self.arena, lhs);
+                } else {
+                    _ = self.env.setReadonly(self.arena, arg);
+                }
+            }
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd_name, "trap")) {
+            if (cmd_args.len >= 2) {
+                const action = if (std.mem.eql(u8, cmd_args[0], "-")) "" else cmd_args[0];
+                for (cmd_args[1..]) |sig| {
+                    if (std.mem.eql(u8, sig, "EXIT") or std.mem.eql(u8, sig, "0")) {
+                        _ = self.env.setTrapExit(self.arena, action);
+                    } else if (std.mem.eql(u8, sig, "ERR")) {
+                        _ = self.env.setTrapErr(self.arena, action);
+                    }
+                }
+            }
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd_name, "shopt")) {
+            var mode: u8 = 0; // 's' = set, 'u' = unset, 'q' = query
+            for (cmd_args) |arg| {
+                if (std.mem.eql(u8, arg, "-s")) {
+                    mode = 's';
+                    continue;
+                }
+                if (std.mem.eql(u8, arg, "-u")) {
+                    mode = 'u';
+                    continue;
+                }
+                if (std.mem.eql(u8, arg, "-q")) {
+                    mode = 'q';
+                    continue;
+                }
+                const opt_ptr: ?*bool = if (std.mem.eql(u8, arg, "nullglob"))
+                    &self.env.nullglob
+                else if (std.mem.eql(u8, arg, "dotglob"))
+                    &self.env.dotglob
+                else if (std.mem.eql(u8, arg, "extglob"))
+                    &self.env.extglob
+                else if (std.mem.eql(u8, arg, "globstar"))
+                    &self.env.globstar
+                else
+                    null;
+                if (opt_ptr) |p| {
+                    if (mode == 's') p.* = true else if (mode == 'u') p.* = false else if (mode == 'q') return if (p.*) 0 else 1;
+                }
+            }
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd_name, "alias")) {
+            for (cmd_args) |arg| {
+                if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+                    _ = self.env.setAlias(self.arena, arg[0..eq], arg[eq + 1 ..]);
+                }
+            }
+            return 0;
+        }
+        if (std.mem.eql(u8, cmd_name, "unalias")) {
+            for (cmd_args) |arg| self.env.unsetAlias(self.arena, arg);
             return 0;
         }
         if (std.mem.eql(u8, cmd_name, "pwd")) {
@@ -1043,7 +1166,16 @@ pub const BashRuntime = struct {
             return 0;
         }
         if (std.mem.eql(u8, cmd_name, "unset")) {
-            for (cmd_args) |arg| self.env.unsetVar(self.arena, arg);
+            for (cmd_args) |arg| {
+                if (std.mem.indexOfScalar(u8, arg, '[')) |lb| {
+                    if (std.mem.endsWith(u8, arg, "]")) {
+                        self.env.unsetArrayElem(self.arena, arg[0..lb], arg[lb + 1 .. arg.len - 1]);
+                        continue;
+                    }
+                }
+                self.env.unsetVar(self.arena, arg);
+                self.env.unsetArray(self.arena, arg);
+            }
             return 0;
         }
         if (std.mem.eql(u8, cmd_name, "exit")) {
@@ -1078,8 +1210,29 @@ pub const BashRuntime = struct {
             return 0;
         }
         if (std.mem.eql(u8, cmd_name, "set")) {
-            for (cmd_args) |arg| {
-                if (std.mem.eql(u8, arg, "-e")) self.env.errexit = true else if (std.mem.eql(u8, arg, "+e")) self.env.errexit = false else if (std.mem.eql(u8, arg, "-u")) self.env.nounset = true else if (std.mem.eql(u8, arg, "+u")) self.env.nounset = false;
+            var si: usize = 0;
+            while (si < cmd_args.len) : (si += 1) {
+                const arg = cmd_args[si];
+                if (std.mem.eql(u8, arg, "-o") and si + 1 < cmd_args.len) {
+                    si += 1;
+                    const opt = cmd_args[si];
+                    if (std.mem.eql(u8, opt, "pipefail")) self.env.pipefail = true else if (std.mem.eql(u8, opt, "errexit")) self.env.errexit = true else if (std.mem.eql(u8, opt, "nounset")) self.env.nounset = true;
+                } else if (std.mem.eql(u8, arg, "+o") and si + 1 < cmd_args.len) {
+                    si += 1;
+                    const opt = cmd_args[si];
+                    if (std.mem.eql(u8, opt, "pipefail")) self.env.pipefail = false else if (std.mem.eql(u8, opt, "errexit")) self.env.errexit = false else if (std.mem.eql(u8, opt, "nounset")) self.env.nounset = false;
+                } else if (std.mem.eql(u8, arg, "-e")) {
+                    self.env.errexit = true;
+                } else if (std.mem.eql(u8, arg, "+e")) {
+                    self.env.errexit = false;
+                } else if (std.mem.eql(u8, arg, "-u")) {
+                    self.env.nounset = true;
+                } else if (std.mem.eql(u8, arg, "+u")) {
+                    self.env.nounset = false;
+                } else if (std.mem.eql(u8, arg, "-eu") or std.mem.eql(u8, arg, "-ue")) {
+                    self.env.errexit = true;
+                    self.env.nounset = true;
+                }
             }
             return 0;
         }
@@ -1190,67 +1343,280 @@ pub const BashRuntime = struct {
         return 127;
     }
 
-    fn builtinTest(self: *BashRuntime, args: []const []const u8, glob_eq: bool) i32 {
-        if (args.len == 0) return 1;
-        if (args.len == 1) return if (args[0].len > 0) 0 else 1;
-        if (args.len == 2) {
-            if (std.mem.eql(u8, args[0], "-z")) return if (args[1].len == 0) 0 else 1;
-            if (std.mem.eql(u8, args[0], "-n")) return if (args[1].len > 0) 0 else 1;
-            if (std.mem.eql(u8, args[0], "!")) return if (args[1].len == 0) 0 else 1;
-            if (std.mem.eql(u8, args[0], "-e") or std.mem.eql(u8, args[0], "-f") or std.mem.eql(u8, args[0], "-d") or std.mem.eql(u8, args[0], "-s")) {
-                var st: StatFileResult = .{};
-                if (self.stat_file_fn) |sf| {
-                    st = sf(self.vfs_ctx, args[1]);
-                } else if (self.read_file_fn) |rf| {
-                    var tmp: arena_mod.PalVec(u8) = .{};
-                    defer tmp.deinit(self.arena);
-                    if (rf(self.vfs_ctx, args[1], &tmp)) {
-                        st = .{ .exists = true, .is_dir = false, .size = tmp.items.len };
+    fn applyAssignment(
+        self: *BashRuntime,
+        ectx: *expand_mod.ExpandCtx,
+        raw_name: []const u8,
+        raw_val: []const u8,
+        export_flag: bool,
+    ) bool {
+        var name = raw_name;
+        var append_mode = false;
+        if (name.len > 1 and name[name.len - 1] == '+') {
+            append_mode = true;
+            name = name[0 .. name.len - 1];
+        }
+        // Array literal `(elem1 elem2 ...)` or `([k]=v ...)`
+        if (raw_val.len >= 2 and raw_val[0] == '(' and raw_val[raw_val.len - 1] == ')') {
+            const inner = std.mem.trim(u8, raw_val[1 .. raw_val.len - 1], " \t\r\n");
+            const is_assoc = if (self.env.getArray(name)) |a| a.assoc else false;
+            if (!append_mode) {
+                self.env.unsetArray(self.arena, name);
+                if (is_assoc) _ = self.env.declareArray(self.arena, name, true) else _ = self.env.declareArray(self.arena, name, false);
+            }
+            var pos: usize = 0;
+            while (pos < inner.len) {
+                while (pos < inner.len and (inner[pos] == ' ' or inner[pos] == '\t' or inner[pos] == '\n' or inner[pos] == '\r')) : (pos += 1) {}
+                if (pos >= inner.len) break;
+                const start = pos;
+                var in_sq = false;
+                var in_dq = false;
+                while (pos < inner.len) : (pos += 1) {
+                    const ch = inner[pos];
+                    if (ch == '\\' and !in_sq and pos + 1 < inner.len) {
+                        pos += 1;
+                        continue;
+                    }
+                    if (ch == '\'' and !in_dq) in_sq = !in_sq else if (ch == '"' and !in_sq) in_dq = !in_dq else if (!in_sq and !in_dq and (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r')) break;
+                }
+                const tok = inner[start..pos];
+                if (tok.len >= 4 and tok[0] == '[') {
+                    if (std.mem.indexOf(u8, tok, "]=")) |rb| {
+                        const k_raw = tok[1..rb];
+                        const v_raw = tok[rb + 2 ..];
+                        const k_exp = expand_mod.expandWord(ectx, k_raw) orelse return false;
+                        defer self.arena.freeSlice(k_exp);
+                        const v_exp = expand_mod.expandWord(ectx, v_raw) orelse return false;
+                        defer self.arena.freeSlice(v_exp);
+                        if (!self.env.setArrayElem(self.arena, name, k_exp, v_exp)) return false;
+                        continue;
                     }
                 }
-                if (!st.exists) return 1;
-                if (std.mem.eql(u8, args[0], "-e")) return 0;
-                if (std.mem.eql(u8, args[0], "-f")) return if (!st.is_dir) 0 else 1;
-                if (std.mem.eql(u8, args[0], "-d")) return if (st.is_dir) 0 else 1;
-                if (std.mem.eql(u8, args[0], "-s")) return if (st.size > 0) 0 else 1;
+                var braced: arena_mod.PalVec([]u8) = .{};
+                defer {
+                    for (braced.items) |bw| self.arena.freeSlice(bw);
+                    braced.deinit(self.arena);
+                }
+                if (!expand_mod.expandBraces(self.arena, tok, &braced)) return false;
+                for (braced.items) |bw| {
+                    const v_exp = expand_mod.expandWord(ectx, bw) orelse return false;
+                    defer self.arena.freeSlice(v_exp);
+                    if (!self.env.appendArrayElem(self.arena, name, v_exp)) return false;
+                }
+            }
+            return true;
+        }
+        // Array element assignment `arr[key]=val`
+        if (std.mem.indexOfScalar(u8, name, '[')) |lb| {
+            if (std.mem.endsWith(u8, name, "]")) {
+                const aname = name[0..lb];
+                const k_raw = name[lb + 1 .. name.len - 1];
+                const val = expand_mod.expandWord(ectx, raw_val) orelse return false;
+                defer self.arena.freeSlice(val);
+                const is_assoc = if (self.env.getArray(aname)) |a| a.assoc else false;
+                if (is_assoc) {
+                    const k_exp = expand_mod.expandWord(ectx, k_raw) orelse return false;
+                    defer self.arena.freeSlice(k_exp);
+                    return self.env.setArrayElem(self.arena, aname, k_exp, val);
+                }
+                const idx = expand_mod.evalArith(&self.env, k_raw);
+                var kbuf: arena_mod.PalVec(u8) = .{};
+                defer kbuf.deinit(self.arena);
+                appendIntDec(self.arena, &kbuf, idx);
+                return self.env.setArrayElem(self.arena, aname, kbuf.items, val);
             }
         }
-        if (args.len == 3) {
-            if (std.mem.eql(u8, args[0], "!")) {
-                return if (self.builtinTest(args[1..], glob_eq) == 0) 1 else 0;
-            }
-            const a = args[0];
-            const op = args[1];
-            const b = args[2];
-            if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==")) {
-                return if (if (glob_eq) globMatch(b, a) else std.mem.eql(u8, a, b)) 0 else 1;
-            }
-            if (std.mem.eql(u8, op, "!=")) {
-                return if (if (glob_eq) !globMatch(b, a) else !std.mem.eql(u8, a, b)) 0 else 1;
-            }
-            const ai = std.fmt.parseInt(i64, a, 10) catch return 2;
-            const bi = std.fmt.parseInt(i64, b, 10) catch return 2;
-            if (std.mem.eql(u8, op, "-eq")) return if (ai == bi) 0 else 1;
-            if (std.mem.eql(u8, op, "-ne")) return if (ai != bi) 0 else 1;
-            if (std.mem.eql(u8, op, "-lt")) return if (ai < bi) 0 else 1;
-            if (std.mem.eql(u8, op, "-le")) return if (ai <= bi) 0 else 1;
-            if (std.mem.eql(u8, op, "-gt")) return if (ai > bi) 0 else 1;
-            if (std.mem.eql(u8, op, "-ge")) return if (ai >= bi) 0 else 1;
+        const val = expand_mod.expandWord(ectx, raw_val) orelse return false;
+        defer self.arena.freeSlice(val);
+        if (append_mode) {
+            const cur = self.env.getVar(name) orelse "";
+            var joined: arena_mod.PalVec(u8) = .{};
+            defer joined.deinit(self.arena);
+            _ = joined.appendSlice(self.arena, cur);
+            _ = joined.appendSlice(self.arena, val);
+            return self.env.setVar(self.arena, name, joined.items, export_flag);
         }
-        if (args.len >= 4 and std.mem.eql(u8, args[0], "!")) {
-            return if (self.builtinTest(args[1..], glob_eq) == 0) 1 else 0;
+        return self.env.setVar(self.arena, name, val, export_flag);
+    }
+
+    fn builtinTest(self: *BashRuntime, args: []const []const u8, glob_eq: bool) i32 {
+        var pos: usize = 0;
+        const ok = self.evalTestOr(args, &pos, glob_eq);
+        return if (ok) 0 else 1;
+    }
+
+    fn evalTestOr(self: *BashRuntime, args: []const []const u8, pos: *usize, glob_eq: bool) bool {
+        var lhs = self.evalTestAnd(args, pos, glob_eq);
+        while (pos.* < args.len and (std.mem.eql(u8, args[pos.*], "||") or std.mem.eql(u8, args[pos.*], "-o"))) {
+            pos.* += 1;
+            const rhs = self.evalTestAnd(args, pos, glob_eq);
+            lhs = lhs or rhs;
         }
-        return 1;
+        return lhs;
+    }
+
+    fn evalTestAnd(self: *BashRuntime, args: []const []const u8, pos: *usize, glob_eq: bool) bool {
+        var lhs = self.evalTestPrimary(args, pos, glob_eq);
+        while (pos.* < args.len and (std.mem.eql(u8, args[pos.*], "&&") or std.mem.eql(u8, args[pos.*], "-a"))) {
+            pos.* += 1;
+            const rhs = self.evalTestPrimary(args, pos, glob_eq);
+            lhs = lhs and rhs;
+        }
+        return lhs;
+    }
+
+    fn evalTestPrimary(self: *BashRuntime, args: []const []const u8, pos: *usize, glob_eq: bool) bool {
+        if (pos.* >= args.len) return false;
+        if (std.mem.eql(u8, args[pos.*], "!")) {
+            pos.* += 1;
+            return !self.evalTestPrimary(args, pos, glob_eq);
+        }
+        if (std.mem.eql(u8, args[pos.*], "(")) {
+            pos.* += 1;
+            const v = self.evalTestOr(args, pos, glob_eq);
+            if (pos.* < args.len and std.mem.eql(u8, args[pos.*], ")")) pos.* += 1;
+            return v;
+        }
+        const rem = args.len - pos.*;
+        if (rem >= 2 and (std.mem.eql(u8, args[pos.*], "-z") or std.mem.eql(u8, args[pos.*], "-n") or std.mem.eql(u8, args[pos.*], "-v") or std.mem.eql(u8, args[pos.*], "-e") or std.mem.eql(u8, args[pos.*], "-f") or std.mem.eql(u8, args[pos.*], "-d") or std.mem.eql(u8, args[pos.*], "-s"))) {
+            const op = args[pos.*];
+            const val = args[pos.* + 1];
+            pos.* += 2;
+            if (std.mem.eql(u8, op, "-z")) return val.len == 0;
+            if (std.mem.eql(u8, op, "-n")) return val.len > 0;
+            if (std.mem.eql(u8, op, "-v")) return self.env.getVar(val) != null or self.env.getArray(val) != null;
+            var st: StatFileResult = .{};
+            if (self.stat_file_fn) |sf| {
+                st = sf(self.vfs_ctx, val);
+            } else if (self.read_file_fn) |rf| {
+                var tmp: arena_mod.PalVec(u8) = .{};
+                defer tmp.deinit(self.arena);
+                if (rf(self.vfs_ctx, val, &tmp)) {
+                    st = .{ .exists = true, .is_dir = false, .size = tmp.items.len };
+                }
+            }
+            if (!st.exists) return false;
+            if (std.mem.eql(u8, op, "-e")) return true;
+            if (std.mem.eql(u8, op, "-f")) return !st.is_dir;
+            if (std.mem.eql(u8, op, "-d")) return st.is_dir;
+            if (std.mem.eql(u8, op, "-s")) return st.size > 0;
+        }
+        if (rem >= 3) {
+            const a = args[pos.*];
+            const op = args[pos.* + 1];
+            const b = args[pos.* + 2];
+            if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==") or std.mem.eql(u8, op, "!=") or std.mem.eql(u8, op, "=~") or std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, "-eq") or std.mem.eql(u8, op, "-ne") or std.mem.eql(u8, op, "-lt") or std.mem.eql(u8, op, "-le") or std.mem.eql(u8, op, "-gt") or std.mem.eql(u8, op, "-ge")) {
+                pos.* += 3;
+                if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==")) {
+                    return if (glob_eq) expand_mod.globMatch(b, a) else std.mem.eql(u8, a, b);
+                }
+                if (std.mem.eql(u8, op, "!=")) {
+                    return if (glob_eq) !expand_mod.globMatch(b, a) else !std.mem.eql(u8, a, b);
+                }
+                if (std.mem.eql(u8, op, "=~")) {
+                    const matched = simpleRegexMatch(b, a);
+                    if (matched) {
+                        const vals = [_][]const u8{a};
+                        _ = self.env.setArrayValues(self.arena, "BASH_REMATCH", &vals);
+                    }
+                    return matched;
+                }
+                if (std.mem.eql(u8, op, "<")) return std.mem.order(u8, a, b) == .lt;
+                if (std.mem.eql(u8, op, ">")) return std.mem.order(u8, a, b) == .gt;
+                const ai = std.fmt.parseInt(i64, a, 10) catch return false;
+                const bi = std.fmt.parseInt(i64, b, 10) catch return false;
+                if (std.mem.eql(u8, op, "-eq")) return ai == bi;
+                if (std.mem.eql(u8, op, "-ne")) return ai != bi;
+                if (std.mem.eql(u8, op, "-lt")) return ai < bi;
+                if (std.mem.eql(u8, op, "-le")) return ai <= bi;
+                if (std.mem.eql(u8, op, "-gt")) return ai > bi;
+                if (std.mem.eql(u8, op, "-ge")) return ai >= bi;
+            }
+        }
+        const single = args[pos.*];
+        pos.* += 1;
+        return single.len > 0;
     }
 };
+
+fn simpleRegexMatch(pat: []const u8, text: []const u8) bool {
+    const anchored_start = pat.len > 0 and pat[0] == '^';
+    const anchored_end = pat.len > 0 and pat[pat.len - 1] == '$';
+    const core = pat[if (anchored_start) 1 else 0 .. if (anchored_end) pat.len - 1 else pat.len];
+    if (anchored_start and anchored_end) return regexMatchHere(core, text, true);
+    if (anchored_start) return regexMatchHere(core, text, false);
+    for (0..text.len + 1) |i| {
+        if (regexMatchHere(core, text[i..], anchored_end)) return true;
+    }
+    return false;
+}
+
+fn regexMatchHere(pat: []const u8, text: []const u8, must_end: bool) bool {
+    if (pat.len == 0) return if (must_end) text.len == 0 else true;
+    var unit_len: usize = 1;
+    if (pat[0] == '\\' and pat.len >= 2) {
+        unit_len = 2;
+    } else if (pat[0] == '[') {
+        if (std.mem.indexOfScalarPos(u8, pat, 1, ']')) |cl| unit_len = cl + 1;
+    }
+    if (unit_len < pat.len and (pat[unit_len] == '*' or pat[unit_len] == '+' or pat[unit_len] == '?')) {
+        const q = pat[unit_len];
+        const rest = pat[unit_len + 1 ..];
+        if (q == '?') {
+            if (text.len > 0 and regexMatchAtom(pat[0..unit_len], text[0]) and regexMatchHere(rest, text[1..], must_end)) return true;
+            return regexMatchHere(rest, text, must_end);
+        }
+        var count: usize = 0;
+        while (count < text.len and regexMatchAtom(pat[0..unit_len], text[count])) : (count += 1) {}
+        const min_c: usize = if (q == '+') 1 else 0;
+        if (count < min_c) return false;
+        var k: usize = count;
+        while (true) {
+            if (regexMatchHere(rest, text[k..], must_end)) return true;
+            if (k == min_c) break;
+            k -= 1;
+        }
+        return false;
+    }
+    if (text.len == 0) return false;
+    if (!regexMatchAtom(pat[0..unit_len], text[0])) return false;
+    return regexMatchHere(pat[unit_len..], text[1..], must_end);
+}
+
+fn regexMatchAtom(atom: []const u8, ch: u8) bool {
+    if (atom.len == 1 and atom[0] == '.') return ch != '\n';
+    if (atom.len == 2 and atom[0] == '\\') return ch == atom[1];
+    if (atom.len >= 3 and atom[0] == '[' and atom[atom.len - 1] == ']') {
+        var neg = false;
+        var i: usize = 1;
+        const end = atom.len - 1;
+        if (i < end and atom[i] == '^') {
+            neg = true;
+            i += 1;
+        }
+        var hit = false;
+        while (i < end) {
+            if (i + 2 < end and atom[i + 1] == '-') {
+                if (ch >= atom[i] and ch <= atom[i + 2]) hit = true;
+                i += 3;
+            } else {
+                if (ch == atom[i]) hit = true;
+                i += 1;
+            }
+        }
+        return hit != neg;
+    }
+    return ch == atom[0];
+}
 
 fn isShellBuiltin(name: []const u8) bool {
     const builtins = [_][]const u8{
         "true", ":", "false", "echo", "printf", "pwd", "cd", "export", "unset",
         "exit", "return", "break", "continue", "shift", "set", "test", "[", "[[",
         "source", ".", "read", "cat", "tr", "eval", "command", "type", "local",
+        "declare", "typeset", "readonly", "trap", "shopt", "alias", "unalias",
     };
-    for (builtins) |b| {
+    inline for (builtins) |b| {
         if (std.mem.eql(u8, name, b)) return true;
     }
     return false;
@@ -1520,6 +1886,8 @@ pub const BashSession = struct {
     pipe_stage_stdin: arena_mod.PalVec(u8) = .{},
     pipe_stage_capture: arena_mod.PalVec(u8) = .{},
     pipe_capturing: bool = false,
+    pipe_fail_status: i32 = 0,
+    exit_trap_ran: bool = false,
 
     active_fid: scheduler.FiberId = 0,
     root_fid: ?scheduler.FiberId = null,
@@ -1664,6 +2032,8 @@ pub const BashSession = struct {
         self.pipe_stage_stdin.items.len = 0;
         self.pipe_stage_capture.items.len = 0;
         self.pipe_capturing = false;
+        self.pipe_fail_status = 0;
+        self.exit_trap_ran = false;
         self.sched.deinit(self.arena);
         self.sched = .{};
         for (self.funcs.items) |f| {
@@ -1694,24 +2064,33 @@ pub const BashSession = struct {
     }
 
     fn parseAndCompile(self: *BashSession, script: []const u8, is_subst: bool) ?*func_mod.SrkFunc {
-        const dup = self.arena.allocSlice(u8, script.len) orelse return null;
-        @memcpy(dup, script);
-        var p = parser_mod.Parser.init(self.arena, dup);
-        const lst_val = p.parseScript() orelse {
-            self.arena.freeSlice(dup);
-            return null;
+        var backing: []u8 = &.{};
+        const lst_val: parser_mod.List = if (self.host.parse_script_fn) |pfn| blk: {
+            break :blk pfn(self.host.ctx, self.arena, script, &backing) orelse {
+                if (backing.len > 0) self.arena.freeSlice(backing);
+                return null;
+            };
+        } else blk: {
+            const dup = self.arena.allocSlice(u8, script.len) orelse return null;
+            @memcpy(dup, script);
+            backing = dup;
+            var p = parser_mod.Parser.init(self.arena, dup);
+            break :blk p.parseScript() orelse {
+                self.arena.freeSlice(dup);
+                return null;
+            };
         };
         const lst_ptr = self.arena.create(parser_mod.List) orelse {
             var tmp = lst_val;
             tmp.deinit(self.arena);
-            self.arena.freeSlice(dup);
+            if (backing.len > 0) self.arena.freeSlice(backing);
             return null;
         };
         lst_ptr.* = lst_val;
-        if (!self.scripts.append(self.arena, .{ .src = dup, .list = lst_ptr, .is_subst = is_subst })) {
+        if (!self.scripts.append(self.arena, .{ .src = backing, .list = lst_ptr, .is_subst = is_subst })) {
             lst_ptr.deinit(self.arena);
             self.arena.destroy(lst_ptr);
-            self.arena.freeSlice(dup);
+            if (backing.len > 0) self.arena.freeSlice(backing);
             return null;
         }
 
@@ -1864,7 +2243,7 @@ pub const BashSession = struct {
                 }
                 last_st = self.lowerPipeline(f, cur_blk, stage_pipe, false, break_blk, cont_blk) orelse return null;
                 if (!is_last) {
-                    _ = f.emitCallHost(self.arena, cur_blk.*, HOST_PIPE_STAGE_NEXT, .i32, &.{}) orelse return null;
+                    _ = f.emitCallHost(self.arena, cur_blk.*, HOST_PIPE_STAGE_NEXT, .i32, &.{last_st}) orelse return null;
                 }
             }
             const neg_v = f.emitConstI32(self.arena, cur_blk.*, if (pipe.negated) 1 else 0) orelse return null;
@@ -2120,6 +2499,25 @@ pub const BashSession = struct {
                         else
                             @bitCast(@as(u32, @truncate(sf.exit_value)));
                     }
+                }
+                if (st == .all_done and !self.exit_trap_ran and self.rt.env.trap_exit.len > 0) {
+                    self.exit_trap_ran = true;
+                    const saved_exited = self.rt.env.exited;
+                    const saved_code = self.last_exit_code;
+                    self.rt.env.exited = false;
+                    var tout: arena_mod.PalVec(u8) = .{};
+                    defer tout.deinit(self.arena);
+                    var terr: arena_mod.PalVec(u8) = .{};
+                    defer terr.deinit(self.arena);
+                    if (env_mod.ShellEnv.dupBytes(self.arena, self.rt.env.trap_exit)) |tcopy| {
+                        defer self.arena.freeSlice(tcopy);
+                        _ = self.rt.evalScript(tcopy, &.{}, &tout, &terr);
+                        if (tout.items.len > 0 or terr.items.len > 0) {
+                            if (self.host.flush_output_fn) |ff| ff(self.host.ctx, tout.items, terr.items);
+                        }
+                    }
+                    self.rt.env.exited = saved_exited;
+                    self.last_exit_code = saved_code;
                 }
                 self.active = false;
                 return st;
@@ -2424,6 +2822,10 @@ pub const BashSession = struct {
                 return .completed;
             },
             HOST_PIPE_STAGE_NEXT => {
+                if (args.len >= 1) {
+                    const st_prev: i32 = @bitCast(@as(u32, @truncate(args[0])));
+                    if (st_prev != 0) self.pipe_fail_status = st_prev;
+                }
                 self.pipe_stage_stdin.items.len = 0;
                 if (self.pipe_stage_capture.items.len > 0) {
                     _ = self.pipe_stage_stdin.appendSlice(self.arena, self.pipe_stage_capture.items);
@@ -2436,10 +2838,12 @@ pub const BashSession = struct {
             HOST_PIPE_STAGE_END => {
                 const st: i32 = @bitCast(@as(u32, @truncate(args[0])));
                 const negated = args[1] != 0;
+                const eff_st: i32 = if (self.rt.env.pipefail and st == 0 and self.pipe_fail_status != 0) self.pipe_fail_status else st;
+                self.pipe_fail_status = 0;
                 self.pipe_stage_stdin.items.len = 0;
                 self.pipe_stage_capture.items.len = 0;
                 self.pipe_capturing = false;
-                const final_st: i32 = if (negated) (if (st == 0) 1 else 0) else st;
+                const final_st: i32 = if (negated) (if (eff_st == 0) 1 else 0) else eff_st;
                 out_val.* = @as(u32, @bitCast(final_st));
                 return .completed;
             },
@@ -2467,30 +2871,42 @@ pub const BashSession = struct {
                         .cmdsub_fn = BashRuntime.cmdSubCallback,
                     };
                     for (cmd.for_words.items) |w| {
-                        const ex = expand_mod.expandWord(&ectx, w) orelse {
-                            if (self.need_subst_script != null) break;
+                        var braced: arena_mod.PalVec([]u8) = .{};
+                        defer {
+                            for (braced.items) |bw| self.arena.freeSlice(bw);
+                            braced.deinit(self.arena);
+                        }
+                        if (!expand_mod.expandBraces(self.arena, w, &braced)) {
                             it.deinit(self.arena);
                             return .trap;
-                        };
-                        if (self.need_subst_script != null) {
-                            self.arena.freeSlice(ex);
-                            break;
                         }
-                        // Word-split `$(...)` results on ASCII whitespace for `for x in $(cmd)`.
-                        if (std.mem.indexOf(u8, w, "$(") != null or std.mem.indexOfScalar(u8, w, '`') != null) {
-                            var ws_it = std.mem.tokenizeAny(u8, ex, " \t\n");
-                            while (ws_it.next()) |tok| {
-                                const td = env_mod.ShellEnv.dupBytes(self.arena, tok) orelse continue;
-                                if (!it.items.append(self.arena, td)) self.arena.freeSlice(td);
-                            }
-                            self.arena.freeSlice(ex);
-                        } else {
-                            if (!it.items.append(self.arena, ex)) {
-                                self.arena.freeSlice(ex);
+                        for (braced.items) |bw| {
+                            const ex = expand_mod.expandWord(&ectx, bw) orelse {
+                                if (self.need_subst_script != null) break;
                                 it.deinit(self.arena);
                                 return .trap;
+                            };
+                            if (self.need_subst_script != null) {
+                                self.arena.freeSlice(ex);
+                                break;
+                            }
+                            // Word-split `$(...)` and array `@`/`*` expansions on ASCII whitespace.
+                            if (std.mem.indexOf(u8, bw, "$(") != null or std.mem.indexOfScalar(u8, bw, '`') != null or std.mem.indexOf(u8, bw, "[@]") != null or std.mem.indexOf(u8, bw, "[*]") != null) {
+                                var ws_it = std.mem.tokenizeAny(u8, ex, " \t\n");
+                                while (ws_it.next()) |tok| {
+                                    const td = env_mod.ShellEnv.dupBytes(self.arena, tok) orelse continue;
+                                    if (!it.items.append(self.arena, td)) self.arena.freeSlice(td);
+                                }
+                                self.arena.freeSlice(ex);
+                            } else {
+                                if (!it.items.append(self.arena, ex)) {
+                                    self.arena.freeSlice(ex);
+                                    it.deinit(self.arena);
+                                    return .trap;
+                                }
                             }
                         }
+                        if (self.need_subst_script != null) break;
                     }
                 }
                 if (self.need_subst_script) |sub_src| {
@@ -2766,7 +3182,8 @@ pub const BashSession = struct {
                 }
 
                 self.emitOutput(out_buf.items, err_buf.items);
-                self.clearCmdCaches();
+                const is_subst_fiber = self.active_fid < self.fiber_roles.items.len and self.fiber_roles.items[self.active_fid].capture_buf != null;
+                if (!is_subst_fiber) self.clearCmdCaches();
                 out_val.* = @as(u32, @bitCast(status));
                 return .completed;
             },
@@ -2775,6 +3192,13 @@ pub const BashSession = struct {
     }
 
     fn emitOutput(self: *BashSession, out_bytes: []const u8, err_bytes: []const u8) void {
+        if (self.pipe_capturing) {
+            if (out_bytes.len > 0) _ = self.pipe_stage_capture.appendSlice(self.arena, out_bytes);
+            if (err_bytes.len > 0) {
+                if (self.host.flush_output_fn) |ff| ff(self.host.ctx, &.{}, err_bytes);
+            }
+            return;
+        }
         if (self.active_fid < self.fiber_roles.items.len) {
             if (self.fiber_roles.items[self.active_fid].capture_buf) |cb| {
                 if (out_bytes.len > 0) _ = cb.appendSlice(self.arena, out_bytes);
@@ -2784,6 +3208,12 @@ pub const BashSession = struct {
                 return;
             }
         }
+        if (out_bytes.len > 0 or err_bytes.len > 0) {
+            if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
+        }
+    }
+
+    pub fn appendCapturedOutput(self: *BashSession, out_bytes: []const u8, err_bytes: []const u8) void {
         if (self.pipe_capturing) {
             if (out_bytes.len > 0) _ = self.pipe_stage_capture.appendSlice(self.arena, out_bytes);
             if (err_bytes.len > 0) {
@@ -2791,12 +3221,6 @@ pub const BashSession = struct {
             }
             return;
         }
-        if (out_bytes.len > 0 or err_bytes.len > 0) {
-            if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
-        }
-    }
-
-    pub fn appendCapturedOutput(self: *BashSession, out_bytes: []const u8, err_bytes: []const u8) void {
         if (self.parked_fid) |pfid| {
             if (pfid < self.fiber_roles.items.len) {
                 if (self.fiber_roles.items[pfid].capture_buf) |cb| {
@@ -2807,13 +3231,6 @@ pub const BashSession = struct {
                     return;
                 }
             }
-        }
-        if (self.pipe_capturing) {
-            if (out_bytes.len > 0) _ = self.pipe_stage_capture.appendSlice(self.arena, out_bytes);
-            if (err_bytes.len > 0) {
-                if (self.host.flush_output_fn) |ff| ff(self.host.ctx, &.{}, err_bytes);
-            }
-            return;
         }
         if (self.host.flush_output_fn) |ff| ff(self.host.ctx, out_bytes, err_bytes);
     }

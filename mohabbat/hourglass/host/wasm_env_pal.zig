@@ -116,6 +116,24 @@ pub const WasmLinearAlloc = struct {
     }
 };
 
+// Shared linear-memory allocator hooks called by Rust `brush_bridge` `#[global_allocator]`
+// so Rust and Zig share one `@wasmMemoryGrow` arena inside `ddlj.wasm`.
+export fn ddlj_rust_alloc(size: usize, align_bytes: usize) callconv(.c) ?[*]u8 {
+    return WasmLinearAlloc.alloc(null, size, align_bytes);
+}
+
+export fn ddlj_rust_free(ptr: [*]u8, size: usize, _: usize) callconv(.c) void {
+    WasmLinearAlloc.free(null, ptr, size);
+}
+
+export fn ddlj_rust_realloc(ptr: [*]u8, old_size: usize, align_bytes: usize, new_size: usize) callconv(.c) ?[*]u8 {
+    const dst = WasmLinearAlloc.alloc(null, new_size, align_bytes) orelse return null;
+    const copy_n = @min(old_size, new_size);
+    if (copy_n > 0) @memcpy(dst[0..copy_n], ptr[0..copy_n]);
+    WasmLinearAlloc.free(null, ptr, old_size);
+    return dst;
+}
+
 fn palAlloc(size: usize, alignment: usize, _: u32) callconv(pal_abi.pal_cc) ?[*]u8 {
     return WasmLinearAlloc.alloc(null, size, alignment);
 }

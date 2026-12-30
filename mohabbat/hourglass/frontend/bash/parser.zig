@@ -162,9 +162,14 @@ pub fn isValidName(s: []const u8) bool {
 fn splitAssign(word: []const u8) ?Assign {
     const eq = std.mem.indexOfScalar(u8, word, '=') orelse return null;
     if (eq == 0) return null;
-    const name = word[0..eq];
-    if (!isValidName(name)) return null;
-    return .{ .name = name, .val = word[eq + 1 ..] };
+    const raw_lhs = word[0..eq];
+    const check_lhs = if (raw_lhs.len > 1 and raw_lhs[raw_lhs.len - 1] == '+') raw_lhs[0 .. raw_lhs.len - 1] else raw_lhs;
+    const base_name = if (std.mem.indexOfScalar(u8, check_lhs, '[')) |lb| blk: {
+        if (!std.mem.endsWith(u8, check_lhs, "]")) return null;
+        break :blk check_lhs[0..lb];
+    } else check_lhs;
+    if (!isValidName(base_name)) return null;
+    return .{ .name = raw_lhs, .val = word[eq + 1 ..] };
 }
 
 pub const Parser = struct {
