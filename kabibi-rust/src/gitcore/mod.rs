@@ -7,7 +7,9 @@ pub mod dir_status;
 pub mod ignore;
 pub mod index;
 pub mod oid;
+pub mod remote;
 pub mod store;
+pub mod treefs;
 
 #[allow(unused_imports)]
 pub use dir_status::{RepoBadgeInfo, dir_change_status, repo_badge_info};

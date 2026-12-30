@@ -297,7 +297,7 @@ pub const JsString = struct {
         return hdr.layout == .blob and hdr.shape_or_type == KIND_STRING;
     }
 
-    pub inline fn bytes(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?[]const u8 {
+    pub fn bytes(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?[]const u8 {
         if (!isString(heap, ref)) return null;
         const raw = heap.payloadBytes(ref) orelse return null;
         const len = std.mem.readInt(u32, raw[0..4], .little);

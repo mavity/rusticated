@@ -145,6 +145,8 @@ impl ModelConfig {
             .unwrap_or_else(|| match provider.as_str() {
                 "openai" => "https://api.openai.com/v1",
                 "anthropic" => "https://api.anthropic.com/v1",
+                "openrouter" => "https://openrouter.ai/api/v1",
+                "copilot" => "https://api.githubcopilot.com",
                 "ollama" => "http://127.0.0.1:11434/v1",
                 _ => "https://generativelanguage.googleapis.com/v1beta",
             })
@@ -165,6 +167,8 @@ impl ModelConfig {
         let env_name = match self.provider.as_str() {
             "openai" => "OPENAI_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
+            "openrouter" => "OPENROUTER_API_KEY",
+            "copilot" => "GITHUB_TOKEN",
             _ => "GEMINI_API_KEY",
         };
         std::env::var(env_name).unwrap_or_default()
@@ -220,26 +224,66 @@ impl ModelConfig {
         })
     }
 
-    /// Loads persisted config from `~/.kabibi/config.json` asynchronously, falling back to defaults.
+    /// Returns Go-compatible `~/.config/kabibi/ai.json` path (when HOME/USERPROFILE is set).
+    pub fn xdg_config_path() -> Option<String> {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        let trimmed = home.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(format!("{trimmed}/.config/kabibi/ai.json"))
+    }
+
+    /// Loads persisted config from `~/.config/kabibi/ai.json` or `~/.kabibi/config.json`
+    /// asynchronously, falling back to defaults.
     pub async fn load_from_disk() -> Self {
-        if let Some(path) = Self::config_path() {
-            if let Ok(raw) = std::fs::read_to_string(&path).await {
-                if let Some(cfg) = Self::from_json(&raw) {
-                    return cfg;
+        for opt_path in [Self::xdg_config_path(), Self::config_path()] {
+            if let Some(path) = opt_path {
+                if let Ok(raw) = std::fs::read_to_string(&path).await {
+                    if let Some(cfg) = Self::from_json(&raw) {
+                        return cfg;
+                    }
                 }
             }
         }
         Self::default()
     }
 
-    /// Persists this config to `~/.kabibi/config.json` asynchronously.
+    /// Serializes this `ModelConfig` for disk persistence, stripping any API key
+    /// that is already supplied by an environment variable (matching Go `credstore` policy).
+    pub fn to_json_for_disk(&self) -> String {
+        let env_name = match self.provider.as_str() {
+            "openai" => "OPENAI_API_KEY",
+            "anthropic" => "ANTHROPIC_API_KEY",
+            "openrouter" => "OPENROUTER_API_KEY",
+            "copilot" => "GITHUB_TOKEN",
+            _ => "GEMINI_API_KEY",
+        };
+        let env_val = std::env::var(env_name).unwrap_or_default();
+        let disk_key = if !env_val.is_empty() && self.api_key == env_val {
+            ""
+        } else {
+            self.api_key.as_str()
+        };
+        format!(
+            "{{\"provider\":\"{}\",\"model\":\"{}\",\"endpoint\":\"{}\",\"api_key\":\"{}\"}}\n",
+            json_escape(&self.provider),
+            json_escape(&self.model),
+            json_escape(&self.endpoint),
+            json_escape(disk_key),
+        )
+    }
+
+    /// Persists this config to `~/.kabibi/config.json` asynchronously without leaking env keys.
     pub async fn save_to_disk(&self) -> Result<String, String> {
         let path = Self::config_path()
             .ok_or_else(|| String::from("HOME/USERPROFILE not set; cannot persist config"))?;
         if let Some((dir, _)) = path.rsplit_once('/') {
             let _ = std::fs::create_dir(dir).await;
         }
-        std::fs::write(&path, self.to_json().as_bytes())
+        std::fs::write(&path, self.to_json_for_disk().as_bytes())
             .await
             .map_err(|e| format!("write {path}: {e}"))?;
         Ok(path)
@@ -300,7 +344,31 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Builds the HTTP/1.1 request bytes for streaming LLM completions.
+/// Native tool-calling JSON schema block for OpenAI-compatible providers.
+const OPENAI_TOOLS_JSON: &str = r#"[{"type":"function","function":{"name":"run","description":"Execute a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},{"type":"function","function":{"name":"file_read","description":"Read a file with optional line range","parameters":{"type":"object","properties":{"path":{"type":"string"},"range":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"file_edit","description":"Hash-verified line edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"anchor":{"type":"string"},"new_line":{"type":"string"}},"required":["path","anchor","new_line"]}}},{"type":"function","function":{"name":"file_write","description":"Write file contents","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]"#;
+
+/// Native tool-calling JSON schema block for Anthropic `/messages`.
+const ANTHROPIC_TOOLS_JSON: &str = r#"[{"name":"run","description":"Execute a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},{"name":"file_read","description":"Read a file with optional line range","input_schema":{"type":"object","properties":{"path":{"type":"string"},"range":{"type":"string"}},"required":["path"]}},{"name":"file_edit","description":"Hash-verified line edit","input_schema":{"type":"object","properties":{"path":{"type":"string"},"anchor":{"type":"string"},"new_line":{"type":"string"}},"required":["path","anchor","new_line"]}},{"name":"file_write","description":"Write file contents","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}]"#;
+
+/// Native tool-calling JSON schema block for Gemini `functionDeclarations`.
+const GEMINI_TOOLS_JSON: &str = r#"[{"functionDeclarations":[{"name":"run","description":"Execute a shell command","parameters":{"type":"OBJECT","properties":{"command":{"type":"STRING"}},"required":["command"]}},{"name":"file_read","description":"Read a file with optional line range","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"range":{"type":"STRING"}},"required":["path"]}},{"name":"file_edit","description":"Hash-verified line edit","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"anchor":{"type":"STRING"},"new_line":{"type":"STRING"}},"required":["path","anchor","new_line"]}},{"name":"file_write","description":"Write file contents","parameters":{"type":"OBJECT","properties":{"path":{"type":"STRING"},"content":{"type":"STRING"}},"required":["path","content"]}}]}]"#;
+
+/// Renders model reasoning/thought text in dim italic slate ANSI matching Go `RenderThoughtANSI`.
+pub fn render_thought_ansi(thought: &str) -> String {
+    if thought.trim().is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for line in thought.lines() {
+        out.push_str("\x1b[2;3;38;2;148;163;184m");
+        out.push_str("  💭 ");
+        out.push_str(line);
+        out.push_str("\x1b[0m\n");
+    }
+    out
+}
+
+/// Builds the HTTP/1.1 request bytes for streaming LLM completions with native tool schemas.
 pub fn build_http_request(
     cfg: &ModelConfig,
     parsed: &ParsedUrl,
@@ -314,14 +382,14 @@ pub fn build_http_request(
         "anthropic" => (
             format!("{}/messages", parsed.base_path),
             format!(
-                "{{\"model\":\"{esc_model}\",\"max_tokens\":1024,\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"{esc_prompt}\"}}]}}"
+                "{{\"model\":\"{esc_model}\",\"max_tokens\":2048,\"stream\":true,\"tools\":{ANTHROPIC_TOOLS_JSON},\"messages\":[{{\"role\":\"user\",\"content\":\"{esc_prompt}\"}}]}}"
             ),
             format!("x-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n"),
         ),
-        "openai" | "ollama" => (
+        "openai" | "openrouter" | "copilot" | "ollama" => (
             format!("{}/chat/completions", parsed.base_path),
             format!(
-                "{{\"model\":\"{esc_model}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"{esc_prompt}\"}}]}}"
+                "{{\"model\":\"{esc_model}\",\"stream\":true,\"tools\":{OPENAI_TOOLS_JSON},\"messages\":[{{\"role\":\"user\",\"content\":\"{esc_prompt}\"}}]}}"
             ),
             if key.is_empty() {
                 String::new()
@@ -335,7 +403,7 @@ pub fn build_http_request(
                 parsed.base_path, cfg.model, key
             ),
             format!(
-                "{{\"contents\":[{{\"parts\":[{{\"text\":\"{esc_prompt}\"}}]}}]}}"
+                "{{\"contents\":[{{\"parts\":[{{\"text\":\"{esc_prompt}\"}}]}}],\"tools\":{GEMINI_TOOLS_JSON}}}"
             ),
             String::new(),
         ),
@@ -388,8 +456,24 @@ pub fn parse_sse_line(provider: &str, line: &str) -> Option<String> {
         return None;
     }
     match provider {
-        "openai" | "ollama" => extract_json_string_field(data, "content"),
-        "anthropic" => extract_json_string_field(data, "text"),
+        "openai" | "openrouter" | "copilot" | "ollama" => {
+            if let Some(c) = extract_json_string_field(data, "content") {
+                return Some(c);
+            }
+            if let Some(r) = extract_json_string_field(data, "reasoning_content") {
+                return Some(render_thought_ansi(&r));
+            }
+            None
+        }
+        "anthropic" => {
+            if let Some(t) = extract_json_string_field(data, "text") {
+                return Some(t);
+            }
+            if let Some(th) = extract_json_string_field(data, "thinking") {
+                return Some(render_thought_ansi(&th));
+            }
+            None
+        }
         _ => extract_json_string_field(data, "text"),
     }
 }
@@ -459,6 +543,16 @@ async fn write_all_tcp(stream: &mut TcpStream, data: &[u8]) -> Result<(), String
 
 /// Streams a live LLM response over strictly-async HTTP or HTTPS/TLS (`rustls` + PAL).
 pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String, String> {
+    stream_llm_reply_with_sink(cfg, prompt, |_| {}).await
+}
+
+/// Streams a live LLM response token-by-token, invoking `on_delta` as each SSE delta arrives
+/// over the network so the TUI can render tokens live without waiting for full completion.
+pub async fn stream_llm_reply_with_sink<F: FnMut(&str)>(
+    cfg: &ModelConfig,
+    prompt: &str,
+    mut on_delta: F,
+) -> Result<String, String> {
     let parsed = parse_endpoint_url(&cfg.endpoint)?;
     let ip = resolve_host_v4(&parsed.host).await?;
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, parsed.port));
@@ -467,6 +561,34 @@ pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String,
         .map_err(|e| format!("TCP connect {}:{} failed: {e:?}", parsed.host, parsed.port))?;
 
     let req_bytes = build_http_request(cfg, &parsed, prompt);
+    let mut sse_streamed = String::new();
+    let mut headers_done = false;
+    let mut header_buf = Vec::new();
+    let mut line_buf = String::new();
+    let provider_ref = cfg.provider.as_str();
+
+    let mut feed_live_bytes = |chunk: &[u8]| {
+        if !headers_done {
+            header_buf.extend_from_slice(chunk);
+            if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                headers_done = true;
+                let rest = &header_buf[pos + 4..];
+                line_buf.push_str(&String::from_utf8_lossy(rest));
+            }
+        } else {
+            line_buf.push_str(&String::from_utf8_lossy(chunk));
+        }
+        if headers_done {
+            while let Some(nl) = line_buf.find('\n') {
+                let line: String = line_buf.drain(..=nl).collect();
+                if let Some(delta) = parse_sse_line(provider_ref, line.trim_end_matches(['\r', '\n'])) {
+                    on_delta(&delta);
+                    sse_streamed.push_str(&delta);
+                }
+            }
+        }
+    };
+
     let raw_response = if !parsed.https {
         write_all_tcp(&mut stream, &req_bytes).await?;
         let mut raw = Vec::new();
@@ -474,7 +596,10 @@ pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String,
             let (res, chunk) = stream.read(Vec::with_capacity(4096)).await;
             match res {
                 Ok(0) | Err(_) => break,
-                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    feed_live_bytes(&chunk[..n]);
+                    raw.extend_from_slice(&chunk[..n]);
+                }
             }
         }
         raw
@@ -537,6 +662,7 @@ pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String,
                 ConnectionState::ReadTraffic(mut rd) => {
                     while let Some(rec) = rd.next_record() {
                         if let Ok(rec) = rec {
+                            feed_live_bytes(rec.payload);
                             plaintext.extend_from_slice(rec.payload);
                         }
                     }
@@ -564,6 +690,10 @@ pub async fn stream_llm_reply(cfg: &ModelConfig, prompt: &str) -> Result<String,
         }
         plaintext
     };
+
+    if !sse_streamed.is_empty() {
+        return Ok(sse_streamed);
+    }
 
     let text = String::from_utf8_lossy(&raw_response);
     let (headers_str, raw_body) = match text.find("\r\n\r\n") {
@@ -727,7 +857,9 @@ pub fn parse_tool_call(line: &str) -> Option<AiTool> {
     }
 }
 
-/// Extracts `TOOL: <directive>` lines emitted by an LLM response.
+/// Extracts `TOOL: <directive>` lines AND native JSON function-call objects
+/// (`{"name":"run","arguments":{"command":"..."}}` / Anthropic `input` / Gemini `args`)
+/// emitted by an LLM response.
 pub fn extract_tool_directives(reply: &str) -> Vec<AiTool> {
     let mut tools = Vec::new();
     for line in reply.lines() {
@@ -741,17 +873,69 @@ pub fn extract_tool_directives(reply: &str) -> Vec<AiTool> {
             }
         }
     }
+    if tools.is_empty() && reply.contains("\"name\"") {
+        // Scan for native provider JSON tool call payloads
+        let mut cursor = reply;
+        while let Some(pos) = cursor.find("\"name\"") {
+            let slice = &cursor[pos..];
+            if let Some(name) = extract_json_string_field(slice, "name") {
+                let window = &slice[..slice.len().min(2048)];
+                let tool = match name.as_str() {
+                    "run" => extract_json_string_field(window, "command")
+                        .map(|command| AiTool::Run { command }),
+                    "file_read" => extract_json_string_field(window, "path").map(|path| {
+                        let range = extract_json_string_field(window, "range").and_then(|r| {
+                            let (a, b) = r.split_once('-')?;
+                            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                        });
+                        AiTool::FileRead { path, range }
+                    }),
+                    "file_write" => extract_json_string_field(window, "path").and_then(|path| {
+                        extract_json_string_field(window, "content")
+                            .map(|content| AiTool::FileWrite { path, content })
+                    }),
+                    "file_edit" => extract_json_string_field(window, "path").and_then(|path| {
+                        let anchor = extract_json_string_field(window, "anchor")?;
+                        let new_line = extract_json_string_field(window, "new_line")?;
+                        let (ln_s, hash_s) = anchor.split_once('#')?;
+                        let line_no = ln_s.trim_start_matches('L').parse::<usize>().ok()?;
+                        Some(AiTool::FileEdit {
+                            path,
+                            line_no,
+                            expected_hash: hash_s.to_lowercase(),
+                            new_line,
+                        })
+                    }),
+                    "run_read" => extract_json_string_field(window, "job_id")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|job_id| AiTool::RunRead { job_id }),
+                    "run_send" => extract_json_string_field(window, "job_id")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|job_id| {
+                            extract_json_string_field(window, "input")
+                                .map(|input| AiTool::RunSend { job_id, input })
+                        }),
+                    _ => None,
+                };
+                if let Some(t) = tool {
+                    tools.push(t);
+                }
+            }
+            cursor = &cursor[pos + 6..];
+        }
+    }
     tools
 }
 
 /// Runs an autonomous LLM -> tool-call -> LLM loop (up to 4 tool rounds) strictly asynchronously,
-/// including compacted prior conversation `history` so multi-turn context is preserved.
-pub async fn run_agent_turn(
+/// streaming every SSE delta and tool output live via `on_chunk`.
+pub async fn run_agent_turn_streaming<F: FnMut(&str)>(
     cfg: &ModelConfig,
     user_prompt: &str,
     history: &mut Vec<(String, String)>,
     cwd: &str,
     jobs: &mut JobTable,
+    mut on_chunk: F,
 ) -> String {
     let mut hist_lines: Vec<String> = history
         .iter()
@@ -766,12 +950,21 @@ pub async fn run_agent_turn(
         format!("Conversation so far:\n{}\n\n", hist_lines.join("\n"))
     };
     let mut prompt = format!(
-        "You are Kabibi AI in directory {cwd}. To invoke a tool, output a line starting with `TOOL: run <cmd>`, `TOOL: file_read <path>`, `TOOL: file_write <path> <content>`, `TOOL: run_read <id>`, or `TOOL: run_send <id> <input>`.\n{history_ctx}User: {user_prompt}"
+        "You are Kabibi AI in directory {cwd}. To invoke a tool, output a line starting with `TOOL: run <cmd>`, `TOOL: file_read <path> [start-end]`, `TOOL: file_edit <path> L<n>#<hash> <new_line>`, `TOOL: file_write <path> <content>`, `TOOL: run_read <id>`, or `TOOL: run_send <id> <input>`.\n{history_ctx}User: {user_prompt}"
     );
 
     for _round in 0..4 {
-        match stream_llm_reply(cfg, &prompt).await {
+        let mut streamed_any = false;
+        match stream_llm_reply_with_sink(cfg, &prompt, |delta| {
+            streamed_any = true;
+            on_chunk(delta);
+        })
+        .await
+        {
             Ok(reply) => {
+                if !streamed_any {
+                    on_chunk(&reply);
+                }
                 if !transcript.is_empty() {
                     transcript.push('\n');
                 }
@@ -784,7 +977,9 @@ pub async fn run_agent_turn(
                 let mut tool_results = String::new();
                 for tool in tools {
                     let res = execute_tool(tool, cwd, jobs).await;
-                    transcript.push_str(&format!("\n[tool] {res}"));
+                    let line = format!("\n[tool] {res}");
+                    on_chunk(&line);
+                    transcript.push_str(&line);
                     tool_results.push_str(&res);
                     tool_results.push('\n');
                 }
@@ -793,15 +988,25 @@ pub async fn run_agent_turn(
                 );
             }
             Err(e) => {
-                if !transcript.is_empty() {
-                    transcript.push('\n');
-                }
-                transcript.push_str(&format!("[ai error: {e}]"));
+                let msg = format!("\n[ai error: {e}]");
+                on_chunk(&msg);
+                transcript.push_str(&msg);
                 break;
             }
         }
     }
     transcript
+}
+
+/// Convenience wrapper around [`run_agent_turn_streaming`] for batch/CLI callers.
+pub async fn run_agent_turn(
+    cfg: &ModelConfig,
+    user_prompt: &str,
+    history: &mut Vec<(String, String)>,
+    cwd: &str,
+    jobs: &mut JobTable,
+) -> String {
+    run_agent_turn_streaming(cfg, user_prompt, history, cwd, jobs, |_| {}).await
 }
 
 /// Executes one of the 5 agent tools strictly asynchronously against `cwd` and `jobs`.
@@ -861,14 +1066,37 @@ pub async fn execute_tool(tool: AiTool, cwd: &str, jobs: &mut JobTable) -> Strin
         AiTool::FileRead { path, range } => match std::fs::read_to_string(&path).await {
             Ok(content) => {
                 if let Some((start, end)) = range {
-                    let s = start.max(1);
-                    let e = end.max(s);
-                    let mut out = String::new();
-                    for (idx, line) in content.lines().enumerate() {
-                        let ln = idx + 1;
-                        if ln >= s && ln <= e {
-                            out.push_str(&format!("L{ln}#{}: {line}\n", hashline_tag(line)));
+                    let all_lines: Vec<&str> = content.lines().collect();
+                    let s = start.max(1).min(all_lines.len().max(1));
+                    let e = end.max(s).min(all_lines.len());
+                    // Fabric indentation-gravity: include enclosing lower-indent header lines above `s`.
+                    let mut ctx_headers: Vec<usize> = Vec::new();
+                    if s > 1 && s <= all_lines.len() {
+                        let base_indent = all_lines[s - 1].len() - all_lines[s - 1].trim_start().len();
+                        let mut cur_min = base_indent;
+                        let mut idx = s - 1;
+                        while idx > 0 && cur_min > 0 && ctx_headers.len() < 8 {
+                            idx -= 1;
+                            let trimmed = all_lines[idx].trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let ind = all_lines[idx].len() - all_lines[idx].trim_start().len();
+                            if ind < cur_min {
+                                ctx_headers.push(idx + 1);
+                                cur_min = ind;
+                            }
                         }
+                        ctx_headers.reverse();
+                    }
+                    let mut out = String::new();
+                    for ln in ctx_headers {
+                        let line = all_lines[ln - 1];
+                        out.push_str(&format!("L{ln}#{}: {line}\n", hashline_tag(line)));
+                    }
+                    for ln in s..=e {
+                        let line = all_lines[ln - 1];
+                        out.push_str(&format!("L{ln}#{}: {line}\n", hashline_tag(line)));
                     }
                     out
                 } else {

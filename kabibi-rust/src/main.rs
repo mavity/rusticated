@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use std::tty::{Tty, disable_raw_mode, enable_raw_mode, size, stderr, stdin, stdout};
 
 mod ai;
+mod aux_tools;
 mod classifier;
 mod cli;
 mod complete;
@@ -171,6 +172,72 @@ const GIT_BADGE_LRU_CAP: usize = 8;
 /// Cached Git badges younger than this are displayed at full color while refreshing in background;
 /// older entries are displayed faded (`COLOR_FADED_*`) until the background refresh settles.
 const GIT_BADGE_FRESH_TTL: Duration = Duration::from_secs(2);
+
+struct GitNavLru {
+    entries: VecDeque<(String, Instant, ui::git_navigator::GitNavState)>,
+}
+
+impl GitNavLru {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(GIT_BADGE_LRU_CAP),
+        }
+    }
+
+    fn get(&mut self, dir: &str) -> Option<(ui::git_navigator::GitNavState, bool)> {
+        let pos = self.entries.iter().position(|(d, _, _)| d == dir)?;
+        let entry = self.entries.remove(pos)?;
+        let fresh = entry.1.elapsed() < GIT_BADGE_FRESH_TTL;
+        let nav = entry.2.clone();
+        self.entries.push_back(entry);
+        Some((nav, fresh))
+    }
+
+    fn put(&mut self, dir: String, nav: ui::git_navigator::GitNavState) {
+        if let Some(pos) = self.entries.iter().position(|(d, _, _)| d == &dir) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_back((dir, Instant::now(), nav));
+        while self.entries.len() > GIT_BADGE_LRU_CAP {
+            self.entries.pop_front();
+        }
+    }
+}
+
+type AiTurnFuture = Pin<Box<dyn Future<Output = Vec<(String, String)>>>>;
+
+struct ActiveAiTurn {
+    block_id: u64,
+    fut: AiTurnFuture,
+    tokens: Rc<RefCell<VecDeque<String>>>,
+}
+
+struct PollAiTurn<'a> {
+    slot: &'a mut Option<ActiveAiTurn>,
+}
+
+impl Future for PollAiTurn<'_> {
+    type Output = Option<Vec<(String, String)>>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(turn) = this.slot.as_mut() else {
+            return Poll::Pending;
+        };
+        if !turn.tokens.borrow().is_empty() {
+            return Poll::Ready(None);
+        }
+        match turn.fut.as_mut().poll(cx) {
+            Poll::Ready(new_hist) => Poll::Ready(Some(new_hist)),
+            Poll::Pending => {
+                if !turn.tokens.borrow().is_empty() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
 
 struct GitBadgeLru {
     entries: VecDeque<(String, Instant, git::RepoBadgeInfo)>,
@@ -1024,6 +1091,8 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
 
     let mut host = Host::new(app_widget, handle);
     let mut git_lru = GitBadgeLru::new();
+    let mut git_nav_lru = GitNavLru::new();
+    let mut active_ai_turn: Option<ActiveAiTurn> = None;
     let pane_gens: [Rc<Cell<u64>>; 2] = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
     let mut pane_workers: [Option<PaneWorkerFuture>; 2] = [None, None];
     let bg_queue: Rc<RefCell<VecDeque<BgPaneUpdate>>> = Rc::new(RefCell::new(VecDeque::new()));
@@ -1189,14 +1258,20 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                 }
             }
         } else {
-            // Idle: race persistent stdin_fut, resize, HostHandle wakeup, and cooperative background pane workers.
+            // Idle (or live-streaming AI turn): race persistent stdin_fut, resize, HostHandle wakeup,
+            // cooperative background pane workers, and any active non-blocking AI SSE stream.
             let res = std::rt::select(
                 std::rt::select(&mut stdin_fut, size_stream.next()),
                 std::rt::select(
-                    host.handle.notified(),
-                    PollBgWorkers {
-                        workers: &mut pane_workers,
-                        bg_queue: &bg_queue,
+                    std::rt::select(
+                        host.handle.notified(),
+                        PollBgWorkers {
+                            workers: &mut pane_workers,
+                            bg_queue: &bg_queue,
+                        },
+                    ),
+                    PollAiTurn {
+                        slot: &mut active_ai_turn,
                     },
                 ),
             )
@@ -1219,8 +1294,28 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     shell_session.set_terminal_size(width as usize, height as usize);
                     needs_redraw = true;
                 }
-                std::rt::Either::Right(_) => {
+                std::rt::Either::Right(std::rt::Either::Left(_)) => {
                     needs_redraw = true;
+                }
+                std::rt::Either::Right(std::rt::Either::Right(completed_hist)) => {
+                    if let Some(turn) = active_ai_turn.as_ref() {
+                        let bid = turn.block_id;
+                        let mut q = turn.tokens.borrow_mut();
+                        while let Some(tok) = q.pop_front() {
+                            host.root.shell.append_output(bid, &tok);
+                            needs_redraw = true;
+                        }
+                    }
+                    if let Some(new_hist) = completed_hist {
+                        if let Some(turn) = active_ai_turn.take() {
+                            host.root.shell.append_output(turn.block_id, "\n");
+                            host.root.shell.finish_block(turn.block_id, 0);
+                            host.root.shell.running = false;
+                            host.root.on_shell_command_finished();
+                        }
+                        ai_history = new_hist;
+                        needs_redraw = true;
+                    }
                 }
             }
         }
@@ -1253,7 +1348,13 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     should_quit = true;
                 }
                 AppEffect::InterruptShell => {
-                    if let Some(bid) = active_block_id {
+                    if let Some(turn) = active_ai_turn.take() {
+                        // Dropping `turn.fut` immediately cancels any in-flight TCP/TLS read.
+                        host.root.shell.append_output(turn.block_id, "\n^C [cancelled]\n");
+                        host.root.shell.finish_block(turn.block_id, 130);
+                        host.root.shell.running = false;
+                        host.root.on_shell_command_finished();
+                    } else if let Some(bid) = active_block_id {
                         if !interrupt_sent && shell_session.send_sigint().await {
                             interrupt_sent = true;
                             host.root.shell.append_output(bid, "^C\n");
@@ -1497,17 +1598,26 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                     host.root.editor = Some(ed);
                 }
                 AppEffect::OpenGitNav { pane, dir } => {
-                    let nav_limit = (height as usize).saturating_mul(2).max(200);
-                    match ui::git_navigator::load_git_nav_state(&dir, nav_limit).await {
-                        Ok(nav) => {
-                            if pane == 0 {
-                                host.root.panels.left.enter_git_nav(nav);
-                            } else {
-                                host.root.panels.right.enter_git_nav(nav);
-                            }
+                    if let Some((cached_nav, true)) = git_nav_lru.get(&dir) {
+                        if pane == 0 {
+                            host.root.panels.left.enter_git_nav(cached_nav);
+                        } else {
+                            host.root.panels.right.enter_git_nav(cached_nav);
                         }
-                        Err(e) => {
-                            host.root.show_error("Git Navigator", e);
+                    } else {
+                        let nav_limit = (height as usize).saturating_mul(2).max(200);
+                        match ui::git_navigator::load_git_nav_state(&dir, nav_limit).await {
+                            Ok(nav) => {
+                                git_nav_lru.put(dir.clone(), nav.clone());
+                                if pane == 0 {
+                                    host.root.panels.left.enter_git_nav(nav);
+                                } else {
+                                    host.root.panels.right.enter_git_nav(nav);
+                                }
+                            }
+                            Err(e) => {
+                                host.root.show_error("Git Navigator", e);
+                            }
                         }
                     }
                 }
@@ -2099,26 +2209,54 @@ async fn run_tui(disable_ai: bool, initial_edit_path: Option<String>) {
                                 &line,
                                 BlockStatus::Active,
                             );
-                            let reply = if let Some(tool) = ai::parse_tool_call(&line) {
-                                ai::execute_tool(tool, &cwd_now, &mut jobs).await
+                            if let Some(tool) = ai::parse_tool_call(&line) {
+                                let reply = ai::execute_tool(tool, &cwd_now, &mut jobs).await;
+                                host.root.shell.append_output(bid, &reply);
+                                host.root.shell.append_output(bid, "\n");
+                                host.root.shell.finish_block(bid, 0);
+                                host.root.on_shell_command_finished();
                             } else if ai_config.can_stream_live() {
-                                ai::run_agent_turn(
-                                    &ai_config,
-                                    &line,
-                                    &mut ai_history,
-                                    &cwd_now,
-                                    &mut jobs,
-                                )
-                                .await
+                                // Run live token-by-token SSE streaming cooperatively off the UI loop
+                                // so tokens render as they arrive and Ctrl+C cancels immediately.
+                                let cfg_clone = ai_config.clone();
+                                let line_owned = line.clone();
+                                let cwd_owned = cwd_now.clone();
+                                let mut hist_owned = ai_history.clone();
+                                let tokens = Rc::new(RefCell::new(VecDeque::new()));
+                                let tokens_tx = Rc::clone(&tokens);
+                                let h_tx = host.handle.clone();
+                                host.root.shell.running = true;
+                                host.root.shell.set_spinner(bid, 0, "thinking…");
+                                active_ai_turn = Some(ActiveAiTurn {
+                                    block_id: bid,
+                                    tokens,
+                                    fut: Box::pin(async move {
+                                        let mut local_jobs = JobTable::new();
+                                        let _ = ai::run_agent_turn_streaming(
+                                            &cfg_clone,
+                                            &line_owned,
+                                            &mut hist_owned,
+                                            &cwd_owned,
+                                            &mut local_jobs,
+                                            |chunk| {
+                                                tokens_tx.borrow_mut().push_back(chunk.to_string());
+                                                h_tx.invalidate();
+                                            },
+                                        )
+                                        .await;
+                                        hist_owned
+                                    }),
+                                });
                             } else {
-                                format!(
+                                let reply = format!(
                                     "AI not configured ({}). Run /model <provider> <model> [endpoint] [api_key]",
                                     ai_config.summary()
-                                )
-                            };
-                            host.root.shell.append_output(bid, &reply);
-                            host.root.shell.append_output(bid, "\n");
-                            host.root.shell.finish_block(bid, 0);
+                                );
+                                host.root.shell.append_output(bid, &reply);
+                                host.root.shell.append_output(bid, "\n");
+                                host.root.shell.finish_block(bid, 0);
+                                host.root.on_shell_command_finished();
+                            }
                         }
                         _ => {
                             let bid = host.root.shell.push_block(

@@ -82,6 +82,7 @@ pub struct Editor {
 
     // Hex mode
     pub hex_mode: bool,
+    pub hex_read_only: bool,
     pub hex_cursor: usize,
     pub hex_scroll_row: usize,
     pub hex_ascii_focus: bool,
@@ -160,6 +161,7 @@ impl Editor {
             instant_search_active: false,
             instant_search_origin: (0, 0),
             hex_mode: false,
+            hex_read_only: false,
             hex_cursor: 0,
             hex_scroll_row: 0,
             hex_ascii_focus: false,
@@ -191,6 +193,7 @@ impl Editor {
         self.lines = lines;
         if binary {
             self.read_only = true;
+            self.hex_read_only = true;
             self.hex_mode = true;
             self.status_msg = String::from("Binary file opened in read-only hex mode");
         }
@@ -298,7 +301,12 @@ impl Editor {
     }
 
     pub fn ensure_writable(&mut self) -> bool {
-        if !self.read_only {
+        let locked = if self.hex_mode {
+            self.read_only || self.hex_read_only
+        } else {
+            self.read_only
+        };
+        if !locked {
             return true;
         }
         self.ro_unlock_active = true;
@@ -386,10 +394,20 @@ impl Editor {
     }
 
     pub fn open_find_replace_modal(&mut self, replace_mode: bool) {
+        let prefill = if let Some(((sr, _), (er, _))) = self.normalized_selection() {
+            if sr == er {
+                let sel = self.selected_text();
+                if !sel.is_empty() { sel } else { self.search_query.clone() }
+            } else {
+                self.search_query.clone()
+            }
+        } else {
+            self.search_query.clone()
+        };
         self.modal = EditorModal::FindReplace {
             replace_mode,
             focus_field: 0,
-            find_buf: self.search_query.clone(),
+            find_buf: prefill,
             replace_buf: String::new(),
             case_sensitive: self.search_opts.case_sensitive,
             whole_word: self.search_opts.whole_word,
@@ -426,8 +444,15 @@ impl Editor {
                 self.last_height.saturating_sub(2).max(1),
                 self.scroll_row,
             );
+            let idx = self
+                .search_matches
+                .iter()
+                .position(|x| x.row == m.row && x.start_char == m.start_char)
+                .map(|i| i + 1)
+                .unwrap_or(1);
             self.status_msg = format!(
-                "{} match(es) for '{}'",
+                "Match {}/{} for '{}'",
+                idx,
                 self.search_matches.len(),
                 self.search_query
             );
@@ -450,6 +475,18 @@ impl Editor {
                 m.row,
                 self.last_height.saturating_sub(2).max(1),
                 self.scroll_row,
+            );
+            let idx = self
+                .search_matches
+                .iter()
+                .position(|x| x.row == m.row && x.start_char == m.start_char)
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            self.status_msg = format!(
+                "Match {}/{} for '{}'",
+                idx,
+                self.search_matches.len(),
+                self.search_query
             );
         } else {
             self.status_msg = format!("Not found: {}", self.search_query);
@@ -605,6 +642,40 @@ impl Editor {
 
     pub fn move_vertical(&mut self, delta: isize, shift: bool) {
         let prev = (self.cursor_row, self.cursor_col);
+        if self.wrap_mode && delta.abs() == 1 {
+            let gutter_w = self.lines.len().max(1).to_string().len().max(2) + 2;
+            let text_w = self.last_width.saturating_sub(gutter_w + 1).max(8);
+            let cur_vcol = visual_col_for_line(self.current_line(), self.cursor_col);
+            let cur_sub = cur_vcol / text_w;
+            let total_vcol = visual_col_for_line(self.current_line(), self.current_line().chars().count());
+            let total_subs = (total_vcol / text_w) + 1;
+            let col_in_sub = self.pref_vcol.unwrap_or(cur_vcol % text_w) % text_w;
+            self.pref_vcol = Some(col_in_sub);
+            if delta > 0 && cur_sub + 1 < total_subs {
+                let target_v = (cur_sub + 1) * text_w + col_in_sub;
+                self.cursor_col = char_idx_for_visual_col(self.current_line(), target_v);
+                self.update_selection(shift, prev);
+                return;
+            }
+            if delta < 0 && cur_sub > 0 {
+                let target_v = (cur_sub - 1) * text_w + col_in_sub;
+                self.cursor_col = char_idx_for_visual_col(self.current_line(), target_v);
+                self.update_selection(shift, prev);
+                return;
+            }
+            let new_row = (self.cursor_row as isize + delta)
+                .clamp(0, self.lines.len().saturating_sub(1) as isize) as usize;
+            self.cursor_row = new_row;
+            if delta < 0 {
+                let next_total = visual_col_for_line(&self.lines[new_row], self.lines[new_row].chars().count());
+                let last_sub = next_total / text_w;
+                self.cursor_col = char_idx_for_visual_col(&self.lines[new_row], last_sub * text_w + col_in_sub);
+            } else {
+                self.cursor_col = char_idx_for_visual_col(&self.lines[new_row], col_in_sub);
+            }
+            self.update_selection(shift, prev);
+            return;
+        }
         let target_vcol = self
             .pref_vcol
             .unwrap_or_else(|| visual_col_for_line(self.current_line(), self.cursor_col));
@@ -831,14 +902,22 @@ impl Editor {
             let (s, e) = if a <= b { (a, b) } else { (b, a) };
             let end = (e + 1).min(self.raw_bytes.len());
             if s < end {
-                let hex: Vec<String> = self.raw_bytes[s..end]
-                    .iter()
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect();
-                let joined = hex.join(" ");
-                self.clipboard = joined.clone();
-                self.pending_clipboard_write = Some(joined);
-                self.status_msg = format!("Copied {} hex byte(s)", end - s);
+                let text = if self.hex_ascii_focus {
+                    String::from_utf8_lossy(&self.raw_bytes[s..end]).into_owned()
+                } else {
+                    self.raw_bytes[s..end]
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                self.clipboard = text.clone();
+                self.pending_clipboard_write = Some(text);
+                self.status_msg = format!(
+                    "Copied {} {} byte(s)",
+                    end - s,
+                    if self.hex_ascii_focus { "ASCII" } else { "hex" }
+                );
             }
         }
     }

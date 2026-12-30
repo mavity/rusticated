@@ -893,11 +893,23 @@ async fn cmd_status(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
         index_map.insert(p, entry.id);
     }
 
+    let mut ignore = crate::gitcore::ignore::IgnoreRules::new();
+    if let Ok(excl) = std::fs::read_to_string(repo.git_dir.join("info/exclude").as_str()).await {
+        ignore.add_file("", &excl);
+    }
+    if let Ok(gi) = std::fs::read_to_string(repo.work_dir.join(".gitignore").as_str()).await {
+        ignore.add_file("", &gi);
+    }
+
     let work_files = collect_worktree_files(&repo.work_dir).await?;
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
     all_paths.extend(head_tree.keys().cloned());
     all_paths.extend(index_map.keys().cloned());
-    all_paths.extend(work_files.iter().cloned());
+    for wf in &work_files {
+        if index_map.contains_key(wf) || head_tree.contains_key(wf) || !ignore.is_ignored(wf, false) {
+            all_paths.insert(wf.clone());
+        }
+    }
 
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
@@ -1259,10 +1271,36 @@ async fn cmd_add(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     if args.is_empty() {
         return Err("Nothing specified, nothing added.".to_string());
     }
+    let force = args.iter().any(|a| a == "-f" || a == "--force");
     let all = args.iter().any(|a| a == "-A" || a == "--all" || a == ".");
+    let mut ignore = crate::gitcore::ignore::IgnoreRules::new();
+    if let Ok(ex) = std::fs::read_to_string(repo.git_dir.join("info/exclude").as_str()).await {
+        ignore.add_file("", &ex);
+    }
+    if let Ok(gi) = std::fs::read_to_string(repo.work_dir.join(".gitignore").as_str()).await {
+        ignore.add_file("", &gi);
+    }
+
+    let existing_index = repo.load_index().await?;
+    let mut tracked_paths: BTreeSet<String> = BTreeSet::new();
+    let mut entries_map: BTreeMap<String, (gix_index::entry::Stat, gix_hash::ObjectId, gix_index::entry::Mode)> =
+        BTreeMap::new();
+    for e in existing_index.entries() {
+        let p = e.path(&existing_index).to_str_lossy().into_owned();
+        tracked_paths.insert(p.clone());
+        if all && std::fs::metadata(repo.work_dir.join(&p)).await.is_err() {
+            continue; // `-A` stages deletions too
+        }
+        entries_map.insert(p, (e.stat, e.id, e.mode));
+    }
+
     let mut target_rel_paths: Vec<String> = Vec::new();
     if all {
-        target_rel_paths = collect_worktree_files(&repo.work_dir).await?.into_iter().collect();
+        for f in collect_worktree_files(&repo.work_dir).await? {
+            if force || tracked_paths.contains(&f) || !ignore.is_ignored(&f, false) {
+                target_rel_paths.push(f);
+            }
+        }
     } else {
         for arg in args {
             if arg.starts_with('-') {
@@ -1282,26 +1320,23 @@ async fn cmd_add(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
                         } else {
                             format!("{prefix}/{f}")
                         };
-                        target_rel_paths.push(joined);
+                        if force || tracked_paths.contains(&joined) || !ignore.is_ignored(&joined, false) {
+                            target_rel_paths.push(joined);
+                        }
                     }
                 } else {
-                    target_rel_paths.push(rel_to_worktree(&repo.work_dir, &full));
+                    let rel = rel_to_worktree(&repo.work_dir, &full);
+                    if !force && !tracked_paths.contains(&rel) && ignore.is_ignored(&rel, false) {
+                        return Err(format!(
+                            "The following paths are ignored by one of your .gitignore files:\n{rel}\nhint: Use -f if you really want to add them."
+                        ));
+                    }
+                    target_rel_paths.push(rel);
                 }
             } else {
                 return Err(format!("fatal: pathspec '{arg}' did not match any files"));
             }
         }
-    }
-
-    let existing_index = repo.load_index().await?;
-    let mut entries_map: BTreeMap<String, (gix_index::entry::Stat, gix_hash::ObjectId, gix_index::entry::Mode)> =
-        BTreeMap::new();
-    for e in existing_index.entries() {
-        let p = e.path(&existing_index).to_str_lossy().into_owned();
-        if all && std::fs::metadata(repo.work_dir.join(&p)).await.is_err() {
-            continue; // `-A` stages deletions too
-        }
-        entries_map.insert(p, (e.stat, e.id, e.mode));
     }
 
     for rel in target_rel_paths {
@@ -1377,6 +1412,7 @@ async fn cmd_commit(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     let mut message: Option<String> = None;
     let mut amend = false;
     let mut allow_empty = false;
+    let mut stage_all = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1384,6 +1420,12 @@ async fn cmd_commit(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
                 message = Some(args[i + 1].clone());
                 i += 1;
             }
+            "-am" if i + 1 < args.len() => {
+                stage_all = true;
+                message = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "-a" | "--all" => stage_all = true,
             "--amend" => amend = true,
             "--allow-empty" => allow_empty = true,
             _ => {}
@@ -1392,7 +1434,28 @@ async fn cmd_commit(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     }
 
     let (sym, head_oid) = repo.head_info().await?;
-    let index = repo.load_index().await?;
+    let mut index = repo.load_index().await?;
+    if stage_all {
+        let mut state = gix_index::State::new(repo.hash_kind);
+        for e in index.entries() {
+            let rel = e.path(&index).to_str_lossy().into_owned();
+            let full = repo.work_dir.join(&rel);
+            if let Ok(bytes) = std::fs::read(&full).await {
+                let oid = repo
+                    .odb
+                    .write_buf(gix_object::Kind::Blob, &bytes)
+                    .await
+                    .map_err(|err| format!("fatal: cannot hash/write '{rel}': {err}"))?;
+                let stat = stat_for_file(&full, bytes.len() as u32).await;
+                state.dangerously_push_entry(stat, oid, e.flags, e.mode, rel.as_bytes().into());
+            }
+            // Deleted tracked files are dropped from the index on `-a`.
+        }
+        state.sort_entries();
+        let mut updated = gix_index::File::from_state(state, repo.git_dir.join("index"));
+        repo.save_index(&mut updated).await?;
+        index = updated;
+    }
     let mut files = BTreeMap::new();
     for e in index.entries() {
         let p = e.path(&index).to_str_lossy().into_owned();
@@ -1464,7 +1527,26 @@ async fn cmd_branch(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     }
 
     if (args[0] == "-d" || args[0] == "-D") && args.len() >= 2 {
+        let force_del = args[0] == "-D";
         let full = format!("refs/heads/{}", args[1]);
+        let (sym, head_oid) = repo.head_info().await?;
+        if sym.as_deref() == Some(full.as_str()) {
+            return Err(format!(
+                "error: Cannot delete branch '{}' checked out at '{}'",
+                args[1],
+                repo.work_dir.display()
+            ));
+        }
+        if !force_del {
+            if let (Ok(branch_oid), Some(h_oid)) = (repo.resolve_rev(&full).await, head_oid) {
+                if !is_ancestor(&repo, branch_oid, h_oid).await.unwrap_or(false) {
+                    return Err(format!(
+                        "error: The branch '{}' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D {}'.",
+                        args[1], args[1]
+                    ));
+                }
+            }
+        }
         repo.delete_ref(&full).await?;
         return Ok(GitOutput::ok(format!("Deleted branch {}.\n", args[1])));
     }
@@ -1624,6 +1706,57 @@ async fn cmd_checkout(cwd: &str, args: &[String], is_switch: bool) -> Result<Git
 
 async fn cmd_reset(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     let repo = Repo::discover(cwd).await?;
+
+    // Path-scoped unstaging: `git reset [rev] -- <path>...`
+    if let Some(sep_idx) = args.iter().position(|a| a == "--") {
+        let rev = args[..sep_idx]
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("HEAD");
+        let paths: Vec<String> = args[sep_idx + 1..]
+            .iter()
+            .map(|p| rel_to_worktree(&repo.work_dir, &Path::new(cwd).join(p)))
+            .collect();
+        if !paths.is_empty() {
+            let target_tree = match repo.resolve_rev(rev).await {
+                Ok(oid) => repo.read_tree_map(oid).await?,
+                Err(_) => BTreeMap::new(),
+            };
+            let existing = repo.load_index().await?;
+            let mut entries_map: BTreeMap<
+                String,
+                (gix_index::entry::Stat, gix_hash::ObjectId, gix_index::entry::Mode),
+            > = BTreeMap::new();
+            for e in existing.entries() {
+                let p = e.path(&existing).to_str_lossy().into_owned();
+                entries_map.insert(p, (e.stat, e.id, e.mode));
+            }
+            for p in &paths {
+                if let Some(&(mode, oid)) = target_tree.get(p) {
+                    let stat = stat_for_file(&repo.work_dir.join(p), 0).await;
+                    entries_map.insert(p.clone(), (stat, oid, tree_mode_to_index_mode(mode)));
+                } else {
+                    entries_map.remove(p);
+                }
+            }
+            let mut state = gix_index::State::new(repo.hash_kind);
+            for (rel, (stat, oid, mode)) in entries_map {
+                state.dangerously_push_entry(
+                    stat,
+                    oid,
+                    gix_index::entry::Flags::empty(),
+                    mode,
+                    rel.as_bytes().into(),
+                );
+            }
+            state.sort_entries();
+            let mut idx = gix_index::File::from_state(state, repo.git_dir.join("index"));
+            repo.save_index(&mut idx).await?;
+            return Ok(GitOutput::ok(""));
+        }
+    }
+
     let soft = args.iter().any(|a| a == "--soft");
     let hard = args.iter().any(|a| a == "--hard");
     let rev = args
@@ -1673,6 +1806,50 @@ async fn cmd_reset(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
 async fn cmd_stash(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
     let repo = Repo::discover(cwd).await?;
     let sub = args.first().map(String::as_str).unwrap_or("push");
+    let reflog_path = repo.git_dir.join("logs/refs/stash");
+
+    async fn read_stash_stack(path: &Path) -> Vec<(String, String)> {
+        let Ok(raw) = std::fs::read_to_string(path).await else {
+            return Vec::new();
+        };
+        let mut stack = Vec::new();
+        for line in raw.lines() {
+            let mut parts = line.splitn(2, '\t');
+            let left = parts.next().unwrap_or("");
+            let msg = parts.next().unwrap_or("").to_string();
+            let tokens: Vec<&str> = left.split_whitespace().collect();
+            if tokens.len() >= 2 && tokens[1].len() == 40 {
+                stack.push((tokens[1].to_string(), msg));
+            }
+        }
+        stack
+    }
+
+    async fn write_stash_stack(repo: &Repo, path: &Path, stack: &[(String, String)]) -> Result<(), String> {
+        let _ = std::fs::create_dir(repo.git_dir.join("logs")).await;
+        let _ = std::fs::create_dir(repo.git_dir.join("logs/refs")).await;
+        if stack.is_empty() {
+            let _ = std::fs::remove_file(path).await;
+            let _ = repo.delete_ref("refs/stash").await;
+            return Ok(());
+        }
+        let mut out = String::new();
+        let mut prev = "0".repeat(40);
+        for (oid, msg) in stack {
+            out.push_str(&format!("{prev} {oid} Kabibi <kabibi@local> 0 +0000\t{msg}\n"));
+            prev = oid.clone();
+        }
+        std::fs::write(path, out.as_bytes())
+            .await
+            .map_err(|e| format!("fatal: cannot write stash reflog: {e}"))?;
+        if let Some((top_hex, top_msg)) = stack.last() {
+            if let Ok(top_oid) = gix_hash::ObjectId::from_hex(top_hex.as_bytes()) {
+                repo.update_ref("refs/stash", top_oid, top_msg).await?;
+            }
+        }
+        Ok(())
+    }
+
     match sub {
         "push" | "save" => {
             let head_oid = repo
@@ -1681,7 +1858,6 @@ async fn cmd_stash(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
                 .1
                 .ok_or_else(|| "fatal: You do not have the initial commit yet".to_string())?;
             let head_tree = repo.read_tree_map(head_oid).await?;
-            // Capture working tree snapshot as a stash commit on `refs/stash`.
             let work_files = collect_worktree_files(&repo.work_dir).await?;
             let mut wt_tree = BTreeMap::new();
             for rel in &work_files {
@@ -1702,11 +1878,21 @@ async fn cmd_stash(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
             let stash_commit = repo
                 .create_commit(wt_tree_id, vec![head_oid], &msg, None)
                 .await?;
-            repo.update_ref("refs/stash", stash_commit, &msg).await?;
+            let mut stack = read_stash_stack(&reflog_path).await;
+            stack.push((stash_commit.to_string(), msg.clone()));
+            write_stash_stack(&repo, &reflog_path, &stack).await?;
             repo.checkout_tree_to_worktree(&wt_tree, &head_tree).await?;
             Ok(GitOutput::ok(format!("Saved working directory and index state {msg}\n")))
         }
         "list" => {
+            let stack = read_stash_stack(&reflog_path).await;
+            if !stack.is_empty() {
+                let mut out = String::new();
+                for (i, (_oid, msg)) in stack.iter().rev().enumerate() {
+                    out.push_str(&format!("stash@{{{i}}}: {msg}\n"));
+                }
+                return Ok(GitOutput::ok(out));
+            }
             let Ok(oid) = repo.resolve_rev("refs/stash").await else {
                 return Ok(GitOutput::ok(""));
             };
@@ -1720,10 +1906,15 @@ async fn cmd_stash(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
             Ok(GitOutput::ok(format!("stash@{{0}}: {msg}\n")))
         }
         "apply" | "pop" => {
-            let stash_oid = repo
-                .resolve_rev("refs/stash")
-                .await
-                .map_err(|_| "error: No stash entries found.".to_string())?;
+            let mut stack = read_stash_stack(&reflog_path).await;
+            let stash_oid = if let Some((hex, _)) = stack.last() {
+                gix_hash::ObjectId::from_hex(hex.as_bytes())
+                    .map_err(|_| "error: invalid stash oid".to_string())?
+            } else {
+                repo.resolve_rev("refs/stash")
+                    .await
+                    .map_err(|_| "error: No stash entries found.".to_string())?
+            };
             let head_oid = repo
                 .head_info()
                 .await?
@@ -1731,15 +1922,39 @@ async fn cmd_stash(cwd: &str, args: &[String]) -> Result<GitOutput, String> {
                 .ok_or_else(|| "fatal: HEAD is unborn".to_string())?;
             let head_tree = repo.read_tree_map(head_oid).await?;
             let stash_tree = repo.read_tree_map(stash_oid).await?;
-            repo.checkout_tree_to_worktree(&head_tree, &stash_tree).await?;
+            // 3-way merge stash onto current HEAD using the stash commit's parent as base.
+            let mut cbuf = Vec::new();
+            let base_tree = if let Ok(c) = repo.odb.find_commit(&stash_oid, &mut cbuf).await {
+                if let Some(p) = c.parents().next() {
+                    repo.read_tree_map(p).await.unwrap_or_default()
+                } else {
+                    BTreeMap::new()
+                }
+            } else {
+                BTreeMap::new()
+            };
+            let merged = three_way_merge_trees(&repo, &base_tree, &head_tree, &stash_tree).await?;
+            repo.checkout_tree_to_worktree(&head_tree, &merged).await?;
             if sub == "pop" {
-                let _ = repo.delete_ref("refs/stash").await;
+                if !stack.is_empty() {
+                    stack.pop();
+                    write_stash_stack(&repo, &reflog_path, &stack).await?;
+                } else {
+                    let _ = repo.delete_ref("refs/stash").await;
+                }
             }
-            Ok(GitOutput::ok(format!("Applied stash@{{0}}\n")))
+            Ok(GitOutput::ok("Applied stash@{0}\n"))
         }
         "drop" => {
-            repo.delete_ref("refs/stash").await?;
-            Ok(GitOutput::ok("Dropped refs/stash\n"))
+            let mut stack = read_stash_stack(&reflog_path).await;
+            if !stack.is_empty() {
+                stack.pop();
+                write_stash_stack(&repo, &reflog_path, &stack).await?;
+                Ok(GitOutput::ok("Dropped stash@{0}\n"))
+            } else {
+                repo.delete_ref("refs/stash").await?;
+                Ok(GitOutput::ok("Dropped refs/stash\n"))
+            }
         }
         other => Err(format!("fatal: unknown stash subcommand '{other}'")),
     }

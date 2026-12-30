@@ -5,10 +5,12 @@ use crate::ui::terminal::{
 };
 use crate::ui::widget::{Constraints, Event, KeyCode, RenderContext, Size, Widget, ansi_frame};
 
-/// Interactive `--More--` pager widget supporting ANSI-styled lines, scrolling, and `/` search.
+/// Interactive `--More--` pager widget supporting ANSI-styled lines, live streaming chunks,
+/// scrolling, and `/` search.
 pub struct PagerWidget {
     pub title: String,
     pub content: String,
+    pub streaming: bool,
     pub scroll: usize,
     pub search_active: bool,
     pub search_query: String,
@@ -21,12 +23,30 @@ impl PagerWidget {
         Self {
             title: title.into(),
             content: content.into(),
+            streaming: false,
             scroll: 0,
             search_active: false,
             search_query: String::new(),
             closed: false,
             last_height: 24,
         }
+    }
+
+    /// Creates a streaming pager that accepts incremental chunks via [`PagerWidget::append_chunk`].
+    pub fn new_streaming(title: impl Into<String>) -> Self {
+        let mut p = Self::new(title, String::new());
+        p.streaming = true;
+        p
+    }
+
+    /// Appends a live chunk of ANSI text into the streaming pager.
+    pub fn append_chunk(&mut self, chunk: &str) {
+        self.content.push_str(chunk);
+    }
+
+    /// Marks the upstream stream finished.
+    pub fn finish_stream(&mut self) {
+        self.streaming = false;
     }
 
     pub fn render_cellbuf(&mut self, width: usize, height: usize) -> CellBuf {
@@ -74,6 +94,11 @@ impl PagerWidget {
             };
             let status = if self.search_active {
                 format!(" /{}  [Enter:find Esc:cancel]", self.search_query)
+            } else if self.streaming {
+                format!(
+                    " --More-- (streaming {pct}%) {}  [Space:page  j/k:scroll  /:find  q:quit]",
+                    self.title
+                )
             } else {
                 format!(
                     " --More-- ({pct}%) {}  [Space:page  Enter/j:line  b/k:up  /:find  q:quit]",

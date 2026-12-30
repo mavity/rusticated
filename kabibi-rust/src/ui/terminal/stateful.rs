@@ -961,13 +961,15 @@ impl Terminal {
                     .push(self.grid[start..start + self.width].to_vec());
             }
         }
-        for y in top..=(bottom - shift) {
-            let dst = y * self.width;
-            let src = (y + shift) * self.width;
-            for x in 0..self.width {
-                self.grid[dst + x] = self.grid[src + x].clone();
+        if shift < region_h {
+            for y in top..=(bottom - shift) {
+                let dst = y * self.width;
+                let src = (y + shift) * self.width;
+                for x in 0..self.width {
+                    self.grid[dst + x] = self.grid[src + x].clone();
+                }
+                self.touched[y] = true;
             }
-            self.touched[y] = true;
         }
         for y in (bottom + 1 - shift)..=bottom {
             let dst = y * self.width;
@@ -984,13 +986,15 @@ impl Terminal {
         }
         let region_h = bottom - top + 1;
         let shift = n.min(region_h);
-        for y in (top + shift..=bottom).rev() {
-            let dst = y * self.width;
-            let src = (y - shift) * self.width;
-            for x in 0..self.width {
-                self.grid[dst + x] = self.grid[src + x].clone();
+        if shift < region_h {
+            for y in (top + shift..=bottom).rev() {
+                let dst = y * self.width;
+                let src = (y - shift) * self.width;
+                for x in 0..self.width {
+                    self.grid[dst + x] = self.grid[src + x].clone();
+                }
+                self.touched[y] = true;
             }
-            self.touched[y] = true;
         }
         for y in top..(top + shift) {
             let dst = y * self.width;

@@ -46,7 +46,7 @@ pub fn render_diff_view(
     let rows_h = body_h - 1;
     let content_w = width.saturating_sub(1);
 
-    if side_by_side && content_w >= 40 {
+    if side_by_side && content_w >= 24 {
         let total = diff.sbs.len().max(1);
         let half_w = (content_w.saturating_sub(1)) / 2;
         let right_x = half_w + 1;

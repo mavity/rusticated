@@ -80,12 +80,18 @@ impl ShellSession {
         self.term_rows = rows.max(1);
     }
 
-    /// Sends `Ctrl+C` (`\x03`) interrupt to the running child process's stdin.
+    /// Sends `Ctrl+C` (`\x03`) interrupt to the running child process's stdin,
+    /// dropping the child handle if the stdin pipe is already closed.
     pub async fn send_sigint(&mut self) -> bool {
-        let Some(live) = self.live.as_mut() else {
+        let ok = if let Some(live) = self.live.as_mut() {
+            write_all_stdin(&mut live.stdin, b"\x03").await.is_ok()
+        } else {
             return false;
         };
-        write_all_stdin(&mut live.stdin, b"\x03").await.is_ok()
+        if !ok {
+            self.live = None;
+        }
+        true
     }
 
     /// Forwards raw interactive input bytes to the running shell's stdin pipe.

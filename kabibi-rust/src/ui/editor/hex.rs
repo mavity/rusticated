@@ -1,6 +1,6 @@
 //! Responsive Hex/ASCII viewer & overwrite editor ported from Go `kabibi/ui/editor/hex.go`.
 
-use crate::ui::terminal::{CHAR_BOLD, Cell, CellBuf, Color, Style};
+use crate::ui::terminal::{CHAR_BOLD, Cell, CellBuf, Color, CursorPos, Style};
 
 pub const COLOR_HEX_BG: Color = Color(0x000078);
 pub const COLOR_HEX_GUTTER_BG: Color = Color(0x00004E);
@@ -17,9 +17,9 @@ pub const COLOR_HEX_PAIRED_BG: Color = Color(0x38BDF8);
 pub const COLOR_HEX_SEL_FG: Color = Color(0xFFFFFF);
 pub const COLOR_HEX_SEL_BG: Color = Color(0x254E70);
 
-/// Responsive bytes-per-row ladder matching Go `hexBytesPerRow`.
+/// Responsive bytes-per-row ladder up to 256B matching Go `hexBytesPerRow`.
 pub fn hex_bytes_per_row(width: usize) -> usize {
-    const CANDIDATES: [usize; 6] = [64, 48, 32, 24, 16, 8];
+    const CANDIDATES: [usize; 10] = [256, 192, 128, 96, 64, 48, 32, 24, 16, 8];
     let avail = width.saturating_sub(1); // reserve 1 col for scrollbar
     for &bpr in &CANDIDATES {
         let needed = hex_row_width(bpr);
@@ -33,6 +33,8 @@ pub fn hex_bytes_per_row(width: usize) -> usize {
 fn hex_group_sep(col: usize) -> &'static str {
     if col == 0 {
         ""
+    } else if col % 64 == 0 {
+        "  █  "
     } else if col % 32 == 0 {
         "  ┃  "
     } else if col % 16 == 0 {
@@ -55,19 +57,21 @@ fn hex_row_width(bpr: usize) -> usize {
     w + 2 + bpr
 }
 
-/// Renders the hex/ASCII body rows `[body_top..body_top+body_h)` into `buf`.
+/// Renders the hex/ASCII body rows `[body_top..body_top+body_h)` into `buf`,
+/// returning `(bytes_per_row, total_rows, hardware_cursor_pos)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_hex_body(
     buf: &mut CellBuf,
     raw: &[u8],
     hex_cursor: usize,
     hex_ascii_focus: bool,
+    hex_nibble_high: bool,
     hex_sel: Option<(usize, usize)>,
     scroll_row: usize,
     body_top: usize,
     body_h: usize,
     width: usize,
-) -> (usize, usize) {
+) -> (usize, usize, CursorPos) {
     let bpr = hex_bytes_per_row(width);
     let total_rows = raw.len().div_ceil(bpr).max(1);
     let text_w = width.saturating_sub(1);
@@ -76,6 +80,7 @@ pub fn render_hex_body(
     let body_bg = Style::new(COLOR_HEX_BYTE, COLOR_HEX_BG, 0);
 
     let sel_range = hex_sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+    let mut cursor = CursorPos::default();
 
     for vr in 0..body_h {
         let y = (body_top + vr) as i32;
@@ -144,6 +149,7 @@ pub fn render_hex_body(
                     Style::new(COLOR_HEX_BYTE, COLOR_HEX_BG, 0)
                 };
                 let hex_str = format!("{b:02X}");
+                let byte_x = x;
                 for ch in hex_str.chars() {
                     if x < text_w {
                         buf.set(
@@ -156,6 +162,16 @@ pub fn render_hex_body(
                         );
                     }
                     x += 1;
+                }
+                if is_cur && !hex_ascii_focus {
+                    let cx = byte_x + if hex_nibble_high { 0 } else { 1 };
+                    if cx < text_w {
+                        cursor = CursorPos {
+                            x: cx,
+                            y: body_top + vr,
+                            visible: true,
+                        };
+                    }
                 }
             } else {
                 x += 2;
@@ -194,6 +210,13 @@ pub fn render_hex_body(
                     style,
                 },
             );
+            if is_cur && hex_ascii_focus {
+                cursor = CursorPos {
+                    x,
+                    y: body_top + vr,
+                    visible: true,
+                };
+            }
             x += 1;
         }
     }
@@ -210,5 +233,5 @@ pub fn render_hex_body(
         );
     }
 
-    (bpr, total_rows)
+    (bpr, total_rows, cursor)
 }

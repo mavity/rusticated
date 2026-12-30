@@ -48,6 +48,10 @@ pub struct ShellBlock {
     pub status: BlockStatus,
     pub exit_code: Option<i32>,
     pub anim_line: String,
+    /// Persistent incremental VT emulator state for live streaming command output.
+    live_vt: Option<Terminal>,
+    live_vt_width: usize,
+    live_vt_fed: usize,
 }
 
 impl ShellBlock {
@@ -72,10 +76,53 @@ impl ShellBlock {
             status: BlockStatus::Success,
             exit_code: Some(0),
             anim_line: String::new(),
+            live_vt: None,
+            live_vt_width: 0,
+            live_vt_fed: 0,
         }
     }
 
-    /// Renders this block to a `CellBuf` using the stateful VT emulator (`from_ansi_string`).
+    /// Feeds any unconsumed `self.output` bytes into the persistent incremental `live_vt`
+    /// so carriage-return progress bars (`\r`, `\x1b[2K`) update in place without full re-parse.
+    pub fn render_buf_mut(&mut self, width: usize) -> CellBuf {
+        let w = width.max(1);
+        if self.kind == BlockKind::Command && self.status == BlockStatus::Active {
+            if self.live_vt.is_none() || self.live_vt_width != w {
+                let mut vt = Terminal::new(w, 1);
+                if !self.prompt.is_empty() || !self.input.is_empty() {
+                    let hdr = format!("{}{}\n", self.prompt, self.input);
+                    vt.write_str(&hdr);
+                }
+                vt.write_str(&self.output);
+                self.live_vt_width = w;
+                self.live_vt_fed = self.output.len();
+                self.live_vt = Some(vt);
+            } else if self.live_vt_fed < self.output.len() {
+                if let Some(ref mut vt) = self.live_vt {
+                    vt.write_str(&self.output[self.live_vt_fed..]);
+                    self.live_vt_fed = self.output.len();
+                }
+            }
+            if let Some(ref vt) = self.live_vt {
+                let (mut buf, _cur) = vt.snapshot();
+                if !self.anim_line.is_empty() {
+                    let anim_buf = from_ansi_string(&self.anim_line, w);
+                    let mut combined = CellBuf::new(w, buf.height + anim_buf.height);
+                    combined.blit(&buf, 0, 0);
+                    combined.blit(&anim_buf, 0, buf.height as i32);
+                    buf = combined;
+                }
+                if buf.height == 0 {
+                    buf = CellBuf::new(w, 1);
+                }
+                return buf;
+            }
+        }
+        self.render_buf(w)
+    }
+
+    /// Renders this block to a `CellBuf` using the stateful VT emulator (`from_ansi_string`),
+    /// applying Markdown ANSI formatting for `BlockKind::AiTurn`.
     pub fn render_buf(&self, width: usize) -> CellBuf {
         let w = width.max(1);
         let mut raw = String::new();
@@ -83,7 +130,7 @@ impl ShellBlock {
             BlockKind::Banner => {
                 raw.push_str(&self.output);
             }
-            BlockKind::Command | BlockKind::AiTurn => {
+            BlockKind::Command => {
                 if !self.prompt.is_empty() || !self.input.is_empty() {
                     raw.push_str(&self.prompt);
                     raw.push_str(&self.input);
@@ -94,6 +141,18 @@ impl ShellBlock {
                     }
                 }
                 raw.push_str(&self.output);
+            }
+            BlockKind::AiTurn => {
+                if !self.prompt.is_empty() || !self.input.is_empty() {
+                    raw.push_str(&self.prompt);
+                    raw.push_str(&self.input);
+                    if !self.output.is_empty()
+                        || (self.status == BlockStatus::Active && !self.anim_line.is_empty())
+                    {
+                        raw.push('\n');
+                    }
+                }
+                raw.push_str(&render_markdown_ansi(&self.output));
             }
         }
         if self.status == BlockStatus::Active && !self.anim_line.is_empty() {
@@ -108,6 +167,139 @@ impl ShellBlock {
         }
         buf
     }
+}
+
+/// Renders Markdown text (headings, fenced code blocks, inline code, bold, italic,
+/// bullets, blockquotes) into rich ANSI escape sequences for AI blocks.
+pub fn render_markdown_ansi(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 64);
+    let mut in_code_block = false;
+    let lines: Vec<&str> = md.split('\n').collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            let lang = trimmed.trim_start_matches('`').trim();
+            if in_code_block && !lang.is_empty() {
+                out.push_str(&format!("\x1b[2;38;2;148;163;184m── {lang} ──\x1b[0m"));
+            } else {
+                out.push_str("\x1b[2;38;2;148;163;184m──────────\x1b[0m");
+            }
+        } else if in_code_block {
+            out.push_str("\x1b[38;2;121;192;255m  ");
+            out.push_str(line);
+            out.push_str("\x1b[0m");
+        } else if line.contains('\x1b') {
+            // Preserve pre-styled ANSI lines (e.g. `render_thought_ansi`).
+            out.push_str(line);
+        } else if let Some(h) = trimmed.strip_prefix("### ") {
+            out.push_str("\x1b[1;38;2;86;212;221m");
+            out.push_str(h);
+            out.push_str("\x1b[0m");
+        } else if let Some(h) = trimmed.strip_prefix("## ") {
+            out.push_str("\x1b[1;38;2;121;192;255m");
+            out.push_str(h);
+            out.push_str("\x1b[0m");
+        } else if let Some(h) = trimmed.strip_prefix("# ") {
+            out.push_str("\x1b[1;38;2;255;215;0m");
+            out.push_str(h);
+            out.push_str("\x1b[0m");
+        } else if let Some(q) = trimmed.strip_prefix("> ") {
+            out.push_str("\x1b[3;38;2;148;163;184m│ ");
+            out.push_str(q);
+            out.push_str("\x1b[0m");
+        } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let indent = line.len() - trimmed.len();
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push_str("\x1b[38;2;255;215;0m•\x1b[0m ");
+            out.push_str(&render_inline_markdown_ansi(item));
+        } else {
+            out.push_str(&render_inline_markdown_ansi(line));
+        }
+        if idx + 1 < lines.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_inline_markdown_ansi(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                out.push_str("\x1b[38;2;158;206;106m");
+                for &c in &chars[i + 1..i + 1 + end] {
+                    out.push(c);
+                }
+                out.push_str("\x1b[0m");
+                i += end + 2;
+                continue;
+            }
+        }
+        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            if let Some(end) = chars[i + 2..].windows(2).position(|w| w == ['*', '*']) {
+                out.push_str("\x1b[1m");
+                for &c in &chars[i + 2..i + 2 + end] {
+                    out.push(c);
+                }
+                out.push_str("\x1b[0m");
+                i += end + 4;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Expands a bash-style `$PS1` template (`\w`, `\W`, `\u`, `\h`, `\$`, `\n`, `\\`) for `cwd`.
+pub fn expand_ps1(ps1: &str, cwd: &str) -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| String::from("user"));
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| String::from("kabibi"));
+    let short_dir = format_prompt_prefix(cwd);
+    let short_dir = short_dir.trim_end_matches(PROMPT_GLYPH);
+    let base_dir = cwd
+        .replace('\\', "/")
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string();
+
+    let mut out = String::with_capacity(ps1.len() + 16);
+    let mut chars = ps1.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('w') => out.push_str(short_dir),
+                Some('W') => out.push_str(&base_dir),
+                Some('u') => out.push_str(&user),
+                Some('h') => out.push_str(host.split('.').next().unwrap_or(&host)),
+                Some('H') => out.push_str(&host),
+                Some('$') => out.push('$'),
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some('[') | Some(']') => {}
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Formats the abbreviated prompt prefix (`~/rustica፧`) or bare `፧` when `cwd` is empty.
@@ -296,7 +488,10 @@ impl ShellWidget {
         let mut input = TextInput::new("");
         input.prompt_text = match prompt_override {
             Some(p) => p.to_string(),
-            None => format_prompt_prefix(cwd),
+            None => match std::env::var("PS1") {
+                Ok(ps1) if !ps1.is_empty() => expand_ps1(&ps1, cwd),
+                _ => format_prompt_prefix(cwd),
+            },
         };
         input.ctrl_a_home = true;
         input.max_lines = 6;
@@ -354,10 +549,13 @@ impl ShellWidget {
         true
     }
 
-    /// Updates the shell working directory and refreshes the prompt prefix.
+    /// Updates the shell working directory and refreshes the prompt prefix (honoring `$PS1`).
     pub fn set_cwd(&mut self, cwd: &str) {
         self.cwd = cwd.to_string();
-        self.input.prompt_text = format_prompt_prefix(cwd);
+        self.input.prompt_text = match std::env::var("PS1") {
+            Ok(ps1) if !ps1.is_empty() => expand_ps1(&ps1, cwd),
+            _ => format_prompt_prefix(cwd),
+        };
     }
 
     /// Sets bottom-aligned mode (used when `DualPaneWidget` is visible above the shell stack).
@@ -379,6 +577,9 @@ impl ShellWidget {
             status,
             exit_code: None,
             anim_line: String::new(),
+            live_vt: None,
+            live_vt_width: 0,
+            live_vt_fed: 0,
         });
         id
     }
@@ -419,24 +620,33 @@ impl ShellWidget {
         core::mem::take(&mut self.pending_actions)
     }
 
-    /// Renders a single block using the per-block `CellBuf` cache so historical blocks
-    /// are never re-parsed through `Terminal` on every keystroke.
-    fn cached_block_buf(&self, b: &ShellBlock, width: usize) -> CellBuf {
-        let mut cache = self.block_cache.borrow_mut();
-        if let Some((cw, olen, alen, st, buf)) = cache.get(&b.id) {
-            if *cw == width && *olen == b.output.len() && *alen == b.anim_line.len() && *st == b.status {
+    /// Renders a single block using the per-block `CellBuf` cache (and incremental `live_vt`
+    /// for active streaming command blocks) so historical blocks are never re-parsed.
+    fn cached_block_buf_mut(&mut self, idx: usize, width: usize) -> CellBuf {
+        let (id, olen, alen, st) = {
+            let b = &self.blocks[idx];
+            (b.id, b.output.len(), b.anim_line.len(), b.status)
+        };
+        if let Some((cw, co, ca, cs, buf)) = self.block_cache.borrow().get(&id) {
+            if *cw == width && *co == olen && *ca == alen && *cs == st {
                 return buf.clone();
             }
         }
-        let buf = b.render_buf(width);
-        cache.insert(b.id, (width, b.output.len(), b.anim_line.len(), b.status, buf.clone()));
+        let buf = self.blocks[idx].render_buf_mut(width);
+        self.block_cache
+            .borrow_mut()
+            .insert(id, (width, olen, alen, st, buf.clone()));
         buf
     }
 
     /// Builds the combined visual buffer of all blocks at `width`.
-    fn render_all_blocks(&self, width: usize) -> CellBuf {
+    fn render_all_blocks(&mut self, width: usize) -> CellBuf {
         let w = width.max(1);
-        let rendered: Vec<CellBuf> = self.blocks.iter().map(|b| self.cached_block_buf(b, w)).collect();
+        let len = self.blocks.len();
+        let mut rendered = Vec::with_capacity(len);
+        for i in 0..len {
+            rendered.push(self.cached_block_buf_mut(i, w));
+        }
         let total_h: usize = rendered.iter().map(|b| b.height).sum();
         let mut combined = CellBuf::new(w, total_h);
         let mut y = 0i32;
@@ -455,7 +665,18 @@ impl Widget for ShellWidget {
         if self.bottom_aligned {
             return Size { w, h: h_term };
         }
-        let blocks_h: usize = self.blocks.iter().map(|b| self.cached_block_buf(b, w).height).sum();
+        let blocks_h: usize = self
+            .blocks
+            .iter()
+            .map(|b| {
+                if let Some((cw, co, ca, cs, buf)) = self.block_cache.borrow().get(&b.id) {
+                    if *cw == w && *co == b.output.len() && *ca == b.anim_line.len() && *cs == b.status {
+                        return buf.height;
+                    }
+                }
+                b.render_buf(w).height
+            })
+            .sum();
         let unejected = blocks_h.saturating_sub(self.previously_ejected);
         let input_h = self
             .input

@@ -1,7 +1,7 @@
 //! Encoding registry, BOM & binary heuristic detection, CRLF preservation,
 //! and decode/encode helpers ported from Go `kabibi/ui/editor/encoding.go`.
 
-/// Supported text encodings in the editor.
+/// Supported text encodings in the editor (full Go `kabibi/ui/editor/encoding.go` registry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextEncoding {
     Utf8,
@@ -9,8 +9,15 @@ pub enum TextEncoding {
     Utf16Le,
     Utf16Be,
     Latin1,
+    Iso8859_2,
+    Iso8859_5,
+    Iso8859_15,
+    Windows1250,
+    Windows1251,
     Windows1252,
+    Koi8R,
     Cp437,
+    MacRoman,
     Ascii,
 }
 
@@ -21,8 +28,15 @@ impl TextEncoding {
         TextEncoding::Utf16Le,
         TextEncoding::Utf16Be,
         TextEncoding::Latin1,
+        TextEncoding::Iso8859_2,
+        TextEncoding::Iso8859_5,
+        TextEncoding::Iso8859_15,
+        TextEncoding::Windows1250,
+        TextEncoding::Windows1251,
         TextEncoding::Windows1252,
+        TextEncoding::Koi8R,
         TextEncoding::Cp437,
+        TextEncoding::MacRoman,
         TextEncoding::Ascii,
     ];
 
@@ -33,8 +47,15 @@ impl TextEncoding {
             Self::Utf16Le => "UTF-16LE",
             Self::Utf16Be => "UTF-16BE",
             Self::Latin1 => "ISO-8859-1",
+            Self::Iso8859_2 => "ISO-8859-2",
+            Self::Iso8859_5 => "ISO-8859-5",
+            Self::Iso8859_15 => "ISO-8859-15",
+            Self::Windows1250 => "Win-1250",
+            Self::Windows1251 => "Win-1251",
             Self::Windows1252 => "Win-1252",
+            Self::Koi8R => "KOI8-R",
             Self::Cp437 => "CP437",
+            Self::MacRoman => "MacRoman",
             Self::Ascii => "ASCII",
         }
     }
@@ -46,8 +67,15 @@ impl TextEncoding {
             Self::Utf16Le => "UTF-16 Little Endian",
             Self::Utf16Be => "UTF-16 Big Endian",
             Self::Latin1 => "ISO-8859-1 (Latin-1)",
+            Self::Iso8859_2 => "ISO-8859-2 (Central European)",
+            Self::Iso8859_5 => "ISO-8859-5 (Cyrillic)",
+            Self::Iso8859_15 => "ISO-8859-15 (Latin-9 / Euro)",
+            Self::Windows1250 => "Windows-1250 (Central European)",
+            Self::Windows1251 => "Windows-1251 (Cyrillic)",
             Self::Windows1252 => "Windows-1252 (Western)",
+            Self::Koi8R => "KOI8-R (Russian)",
             Self::Cp437 => "CP437 (DOS / OEM-US)",
+            Self::MacRoman => "Macintosh Roman",
             Self::Ascii => "US-ASCII",
         }
     }
@@ -178,8 +206,15 @@ pub fn decode_bytes(raw: &[u8], enc: TextEncoding) -> (Vec<String>, LineEnding) 
             String::from_utf16_lossy(&units)
         }
         TextEncoding::Latin1 => raw.iter().map(|&b| b as char).collect(),
+        TextEncoding::Iso8859_2 => raw.iter().map(|&b| decode_table_80(b, &ISO8859_2_HIGH)).collect(),
+        TextEncoding::Iso8859_5 => raw.iter().map(|&b| decode_iso8859_5(b)).collect(),
+        TextEncoding::Iso8859_15 => raw.iter().map(|&b| decode_iso8859_15(b)).collect(),
+        TextEncoding::Windows1250 => raw.iter().map(|&b| decode_table_80(b, &WIN1250_HIGH)).collect(),
+        TextEncoding::Windows1251 => raw.iter().map(|&b| decode_table_80(b, &WIN1251_HIGH)).collect(),
         TextEncoding::Windows1252 => raw.iter().map(|&b| win1252_to_char(b)).collect(),
+        TextEncoding::Koi8R => raw.iter().map(|&b| decode_table_80(b, &KOI8R_HIGH)).collect(),
         TextEncoding::Cp437 => raw.iter().map(|&b| cp437_to_char(b)).collect(),
+        TextEncoding::MacRoman => raw.iter().map(|&b| decode_table_80(b, &MACROMAN_HIGH)).collect(),
     };
 
     let line_ending = if text.contains("\r\n") {
@@ -229,8 +264,15 @@ pub fn encode_lines(lines: &[String], line_ending: LineEnding, enc: TextEncoding
             .chars()
             .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
             .collect(),
+        TextEncoding::Iso8859_2 => joined.chars().map(|c| encode_table_80(c, &ISO8859_2_HIGH)).collect(),
+        TextEncoding::Iso8859_5 => joined.chars().map(encode_iso8859_5).collect(),
+        TextEncoding::Iso8859_15 => joined.chars().map(encode_iso8859_15).collect(),
+        TextEncoding::Windows1250 => joined.chars().map(|c| encode_table_80(c, &WIN1250_HIGH)).collect(),
+        TextEncoding::Windows1251 => joined.chars().map(|c| encode_table_80(c, &WIN1251_HIGH)).collect(),
         TextEncoding::Windows1252 => joined.chars().map(char_to_win1252).collect(),
+        TextEncoding::Koi8R => joined.chars().map(|c| encode_table_80(c, &KOI8R_HIGH)).collect(),
         TextEncoding::Cp437 => joined.chars().map(char_to_cp437).collect(),
+        TextEncoding::MacRoman => joined.chars().map(|c| encode_table_80(c, &MACROMAN_HIGH)).collect(),
     }
 }
 
@@ -286,3 +328,134 @@ fn char_to_cp437(c: char) -> u8 {
     }
     b'?'
 }
+
+fn decode_table_80(b: u8, table: &[char; 128]) -> char {
+    if b < 0x80 {
+        b as char
+    } else {
+        table[(b - 0x80) as usize]
+    }
+}
+
+fn encode_table_80(c: char, table: &[char; 128]) -> u8 {
+    if (c as u32) < 0x80 {
+        return c as u8;
+    }
+    if let Some(pos) = table.iter().position(|&x| x == c) {
+        return 0x80 + pos as u8;
+    }
+    b'?'
+}
+
+fn decode_iso8859_15(b: u8) -> char {
+    match b {
+        0xA4 => '€',
+        0xA6 => 'Š',
+        0xA8 => 'š',
+        0xB4 => 'Ž',
+        0xB8 => 'ž',
+        0xBC => 'Œ',
+        0xBD => 'œ',
+        0xBE => 'Ÿ',
+        _ => b as char,
+    }
+}
+
+fn encode_iso8859_15(c: char) -> u8 {
+    match c {
+        '€' => 0xA4,
+        'Š' => 0xA6,
+        'š' => 0xA8,
+        'Ž' => 0xB4,
+        'ž' => 0xB8,
+        'Œ' => 0xBC,
+        'œ' => 0xBD,
+        'Ÿ' => 0xBE,
+        _ if (c as u32) <= 0xFF => c as u8,
+        _ => b'?',
+    }
+}
+
+fn decode_iso8859_5(b: u8) -> char {
+    match b {
+        0x00..=0xA0 => b as char,
+        0xAD => '\u{00AD}',
+        0xF0 => '№',
+        0xFD => '§',
+        _ => char::from_u32(0x0400 + (b as u32 - 0xA0)).unwrap_or('\u{FFFD}'),
+    }
+}
+
+fn encode_iso8859_5(c: char) -> u8 {
+    match c {
+        '\u{0000}'..='\u{00A0}' => c as u8,
+        '\u{00AD}' => 0xAD,
+        '№' => 0xF0,
+        '§' => 0xFD,
+        _ => {
+            let u = c as u32;
+            if (0x0401..=0x045F).contains(&u) {
+                (u - 0x0400 + 0xA0) as u8
+            } else {
+                b'?'
+            }
+        }
+    }
+}
+
+const ISO8859_2_HIGH: [char; 128] = [
+    '\u{0080}', '\u{0081}', '\u{0082}', '\u{0083}', '\u{0084}', '\u{0085}', '\u{0086}', '\u{0087}',
+    '\u{0088}', '\u{0089}', '\u{008A}', '\u{008B}', '\u{008C}', '\u{008D}', '\u{008E}', '\u{008F}',
+    '\u{0090}', '\u{0091}', '\u{0092}', '\u{0093}', '\u{0094}', '\u{0095}', '\u{0096}', '\u{0097}',
+    '\u{0098}', '\u{0099}', '\u{009A}', '\u{009B}', '\u{009C}', '\u{009D}', '\u{009E}', '\u{009F}',
+    '\u{00A0}', 'Ą', '˘', 'Ł', '¤', 'Ľ', 'Ś', '§', '¨', 'Š', 'Ş', 'Ť', 'Ź', '\u{00AD}', 'Ž', 'Ż',
+    '°', 'ą', '˛', 'ł', '´', 'ľ', 'ś', 'ˇ', '¸', 'š', 'ş', 'ť', 'ź', '˝', 'ž', 'ż',
+    'Ŕ', 'Á', 'Â', 'Ă', 'Ä', 'Ĺ', 'Ć', 'Ç', 'Č', 'É', 'Ę', 'Ë', 'Ě', 'Í', 'Î', 'Ď',
+    'Đ', 'Ń', 'Ň', 'Ó', 'Ô', 'Ő', 'Ö', '×', 'Ř', 'Ů', 'Ú', 'Ű', 'Ü', 'Ý', 'Ţ', 'ß',
+    'ŕ', 'á', 'â', 'ă', 'ä', 'ĺ', 'ć', 'ç', 'č', 'é', 'ę', 'ë', 'ě', 'í', 'î', 'ď',
+    'đ', 'ń', 'ň', 'ó', 'ô', 'ő', 'ö', '÷', 'ř', 'ů', 'ú', 'ű', 'ü', 'ý', 'ţ', '˙',
+];
+
+const WIN1250_HIGH: [char; 128] = [
+    '€', '\u{0081}', '‚', '\u{0083}', '„', '…', '†', '‡', '\u{0088}', '‰', 'Š', '‹', 'Ś', 'Ť', 'Ž', 'Ź',
+    '\u{0090}', '‘', '’', '“', '”', '•', '–', '—', '\u{0098}', '™', 'š', '›', 'ś', 'ť', 'ž', 'ź',
+    '\u{00A0}', 'ˇ', '˘', 'Ł', '¤', 'Ą', '¦', '§', '¨', '©', 'Ş', '«', '¬', '\u{00AD}', '®', 'Ż',
+    '°', '±', '˛', 'ł', '´', 'µ', '¶', '·', '¸', 'ą', 'ş', '»', 'Ľ', '˝', 'ľ', 'ż',
+    'Ŕ', 'Á', 'Â', 'Ă', 'Ä', 'Ĺ', 'Ć', 'Ç', 'Č', 'É', 'Ę', 'Ë', 'Ě', 'Í', 'Î', 'Ď',
+    'Đ', 'Ń', 'Ň', 'Ó', 'Ô', 'Ő', 'Ö', '×', 'Ř', 'Ů', 'Ú', 'Ű', 'Ü', 'Ý', 'Ţ', 'ß',
+    'ŕ', 'á', 'â', 'ă', 'ä', 'ĺ', 'ć', 'ç', 'č', 'é', 'ę', 'ë', 'ě', 'í', 'î', 'ď',
+    'đ', 'ń', 'ň', 'ó', 'ô', 'ő', 'ö', '÷', 'ř', 'ů', 'ú', 'ű', 'ü', 'ý', 'ţ', '˙',
+];
+
+const WIN1251_HIGH: [char; 128] = [
+    'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ',
+    'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{0098}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ',
+    '\u{00A0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{00AD}', '®', 'Ї',
+    '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+    'А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П',
+    'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ъ', 'Ы', 'Ь', 'Э', 'Ю', 'Я',
+    'а', 'б', 'в', 'г', 'д', 'е', 'ж', 'з', 'и', 'й', 'к', 'л', 'м', 'н', 'о', 'п',
+    'р', 'с', 'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'щ', 'ъ', 'ы', 'ь', 'э', 'ю', 'я',
+];
+
+const KOI8R_HIGH: [char; 128] = [
+    '─', '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '▀', '▄', '█', '▌', '▐',
+    '░', '▒', '▓', '⌠', '■', '∙', '√', '≈', '≤', '≥', '\u{00A0}', '⌡', '°', '²', '·', '÷',
+    '═', '║', '╒', 'ё', '╓', '╔', '╕', '╖', '╗', '╘', '╙', '╚', '╛', '╜', '╝', '╞',
+    '╟', '╠', '╡', 'Ё', '╢', '╣', '╤', '╥', '╦', '╧', '╨', '╩', '╪', '╫', '╬', '©',
+    'ю', 'а', 'б', 'ц', 'д', 'е', 'ф', 'г', 'х', 'и', 'й', 'к', 'л', 'м', 'н', 'о',
+    'п', 'я', 'р', 'с', 'т', 'у', 'ж', 'в', 'ь', 'ы', 'з', 'ш', 'э', 'щ', 'ч', 'ъ',
+    'Ю', 'А', 'Б', 'Ц', 'Д', 'Е', 'Ф', 'Г', 'Х', 'И', 'Й', 'К', 'Л', 'М', 'Н', 'О',
+    'П', 'Я', 'Р', 'С', 'Т', 'У', 'Ж', 'В', 'Ь', 'Ы', 'З', 'Ш', 'Э', 'Щ', 'Ч', 'Ъ',
+];
+
+const MACROMAN_HIGH: [char; 128] = [
+    'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è',
+    'ê', 'ë', 'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü',
+    '†', '°', '¢', '£', '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø',
+    '∞', '±', '≤', '≥', '¥', 'µ', '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø',
+    '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«', '»', '…', '\u{00A0}', 'À', 'Ã', 'Õ', 'Œ', 'œ',
+    '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ', 'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ',
+    '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô',
+    '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
+];

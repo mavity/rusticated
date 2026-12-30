@@ -65,11 +65,12 @@ pub fn render_editor_cellbuf(ed: &mut Editor, width: usize, height: usize) -> (C
 
     if body_h > 0 {
         if ed.hex_mode {
-            let (bpr, _total_rows) = render_hex_body(
+            let (bpr, _total_rows, hex_cur) = render_hex_body(
                 &mut buf,
                 &ed.raw_bytes,
                 ed.hex_cursor,
                 ed.hex_ascii_focus,
+                ed.hex_nibble_high,
                 ed.hex_sel,
                 ed.hex_scroll_row,
                 body_top,
@@ -77,6 +78,7 @@ pub fn render_editor_cellbuf(ed: &mut Editor, width: usize, height: usize) -> (C
                 width,
             );
             ed.last_hex_bpr = bpr;
+            cursor = hex_cur;
         } else if ed.diff_mode {
             let sbs = ed.effective_diff_sbs(width);
             render_diff_view(
@@ -197,6 +199,17 @@ fn render_text_body(
     let lang = ed.language_label();
     let mut cursor = CursorPos::default();
 
+    // Track multi-line `/* ... */` block comment state across lines (with 400 KB guard).
+    let total_bytes: usize = ed.lines.iter().map(|l| l.len()).sum();
+    let highlight_enabled = lang != "Text" && total_bytes <= 400_000;
+    let mut in_block_comment = false;
+    if highlight_enabled && !matches!(lang, "Python" | "Shell" | "TOML" | "YAML" | "Markdown") {
+        for l in ed.lines.iter().take(ed.scroll_row) {
+            let (_, next_bc) = tokenize_line_colors_stateful(l, lang, in_block_comment);
+            in_block_comment = next_bc;
+        }
+    }
+
     let mut vr = 0usize;
     let mut line_idx = ed.scroll_row;
     while vr < body_h {
@@ -208,7 +221,13 @@ fn render_text_body(
         }
         let line = &ed.lines[line_idx];
         let is_active_line = line_idx == ed.cursor_row;
-        let colors = tokenize_line_colors(line, lang);
+        let colors = if highlight_enabled {
+            let (c, next_bc) = tokenize_line_colors_stateful(line, lang, in_block_comment);
+            in_block_comment = next_bc;
+            c
+        } else {
+            Vec::new()
+        };
         let chars: Vec<char> = line.chars().collect();
 
         // Build expanded visual cells `(char_idx, ch, fg, attrs)`
@@ -579,16 +598,45 @@ fn write_styled_str(buf: &mut CellBuf, mut x: usize, y: usize, max_w: usize, s: 
 /// matching Go's Chroma token palette (Default, Keyword, String, Number, Comment italic,
 /// Func, Type, Operator).
 pub fn tokenize_line_colors(line: &str, lang: &str) -> Vec<(Color, u16)> {
+    tokenize_line_colors_stateful(line, lang, false).0
+}
+
+/// Stateful multi-line syntax tokenizer preserving `/* ... */` block comment state across lines.
+pub fn tokenize_line_colors_stateful(
+    line: &str,
+    lang: &str,
+    mut in_block_comment: bool,
+) -> (Vec<(Color, u16)>, bool) {
     let chars: Vec<char> = line.chars().collect();
     let mut out = vec![(COLOR_SYN_DEFAULT, 0u16); chars.len()];
     if lang == "Text" || chars.is_empty() {
-        return out;
+        return (out, in_block_comment);
     }
 
     let hash_comments = matches!(lang, "Python" | "Shell" | "TOML" | "YAML");
+    let c_block_comments = !hash_comments && lang != "Markdown";
     let mut i = 0usize;
     while i < chars.len() {
+        if in_block_comment {
+            out[i] = (COLOR_SYN_COMMENT, CHAR_ITALIC);
+            if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                out[i + 1] = (COLOR_SYN_COMMENT, CHAR_ITALIC);
+                i += 2;
+                in_block_comment = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         let ch = chars[i];
+        // Block comment start `/*`
+        if c_block_comments && ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            out[i] = (COLOR_SYN_COMMENT, CHAR_ITALIC);
+            out[i + 1] = (COLOR_SYN_COMMENT, CHAR_ITALIC);
+            i += 2;
+            in_block_comment = true;
+            continue;
+        }
         // Line comments
         if (ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/')
             || (hash_comments && ch == '#')
@@ -659,7 +707,7 @@ pub fn tokenize_line_colors(line: &str, lang: &str) -> Vec<(Color, u16)> {
         }
         i += 1;
     }
-    out
+    (out, in_block_comment)
 }
 
 fn is_keyword(w: &str, lang: &str) -> bool {

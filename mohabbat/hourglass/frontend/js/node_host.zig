@@ -3241,9 +3241,9 @@ pub const NodeGuest = struct {
                 rt.formatValue(args[0], &self.pending_io.path_buf);
                 const a_ms = rt.toNumber(args[1]);
                 const m_ms = rt.toNumber(args[2]);
-                const a_sec: i64 = @intFromFloat(@floor(a_ms / 1000.0));
+                const a_sec: i64 = @intFromFloat(js_runtime.freestandingFloor(a_ms / 1000.0));
                 const a_nsec: u32 = @intFromFloat(@max(0.0, (a_ms - @as(f64, @floatFromInt(a_sec)) * 1000.0) * 1_000_000.0));
-                const m_sec: i64 = @intFromFloat(@floor(m_ms / 1000.0));
+                const m_sec: i64 = @intFromFloat(js_runtime.freestandingFloor(m_ms / 1000.0));
                 const m_nsec: u32 = @intFromFloat(@max(0.0, (m_ms - @as(f64, @floatFromInt(m_sec)) * 1000.0) * 1_000_000.0));
                 self.pending_io.ov = .{};
                 self.pending_io.kind = .utimes_op;
@@ -3427,9 +3427,9 @@ pub const NodeGuest = struct {
                 if (args.len >= 1) rt.formatValue(args[0], &op.path_buf);
                 const a_ms = if (args.len >= 2) rt.toNumber(args[1]) else 0.0;
                 const m_ms = if (args.len >= 3) rt.toNumber(args[2]) else 0.0;
-                const a_sec: i64 = @intFromFloat(@floor(a_ms / 1000.0));
+                const a_sec: i64 = @intFromFloat(js_runtime.freestandingFloor(a_ms / 1000.0));
                 const a_nsec: u32 = @intFromFloat(@max(0.0, (a_ms - @as(f64, @floatFromInt(a_sec)) * 1000.0) * 1_000_000.0));
-                const m_sec: i64 = @intFromFloat(@floor(m_ms / 1000.0));
+                const m_sec: i64 = @intFromFloat(js_runtime.freestandingFloor(m_ms / 1000.0));
                 const m_nsec: u32 = @intFromFloat(@max(0.0, (m_ms - @as(f64, @floatFromInt(m_sec)) * 1000.0) * 1_000_000.0));
                 self.abi.path_set_times(&op.ov, op.path_buf.items.ptr, op.path_buf.items.len, a_sec, a_nsec, m_sec, m_nsec, 0);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);

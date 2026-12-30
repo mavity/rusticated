@@ -3,7 +3,7 @@
 
 use crate::ui::editor::encoding::{TextEncoding, decode_bytes};
 use crate::ui::editor::modals::EditorModal;
-use crate::ui::editor::search::{SearchOptions, find_next_hex, parse_jump_target};
+use crate::ui::editor::search::{SearchOptions, find_next_hex, find_prev_hex, parse_jump_target};
 use crate::ui::editor::{Editor, EditorOutcome};
 use crate::ui::widget::{Event, KeyCode, KeyEvent};
 
@@ -106,11 +106,35 @@ pub fn handle_editor_event(ed: &mut Editor, ev: &Event) -> EditorOutcome {
             return EditorOutcome::Continue;
         }
         KeyCode::F(3) if ke.mods.shift => {
-            ed.find_prev();
+            if ed.hex_mode {
+                if !ed.search_query.is_empty() {
+                    if let Some(off) = find_prev_hex(&ed.raw_bytes, &ed.search_query, ed.hex_cursor) {
+                        ed.hex_cursor = off;
+                        ed.ensure_hex_cursor_visible();
+                        ed.status_msg = format!("Found at 0x{off:08X}");
+                    } else {
+                        ed.status_msg = format!("Not found: {}", ed.search_query);
+                    }
+                }
+            } else {
+                ed.find_prev();
+            }
             return EditorOutcome::Continue;
         }
         KeyCode::F(3) => {
-            ed.find_next(false);
+            if ed.hex_mode {
+                if !ed.search_query.is_empty() {
+                    if let Some(off) = find_next_hex(&ed.raw_bytes, &ed.search_query, ed.hex_cursor + 1) {
+                        ed.hex_cursor = off;
+                        ed.ensure_hex_cursor_visible();
+                        ed.status_msg = format!("Found at 0x{off:08X}");
+                    } else {
+                        ed.status_msg = format!("Not found: {}", ed.search_query);
+                    }
+                }
+            } else {
+                ed.find_next(false);
+            }
             return EditorOutcome::Continue;
         }
         _ => {}
@@ -145,6 +169,7 @@ fn handle_ro_unlock_key(ed: &mut Editor, ke: &KeyEvent) -> EditorOutcome {
         KeyCode::Enter => {
             if ed.ro_unlock_buf.trim().eq_ignore_ascii_case("edit") {
                 ed.read_only = false;
+                ed.hex_read_only = false;
                 ed.ro_unlock_active = false;
                 ed.ro_unlock_buf.clear();
                 ed.status_msg = String::from("Unlocked for editing");
@@ -296,6 +321,7 @@ fn handle_modal_key(ed: &mut Editor, ke: &KeyEvent) -> EditorOutcome {
                 ed.search_opts = SearchOptions {
                     case_sensitive,
                     whole_word,
+                    regex: ed.search_opts.regex,
                 };
                 ed.instant_search_origin = (ed.cursor_row, ed.cursor_col);
                 ed.instant_search_active = true;
@@ -335,6 +361,17 @@ fn handle_modal_key(ed: &mut Editor, ke: &KeyEvent) -> EditorOutcome {
                     whole_word,
                 };
             }
+            KeyCode::Char('x') if ke.mods.alt => {
+                ed.search_opts.regex = !ed.search_opts.regex;
+                ed.modal = EditorModal::FindReplace {
+                    replace_mode,
+                    focus_field,
+                    find_buf,
+                    replace_buf,
+                    case_sensitive,
+                    whole_word,
+                };
+            }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down if replace_mode => {
                 focus_field = if focus_field == 0 { 1 } else { 0 };
                 ed.modal = EditorModal::FindReplace {
@@ -351,6 +388,7 @@ fn handle_modal_key(ed: &mut Editor, ke: &KeyEvent) -> EditorOutcome {
                 ed.search_opts = SearchOptions {
                     case_sensitive,
                     whole_word,
+                    regex: ed.search_opts.regex,
                 };
                 ed.modal = EditorModal::None;
                 if ed.ensure_writable() {
@@ -362,6 +400,7 @@ fn handle_modal_key(ed: &mut Editor, ke: &KeyEvent) -> EditorOutcome {
                 ed.search_opts = SearchOptions {
                     case_sensitive,
                     whole_word,
+                    regex: ed.search_opts.regex,
                 };
                 ed.modal = EditorModal::None;
                 if replace_mode {
@@ -478,14 +517,41 @@ fn handle_hex_key(ed: &mut Editor, ke: &KeyEvent) {
             return;
         }
         KeyCode::Left => {
-            ed.hex_cursor = ed.hex_cursor.saturating_sub(1);
+            if !ed.hex_ascii_focus && !ke.mods.shift && !ed.hex_nibble_high {
+                ed.hex_nibble_high = true;
+                return;
+            }
+            if ed.hex_cursor > 0 {
+                ed.hex_cursor -= 1;
+                if !ed.hex_ascii_focus && !ke.mods.shift {
+                    ed.hex_nibble_high = false;
+                    ed.hex_sel = None;
+                    ed.ensure_hex_cursor_visible();
+                    return;
+                }
+            }
             true
         }
         KeyCode::Right => {
+            if !ed.hex_ascii_focus && !ke.mods.shift && ed.hex_nibble_high {
+                ed.hex_nibble_high = false;
+                return;
+            }
             if len > 0 {
                 ed.hex_cursor = (ed.hex_cursor + 1).min(max_idx);
             }
             true
+        }
+        KeyCode::Backspace => {
+            if !ed.hex_ascii_focus && !ed.hex_nibble_high {
+                ed.hex_nibble_high = true;
+            } else if ed.hex_cursor > 0 {
+                ed.hex_cursor -= 1;
+                ed.hex_nibble_high = ed.hex_ascii_focus;
+            }
+            ed.hex_sel = None;
+            ed.ensure_hex_cursor_visible();
+            return;
         }
         KeyCode::Up => {
             ed.hex_cursor = ed.hex_cursor.saturating_sub(bpr);

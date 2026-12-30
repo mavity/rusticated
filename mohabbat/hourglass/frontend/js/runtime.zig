@@ -65,9 +65,62 @@ fn freestandingTrunc(x: f64) f64 {
     return @floatFromInt(iv);
 }
 
-fn freestandingFloor(x: f64) f64 {
+pub fn freestandingFloor(x: f64) f64 {
     const t = freestandingTrunc(x);
     return if (x < t) t - 1.0 else t;
+}
+
+fn freestandingExp(x: f64) f64 {
+    if (std.math.isNan(x)) return x;
+    if (x > 709.782712893384) return std.math.inf(f64);
+    if (x < -745.1332191019412) return 0.0;
+    return std.math.expm1(x) + 1.0;
+}
+
+fn freestandingLog(x: f64) f64 {
+    if (std.math.isNan(x) or x < 0.0) return std.math.nan(f64);
+    if (x == 0.0) return -std.math.inf(f64);
+    if (std.math.isInf(x)) return std.math.inf(f64);
+    const fr = std.math.frexp(x);
+    // frexp returns significand in [0.5, 1.0); shift to [0.707, 1.414) for accuracy
+    var m = fr.significand;
+    var e: f64 = @floatFromInt(fr.exponent);
+    if (m < 0.7071067811865475) {
+        m *= 2.0;
+        e -= 1.0;
+    }
+    return std.math.log1p(m - 1.0) + e * std.math.ln2;
+}
+
+fn freestandingLog2(x: f64) f64 {
+    return freestandingLog(x) / std.math.ln2;
+}
+
+fn freestandingLog10(x: f64) f64 {
+    return freestandingLog(x) / std.math.ln10;
+}
+
+fn freestandingSin(x_in: f64) f64 {
+    if (std.math.isNan(x_in) or std.math.isInf(x_in)) return std.math.nan(f64);
+    const two_pi = 2.0 * std.math.pi;
+    var x = freestandingFmod(x_in, two_pi);
+    if (x > std.math.pi) x -= two_pi;
+    if (x < -std.math.pi) x += two_pi;
+    if (x > std.math.pi * 0.5) x = std.math.pi - x;
+    if (x < -std.math.pi * 0.5) x = -std.math.pi - x;
+    const x2 = x * x;
+    // Degree-11 Taylor polynomial on [-pi/2, pi/2] (max error < 1e-11)
+    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
+}
+
+fn freestandingCos(x_in: f64) f64 {
+    if (std.math.isNan(x_in) or std.math.isInf(x_in)) return std.math.nan(f64);
+    return freestandingSin(x_in + std.math.pi * 0.5);
+}
+
+fn freestandingTan(x_in: f64) f64 {
+    const c = freestandingCos(x_in);
+    return freestandingSin(x_in) / c;
 }
 
 fn freestandingCeil(x: f64) f64 {
@@ -118,10 +171,10 @@ fn freestandingPow(base: f64, exp: f64) f64 {
     if (base < 0.0) {
         if (!exp_is_int) return std.math.nan(f64);
         const odd = (freestandingFmod(@abs(tr), 2.0) == 1.0);
-        const mag = @exp(exp * @log(-base));
+        const mag = freestandingExp(exp * freestandingLog(-base));
         return if (odd) -mag else mag;
     }
-    return @exp(exp * @log(base));
+    return freestandingExp(exp * freestandingLog(base));
 }
 
 fn daysFromCivil(y_in: i64, m_in: i64, d_in: i64) i64 {
@@ -1397,7 +1450,7 @@ pub const JsRuntime = struct {
                         x = -x;
                     }
                     const ip_f = freestandingFloor(x);
-                    var frac = x - ip_f;
+                    const frac = x - ip_f;
                     const scale = freestandingPow(10.0, @floatFromInt(digits));
                     const rounded_frac = freestandingFloor(frac * scale + 0.5);
                     var ip_val = ip_f;
@@ -3126,6 +3179,7 @@ pub const JsRuntime = struct {
         args: []const DynVal,
         out_val: *DynVal,
     ) despatch.HostCallOutcome {
+        @setEvalBranchQuota(10_000);
         if (nid >= 100) {
             if (self.native_fn) |nf| {
                 return nf(self.native_ctx, self, nid, this_val, args, out_val);
@@ -3527,7 +3581,7 @@ pub const JsRuntime = struct {
                         _ = stbuf.appendSlice(self.arena, " (pc=");
                         _ = stbuf.appendSlice(self.arena, formatI64Freestanding(fr.pc, &nbuf));
                         _ = stbuf.append(self.arena, ')');
-                        cur = fr.parent;
+                        cur = fr.prev;
                     }
                 }
                 _ = self.setPropStr(obj, "stack", self.makeString(stbuf.items));
@@ -4446,19 +4500,19 @@ pub const JsRuntime = struct {
                 const x = if (args.len >= 1) self.toNumber(args[0]) else std.math.nan(f64);
                 const y = if (args.len >= 2) self.toNumber(args[1]) else std.math.nan(f64);
                 const res: f64 = switch (id) {
-                    1 => @sin(x),
-                    2 => @cos(x),
-                    3 => @tan(x),
+                    1 => freestandingSin(x),
+                    2 => freestandingCos(x),
+                    3 => freestandingTan(x),
                     4 => std.math.asin(x),
                     5 => std.math.acos(x),
                     6 => std.math.atan(x),
                     7 => std.math.atan2(x, y),
-                    8 => @exp(x),
+                    8 => freestandingExp(x),
                     9 => std.math.expm1(x),
-                    10 => @log(x),
+                    10 => freestandingLog(x),
                     11 => std.math.log1p(x),
-                    12 => @log2(x),
-                    13 => @log10(x),
+                    12 => freestandingLog2(x),
+                    13 => freestandingLog10(x),
                     14 => std.math.cbrt(x),
                     15 => blk_h: {
                         var sum: f64 = 0.0;

@@ -849,4 +849,217 @@ fn test_vt_sgr7_scroll_region_input_decoder_and_commit_editor_textinput() {
     assert_eq!(gsz.w, 12);
     let gsz_sq = g.measure(crate::ui::Constraints { max_w: 8, max_h: 5 });
     assert_eq!(gsz_sq.w, 8);
+
+    // 12. Editor regex search, backward hex search, Go-To b0x/b:/c:, 256B hex ladder, wrap movement
+    let rx_lines = vec![String::from("foo 123 bar 456"), String::from("baz 789")];
+    let rx_opts = crate::ui::editor::search::SearchOptions {
+        case_sensitive: false,
+        whole_word: false,
+        regex: true,
+    };
+    let rx_matches = crate::ui::editor::search::find_all_matches(&rx_lines, r"\d+", rx_opts);
+    assert_eq!(rx_matches.len(), 3);
+    assert_eq!((rx_matches[0].row, rx_matches[0].start_char, rx_matches[0].end_char), (0, 4, 7));
+
+    assert_eq!(
+        crate::ui::editor::search::parse_jump_target("b0x1A0"),
+        Some(crate::ui::editor::search::JumpTarget::ByteOffset(0x1A0))
+    );
+    assert_eq!(
+        crate::ui::editor::search::parse_jump_target("b:416"),
+        Some(crate::ui::editor::search::JumpTarget::ByteOffset(416))
+    );
+    assert_eq!(
+        crate::ui::editor::search::parse_jump_target("c:1200"),
+        Some(crate::ui::editor::search::JumpTarget::CharOffset(1200))
+    );
+    assert_eq!(
+        crate::ui::editor::search::find_prev_hex(b"xxAByyABzz", "AB", 7),
+        Some(6)
+    );
+    assert_eq!(
+        crate::ui::editor::search::find_prev_hex(b"xxAByyABzz", "AB", 6),
+        Some(2)
+    );
+    assert_eq!(crate::ui::editor::hex::hex_bytes_per_row(1200), 256);
+
+    // Word-wrap vertical movement steps through wrapped sub-rows of a long logical line
+    let long_line = "a".repeat(80);
+    let mut ed_wrap = crate::ui::editor::Editor::open_read_only_content(
+        String::from("wrap.txt"),
+        format!("{long_line}\nsecond").into_bytes(),
+    );
+    ed_wrap.last_width = 30;
+    ed_wrap.wrap_mode = true;
+    ed_wrap.cursor_row = 0;
+    ed_wrap.cursor_col = 2;
+    ed_wrap.move_vertical(1, false);
+    assert_eq!(ed_wrap.cursor_row, 0, "Down in wrapped long line should stay on row 0 sub-row 1");
+    assert!(ed_wrap.cursor_col > 2, "Down in wrapped long line should advance cursor_col");
+}
+
+#[test]
+fn test_editor_encodings_multiline_syntax_hex_cursor_git_remote_and_ai_schemas() {
+    use crate::ai::{ModelConfig, build_http_request, parse_endpoint_url, parse_sse_line, render_thought_ansi};
+    use crate::gitcore::remote::{RemoteUrl, parse_git_credentials, parse_netrc};
+    use crate::ui::editor::encoding::{LineEnding, TextEncoding, decode_bytes, encode_lines};
+    use crate::ui::editor::render::{COLOR_SYN_COMMENT, tokenize_line_colors_stateful};
+
+    // 1. Full 15-encoding registry roundtrip (ISO-8859-2/5/15, Win-1250/1251, KOI8-R, MacRoman)
+    assert_eq!(TextEncoding::ALL.len(), 15);
+    for (enc, sample) in [
+        (TextEncoding::Iso8859_15, "Price: 50€ ŠŽ"),
+        (TextEncoding::Windows1251, "Привет мир"),
+        (TextEncoding::Koi8R, "Привет"),
+        (TextEncoding::Iso8859_2, "Český jazyk"),
+        (TextEncoding::Windows1250, "Łódź €"),
+        (TextEncoding::MacRoman, "Apple™ €"),
+    ] {
+        let encoded = encode_lines(&[sample.to_string()], LineEnding::Lf, enc);
+        let (decoded, _) = decode_bytes(&encoded, enc);
+        assert_eq!(decoded[0], sample, "roundtrip failed for {enc:?}");
+    }
+
+    // 2. Multi-line `/* ... */` block comment state carried across lines
+    let (c1, in_bc1) = tokenize_line_colors_stateful("let x = 1; /* start", "Rust", false);
+    assert!(in_bc1);
+    assert_eq!(c1[11].0, COLOR_SYN_COMMENT);
+    let (c2, in_bc2) = tokenize_line_colors_stateful("still comment */ let y = 2;", "Rust", in_bc1);
+    assert!(!in_bc2);
+    assert_eq!(c2[0].0, COLOR_SYN_COMMENT);
+    assert_ne!(c2[20].0, COLOR_SYN_COMMENT);
+
+    // 3. Hex hardware cursor & nibble Right/Left navigation
+    let mut ed_hex = crate::ui::editor::Editor::open_read_only_content(
+        String::from("bin.dat"),
+        vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01],
+    );
+    assert!(ed_hex.hex_mode);
+    assert!(ed_hex.hex_nibble_high);
+    let (_buf1, cur1) = ed_hex.render_cellbuf(80, 10);
+    assert!(cur1.visible, "hex mode must show hardware cursor");
+    ed_hex.handle_ui_event(&Event::Key(KeyEvent::special(KeyCode::Right)));
+    assert!(!ed_hex.hex_nibble_high, "Right moves from high nibble to low nibble");
+    let (_buf2, cur2) = ed_hex.render_cellbuf(80, 10);
+    assert_eq!(cur2.x, cur1.x + 1, "low nibble cursor must advance by 1 cell");
+
+    // 4. Git remote URL & credential parsing
+    let rurl = RemoteUrl::parse("git@github.com:mihai/rustica.git").expect("ssh parse");
+    assert_eq!(rurl.scheme, "ssh");
+    assert_eq!(rurl.host, "github.com");
+    assert_eq!(
+        rurl.smart_http_info_refs("git-upload-pack"),
+        "https://github.com/mihai/rustica.git/info/refs?service=git-upload-pack"
+    );
+    let cred = parse_git_credentials("https://alice:secret123@github.com\n", "github.com")
+        .expect("git-credentials match");
+    assert!(cred.basic_auth_header().starts_with("Basic "));
+    let ncred = parse_netrc("machine gitlab.com login bob password tok\n", "gitlab.com")
+        .expect("netrc match");
+    assert_eq!(ncred.username, "bob");
+    assert_eq!(ncred.password, "tok");
+
+    // 5. AI OpenRouter/Copilot endpoints, native tool schemas, and reasoning rendering
+    let or_cfg = ModelConfig::parse_command("openrouter anthropic/claude-3.7-sonnet").unwrap();
+    assert_eq!(or_cfg.endpoint, "https://openrouter.ai/api/v1");
+    let parsed = parse_endpoint_url(&or_cfg.endpoint).unwrap();
+    let req = String::from_utf8(build_http_request(&or_cfg, &parsed, "hello")).unwrap();
+    assert!(req.contains("\"tools\":"));
+    assert!(req.contains("\"file_edit\""));
+    let thought = parse_sse_line("openai", r#"data: {"choices":[{"delta":{"reasoning_content":"checking"}}]}"#);
+    assert!(thought.as_deref().unwrap_or("").contains("checking"));
+    assert!(render_thought_ansi("step 1").contains("\x1b[2;3;38;2;148;163;184m"));
+}
+
+#[test]
+fn test_shell_live_vt_markdown_ps1_streaming_pager_ai_json_tools_smart_http_and_aux() {
+    use crate::ai::{AiTool, extract_tool_directives};
+    use crate::aux_tools::{
+        build_cdp_request, compare_semver, dispatch_vscode_rpc, is_safe_web_url,
+        parse_cdp_ws_url, parse_github_release_tag, parse_proc_mounts,
+    };
+    use crate::gitcore::remote::{RemoteUrl, build_smart_http_refs_request, parse_pkt_line_refs};
+    use crate::ui::pager::PagerWidget;
+    use crate::ui::shell_widget::{
+        BlockKind, BlockStatus, ShellWidget, expand_ps1, render_markdown_ansi,
+    };
+
+    // 1. Incremental live_vt overwrites carriage-return progress in place
+    let mut sw = ShellWidget::new("/work", false, Some("፧"));
+    let bid = sw.push_block(BlockKind::Command, "download", BlockStatus::Active);
+    sw.append_output(bid, "Progress 10%");
+    let _ = sw.blocks.last_mut().unwrap().render_buf_mut(40);
+    sw.append_output(bid, "\rProgress 99%");
+    let buf = sw.blocks.last_mut().unwrap().render_buf_mut(40);
+    let mut rendered = String::new();
+    for y in 0..buf.height {
+        for x in 0..buf.width {
+            rendered.push_str(&buf.get(x as i32, y as i32).grapheme);
+        }
+        rendered.push('\n');
+    }
+    assert!(rendered.contains("Progress 99%"), "expected overwritten progress:\n{rendered}");
+    assert!(!rendered.contains("Progress 10%"), "old CR line should be overwritten:\n{rendered}");
+
+    // 2. Markdown ANSI renderer & $PS1 expansion
+    let md = render_markdown_ansi("# Title\n- **bold** and `code`\n```rs\nfn a() {}\n```");
+    assert!(md.contains("\x1b[1;38;2;255;215;0mTitle\x1b[0m"));
+    assert!(md.contains("•"));
+    assert!(md.contains("\x1b[38;2;158;206;106mcode\x1b[0m"));
+    assert!(md.contains("\x1b[38;2;121;192;255m  fn a() {}\x1b[0m"));
+    let ps1 = expand_ps1(r"\W\$ ", "/home/dev/project");
+    assert_eq!(ps1, "project$ ");
+
+    // 3. Streaming PagerWidget
+    let mut pg = PagerWidget::new_streaming("live.log");
+    pg.append_chunk("line 1\nline 2\n");
+    let pbuf = pg.render_cellbuf(60, 4);
+    let status: String = (0..pbuf.width)
+        .map(|x| pbuf.get(x as i32, 3).grapheme)
+        .collect();
+    assert!(status.contains("streaming"));
+    pg.finish_stream();
+    let pbuf2 = pg.render_cellbuf(60, 4);
+    let status2: String = (0..pbuf2.width)
+        .map(|x| pbuf2.get(x as i32, 3).grapheme)
+        .collect();
+    assert!(!status2.contains("streaming"));
+
+    // 4. Native JSON tool-call parsing in AI
+    let json_reply = r#"{"tool_calls":[{"function":{"name":"file_edit","arguments":{"path":"a.rs","anchor":"L4#abcd","new_line":"let z = 1;"}}}]}"#;
+    let parsed_tools = extract_tool_directives(json_reply);
+    assert_eq!(
+        parsed_tools,
+        vec![AiTool::FileEdit {
+            path: String::from("a.rs"),
+            line_no: 4,
+            expected_hash: String::from("abcd"),
+            new_line: String::from("let z = 1;"),
+        }]
+    );
+
+    // 5. Git Smart-HTTP pkt-line parsing & request builder
+    let oid = "1111111111111111111111111111111111111111";
+    let line = format!("{oid} refs/heads/main\0multi_ack\n");
+    let pkt = format!("001e# service=git-upload-pack\n0000{:04x}{line}0000", line.len() + 4);
+    let refs = parse_pkt_line_refs(pkt.as_bytes());
+    assert_eq!(refs, vec![(String::from("refs/heads/main"), oid.to_string())]);
+    let rurl = RemoteUrl::parse("https://github.com/a/b.git").unwrap();
+    let req = String::from_utf8(build_smart_http_refs_request(&rurl, "git-upload-pack", None)).unwrap();
+    assert!(req.starts_with("GET /a/b.git/info/refs?service=git-upload-pack HTTP/1.1"));
+
+    // 6. Auxiliary subsystems (url_open, updater, browser CDP, mount, vscode RPC)
+    assert!(is_safe_web_url("https://example.com/a?b=1"));
+    assert!(!is_safe_web_url("javascript:alert(1)"));
+    assert_eq!(compare_semver("0.10.8", "v0.11.0"), core::cmp::Ordering::Less);
+    assert_eq!(parse_github_release_tag(r#"{"tag_name":"v1.2.3"}"#).as_deref(), Some("v1.2.3"));
+    assert!(build_cdp_request(7, "Page.navigate", r#"{"url":"https://a"}"#).contains("\"id\":7"));
+    assert_eq!(
+        parse_cdp_ws_url(r#"[{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/1"}]"#).as_deref(),
+        Some("ws://127.0.0.1:9222/devtools/page/1")
+    );
+    let mounts = parse_proc_mounts("/dev/sda1 / ext4 rw 0 0\n");
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].fstype, "ext4");
+    assert!(dispatch_vscode_rpc(r#"{"id":"9","method":"ping"}"#, "/work").contains("\"pong\""));
 }
