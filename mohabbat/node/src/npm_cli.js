@@ -400,6 +400,19 @@
 
       if (typeflag === '5') {
         await ensureDir(target);
+      } else if (typeflag === '1') {
+        // Hard link: strip leading archive dir component and link/copy target
+        const cleanLink = linkname.replace(/\\/g, '/').replace(/^\/+/, '');
+        const lSlash = cleanLink.indexOf('/');
+        const lRel = lSlash >= 0 ? cleanLink.slice(lSlash + 1) : cleanLink;
+        const srcTarget = path.resolve(absDest, lRel);
+        if (srcTarget.startsWith(absDest + path.sep) || srcTarget.startsWith(absDest + '/')) {
+          await ensureDir(path.dirname(target));
+          try { await fs.unlink(target); } catch (_) {}
+          try { await fs.link(srcTarget, target); } catch (_) {
+            try { await fs.copyFile(srcTarget, target); } catch (_2) {}
+          }
+        }
       } else if (typeflag === '2') {
         await ensureDir(path.dirname(target));
         try { await fs.unlink(target); } catch (_) {}

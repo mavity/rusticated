@@ -27,16 +27,50 @@
       return new Uint8Array(out);
     }
     encodeInto(src, dest) {
-      const encoded = this.encode(src);
-      const n = Math.min(encoded.length, dest.length);
-      dest.set(encoded.subarray(0, n));
-      return { read: n, written: n };
+      const s = String(src);
+      let read = 0;
+      let written = 0;
+      for (let i = 0; i < s.length; i++) {
+        let c = s.charCodeAt(i);
+        let units = 1;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+          const lo = s.charCodeAt(i + 1);
+          if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+            units = 2;
+          }
+        }
+        const need = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (written + need > dest.length) break;
+        if (need === 1) {
+          dest[written++] = c;
+        } else if (need === 2) {
+          dest[written++] = 0xC0 | (c >> 6);
+          dest[written++] = 0x80 | (c & 0x3F);
+        } else if (need === 3) {
+          dest[written++] = 0xE0 | (c >> 12);
+          dest[written++] = 0x80 | ((c >> 6) & 0x3F);
+          dest[written++] = 0x80 | (c & 0x3F);
+        } else {
+          dest[written++] = 0xF0 | (c >> 18);
+          dest[written++] = 0x80 | ((c >> 12) & 0x3F);
+          dest[written++] = 0x80 | ((c >> 6) & 0x3F);
+          dest[written++] = 0x80 | (c & 0x3F);
+        }
+        read += units;
+        if (units === 2) i++;
+      }
+      return { read, written };
     }
   }
 
   class TextDecoder {
     constructor(label = 'utf-8', opts = {}) {
-      this.encoding = String(label).toLowerCase();
+      const l = String(label).trim().toLowerCase();
+      if (l === 'utf8' || l === 'utf-8' || l === 'unicode-1-1-utf-8') this.encoding = 'utf-8';
+      else if (l === 'latin1' || l === 'iso-8859-1' || l === 'windows-1252' || l === 'ascii' || l === 'us-ascii') this.encoding = l === 'ascii' || l === 'us-ascii' ? 'ascii' : 'windows-1252';
+      else if (l === 'utf-16le' || l === 'utf-16' || l === 'ucs-2' || l === 'ucs2') this.encoding = 'utf-16le';
+      else throw new RangeError(`The encoding label provided ('${label}') is invalid.`);
       this.fatal = !!opts.fatal;
       this.ignoreBOM = !!opts.ignoreBOM;
     }
@@ -48,31 +82,63 @@
           ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
           : new Uint8Array(input);
       if (bytes.length === 0) return '';
-      if (R.zlib && typeof R.zlib.utf8Decode === 'function' && (this.encoding === 'utf-8' || this.encoding === 'utf8')) {
+      if (this.encoding === 'windows-1252' || this.encoding === 'ascii') {
+        const mask = this.encoding === 'ascii' ? 0x7F : 0xFF;
+        const parts = [];
+        for (let off = 0; off < bytes.length; off += 4096) {
+          const end = Math.min(off + 4096, bytes.length);
+          const arr = new Array(end - off);
+          for (let j = off; j < end; j++) arr[j - off] = bytes[j] & mask;
+          parts.push(String.fromCharCode.apply(null, arr));
+        }
+        return parts.join('');
+      }
+      if (this.encoding === 'utf-16le') {
+        let off = (!this.ignoreBOM && bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) ? 2 : 0;
+        let s = '';
+        for (; off + 1 < bytes.length; off += 2) s += String.fromCharCode(bytes[off] | (bytes[off + 1] << 8));
+        return s;
+      }
+      if (!this.fatal && R.zlib && typeof R.zlib.utf8Decode === 'function') {
         return R.zlib.utf8Decode(bytes, this.ignoreBOM);
       }
       let i = 0;
       if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
         i = 3;
       }
-      let out = '';
       const CHUNK = 4096;
       const parts = [];
       let codes = [];
+      const bad = () => {
+        if (this.fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+        codes.push(0xFFFD);
+      };
       while (i < bytes.length) {
         const b0 = bytes[i++];
         if (b0 < 0x80) {
           codes.push(b0);
-        } else if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {
-          codes.push(((b0 & 0x1F) << 6) | (bytes[i++] & 0x3F));
-        } else if ((b0 & 0xF0) === 0xE0 && i + 1 < bytes.length) {
-          codes.push(((b0 & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F));
-        } else if ((b0 & 0xF8) === 0xF0 && i + 2 < bytes.length) {
-          const cp = ((b0 & 0x07) << 18) | ((bytes[i++] & 0x3F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
-          const off = cp - 0x10000;
-          codes.push(0xD800 + (off >> 10), 0xDC00 + (off & 0x3FF));
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+          if (i < bytes.length && (bytes[i] & 0xC0) === 0x80) {
+            codes.push(((b0 & 0x1F) << 6) | (bytes[i++] & 0x3F));
+          } else bad();
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+          if (i + 1 < bytes.length && (bytes[i] & 0xC0) === 0x80 && (bytes[i + 1] & 0xC0) === 0x80) {
+            const cp = ((b0 & 0x0F) << 12) | ((bytes[i] & 0x3F) << 6) | (bytes[i + 1] & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) bad();
+            else { codes.push(cp); i += 2; }
+          } else bad();
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+          if (i + 2 < bytes.length && (bytes[i] & 0xC0) === 0x80 && (bytes[i + 1] & 0xC0) === 0x80 && (bytes[i + 2] & 0xC0) === 0x80) {
+            const cp = ((b0 & 0x07) << 18) | ((bytes[i] & 0x3F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) bad();
+            else {
+              const off = cp - 0x10000;
+              codes.push(0xD800 + (off >> 10), 0xDC00 + (off & 0x3FF));
+              i += 3;
+            }
+          } else bad();
         } else {
-          codes.push(0xFFFD);
+          bad();
         }
         if (codes.length >= CHUNK) {
           parts.push(String.fromCharCode.apply(null, codes));
@@ -80,7 +146,7 @@
         }
       }
       if (codes.length > 0) parts.push(String.fromCharCode.apply(null, codes));
-      return parts.length === 0 ? out : parts.join('');
+      return parts.join('');
     }
   }
 
@@ -1826,25 +1892,98 @@
     async mkdir(p, opts) {
       const rec = !!(opts && opts.recursive);
       const mode = (opts && typeof opts === 'object' && opts.mode) || (typeof opts === 'number' ? opts : 0o777);
-      return R.fs.mkdir(String(p), rec, mode);
+      const target = String(p);
+      if (!rec) return R.fs.mkdir(target, false, mode);
+      const norm = target.replace(/\\/g, '/');
+      let cur, rest;
+      if (/^[A-Za-z]:\//.test(norm)) {
+        cur = norm.slice(0, 2);
+        rest = norm.slice(3);
+      } else if (norm.startsWith('/')) {
+        cur = '';
+        rest = norm.slice(1);
+      } else {
+        cur = '.';
+        rest = norm;
+      }
+      const parts = rest.split('/').filter(Boolean);
+      let firstCreated;
+      for (const seg of parts) {
+        cur = cur === '' ? `/${seg}` : cur === '.' ? seg : `${cur}/${seg}`;
+        if (!R.fs.existsSync(cur)) {
+          await R.fs.mkdir(cur, false, mode);
+          if (firstCreated === undefined) firstCreated = cur;
+        }
+      }
+      return firstCreated;
     },
     async unlink(p) { return R.fs.unlink(String(p)); },
     async rmdir(p, opts) {
-      if (opts && opts.recursive) return R.fs.rm(String(p), true, false);
+      if (opts && opts.recursive) return fsPromises.rm(String(p), { recursive: true, force: false });
       return R.fs.rmdir(String(p));
     },
-    async rm(p, opts) { return R.fs.rm(String(p), !!(opts && opts.recursive), !!(opts && opts.force)); },
+    async rm(p, opts) {
+      const target = String(p);
+      const rec = !!(opts && opts.recursive);
+      const force = !!(opts && opts.force);
+      let st;
+      try { st = await R.fs.stat(target, true); } catch (e) {
+        if (force && e && e.code === 'ENOENT') return;
+        throw e;
+      }
+      if (st && (st._isDirectory || st._kind === 2)) {
+        if (!rec) {
+          const e = new Error(`EISDIR: illegal operation on a directory, rm '${target}'`);
+          e.code = 'EISDIR';
+          throw e;
+        }
+        const entries = await R.fs.readdir(target, false);
+        for (const name of entries) {
+          if (name === '.' || name === '..') continue;
+          await fsPromises.rm(pathMod.join(target, name), { recursive: true, force });
+        }
+        await R.fs.rmdir(target);
+        return;
+      }
+      await R.fs.unlink(target);
+    },
     async rename(a, b) { return R.fs.rename(String(a), String(b)); },
-    async copyFile(a, b) { return R.fs.copyFile(String(a), String(b)); },
+    async copyFile(a, b, mode = 0) {
+      const src = String(a), dst = String(b);
+      if ((mode & 1) !== 0 && R.fs.existsSync(dst)) {
+        const e = new Error(`EEXIST: file already exists, copyfile '${src}' -> '${dst}'`);
+        e.code = 'EEXIST';
+        throw e;
+      }
+      const data = await R.fs.readFile(src);
+      await R.fs.writeFile(dst, data);
+    },
     async access(p) { await R.fs.stat(String(p), false); },
     async readlink(p) { return R.fs.readlink(String(p)); },
     async symlink(target, link) { return R.fs.symlink(String(target), String(link)); },
     async link(src, dst) { return R.fs.link(String(src), String(dst)); },
     async chmod(p, mode) { return R.fs.chmod(String(p), mode); },
-    async truncate(p, len = 0) { return R.fs.truncate(String(p), len); },
+    async truncate(p, len = 0) {
+      const fd = await R.fs.open(String(p), 'r+');
+      try { await R.fs.ftruncate(fd, len); } finally { R.fs.closeSync(fd); }
+    },
     async utimes(p, atime, mtime) { return R.fs.utimes(String(p), toMs(atime), toMs(mtime)); },
     async mkdtemp(prefix) { return R.fs.mkdtemp(String(prefix)); },
-    async realpath(p) { await R.fs.stat(String(p), false); return pathMod.resolve(String(p)); },
+    async realpath(p) {
+      let cur = pathMod.resolve(String(p));
+      for (let hops = 0; hops < 40; hops++) {
+        const st = await R.fs.stat(cur, true);
+        if (st && (st._isSymbolicLink || st._kind === 3)) {
+          const target = await R.fs.readlink(cur);
+          cur = pathMod.isAbsolute(target) ? pathMod.resolve(target) : pathMod.resolve(pathMod.dirname(cur), target);
+          continue;
+        }
+        return cur;
+      }
+      const e = new Error(`ELOOP: too many symbolic links encountered, realpath '${p}'`);
+      e.code = 'ELOOP';
+      throw e;
+    },
   };
 
   function cbWrap(promise, cb) {
@@ -1911,18 +2050,23 @@
       new Uint8Array(buffer.buffer, buffer.byteOffset + offset, bytes.length).set(bytes);
       return bytes.length;
     },
-    writeSync(fd, data, offsetOrPos, length, encoding) {
+    writeSync(fd, data, offsetOrPos, length, position) {
       if (typeof data === 'string') {
-        const enc = typeof length === 'string' ? length : (encoding || 'utf8');
-        return R.fs.writeSync(fd, Buffer.from(data, enc));
+        const pos = typeof offsetOrPos === 'number' ? offsetOrPos : null;
+        const enc = typeof length === 'string' ? length : (typeof position === 'string' ? position : 'utf8');
+        return R.fs.writeSync(fd, Buffer.from(data, enc), pos);
       }
       const off = offsetOrPos || 0;
       const len = length !== undefined ? length : data.byteLength - off;
-      return R.fs.writeSync(fd, new Uint8Array(data.buffer, data.byteOffset + off, len));
+      const pos = typeof position === 'number' ? position : null;
+      return R.fs.writeSync(fd, new Uint8Array(data.buffer, data.byteOffset + off, len), pos);
     },
     fstatSync(fd) { return wrapStats(R.fs.fstatSync(fd)); },
     ftruncateSync(fd, len = 0) { return R.fs.ftruncateSync(fd, len); },
-    truncateSync(p, len = 0) { return R.fs.truncateSync(String(p), len); },
+    truncateSync(p, len = 0) {
+      const fd = R.fs.openSync(String(p), 'r+');
+      try { R.fs.ftruncateSync(fd, len); } finally { R.fs.closeSync(fd); }
+    },
     linkSync(src, dst) { return R.fs.linkSync(String(src), String(dst)); },
     utimesSync(p, atime, mtime) { return R.fs.utimesSync(String(p), toMs(atime), toMs(mtime)); },
     mkdtempSync(prefix) { return R.fs.mkdtempSync(String(prefix)); },
@@ -1939,21 +2083,90 @@
     mkdirSync(p, opts) {
       const rec = !!(opts && opts.recursive);
       const mode = (opts && typeof opts === 'object' && opts.mode) || (typeof opts === 'number' ? opts : 0o777);
-      return R.fs.mkdirSync(String(p), rec, mode);
+      const target = String(p);
+      if (!rec) return R.fs.mkdirSync(target, false, mode);
+      const norm = target.replace(/\\/g, '/');
+      let cur, rest;
+      if (/^[A-Za-z]:\//.test(norm)) {
+        cur = norm.slice(0, 2);
+        rest = norm.slice(3);
+      } else if (norm.startsWith('/')) {
+        cur = '';
+        rest = norm.slice(1);
+      } else {
+        cur = '.';
+        rest = norm;
+      }
+      const parts = rest.split('/').filter(Boolean);
+      let firstCreated;
+      for (const seg of parts) {
+        cur = cur === '' ? `/${seg}` : cur === '.' ? seg : `${cur}/${seg}`;
+        if (!R.fs.existsSync(cur)) {
+          R.fs.mkdirSync(cur, false, mode);
+          if (firstCreated === undefined) firstCreated = cur;
+        }
+      }
+      return firstCreated;
     },
     unlinkSync(p) { return R.fs.unlinkSync(String(p)); },
     rmdirSync(p, opts) {
-      if (opts && opts.recursive) return R.fs.rmSync(String(p), true, false);
+      if (opts && opts.recursive) return fsMod.rmSync(String(p), { recursive: true, force: false });
       return R.fs.rmdirSync(String(p));
     },
-    rmSync(p, opts) { return R.fs.rmSync(String(p), !!(opts && opts.recursive), !!(opts && opts.force)); },
+    rmSync(p, opts) {
+      const target = String(p);
+      const rec = !!(opts && opts.recursive);
+      const force = !!(opts && opts.force);
+      let st;
+      try { st = R.fs.statSync(target, true); } catch (e) {
+        if (force && e && e.code === 'ENOENT') return;
+        throw e;
+      }
+      if (st && (st._isDirectory || st._kind === 2)) {
+        if (!rec) {
+          const e = new Error(`EISDIR: illegal operation on a directory, rm '${target}'`);
+          e.code = 'EISDIR';
+          throw e;
+        }
+        const entries = R.fs.readdirSync(target, false);
+        for (const name of entries) {
+          if (name === '.' || name === '..') continue;
+          fsMod.rmSync(pathMod.join(target, name), { recursive: true, force });
+        }
+        R.fs.rmdirSync(target);
+        return;
+      }
+      R.fs.unlinkSync(target);
+    },
     renameSync(a, b) { return R.fs.renameSync(String(a), String(b)); },
-    copyFileSync(a, b) { return R.fs.copyFileSync(String(a), String(b)); },
+    copyFileSync(a, b, mode = 0) {
+      const src = String(a), dst = String(b);
+      if ((mode & 1) !== 0 && R.fs.existsSync(dst)) {
+        const e = new Error(`EEXIST: file already exists, copyfile '${src}' -> '${dst}'`);
+        e.code = 'EEXIST';
+        throw e;
+      }
+      R.fs.writeFileSync(dst, R.fs.readFileSync(src));
+    },
     accessSync(p) { R.fs.statSync(String(p), false); },
     readlinkSync(p) { return R.fs.readlinkSync(String(p)); },
     symlinkSync(target, link) { return R.fs.symlinkSync(String(target), String(link)); },
     chmodSync(p, mode) { return R.fs.chmodSync(String(p), mode); },
-    realpathSync(p) { R.fs.statSync(String(p), false); return pathMod.resolve(String(p)); },
+    realpathSync(p) {
+      let cur = pathMod.resolve(String(p));
+      for (let hops = 0; hops < 40; hops++) {
+        const st = R.fs.statSync(cur, true);
+        if (st && (st._isSymbolicLink || st._kind === 3)) {
+          const target = R.fs.readlinkSync(cur);
+          cur = pathMod.isAbsolute(target) ? pathMod.resolve(target) : pathMod.resolve(pathMod.dirname(cur), target);
+          continue;
+        }
+        return cur;
+      }
+      const e = new Error(`ELOOP: too many symbolic links encountered, realpath '${p}'`);
+      e.code = 'ELOOP';
+      throw e;
+    },
     open(p, flags, mode, cb) {
       if (typeof flags === 'function') { cb = flags; flags = 'r'; }
       else if (typeof mode === 'function') { cb = mode; }
@@ -1972,13 +2185,16 @@
       }, (e) => { if (cb) cb(e); });
     },
     write(fd, data, offset, length, position, cb) {
-      if (typeof offset === 'function') { cb = offset; offset = 0; length = undefined; }
-      else if (typeof length === 'function') { cb = length; length = undefined; }
-      else if (typeof position === 'function') { cb = position; }
+      if (typeof offset === 'function') { cb = offset; offset = 0; length = undefined; position = null; }
+      else if (typeof length === 'function') { cb = length; length = undefined; position = null; }
+      else if (typeof position === 'function') { cb = position; position = null; }
       const slice = typeof data === 'string'
         ? Buffer.from(data, typeof length === 'string' ? length : 'utf8')
         : new Uint8Array(data.buffer, data.byteOffset + (offset || 0), length !== undefined ? length : data.byteLength - (offset || 0));
-      R.fs.write(fd, slice).then((n) => { if (cb) cb(null, n, data); }, (e) => { if (cb) cb(e); });
+      const pos = typeof data === 'string'
+        ? (typeof offset === 'number' ? offset : null)
+        : (typeof position === 'number' ? position : null);
+      R.fs.write(fd, slice, pos).then((n) => { if (cb) cb(null, n, data); }, (e) => { if (cb) cb(e); });
     },
     fstat(fd, opts, cb) {
       if (typeof opts === 'function') cb = opts;
@@ -2141,15 +2357,26 @@
   // ── node:os, node:stream, node:string_decoder, node:querystring ──────────
   const osMod = {
     EOL: R.sys.eol,
+    devNull: '/dev/null',
     platform() { return R.sys.platform; },
     arch() { return R.sys.arch; },
-    type() { return R.sys.platform === 'win32' ? 'Windows_NT' : R.sys.platform === 'darwin' ? 'Darwin' : 'Linux'; },
+    type() { return R.sys.osName || (R.sys.platform === 'win32' ? 'Windows_NT' : R.sys.platform === 'darwin' ? 'Darwin' : 'Linux'); },
+    release() { return R.sys.osVersion || R.sys.osRelease || '0.0.0'; },
+    version() { return R.sys.osVersion || R.sys.osRelease || '0.0.0'; },
+    machine() { return R.sys.machine || R.sys.arch; },
     endianness() { return 'LE'; },
     homedir() { return R.sys.homedir; },
     tmpdir() { return R.sys.tmpdir; },
     hostname() { return R.sys.hostname; },
-    cpus() { return [{ model: 'wasm32', speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }]; },
-    constants: { signals: { SIGINT: 2, SIGTERM: 15, SIGKILL: 9, SIGHUP: 1, SIGWINCH: 28 } },
+    totalmem() { return R.sys.totalmem || 0; },
+    freemem() { return R.sys.freemem || R.sys.totalmem || 0; },
+    uptime() { return R.process.uptime(); },
+    loadavg() { return [0, 0, 0]; },
+    availableParallelism() { return 1; },
+    networkInterfaces() { return { lo: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }] }; },
+    userInfo() { return { uid: 1000, gid: 1000, username: R.process.env.USER || R.process.env.USERNAME || 'user', homedir: R.sys.homedir, shell: '/bin/sh' }; },
+    cpus() { return [{ model: R.sys.machine || 'wasm32', speed: 0, times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 } }]; },
+    constants: { signals: { SIGINT: 2, SIGTERM: 15, SIGKILL: 9, SIGHUP: 1, SIGWINCH: 28 }, errno: { ENOENT: 2, EACCES: 13, EEXIST: 17, EISDIR: 21, EINVAL: 22, EPIPE: 32 } },
   };
 
   class Stream extends EventEmitter {
@@ -2422,17 +2649,16 @@
       return this;
     }
   }
-  class Transform extends Writable {
+  class Duplex extends Writable {
     constructor(opts = {}) {
       super(opts);
       this._rBuf = [];
       this._rEnded = false;
       this._rFlowing = false;
       this._rPaused = false;
-      this.readableObjectMode = !!(opts && opts.objectMode);
+      this.readableObjectMode = !!(opts && (opts.readableObjectMode || opts.objectMode));
       this.readableEnded = false;
-      if (opts && typeof opts.transform === 'function') this._transform = opts.transform;
-      if (opts && typeof opts.flush === 'function') this._flush = opts.flush;
+      if (opts && typeof opts.read === 'function') this._read = opts.read;
     }
     push(chunk) {
       if (chunk === null) {
@@ -2451,7 +2677,18 @@
       if (this._rFlowing && !this._rPaused) this._drainR();
       return true;
     }
+    read() {
+      if (this._rBuf.length === 0 && typeof this._read === 'function' && !this._rEnded) this._read(16384);
+      if (this._rBuf.length === 0) return null;
+      const chunk = this._rBuf.shift();
+      if (this._rBuf.length === 0 && this._rEnded && !this.readableEnded) {
+        this.readableEnded = true;
+        this.emit('end');
+      }
+      return chunk;
+    }
     _drainR() {
+      if (this._rBuf.length === 0 && typeof this._read === 'function' && !this._rEnded) this._read(16384);
       while (this._rFlowing && !this._rPaused && this._rBuf.length > 0) {
         this.emit('data', this._rBuf.shift());
       }
@@ -2471,6 +2708,13 @@
     }
     pause() { this._rPaused = true; return this; }
     resume() { this._rPaused = false; this._rFlowing = true; R.timers.enqueueNextTick(() => this._drainR()); return this; }
+  }
+  class Transform extends Duplex {
+    constructor(opts = {}) {
+      super(opts);
+      if (opts && typeof opts.transform === 'function') this._transform = opts.transform;
+      if (opts && typeof opts.flush === 'function') this._flush = opts.flush;
+    }
     _write(chunk, encoding, cb) {
       if (typeof this._transform === 'function') {
         this._transform(chunk, encoding, (err, data) => {
@@ -2546,7 +2790,7 @@
     },
   };
   const streamMod = {
-    Stream, Readable, Writable, Duplex: Transform, Transform, PassThrough,
+    Stream, Readable, Writable, Duplex, Transform, PassThrough,
     pipeline: pipelineFn, finished: finishedFn, promises: streamPromises,
   };
 
@@ -2725,8 +2969,14 @@
         for (const k of Object.keys(init)) this._entries.push([k, String(init[k])]);
       }
     }
-    append(k, v) { this._entries.push([String(k), String(v)]); }
-    delete(k) { this._entries = this._entries.filter(([ek]) => ek !== String(k)); }
+    _notify() {
+      if (this._url) {
+        const s = this.toString();
+        this._url._search = s ? '?' + s : '';
+      }
+    }
+    append(k, v) { this._entries.push([String(k), String(v)]); this._notify(); }
+    delete(k) { this._entries = this._entries.filter(([ek]) => ek !== String(k)); this._notify(); }
     get(k) { const f = this._entries.find(([ek]) => ek === String(k)); return f ? f[1] : null; }
     getAll(k) { return this._entries.filter(([ek]) => ek === String(k)).map(([, v]) => v); }
     has(k) { return this._entries.some(([ek]) => ek === String(k)); }
@@ -2739,8 +2989,9 @@
         return false;
       });
       if (!replaced) this._entries.push([ks, vs]);
+      this._notify();
     }
-    sort() { this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); }
+    sort() { this._entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this._notify(); }
     entries() { return this._entries[Symbol.iterator](); }
     keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
     values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
@@ -2773,11 +3024,24 @@
       this.username = m[2] || '';
       this.password = m[3] || '';
       this.hostname = (m[4] || '').toLowerCase();
-      this.port = m[5] || '';
+      const rawPort = m[5] || '';
+      const isDefaultPort = (this.protocol === 'http:' && rawPort === '80') ||
+        (this.protocol === 'https:' && rawPort === '443') ||
+        (this.protocol === 'ws:' && rawPort === '80') ||
+        (this.protocol === 'wss:' && rawPort === '443');
+      this.port = isDefaultPort ? '' : rawPort;
       this.pathname = m[6] || (this.hostname ? '/' : '');
-      this.search = m[7] || '';
+      this._search = m[7] || '';
       this.hash = m[8] || '';
-      this.searchParams = new URLSearchParams(this.search);
+      this.searchParams = new URLSearchParams(this._search);
+      this.searchParams._url = this;
+    }
+    get search() { return this._search; }
+    set search(val) {
+      const s = String(val || '');
+      this._search = s ? (s.startsWith('?') ? s : '?' + s) : '';
+      const sp = new URLSearchParams(this._search);
+      this.searchParams._entries = sp._entries;
     }
     get host() { return this.port ? `${this.hostname}:${this.port}` : this.hostname; }
     get origin() { return this.hostname ? `${this.protocol}//${this.host}` : 'null'; }
@@ -3283,8 +3547,9 @@
     }
   }
 
-  class AesGcmCipher {
-    constructor(isEncrypt, key, iv) {
+  class StreamCipher {
+    constructor(mode, isEncrypt, key, iv) {
+      this._mode = mode;
       this._isEnc = isEncrypt;
       this._key = toU8(key);
       this._iv = toU8(iv);
@@ -3302,13 +3567,30 @@
     final(outEnc) {
       const all = Buffer.concat(this._chunks);
       let out;
-      if (this._isEnc) {
-        const res = new Buffer(R.crypto.aesGcmEncrypt(this._key, this._iv, all, this._aad));
-        this._tag = res.subarray(res.length - 16);
-        out = res.subarray(0, res.length - 16);
+      if (this._mode === 'gcm') {
+        if (this._isEnc) {
+          const res = new Buffer(R.crypto.aesGcmEncrypt(this._key, this._iv, all, this._aad));
+          this._tag = res.subarray(res.length - 16);
+          out = res.subarray(0, res.length - 16);
+        } else {
+          const combined = this._tag ? Buffer.concat([all, this._tag]) : all;
+          out = new Buffer(R.crypto.aesGcmDecrypt(this._key, this._iv, combined, this._aad));
+        }
+      } else if (this._mode === 'chacha') {
+        if (this._isEnc) {
+          const res = new Buffer(R.crypto.chachaEncrypt(this._key, this._iv, all, this._aad));
+          this._tag = res.subarray(res.length - 16);
+          out = res.subarray(0, res.length - 16);
+        } else {
+          const combined = this._tag ? Buffer.concat([all, this._tag]) : all;
+          out = new Buffer(R.crypto.chachaDecrypt(this._key, this._iv, combined, this._aad));
+        }
+      } else if (this._mode === 'ctr') {
+        out = new Buffer(R.crypto.aesCtr(this._key, this._iv, all));
+      } else if (this._mode === 'cbc') {
+        out = new Buffer(this._isEnc ? R.crypto.aesCbcEncrypt(this._key, this._iv, all) : R.crypto.aesCbcDecrypt(this._key, this._iv, all));
       } else {
-        const combined = this._tag ? Buffer.concat([all, this._tag]) : all;
-        out = new Buffer(R.crypto.aesGcmDecrypt(this._key, this._iv, combined, this._aad));
+        throw new Error(`Unsupported cipher mode: ${this._mode}`);
       }
       return outEnc ? out.toString(outEnc) : out;
     }
@@ -3328,9 +3610,58 @@
       const bytes = R.crypto.hash(alg, toU8(data));
       return bytes.slice().buffer;
     },
+    async generateKey(algorithm, extractable, keyUsages) {
+      const name = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
+      if (name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+        const bits = (algorithm && algorithm.length) || 256;
+        return { type: 'secret', extractable: !!extractable, algorithm: { name, length: bits }, usages: keyUsages || [], _raw: R.crypto.randomBytes(bits >> 3) };
+      }
+      if (name === 'HMAC') {
+        const bits = (algorithm && algorithm.length) || 256;
+        return { type: 'secret', extractable: !!extractable, algorithm, usages: keyUsages || [], _raw: R.crypto.randomBytes(bits >> 3) };
+      }
+      if (name === 'ED25519') {
+        const kp = R.crypto.ed25519Keypair();
+        return {
+          publicKey: { type: 'public', extractable: true, algorithm: { name: 'Ed25519' }, usages: ['verify'], _raw: new Uint8Array(kp.publicKey) },
+          privateKey: { type: 'private', extractable: !!extractable, algorithm: { name: 'Ed25519' }, usages: ['sign'], _raw: new Uint8Array(kp.privateKey) },
+        };
+      }
+      throw new Error(`Unsupported generateKey algorithm: ${name}`);
+    },
+    async exportKey(format, key) {
+      if (!key || !key.extractable) throw new Error('Key is not extractable');
+      if (format === 'raw') return key._raw.slice().buffer;
+      if (format === 'jwk') {
+        return { kty: 'oct', k: new Buffer(key._raw).toString('base64url'), ext: true };
+      }
+      throw new Error(`Unsupported exportKey format: ${format}`);
+    },
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
-      if (format !== 'raw') throw new Error(`Unsupported key format: ${format}`);
-      return { type: 'secret', extractable: !!extractable, algorithm, usages: keyUsages || [], _raw: toU8(keyData) };
+      if (format === 'raw') {
+        const name = (typeof algorithm === 'string' ? algorithm : (algorithm && algorithm.name) || '').toUpperCase();
+        const type = name === 'ED25519' ? ((keyUsages || []).includes('sign') ? 'private' : 'public') : 'secret';
+        return { type, extractable: !!extractable, algorithm, usages: keyUsages || [], _raw: toU8(keyData) };
+      }
+      throw new Error(`Unsupported key format: ${format}`);
+    },
+    async deriveBits(algorithm, baseKey, length) {
+      const name = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
+      const byteLen = Math.ceil((length || 256) / 8);
+      if (name === 'PBKDF2') {
+        const hash = typeof algorithm.hash === 'string' ? algorithm.hash : (algorithm.hash && algorithm.hash.name) || 'SHA-256';
+        return R.crypto.pbkdf2(baseKey._raw, toU8(algorithm.salt), algorithm.iterations | 0, byteLen, hash.toLowerCase().replace('-', '')).slice().buffer;
+      }
+      if (name === 'HKDF') {
+        const hash = typeof algorithm.hash === 'string' ? algorithm.hash : (algorithm.hash && algorithm.hash.name) || 'SHA-256';
+        return R.crypto.hkdf(hash.toLowerCase().replace('-', ''), baseKey._raw, toU8(algorithm.salt || new Uint8Array(0)), toU8(algorithm.info || new Uint8Array(0)), byteLen).slice().buffer;
+      }
+      throw new Error(`Unsupported deriveBits algorithm: ${name}`);
+    },
+    async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      const bits = (derivedKeyType && derivedKeyType.length) || 256;
+      const raw = await subtleCrypto.deriveBits(algorithm, baseKey, bits);
+      return subtleCrypto.importKey('raw', raw, derivedKeyType, extractable, keyUsages);
     },
     async sign(algorithm, key, data) {
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
@@ -3338,9 +3669,16 @@
         const hash = key.algorithm && key.algorithm.hash ? (typeof key.algorithm.hash === 'string' ? key.algorithm.hash : key.algorithm.hash.name) : 'SHA-256';
         return R.crypto.hmac(hash, key._raw, toU8(data)).slice().buffer;
       }
+      if (algName === 'ED25519') {
+        return R.crypto.ed25519Sign(key._raw, toU8(data)).slice().buffer;
+      }
       throw new Error(`Unsupported sign algorithm: ${algName}`);
     },
     async verify(algorithm, key, signature, data) {
+      const algName = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
+      if (algName === 'ED25519') {
+        return R.crypto.ed25519Verify(key._raw, toU8(data), toU8(signature));
+      }
       const expected = new Uint8Array(await subtleCrypto.sign(algorithm, key, data));
       const actual = toU8(signature);
       if (expected.length !== actual.length) return false;
@@ -3349,16 +3687,26 @@
     async encrypt(algorithm, key, data) {
       const name = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
       if (name === 'AES-GCM') {
-        const res = R.crypto.aesGcmEncrypt(key._raw, toU8(algorithm.iv), toU8(data), algorithm.additionalData ? toU8(algorithm.additionalData) : null);
-        return res.slice().buffer;
+        return R.crypto.aesGcmEncrypt(key._raw, toU8(algorithm.iv), toU8(data), algorithm.additionalData ? toU8(algorithm.additionalData) : null).slice().buffer;
+      }
+      if (name === 'AES-CBC') {
+        return R.crypto.aesCbcEncrypt(key._raw, toU8(algorithm.iv), toU8(data)).slice().buffer;
+      }
+      if (name === 'AES-CTR') {
+        return R.crypto.aesCtr(key._raw, toU8(algorithm.counter), toU8(data)).slice().buffer;
       }
       throw new Error(`Unsupported encrypt algorithm: ${name}`);
     },
     async decrypt(algorithm, key, data) {
       const name = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
       if (name === 'AES-GCM') {
-        const res = R.crypto.aesGcmDecrypt(key._raw, toU8(algorithm.iv), toU8(data), algorithm.additionalData ? toU8(algorithm.additionalData) : null);
-        return res.slice().buffer;
+        return R.crypto.aesGcmDecrypt(key._raw, toU8(algorithm.iv), toU8(data), algorithm.additionalData ? toU8(algorithm.additionalData) : null).slice().buffer;
+      }
+      if (name === 'AES-CBC') {
+        return R.crypto.aesCbcDecrypt(key._raw, toU8(algorithm.iv), toU8(data)).slice().buffer;
+      }
+      if (name === 'AES-CTR') {
+        return R.crypto.aesCtr(key._raw, toU8(algorithm.counter), toU8(data)).slice().buffer;
       }
       throw new Error(`Unsupported decrypt algorithm: ${name}`);
     },
@@ -3383,10 +3731,19 @@
     randomUUID,
     randomInt(min, max) {
       if (max === undefined) { max = min; min = 0; }
+      min = Math.floor(Number(min));
+      max = Math.floor(Number(max));
       const range = max - min;
-      const b = R.crypto.randomBytes(4);
-      const v = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
-      return min + (v % range);
+      if (!(range > 0) || range > 281474976710655) {
+        throw new RangeError('The value of "max - min" is out of range');
+      }
+      const MAX_RAND = 281474976710656; // 2^48
+      const limit = MAX_RAND - (MAX_RAND % range);
+      while (true) {
+        const b = R.crypto.randomBytes(6);
+        const v = ((((b[0] * 256 + b[1]) * 256 + b[2]) * 256 + b[3]) * 256 + b[4]) * 256 + b[5];
+        if (v < limit) return min + (v % range);
+      }
     },
     timingSafeEqual(a, b) { return R.crypto.timingSafeEqual(toU8(a), toU8(b)); },
     createHash(alg) { return new Hash(alg); },
@@ -3401,14 +3758,44 @@
         catch (e) { cb(e); }
       });
     },
+    hkdfSync(digest, ikm, salt, info, keylen) {
+      return new Buffer(R.crypto.hkdf(String(digest), toU8(ikm), toU8(salt), toU8(info), keylen | 0)).buffer;
+    },
+    hkdf(digest, ikm, salt, info, keylen, cb) {
+      R.timers.enqueueNextTick(() => {
+        try { cb(null, cryptoMod.hkdfSync(digest, ikm, salt, info, keylen)); }
+        catch (e) { cb(e); }
+      });
+    },
+    generateKeyPairSync(type) {
+      if (String(type).toLowerCase() === 'ed25519') {
+        const kp = R.crypto.ed25519Keypair();
+        return { publicKey: new Buffer(kp.publicKey), privateKey: new Buffer(kp.privateKey) };
+      }
+      throw new Error(`Unsupported keypair type: ${type}`);
+    },
+    sign(_alg, data, key) {
+      const k = key && key._raw ? key._raw : toU8(key);
+      return new Buffer(R.crypto.ed25519Sign(k, toU8(data)));
+    },
+    verify(_alg, data, key, sig) {
+      const k = key && key._raw ? key._raw : toU8(key);
+      return R.crypto.ed25519Verify(k, toU8(data), toU8(sig));
+    },
     createCipheriv(alg, key, iv) {
       const a = String(alg).toLowerCase();
-      if (a === 'aes-128-gcm' || a === 'aes-256-gcm') return new AesGcmCipher(true, key, iv);
+      if (a === 'aes-128-gcm' || a === 'aes-256-gcm') return new StreamCipher('gcm', true, key, iv);
+      if (a === 'aes-128-cbc' || a === 'aes-256-cbc') return new StreamCipher('cbc', true, key, iv);
+      if (a === 'aes-128-ctr' || a === 'aes-256-ctr') return new StreamCipher('ctr', true, key, iv);
+      if (a === 'chacha20-poly1305') return new StreamCipher('chacha', true, key, iv);
       throw new Error(`Unsupported cipher algorithm: ${alg}`);
     },
     createDecipheriv(alg, key, iv) {
       const a = String(alg).toLowerCase();
-      if (a === 'aes-128-gcm' || a === 'aes-256-gcm') return new AesGcmCipher(false, key, iv);
+      if (a === 'aes-128-gcm' || a === 'aes-256-gcm') return new StreamCipher('gcm', false, key, iv);
+      if (a === 'aes-128-cbc' || a === 'aes-256-cbc') return new StreamCipher('cbc', false, key, iv);
+      if (a === 'aes-128-ctr' || a === 'aes-256-ctr') return new StreamCipher('ctr', false, key, iv);
+      if (a === 'chacha20-poly1305') return new StreamCipher('chacha', false, key, iv);
       throw new Error(`Unsupported decipher algorithm: ${alg}`);
     },
     subtle: subtleCrypto,
@@ -3469,9 +3856,38 @@
       const first = addrs[0];
       return { address: first, family: first.includes(':') ? 6 : 4 };
     },
+    async resolve4(hostname) {
+      const addrs = await R.net.lookup(String(hostname));
+      const v4 = (addrs || []).filter((a) => !a.includes(':'));
+      if (v4.length === 0) { const e = new Error(`queryA ENOTFOUND ${hostname}`); e.code = 'ENOTFOUND'; throw e; }
+      return v4;
+    },
+    async resolve6(hostname) {
+      const addrs = await R.net.lookup(String(hostname));
+      const v6 = (addrs || []).filter((a) => a.includes(':'));
+      if (v6.length === 0) { const e = new Error(`queryAaaa ENOTFOUND ${hostname}`); e.code = 'ENOTFOUND'; throw e; }
+      return v6;
+    },
+    async resolve(hostname, rrtype = 'A') {
+      const t = String(rrtype).toUpperCase();
+      if (t === 'A') return dnsPromises.resolve4(hostname);
+      if (t === 'AAAA') return dnsPromises.resolve6(hostname);
+      const e = new Error(`DNS record type '${t}' is not supported by PAL net_lookup`);
+      e.code = 'ENOSYS';
+      throw e;
+    },
   };
+  class DnsResolver {
+    resolve(h, rrtype, cb) {
+      if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }
+      dnsPromises.resolve(h, rrtype).then((r) => cb(null, r), (e) => cb(e));
+    }
+    resolve4(h, cb) { dnsPromises.resolve4(h).then((r) => cb(null, r), (e) => cb(e)); }
+    resolve6(h, cb) { dnsPromises.resolve6(h).then((r) => cb(null, r), (e) => cb(e)); }
+  }
   const dnsMod = {
     promises: dnsPromises,
+    Resolver: DnsResolver,
     lookup(hostname, opts, cb) {
       if (typeof opts === 'function') { cb = opts; opts = {}; }
       dnsPromises.lookup(hostname, opts).then(
@@ -3479,6 +3895,12 @@
         (err) => cb(err)
       );
     },
+    resolve(hostname, rrtype, cb) {
+      if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }
+      dnsPromises.resolve(hostname, rrtype).then((r) => cb(null, r), (e) => cb(e));
+    },
+    resolve4(hostname, cb) { dnsPromises.resolve4(hostname).then((r) => cb(null, r), (e) => cb(e)); },
+    resolve6(hostname, cb) { dnsPromises.resolve6(hostname).then((r) => cb(null, r), (e) => cb(e)); },
   };
 
   function isIPv4(s) {
@@ -3489,15 +3911,24 @@
   function isIPv6(s) { return typeof s === 'string' && s.includes(':') && /^[0-9a-fA-F:.]+$/.test(s); }
   function isIP(s) { return isIPv4(s) ? 4 : (isIPv6(s) ? 6 : 0); }
 
-  class Socket extends Transform {
+  class Socket extends Duplex {
     constructor(opts = {}) {
       super(opts);
       this._sockId = opts._sockId || null;
       this._closed = false;
+      this._timeoutMs = 0;
+      this._timeoutHandle = null;
       this.connecting = false;
       this.remoteAddress = undefined;
       this.remotePort = undefined;
       if (this._sockId !== null) this._startReadLoop();
+    }
+    _resetTimeout() {
+      if (this._timeoutHandle) { clearTimerFn(this._timeoutHandle); this._timeoutHandle = null; }
+      if (this._timeoutMs > 0 && !this._closed && !this.destroyed) {
+        this._timeoutHandle = setTimeoutFn(() => { this.emit('timeout'); }, this._timeoutMs);
+        this._timeoutHandle.unref();
+      }
     }
     connect(port, host, cb) {
       if (typeof port === 'object') { cb = host; host = port.host || '127.0.0.1'; port = port.port; }
@@ -3563,6 +3994,7 @@
     _closeSock() {
       if (this._closed) return;
       this._closed = true;
+      if (this._timeoutHandle) { clearTimerFn(this._timeoutHandle); this._timeoutHandle = null; }
       if (this._sockId !== null) {
         const id = this._sockId;
         this._sockId = null;
@@ -3576,7 +4008,12 @@
     }
     setNoDelay() { return this; }
     setKeepAlive() { return this; }
-    setTimeout() { return this; }
+    setTimeout(ms, cb) {
+      if (typeof cb === 'function') this.once('timeout', cb);
+      this._timeoutMs = Number(ms) || 0;
+      this._resetTimeout();
+      return this;
+    }
     ref() { return this; }
     unref() { return this; }
   }
@@ -3598,7 +4035,8 @@
       if (typeof cb === 'function') this.once('listening', cb);
       R.net.listen(String(host), Number(port)).then((id) => {
         this._sockId = id;
-        this._addr = { address: host, family: host.includes(':') ? 'IPv6' : 'IPv4', port: Number(port) };
+        const boundPort = (R.net.port && R.net.port(id)) || Number(port);
+        this._addr = { address: host, family: host.includes(':') ? 'IPv6' : 'IPv4', port: boundPort };
         this.listening = true;
         this.emit('listening');
         const acceptLoop = async () => {
@@ -3646,9 +4084,20 @@
 
   // ── node:http & global fetch() ───────────────────────────────────────────
   const HTTP_STATUS_CODES = {
-    200: 'OK', 201: 'Created', 204: 'No Content', 301: 'Moved Permanently',
-    302: 'Found', 304: 'Not Modified', 400: 'Bad Request', 401: 'Unauthorized',
-    403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 500: 'Internal Server Error',
+    100: 'Continue', 101: 'Switching Protocols', 102: 'Processing', 103: 'Early Hints',
+    200: 'OK', 201: 'Created', 202: 'Accepted', 203: 'Non-Authoritative Information',
+    204: 'No Content', 205: 'Reset Content', 206: 'Partial Content', 207: 'Multi-Status',
+    300: 'Multiple Choices', 301: 'Moved Permanently', 302: 'Found', 303: 'See Other',
+    304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
+    400: 'Bad Request', 401: 'Unauthorized', 402: 'Payment Required', 403: 'Forbidden',
+    404: 'Not Found', 405: 'Method Not Allowed', 406: 'Not Acceptable', 407: 'Proxy Authentication Required',
+    408: 'Request Timeout', 409: 'Conflict', 410: 'Gone', 411: 'Length Required',
+    412: 'Precondition Failed', 413: 'Payload Too Large', 414: 'URI Too Long',
+    415: 'Unsupported Media Type', 416: 'Range Not Satisfiable', 417: 'Expectation Failed',
+    418: "I'm a Teapot", 422: 'Unprocessable Entity', 426: 'Upgrade Required',
+    429: 'Too Many Requests', 431: 'Request Header Fields Too Large', 451: 'Unavailable For Legal Reasons',
+    500: 'Internal Server Error', 501: 'Not Implemented', 502: 'Bad Gateway',
+    503: 'Service Unavailable', 504: 'Gateway Timeout', 505: 'HTTP Version Not Supported',
   };
 
   function parseHttpHeaders(headerBlock) {
@@ -4272,32 +4721,34 @@
     }
   }
 
-  function createHttpServer(listener) {
-    const srv = netMod.createServer((sock) => {
-      const chunks = [];
-      let dispatched = false;
-      sock.on('data', (c) => {
-        chunks.push(c);
-        if (dispatched) return;
-        const all = Buffer.concat(chunks);
-        const sep = all.indexOf('\r\n\r\n');
-        if (sep < 0) return;
-        const { first, headers } = parseHttpHeaders(all.subarray(0, sep).toString('utf8'));
-        const contentLen = headers['content-length'] ? Number(headers['content-length']) : 0;
-        const bodySlice = all.subarray(sep + 4);
-        if (bodySlice.length < contentLen) return;
-        dispatched = true;
-        const parts = first.split(' ');
-        const req = new IncomingMessage(sock);
-        req.method = parts[0] || 'GET';
-        req.url = parts[1] || '/';
-        req.headers = headers;
-        const res = new ServerResponse(sock);
-        srv.emit('request', req, res);
-        if (bodySlice.length > 0) req.push(bodySlice.subarray(0, contentLen || bodySlice.length));
-        req.push(null);
-      });
+  function attachHttpServerSocket(srv, sock) {
+    const chunks = [];
+    let dispatched = false;
+    sock.on('data', (c) => {
+      chunks.push(c);
+      if (dispatched) return;
+      const all = Buffer.concat(chunks);
+      const sep = all.indexOf('\r\n\r\n');
+      if (sep < 0) return;
+      const { first, headers } = parseHttpHeaders(all.subarray(0, sep).toString('utf8'));
+      const contentLen = headers['content-length'] ? Number(headers['content-length']) : 0;
+      const bodySlice = all.subarray(sep + 4);
+      if (bodySlice.length < contentLen) return;
+      dispatched = true;
+      const parts = first.split(' ');
+      const req = new IncomingMessage(sock);
+      req.method = parts[0] || 'GET';
+      req.url = parts[1] || '/';
+      req.headers = headers;
+      const res = new ServerResponse(sock);
+      srv.emit('request', req, res);
+      if (bodySlice.length > 0) req.push(bodySlice.subarray(0, contentLen || bodySlice.length));
+      req.push(null);
     });
+  }
+
+  function createHttpServer(listener) {
+    const srv = netMod.createServer((sock) => attachHttpServerSocket(srv, sock));
     if (typeof listener === 'function') srv.on('request', listener);
     return srv;
   }
@@ -4323,6 +4774,7 @@
     METHODS: ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     IncomingMessage,
     ServerResponse,
+    _attachServerSocket: attachHttpServerSocket,
     ClientRequest,
     Agent: HttpAgent,
     globalAgent: new HttpAgent(),
@@ -4385,18 +4837,23 @@
         res.on('end', () => {
           const status = res.statusCode;
           const loc = res.headers['location'];
-          if (redirectMode === 'follow' && loc && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
-            if (hops >= 20) return reject(new Error('fetch: too many redirects'));
-            const nextUrl = new URL(loc, targetUrl).toString();
-            const nextMethod = (status === 303 || ((status === 301 || status === 302) && method === 'POST')) ? 'GET' : method;
-            const nextBody = nextMethod === 'GET' ? null : bodyBytes;
-            const nextHeaders = Object.assign({}, headers);
-            if (new URL(nextUrl).origin !== u.origin) {
-              for (const k of Object.keys(nextHeaders)) {
-                if (k.toLowerCase() === 'authorization') delete nextHeaders[k];
-              }
+          if (loc && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)) {
+            if (redirectMode === 'error') {
+              return reject(new TypeError(`fetch failed: redirect not allowed (${status})`));
             }
-            return doRequest(nextUrl, nextMethod, nextHeaders, nextBody, hops + 1).then(resolve, reject);
+            if (redirectMode === 'follow') {
+              if (hops >= 20) return reject(new Error('fetch: too many redirects'));
+              const nextUrl = new URL(loc, targetUrl).toString();
+              const nextMethod = (status === 303 || ((status === 301 || status === 302) && method === 'POST')) ? 'GET' : method;
+              const nextBody = nextMethod === 'GET' ? null : bodyBytes;
+              const nextHeaders = Object.assign({}, headers);
+              if (new URL(nextUrl).origin !== u.origin) {
+                for (const k of Object.keys(nextHeaders)) {
+                  if (k.toLowerCase() === 'authorization') delete nextHeaders[k];
+                }
+              }
+              return doRequest(nextUrl, nextMethod, nextHeaders, nextBody, hops + 1).then(resolve, reject);
+            }
           }
           let body = Buffer.concat(chunks);
           const ce = (res.headers['content-encoding'] || '').toLowerCase().trim();
@@ -4410,9 +4867,18 @@
             statusText: res.statusMessage,
             headers: res.headers,
             url: targetUrl,
+            redirected: hops > 0,
           }));
         });
       });
+      if (signal) {
+        const onAbort = () => {
+          if (typeof req.destroy === 'function') req.destroy();
+          reject(signal.reason || Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+        };
+        signal.once('abort', onAbort);
+        req.once('close', () => { if (typeof signal.off === 'function') signal.off('abort', onAbort); });
+      }
       req.on('error', reject);
       if (bodyBytes && bodyBytes.length > 0) req.write(bodyBytes);
       req.end();
@@ -4420,7 +4886,26 @@
 
     const headers = {};
     for (const [k, v] of reqObj.headers.entries()) headers[k] = v;
-    return doRequest(reqObj.url, reqObj.method, headers, reqObj._bodyBytes || null, 0);
+    let bodyBytes = reqObj._bodyBytes || null;
+    if (init && init.body instanceof FormData) {
+      const boundary = '----MohabbatFormBoundary' + new Buffer(R.crypto.randomBytes(8)).toString('hex');
+      const parts = [];
+      for (const [k, v] of init.body.entries()) {
+        if (v instanceof Blob) {
+          const fname = v.name || 'blob';
+          const ctype = v.type || 'application/octet-stream';
+          parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`, 'utf8'));
+          parts.push(Buffer.from(v._bytes));
+          parts.push(Buffer.from('\r\n', 'utf8'));
+        } else {
+          parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${String(v)}\r\n`, 'utf8'));
+        }
+      }
+      parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+      bodyBytes = Buffer.concat(parts);
+      headers['content-type'] = `multipart/form-data; boundary=${boundary}`;
+    }
+    return doRequest(reqObj.url, reqObj.method, headers, bodyBytes, 0);
   }
 
   // ── process.stdin, node:tty, node:readline, node:child_process ───────────
@@ -4676,7 +5161,10 @@
     spawnSync(command, args, opts) {
       const parsed = parseCommandArgs(command, args, opts);
       try {
-        const res = R.process.childSpawnSync(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd, parsed.opts.stdio);
+        const hasInput = parsed.opts.input !== undefined && parsed.opts.input !== null;
+        const stdioOpt = hasInput ? ['pipe', 'pipe', 'pipe'] : parsed.opts.stdio;
+        const inputBytes = hasInput ? (parsed.opts.input instanceof Uint8Array ? parsed.opts.input : Buffer.from(String(parsed.opts.input), 'utf8')) : null;
+        const res = R.process.childSpawnSync(parsed.prog, parsed.args, parsed.env, parsed.opts.cwd, stdioOpt, inputBytes);
         const enc = parsed.opts.encoding;
         const outBuf = new Buffer(res.stdout);
         const errBuf = new Buffer(res.stderr);
@@ -4698,24 +5186,63 @@
     execFile(file, args, opts, cb) {
       if (typeof args === 'function') { cb = args; args = []; opts = {}; }
       else if (typeof opts === 'function') { cb = opts; if (!Array.isArray(args)) { opts = args; args = []; } else { opts = {}; } }
-      const cp = childProcessMod.spawn(file, args || [], opts || {});
+      opts = opts || {};
+      const cp = childProcessMod.spawn(file, args || [], opts);
+      const maxBuf = opts.maxBuffer !== undefined ? Number(opts.maxBuffer) : 1024 * 1024;
       const outChunks = [];
       const errChunks = [];
-      cp.stdout.on('data', (c) => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-      cp.stderr.on('data', (c) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-      cp.on('error', (e) => { if (cb) cb(e, '', ''); });
+      let outLen = 0, errLen = 0, settled = false, timer = null;
+      const done = (err, out, serr) => {
+        if (settled) return;
+        settled = true;
+        if (timer) { clearTimerFn(timer); timer = null; }
+        if (cb) cb(err, out, serr);
+      };
+      if (opts.timeout && opts.timeout > 0) {
+        timer = setTimeoutFn(() => {
+          cp.kill(opts.killSignal || 'SIGTERM');
+          const te = new Error(`Command timed out: ${file}`);
+          te.killed = true;
+          te.code = 'ETIMEDOUT';
+          done(te, Buffer.concat(outChunks).toString('utf8'), Buffer.concat(errChunks).toString('utf8'));
+        }, opts.timeout);
+        timer.unref();
+      }
+      cp.stdout.on('data', (c) => {
+        const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        outLen += b.length;
+        if (outLen > maxBuf) {
+          cp.kill(opts.killSignal || 'SIGTERM');
+          const me = new Error('stdout maxBuffer length exceeded');
+          me.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          done(me, Buffer.concat(outChunks).toString('utf8'), Buffer.concat(errChunks).toString('utf8'));
+          return;
+        }
+        outChunks.push(b);
+      });
+      cp.stderr.on('data', (c) => {
+        const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        errLen += b.length;
+        if (errLen > maxBuf) {
+          cp.kill(opts.killSignal || 'SIGTERM');
+          const me = new Error('stderr maxBuffer length exceeded');
+          me.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          done(me, Buffer.concat(outChunks).toString('utf8'), Buffer.concat(errChunks).toString('utf8'));
+          return;
+        }
+        errChunks.push(b);
+      });
+      cp.on('error', (e) => done(e, '', ''));
       cp.on('close', (code) => {
-        const enc = (opts && opts.encoding) || 'utf8';
+        const enc = opts.encoding || 'utf8';
         const out = enc === 'buffer' ? Buffer.concat(outChunks) : Buffer.concat(outChunks).toString(enc);
         const err = enc === 'buffer' ? Buffer.concat(errChunks) : Buffer.concat(errChunks).toString(enc);
-        if (cb) {
-          if (code !== 0) {
-            const e = new Error(`Command failed: ${file}`);
-            e.code = code;
-            cb(e, out, err);
-          } else {
-            cb(null, out, err);
-          }
+        if (code !== 0) {
+          const e = new Error(`Command failed: ${file}`);
+          e.code = code;
+          done(e, out, err);
+        } else {
+          done(null, out, err);
         }
       });
       return cp;
@@ -4814,12 +5341,34 @@
 
   const consoleTimers = Object.create(null);
   const consoleCounts = Object.create(null);
+  let consoleIndent = 0;
+  function consolePrefix() { return consoleIndent > 0 ? '  '.repeat(consoleIndent) : ''; }
+  class Console {
+    constructor(stdout, stderr) {
+      this._stdout = stdout || processObj.stdout;
+      this._stderr = stderr || this._stdout;
+      this._indent = 0;
+    }
+    log(...args) { this._stdout.write(('  '.repeat(this._indent)) + format(...args) + '\n'); }
+    info(...args) { this.log(...args); }
+    debug(...args) { this.log(...args); }
+    warn(...args) { this._stderr.write(('  '.repeat(this._indent)) + format(...args) + '\n'); }
+    error(...args) { this.warn(...args); }
+    dir(obj) { this._stdout.write(inspectValue(obj) + '\n'); }
+    table(data) { this._stdout.write(inspectValue(data) + '\n'); }
+    assert(cond, ...args) { if (!cond) this.error('Assertion failed:', ...args); }
+    trace(...args) { this.error('Trace:', ...args, new Error().stack || ''); }
+    group(...args) { if (args.length) this.log(...args); this._indent++; }
+    groupEnd() { if (this._indent > 0) this._indent--; }
+    clear() {}
+  }
   const consoleObj = {
-    log(...args) { R.process.stdoutWrite(format(...args) + '\n'); },
-    info(...args) { R.process.stdoutWrite(format(...args) + '\n'); },
-    debug(...args) { R.process.stdoutWrite(format(...args) + '\n'); },
-    warn(...args) { R.process.stderrWrite(format(...args) + '\n'); },
-    error(...args) { R.process.stderrWrite(format(...args) + '\n'); },
+    Console,
+    log(...args) { R.process.stdoutWrite(consolePrefix() + format(...args) + '\n'); },
+    info(...args) { R.process.stdoutWrite(consolePrefix() + format(...args) + '\n'); },
+    debug(...args) { R.process.stdoutWrite(consolePrefix() + format(...args) + '\n'); },
+    warn(...args) { R.process.stderrWrite(consolePrefix() + format(...args) + '\n'); },
+    error(...args) { R.process.stderrWrite(consolePrefix() + format(...args) + '\n'); },
     dir(obj) { R.process.stdoutWrite(inspectValue(obj) + '\n'); },
     table(data) { R.process.stdoutWrite(inspectValue(data) + '\n'); },
     assert(cond, ...args) { if (!cond) consoleObj.error('Assertion failed:', ...args); },
@@ -4838,8 +5387,8 @@
       consoleObj.log(`${label}: ${consoleCounts[label]}`);
     },
     countReset(label = 'default') { delete consoleCounts[label]; },
-    group() {},
-    groupEnd() {},
+    group(...args) { if (args.length) consoleObj.log(...args); consoleIndent++; },
+    groupEnd() { if (consoleIndent > 0) consoleIndent--; },
     clear() {},
   };
 
@@ -4935,15 +5484,57 @@
     this.commands = Object.create(null);
     this.completer = opts.completer || defaultReplCompleter;
     this.writer = opts.writer || ((v) => inspectValue(v, { colors: this.useColors, depth: 2 }));
+    this.eval = typeof opts.eval === 'function' ? opts.eval : ((code, _ctx, _file, cb) => {
+      try { cb(null, eval(code)); } catch (e) { cb(e); }
+    });
     this.context = global;
     this.lines = [];
+    this._closed = false;
+    this._buf = '';
     this.defineCommand('help', { help: 'Print this help message', action: () => {
       if (this.output) this.output.write('Available commands: ' + Object.keys(this.commands).map(c => '.' + c).join(', ') + '\n');
     }});
     this.defineCommand('exit', { help: 'Exit the REPL', action: () => this.close() });
+    if (this.input && typeof this.input.on === 'function' && opts.input) {
+      this.displayPrompt();
+      this._onData = (chunk) => {
+        if (this._closed) return;
+        this._buf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        let nl;
+        while ((nl = this._buf.indexOf('\n')) >= 0) {
+          const line = this._buf.slice(0, nl).replace(/\r$/, '');
+          this._buf = this._buf.slice(nl + 1);
+          this._handleLine(line);
+        }
+      };
+      this._onEnd = () => this.close();
+      this.input.on('data', this._onData);
+      this.input.on('end', this._onEnd);
+    }
   }
   REPLServer.prototype = Object.create(EventEmitter.prototype);
   REPLServer.prototype.constructor = REPLServer;
+  REPLServer.prototype._handleLine = function (line) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('.')) {
+      const sp = trimmed.indexOf(' ');
+      const cmd = (sp < 0 ? trimmed.slice(1) : trimmed.slice(1, sp));
+      const arg = sp < 0 ? '' : trimmed.slice(sp + 1).trim();
+      if (this.commands[cmd] && typeof this.commands[cmd].action === 'function') {
+        this.commands[cmd].action.call(this, arg);
+        if (!this._closed) this.displayPrompt();
+        return;
+      }
+    }
+    this.eval(line, this.context, 'repl', (err, res) => {
+      if (err) {
+        if (this.output) this.output.write((err && err.stack ? err.stack : String(err)) + '\n');
+      } else if (res !== undefined) {
+        if (this.output) this.output.write(this.writer(res) + '\n');
+      }
+      if (!this._closed) this.displayPrompt();
+    });
+  };
   REPLServer.prototype.defineCommand = function (keyword, cmd) {
     const k = String(keyword).replace(/^\./, '');
     const spec = typeof cmd === 'function' ? { action: cmd, help: '' } : cmd;
@@ -5007,6 +5598,8 @@
     tls: tlsMod,
     http: httpMod,
     https: httpsMod,
+    console: consoleObj,
+    constants: Object.assign({}, fsMod.constants, osMod.constants.signals, osMod.constants.errno),
     test: testFn,
     timers: {
       setTimeout: setTimeoutFn,

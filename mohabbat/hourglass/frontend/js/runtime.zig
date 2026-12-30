@@ -34,9 +34,11 @@ const JsSymbol = shape_mod.JsSymbol;
 const JsBigInt = shape_mod.JsBigInt;
 const JsTypedView = shape_mod.JsTypedView;
 const JsAccessor = shape_mod.JsAccessor;
+const JsProxy = shape_mod.JsProxy;
 const JsHostOp = host_ops.JsHostOp;
 
 pub const TryHandler = struct {
+    fiber: ?*frame_mod.Fiber = null,
     frame_depth: u32,
     catch_blk_idx: u32,
     saved_env: GcRef,
@@ -70,59 +72,6 @@ pub fn freestandingFloor(x: f64) f64 {
     return if (x < t) t - 1.0 else t;
 }
 
-fn freestandingExp(x: f64) f64 {
-    if (std.math.isNan(x)) return x;
-    if (x > 709.782712893384) return std.math.inf(f64);
-    if (x < -745.1332191019412) return 0.0;
-    return std.math.expm1(x) + 1.0;
-}
-
-fn freestandingLog(x: f64) f64 {
-    if (std.math.isNan(x) or x < 0.0) return std.math.nan(f64);
-    if (x == 0.0) return -std.math.inf(f64);
-    if (std.math.isInf(x)) return std.math.inf(f64);
-    const fr = std.math.frexp(x);
-    // frexp returns significand in [0.5, 1.0); shift to [0.707, 1.414) for accuracy
-    var m = fr.significand;
-    var e: f64 = @floatFromInt(fr.exponent);
-    if (m < 0.7071067811865475) {
-        m *= 2.0;
-        e -= 1.0;
-    }
-    return std.math.log1p(m - 1.0) + e * std.math.ln2;
-}
-
-fn freestandingLog2(x: f64) f64 {
-    return freestandingLog(x) / std.math.ln2;
-}
-
-fn freestandingLog10(x: f64) f64 {
-    return freestandingLog(x) / std.math.ln10;
-}
-
-fn freestandingSin(x_in: f64) f64 {
-    if (std.math.isNan(x_in) or std.math.isInf(x_in)) return std.math.nan(f64);
-    const two_pi = 2.0 * std.math.pi;
-    var x = freestandingFmod(x_in, two_pi);
-    if (x > std.math.pi) x -= two_pi;
-    if (x < -std.math.pi) x += two_pi;
-    if (x > std.math.pi * 0.5) x = std.math.pi - x;
-    if (x < -std.math.pi * 0.5) x = -std.math.pi - x;
-    const x2 = x * x;
-    // Degree-11 Taylor polynomial on [-pi/2, pi/2] (max error < 1e-11)
-    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
-}
-
-fn freestandingCos(x_in: f64) f64 {
-    if (std.math.isNan(x_in) or std.math.isInf(x_in)) return std.math.nan(f64);
-    return freestandingSin(x_in + std.math.pi * 0.5);
-}
-
-fn freestandingTan(x_in: f64) f64 {
-    const c = freestandingCos(x_in);
-    return freestandingSin(x_in) / c;
-}
-
 fn freestandingCeil(x: f64) f64 {
     const t = freestandingTrunc(x);
     return if (x > t) t + 1.0 else t;
@@ -137,6 +86,40 @@ fn freestandingFmod(a: f64, b: f64) f64 {
     if (std.math.isNan(a) or std.math.isNan(b) or b == 0.0 or std.math.isInf(a)) return std.math.nan(f64);
     if (std.math.isInf(b)) return a;
     return a - freestandingTrunc(a / b) * b;
+}
+
+fn freestandingExp(x: f64) f64 {
+    if (std.math.isNan(x)) return x;
+    if (x > 709.782712893384) return std.math.inf(f64);
+    if (x < -745.1332191019412) return 0.0;
+    return std.math.expm1(x) + 1.0;
+}
+
+fn freestandingLn(x: f64) f64 {
+    if (std.math.isNan(x) or x < 0.0) return std.math.nan(f64);
+    if (x == 0.0) return -std.math.inf(f64);
+    if (std.math.isInf(x)) return std.math.inf(f64);
+    const fr = std.math.frexp(x);
+    return std.math.log1p(fr.significand - 1.0) + @as(f64, @floatFromInt(fr.exponent)) * std.math.ln2;
+}
+
+fn freestandingSinCos(x_in: f64) struct { s: f64, c: f64 } {
+    if (std.math.isNan(x_in) or std.math.isInf(x_in)) return .{ .s = std.math.nan(f64), .c = std.math.nan(f64) };
+    const half_pi = std.math.pi * 0.5;
+    const q_f = freestandingRound(x_in / half_pi);
+    const r = x_in - q_f * half_pi;
+    const r2 = r * r;
+    // Minimax / Taylor polynomials on [-pi/4, pi/4]
+    const s_r = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0 + r2 * (-1.0 / 39916800.0))))));
+    const c_r = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 + r2 * (-1.0 / 3628800.0)))));
+    const q: i64 = @intFromFloat(freestandingFmod(q_f, 4.0));
+    const qm: u2 = @intCast(@mod(q, 4));
+    return switch (qm) {
+        0 => .{ .s = s_r, .c = c_r },
+        1 => .{ .s = c_r, .c = -s_r },
+        2 => .{ .s = -s_r, .c = -c_r },
+        3 => .{ .s = -c_r, .c = s_r },
+    };
 }
 
 fn freestandingPow(base: f64, exp: f64) f64 {
@@ -171,10 +154,10 @@ fn freestandingPow(base: f64, exp: f64) f64 {
     if (base < 0.0) {
         if (!exp_is_int) return std.math.nan(f64);
         const odd = (freestandingFmod(@abs(tr), 2.0) == 1.0);
-        const mag = freestandingExp(exp * freestandingLog(-base));
+        const mag = freestandingExp(exp * freestandingLn(-base));
         return if (odd) -mag else mag;
     }
-    return freestandingExp(exp * freestandingLog(base));
+    return freestandingExp(exp * freestandingLn(base));
 }
 
 fn daysFromCivil(y_in: i64, m_in: i64, d_in: i64) i64 {
@@ -600,6 +583,78 @@ pub const JsRuntime = struct {
         return 0.0;
     }
 
+    pub const PromiseReactInfo = struct {
+        next_p: GcRef,
+        cb: DynVal,
+        is_fulfill: bool,
+        is_finally: bool,
+    };
+
+    pub fn unpackPromiseReact(self: *const JsRuntime, fn_val: DynVal) ?PromiseReactInfo {
+        const ref = fn_val.asGcRef() orelse return null;
+        const nid = JsNativeFn.nativeId(&self.heap, ref) orelse return null;
+        if (nid != NATIVE_PROMISE_REACT) return null;
+        const slots = JsObject.slotSlice(&self.heap, ref) orelse return null;
+        const info = slots[1].asGcRef() orelse return null;
+        const next_p = JsArray.getElem(&self.heap, info, 0).asGcRef() orelse return null;
+        return .{
+            .next_p = next_p,
+            .cb = JsArray.getElem(&self.heap, info, 1),
+            .is_fulfill = self.isTruthy(JsArray.getElem(&self.heap, info, 2)),
+            .is_finally = self.isTruthy(JsArray.getElem(&self.heap, info, 3)),
+        };
+    }
+
+    pub fn finishPromiseReaction(
+        self: *JsRuntime,
+        next_p: GcRef,
+        is_fulfill: bool,
+        is_finally: bool,
+        orig_val: DynVal,
+        threw: bool,
+        res_val: DynVal,
+    ) void {
+        if (threw) {
+            self.settlePromiseAndQueue(next_p, false, res_val);
+        } else if (is_finally) {
+            self.settlePromiseAndQueue(next_p, is_fulfill, orig_val);
+        } else if (res_val.asGcRef()) |cr| {
+            if (JsPromise.isPromise(&self.heap, cr)) {
+                const cst = JsPromise.state(&self.heap, cr);
+                if (cst == JsPromise.STATE_FULFILLED) {
+                    self.settlePromiseAndQueue(next_p, true, JsPromise.value(&self.heap, cr));
+                } else if (cst == JsPromise.STATE_REJECTED) {
+                    self.settlePromiseAndQueue(next_p, false, JsPromise.value(&self.heap, cr));
+                } else {
+                    const f_i = JsArray.alloc(&self.heap, 4) orelse return;
+                    _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.fromGcRef(next_p));
+                    _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.undefined_val);
+                    _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.true_val);
+                    _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.false_val);
+                    const r_i = JsArray.alloc(&self.heap, 4) orelse return;
+                    _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.fromGcRef(next_p));
+                    _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.undefined_val);
+                    _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.false_val);
+                    _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.false_val);
+                    if (JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(f_i))) |fr| {
+                        if (JsObject.slotSlice(&self.heap, cr)) |sl| {
+                            if (sl[2].asGcRef()) |fa| _ = JsArray.push(&self.heap, self.arena, fa, DynVal.fromGcRef(fr));
+                        }
+                    }
+                    if (JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(r_i))) |rr| {
+                        if (JsObject.slotSlice(&self.heap, cr)) |sl| {
+                            if (sl[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, DynVal.fromGcRef(rr));
+                        }
+                    }
+                }
+            } else {
+                self.settlePromiseAndQueue(next_p, true, res_val);
+            }
+        } else {
+            self.settlePromiseAndQueue(next_p, true, res_val);
+        }
+    }
+
     pub fn hasSuspendedAsync(self: *const JsRuntime) bool {
         return self.suspended_async_ids.items.len > 0;
     }
@@ -761,6 +816,7 @@ pub const JsRuntime = struct {
     const NATIVE_ENCODE_URI: u32 = 96;
     const NATIVE_DECODE_URI: u32 = 97;
     const NATIVE_MATH_EXT: u32 = 98;
+    const NATIVE_PROXY_CTOR: u32 = 99;
 
     pub fn init(arena: *arena_mod.PalArena, heap_backing: arena_mod.BackingVtable, heap_bytes: usize) ?JsRuntime {
         var heap = gc_heap_mod.GcHeap.init(heap_backing, heap_bytes) orelse return null;
@@ -839,8 +895,114 @@ pub const JsRuntime = struct {
         return DynVal.fromGcRef(ref);
     }
 
-    fn makeCtorFn(self: *JsRuntime, native_id: u32, proto_opt: ?GcRef) ?struct { fn_ref: GcRef, props: GcRef } {
-        const fn_ref = JsNativeFn.alloc(&self.heap, native_id, DynVal.undefined_val) orelse return null;
+    const UnpackedArgs = struct {
+        inline_buf: [64]DynVal = undefined,
+        heap_buf: []DynVal = &.{},
+        len: usize = 0,
+
+        fn slice(self: *const @This()) []const DynVal {
+            return if (self.heap_buf.len > 0) self.heap_buf[0..self.len] else self.inline_buf[0..self.len];
+        }
+
+        fn deinit(self: *@This(), arena: *arena_mod.PalArena) void {
+            if (self.heap_buf.len > 0) {
+                arena.freeSlice(self.heap_buf);
+                self.heap_buf = &.{};
+            }
+        }
+    };
+
+    fn readTypedElem(self: *JsRuntime, kind: i32, b: []const u8, idx: usize) DynVal {
+        const esz: usize = JsTypedView.elemSize(kind);
+        const off = idx * esz;
+        if (off + esz > b.len) return DynVal.undefined_val;
+        return switch (kind) {
+            JsTypedView.KIND_UINT8, JsTypedView.KIND_UINT8_CLAMPED => DynVal.fromInt32(b[off]),
+            JsTypedView.KIND_INT8 => DynVal.fromInt32(@as(i8, @bitCast(b[off]))),
+            JsTypedView.KIND_UINT16 => DynVal.fromInt32(std.mem.readInt(u16, b[off..][0..2], .little)),
+            JsTypedView.KIND_INT16 => DynVal.fromInt32(std.mem.readInt(i16, b[off..][0..2], .little)),
+            JsTypedView.KIND_UINT32 => fromNumber(@floatFromInt(std.mem.readInt(u32, b[off..][0..4], .little))),
+            JsTypedView.KIND_INT32 => DynVal.fromInt32(std.mem.readInt(i32, b[off..][0..4], .little)),
+            JsTypedView.KIND_FLOAT32 => fromNumber(@floatCast(@as(f32, @bitCast(std.mem.readInt(u32, b[off..][0..4], .little))))),
+            JsTypedView.KIND_FLOAT64 => fromNumber(@as(f64, @bitCast(std.mem.readInt(u64, b[off..][0..8], .little)))),
+            JsTypedView.KIND_BIGINT64 => DynVal.fromGcRef(JsBigInt.alloc(&self.heap, std.mem.readInt(i64, b[off..][0..8], .little)) orelse GcRef.null_ref),
+            JsTypedView.KIND_BIGUINT64 => DynVal.fromGcRef(JsBigInt.alloc(&self.heap, @bitCast(std.mem.readInt(u64, b[off..][0..8], .little))) orelse GcRef.null_ref),
+            else => DynVal.fromInt32(b[off]),
+        };
+    }
+
+    fn writeTypedElem(self: *JsRuntime, kind: i32, b: []u8, idx: usize, val: DynVal) void {
+        const esz: usize = JsTypedView.elemSize(kind);
+        const off = idx * esz;
+        if (off + esz > b.len) return;
+        switch (kind) {
+            JsTypedView.KIND_UINT8 => {
+                const iv: i64 = @intFromFloat(freestandingTrunc(self.toNumber(val)));
+                b[off] = @truncate(@as(u64, @bitCast(iv)));
+            },
+            JsTypedView.KIND_UINT8_CLAMPED => {
+                const fv = self.toNumber(val);
+                const c: u8 = if (std.math.isNan(fv) or fv <= 0.0) 0 else if (fv >= 255.0) 255 else @intFromFloat(freestandingFloor(fv + 0.5));
+                b[off] = c;
+            },
+            JsTypedView.KIND_INT8 => {
+                const iv: i64 = @intFromFloat(freestandingTrunc(self.toNumber(val)));
+                b[off] = @truncate(@as(u64, @bitCast(iv)));
+            },
+            JsTypedView.KIND_UINT16, JsTypedView.KIND_INT16 => {
+                const iv: i64 = @intFromFloat(freestandingTrunc(self.toNumber(val)));
+                std.mem.writeInt(u16, b[off..][0..2], @truncate(@as(u64, @bitCast(iv))), .little);
+            },
+            JsTypedView.KIND_UINT32, JsTypedView.KIND_INT32 => {
+                const iv: i64 = @intFromFloat(freestandingTrunc(self.toNumber(val)));
+                std.mem.writeInt(u32, b[off..][0..4], @truncate(@as(u64, @bitCast(iv))), .little);
+            },
+            JsTypedView.KIND_FLOAT32 => {
+                const f32v: f32 = @floatCast(self.toNumber(val));
+                std.mem.writeInt(u32, b[off..][0..4], @bitCast(f32v), .little);
+            },
+            JsTypedView.KIND_FLOAT64 => {
+                const f64v: f64 = self.toNumber(val);
+                std.mem.writeInt(u64, b[off..][0..8], @bitCast(f64v), .little);
+            },
+            JsTypedView.KIND_BIGINT64, JsTypedView.KIND_BIGUINT64 => {
+                const bv: i64 = if (val.asGcRef()) |r| (JsBigInt.value(&self.heap, r) orelse @intFromFloat(freestandingTrunc(self.toNumber(val)))) else @intFromFloat(freestandingTrunc(self.toNumber(val)));
+                std.mem.writeInt(i64, b[off..][0..8], bv, .little);
+            },
+            else => {
+                const iv: i64 = @intFromFloat(freestandingTrunc(self.toNumber(val)));
+                b[off] = @truncate(@as(u64, @bitCast(iv)));
+            },
+        }
+    }
+
+    fn unpackArrayArgs(self: *JsRuntime, arr_val: DynVal) UnpackedArgs {
+        var out: UnpackedArgs = .{};
+        const ar = arr_val.asGcRef() orelse return out;
+        if (!JsArray.isArray(&self.heap, ar)) return out;
+        const n: usize = JsArray.length(&self.heap, ar);
+        if (n == 0) return out;
+        if (n <= out.inline_buf.len) {
+            for (0..n) |i| out.inline_buf[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
+            out.len = n;
+        } else {
+            const dst = self.arena.allocSlice(DynVal, n) orelse {
+                const cap = out.inline_buf.len;
+                for (0..cap) |i| out.inline_buf[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
+                out.len = cap;
+                return out;
+            };
+            for (0..n) |i| dst[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
+            out.heap_buf = dst;
+            out.len = n;
+        }
+        return out;
+    }
+
+    const CtorFnRes = struct { fn_ref: GcRef, props: GcRef };
+
+    fn makeCtorFnWithBound(self: *JsRuntime, native_id: u32, bound: DynVal, proto_opt: ?GcRef) ?CtorFnRes {
+        const fn_ref = JsNativeFn.alloc(&self.heap, native_id, bound) orelse return null;
         const props = JsObject.alloc(&self.heap, 16) orelse return null;
         if (JsObject.slotSlice(&self.heap, fn_ref)) |slots| {
             slots[2] = DynVal.fromGcRef(props);
@@ -849,6 +1011,10 @@ pub const JsRuntime = struct {
             _ = self.setPropStr(props, "prototype", DynVal.fromGcRef(pr));
         }
         return .{ .fn_ref = fn_ref, .props = props };
+    }
+
+    fn makeCtorFn(self: *JsRuntime, native_id: u32, proto_opt: ?GcRef) ?CtorFnRes {
+        return self.makeCtorFnWithBound(native_id, DynVal.undefined_val, proto_opt);
     }
 
     fn installBuiltins(self: *JsRuntime) void {
@@ -862,6 +1028,7 @@ pub const JsRuntime = struct {
         _ = self.setGlobal("isFinite", self.makeNativeFn(NATIVE_IS_FINITE));
         _ = self.setGlobal("Boolean", self.makeNativeFn(NATIVE_BOOLEAN_CTOR));
         _ = self.setGlobal("BigInt", self.makeNativeFn(NATIVE_BIGINT_CTOR));
+        _ = self.setGlobal("Proxy", self.makeNativeFn(NATIVE_PROXY_CTOR));
         _ = self.setGlobal("eval", self.makeNativeFn(NATIVE_EVAL));
         _ = self.setGlobal("encodeURIComponent", self.makeNativeFn(NATIVE_ENCODE_URI_COMP));
         _ = self.setGlobal("decodeURIComponent", self.makeNativeFn(NATIVE_DECODE_URI_COMP));
@@ -947,10 +1114,16 @@ pub const JsRuntime = struct {
 
         // Number
         if (self.makeCtorFn(NATIVE_NUMBER_CTOR, JsObject.alloc(&self.heap, 4))) |nb| {
-            _ = self.setPropStr(nb.props, "isNaN", self.makeNativeFn(NATIVE_IS_NAN));
+            if (JsNativeFn.alloc(&self.heap, NATIVE_NUMBER_IS_INTEGER, DynVal.fromInt32(2))) |is_nan_fn| {
+                _ = self.setPropStr(nb.props, "isNaN", DynVal.fromGcRef(is_nan_fn));
+            }
             _ = self.setPropStr(nb.props, "isFinite", self.makeNativeFn(NATIVE_NUMBER_IS_FINITE));
-            _ = self.setPropStr(nb.props, "isInteger", self.makeNativeFn(NATIVE_NUMBER_IS_INTEGER));
-            _ = self.setPropStr(nb.props, "isSafeInteger", self.makeNativeFn(NATIVE_NUMBER_IS_INTEGER));
+            if (JsNativeFn.alloc(&self.heap, NATIVE_NUMBER_IS_INTEGER, DynVal.fromInt32(0))) |is_int_fn| {
+                _ = self.setPropStr(nb.props, "isInteger", DynVal.fromGcRef(is_int_fn));
+            }
+            if (JsNativeFn.alloc(&self.heap, NATIVE_NUMBER_IS_INTEGER, DynVal.fromInt32(1))) |is_safe_fn| {
+                _ = self.setPropStr(nb.props, "isSafeInteger", DynVal.fromGcRef(is_safe_fn));
+            }
             _ = self.setPropStr(nb.props, "parseInt", self.makeNativeFn(NATIVE_PARSE_INT));
             _ = self.setPropStr(nb.props, "parseFloat", self.makeNativeFn(NATIVE_PARSE_FLOAT));
             _ = self.setPropStr(nb.props, "MAX_SAFE_INTEGER", DynVal.fromFloat(9007199254740991.0));
@@ -1010,16 +1183,25 @@ pub const JsRuntime = struct {
         if (self.makeCtorFn(NATIVE_DATAVIEW_CTOR, JsObject.alloc(&self.heap, 4))) |dv| {
             _ = self.setGlobal("DataView", DynVal.fromGcRef(dv.fn_ref));
         }
-        if (self.makeCtorFn(NATIVE_UINT8ARRAY_CTOR, self.uint8_proto)) |u8c| {
-            _ = self.setGlobal("Uint8Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Int8Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Uint8ClampedArray", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Uint16Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Int16Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Uint32Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Int32Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Float32Array", DynVal.fromGcRef(u8c.fn_ref));
-            _ = self.setGlobal("Float64Array", DynVal.fromGcRef(u8c.fn_ref));
+        // TypedArrays (all 11 distinct view kinds)
+        const ta_specs = [_]struct { name: []const u8, kind: i32 }{
+            .{ .name = "Uint8Array", .kind = JsTypedView.KIND_UINT8 },
+            .{ .name = "Int8Array", .kind = JsTypedView.KIND_INT8 },
+            .{ .name = "Uint8ClampedArray", .kind = JsTypedView.KIND_UINT8_CLAMPED },
+            .{ .name = "Uint16Array", .kind = JsTypedView.KIND_UINT16 },
+            .{ .name = "Int16Array", .kind = JsTypedView.KIND_INT16 },
+            .{ .name = "Uint32Array", .kind = JsTypedView.KIND_UINT32 },
+            .{ .name = "Int32Array", .kind = JsTypedView.KIND_INT32 },
+            .{ .name = "Float32Array", .kind = JsTypedView.KIND_FLOAT32 },
+            .{ .name = "Float64Array", .kind = JsTypedView.KIND_FLOAT64 },
+            .{ .name = "BigInt64Array", .kind = JsTypedView.KIND_BIGINT64 },
+            .{ .name = "BigUint64Array", .kind = JsTypedView.KIND_BIGUINT64 },
+        };
+        inline for (ta_specs) |spec| {
+            if (self.makeCtorFnWithBound(NATIVE_UINT8ARRAY_CTOR, DynVal.fromInt32(spec.kind), self.uint8_proto)) |tc| {
+                _ = self.setPropStr(tc.props, "BYTES_PER_ELEMENT", DynVal.fromInt32(@intCast(JsTypedView.elemSize(spec.kind))));
+                _ = self.setGlobal(spec.name, DynVal.fromGcRef(tc.fn_ref));
+            }
         }
 
         // Promise
@@ -1086,7 +1268,7 @@ pub const JsRuntime = struct {
                 .{ .name = "clz32", .id = 17 },
                 .{ .name = "fround", .id = 18 },
             };
-            for (ext_names) |en| {
+            inline for (ext_names) |en| {
                 if (JsNativeFn.alloc(&self.heap, NATIVE_MATH_EXT, DynVal.fromInt32(en.id))) |fnr| {
                     _ = self.setPropStr(math_ns, en.name, DynVal.fromGcRef(fnr));
                 }
@@ -1198,9 +1380,8 @@ pub const JsRuntime = struct {
                 _ = out.appendSlice(self.arena, b);
                 return;
             }
-            if (JsBigInt.value(&self.heap, ref)) |bi| {
-                var buf: [32]u8 = undefined;
-                _ = out.appendSlice(self.arena, formatI64Freestanding(bi, &buf));
+            if (JsBigInt.isBigInt(&self.heap, ref)) {
+                JsBigInt.formatRadix(&self.heap, self.arena, ref, 10, out);
                 return;
             }
             if (JsSymbol.symId(&self.heap, ref)) |sid| {
@@ -1376,6 +1557,9 @@ pub const JsRuntime = struct {
                         return std.mem.eql(u8, sa, sb);
                     }
                 }
+                if (JsBigInt.isBigInt(&self.heap, ra) and JsBigInt.isBigInt(&self.heap, rb)) {
+                    return JsBigInt.equals(&self.heap, ra, rb);
+                }
             }
         }
         return false;
@@ -1481,6 +1665,25 @@ pub const JsRuntime = struct {
 
         const ref = recv.asGcRef() orelse return false;
 
+        // BigInt methods: `.toString(radix?)`, `.valueOf()`
+        if (JsBigInt.isBigInt(&self.heap, ref)) {
+            if (std.mem.eql(u8, prop_name, "toString")) {
+                const rad: u32 = if (args.len >= 1 and args[0].bits != DynVal.undefined_val.bits)
+                    @intCast(@max(2, @min(36, @as(i32, @intFromFloat(self.toNumber(args[0]))))))
+                else
+                    10;
+                var sb: arena_mod.PalVec(u8) = .{};
+                defer sb.deinit(self.arena);
+                JsBigInt.formatRadix(&self.heap, self.arena, ref, rad, &sb);
+                out_val.* = self.makeString(sb.items);
+                return true;
+            }
+            if (std.mem.eql(u8, prop_name, "valueOf")) {
+                out_val.* = recv;
+                return true;
+            }
+        }
+
         // Function methods: `.call(thisArg, ...args)`, `.apply(thisArg, arr)`, `.bind(thisArg, ...args)`
         if (JsClosure.isClosure(&self.heap, ref) or JsNativeFn.isNativeFn(&self.heap, ref)) {
             if (std.mem.eql(u8, prop_name, "call")) {
@@ -1490,20 +1693,9 @@ pub const JsRuntime = struct {
             }
             if (std.mem.eql(u8, prop_name, "apply")) {
                 const this_a = if (args.len >= 1) args[0] else DynVal.undefined_val;
-                var unpacked: [64]DynVal = undefined;
-                var ulen: usize = 0;
-                if (args.len >= 2) {
-                    if (args[1].asGcRef()) |ar| {
-                        if (JsArray.isArray(&self.heap, ar)) {
-                            const n = @min(JsArray.length(&self.heap, ar), unpacked.len);
-                            for (0..n) |i| {
-                                unpacked[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
-                            }
-                            ulen = n;
-                        }
-                    }
-                }
-                return self.invokeCallable(recv, this_a, unpacked[0..ulen], out_val) == .completed;
+                var unpacked = if (args.len >= 2) self.unpackArrayArgs(args[1]) else UnpackedArgs{};
+                defer unpacked.deinit(self.arena);
+                return self.invokeCallable(recv, this_a, unpacked.slice(), out_val) == .completed;
             }
             if (std.mem.eql(u8, prop_name, "bind")) {
                 const bound_this = if (args.len >= 1) args[0] else DynVal.undefined_val;
@@ -1586,10 +1778,10 @@ pub const JsRuntime = struct {
 
         // String methods
         if (JsString.bytes(&self.heap, ref)) |s| {
-            if (std.mem.eql(u8, prop_name, "slice") or std.mem.eql(u8, prop_name, "substring")) {
+            if (std.mem.eql(u8, prop_name, "slice")) {
                 const len_i: i32 = @intCast(s.len);
-                var st: i32 = if (args.len >= 1) @intFromFloat(self.toNumber(args[0])) else 0;
-                var en: i32 = if (args.len >= 2) @intFromFloat(self.toNumber(args[1])) else len_i;
+                var st: i32 = if (args.len >= 1 and args[0].bits != DynVal.undefined_val.bits) @intFromFloat(self.toNumber(args[0])) else 0;
+                var en: i32 = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) @intFromFloat(self.toNumber(args[1])) else len_i;
                 if (st < 0) st = @max(0, len_i + st);
                 if (en < 0) en = @max(0, len_i + en);
                 const su: usize = @intCast(@min(@max(st, 0), len_i));
@@ -1597,11 +1789,31 @@ pub const JsRuntime = struct {
                 out_val.* = if (su >= eu) self.makeString("") else self.makeString(s[su..eu]);
                 return true;
             }
+            if (std.mem.eql(u8, prop_name, "substring")) {
+                const len_i: i32 = @intCast(s.len);
+                const st_f = if (args.len >= 1 and args[0].bits != DynVal.undefined_val.bits) self.toNumber(args[0]) else 0.0;
+                const en_f = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) self.toNumber(args[1]) else @as(f64, @floatFromInt(len_i));
+                var st: i32 = if (std.math.isNan(st_f)) 0 else @intFromFloat(@max(0.0, @min(@as(f64, @floatFromInt(len_i)), freestandingTrunc(st_f))));
+                var en: i32 = if (std.math.isNan(en_f)) 0 else @intFromFloat(@max(0.0, @min(@as(f64, @floatFromInt(len_i)), freestandingTrunc(en_f))));
+                if (st > en) {
+                    const tmp = st;
+                    st = en;
+                    en = tmp;
+                }
+                out_val.* = self.makeString(s[@intCast(st)..@intCast(en)]);
+                return true;
+            }
             if (std.mem.eql(u8, prop_name, "indexOf")) {
                 var needle_buf: arena_mod.PalVec(u8) = .{};
                 defer needle_buf.deinit(self.arena);
                 if (args.len >= 1) self.formatValue(args[0], &needle_buf);
-                const pos = std.mem.indexOf(u8, s, needle_buf.items);
+                const start_pos: usize = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) blk_p: {
+                    const pf = self.toNumber(args[1]);
+                    if (std.math.isNan(pf) or pf <= 0.0) break :blk_p 0;
+                    if (pf >= @as(f64, @floatFromInt(s.len))) break :blk_p s.len;
+                    break :blk_p @intFromFloat(freestandingTrunc(pf));
+                } else 0;
+                const pos = std.mem.indexOfPos(u8, s, start_pos, needle_buf.items);
                 out_val.* = DynVal.fromInt32(if (pos) |p| @intCast(p) else -1);
                 return true;
             }
@@ -1609,21 +1821,39 @@ pub const JsRuntime = struct {
                 var needle_buf: arena_mod.PalVec(u8) = .{};
                 defer needle_buf.deinit(self.arena);
                 if (args.len >= 1) self.formatValue(args[0], &needle_buf);
-                out_val.* = DynVal.fromBool(std.mem.indexOf(u8, s, needle_buf.items) != null);
+                const start_pos: usize = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) blk_p: {
+                    const pf = self.toNumber(args[1]);
+                    if (std.math.isNan(pf) or pf <= 0.0) break :blk_p 0;
+                    if (pf >= @as(f64, @floatFromInt(s.len))) break :blk_p s.len;
+                    break :blk_p @intFromFloat(freestandingTrunc(pf));
+                } else 0;
+                out_val.* = DynVal.fromBool(std.mem.indexOfPos(u8, s, start_pos, needle_buf.items) != null);
                 return true;
             }
             if (std.mem.eql(u8, prop_name, "startsWith")) {
                 var needle_buf: arena_mod.PalVec(u8) = .{};
                 defer needle_buf.deinit(self.arena);
                 if (args.len >= 1) self.formatValue(args[0], &needle_buf);
-                out_val.* = DynVal.fromBool(std.mem.startsWith(u8, s, needle_buf.items));
+                const start_pos: usize = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) blk_p: {
+                    const pf = self.toNumber(args[1]);
+                    if (std.math.isNan(pf) or pf <= 0.0) break :blk_p 0;
+                    if (pf >= @as(f64, @floatFromInt(s.len))) break :blk_p s.len;
+                    break :blk_p @intFromFloat(freestandingTrunc(pf));
+                } else 0;
+                out_val.* = DynVal.fromBool(std.mem.startsWith(u8, s[start_pos..], needle_buf.items));
                 return true;
             }
             if (std.mem.eql(u8, prop_name, "endsWith")) {
                 var needle_buf: arena_mod.PalVec(u8) = .{};
                 defer needle_buf.deinit(self.arena);
                 if (args.len >= 1) self.formatValue(args[0], &needle_buf);
-                out_val.* = DynVal.fromBool(std.mem.endsWith(u8, s, needle_buf.items));
+                const end_pos: usize = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) blk_p: {
+                    const pf = self.toNumber(args[1]);
+                    if (std.math.isNan(pf) or pf <= 0.0) break :blk_p 0;
+                    if (pf >= @as(f64, @floatFromInt(s.len))) break :blk_p s.len;
+                    break :blk_p @intFromFloat(freestandingTrunc(pf));
+                } else s.len;
+                out_val.* = DynVal.fromBool(std.mem.endsWith(u8, s[0..end_pos], needle_buf.items));
                 return true;
             }
             if (std.mem.eql(u8, prop_name, "trim")) {
@@ -1715,7 +1945,40 @@ pub const JsRuntime = struct {
                                     _ = self.invokeCallable(args[1], DynVal.undefined_val, cargs[0 .. nc + 2], &rres);
                                     self.formatValue(rres, &out_s);
                                 } else {
-                                    _ = out_s.appendSlice(self.arena, rep_buf.items);
+                                    // Expand $&, $$, $`, $', $1..$9 in replacement string
+                                    const rep = rep_buf.items;
+                                    var ri: usize = 0;
+                                    while (ri < rep.len) {
+                                        if (rep[ri] == '$' and ri + 1 < rep.len) {
+                                            const nc2 = rep[ri + 1];
+                                            if (nc2 == '$') {
+                                                _ = out_s.append(self.arena, '$');
+                                                ri += 2;
+                                                continue;
+                                            } else if (nc2 == '&') {
+                                                _ = out_s.appendSlice(self.arena, s[m.start..m.end]);
+                                                ri += 2;
+                                                continue;
+                                            } else if (nc2 == '`') {
+                                                _ = out_s.appendSlice(self.arena, s[0..m.start]);
+                                                ri += 2;
+                                                continue;
+                                            } else if (nc2 == '\'') {
+                                                _ = out_s.appendSlice(self.arena, s[m.end..]);
+                                                ri += 2;
+                                                continue;
+                                            } else if (nc2 >= '1' and nc2 <= '9') {
+                                                const gi: usize = nc2 - '0';
+                                                if (gi < m.cap_count and m.cap_valid[gi]) {
+                                                    _ = out_s.appendSlice(self.arena, s[m.cap_start[gi]..m.cap_end[gi]]);
+                                                }
+                                                ri += 2;
+                                                continue;
+                                            }
+                                        }
+                                        _ = out_s.append(self.arena, rep[ri]);
+                                        ri += 1;
+                                    }
                                 }
                                 pos = m.end;
                                 if (!global) {
@@ -1772,58 +2035,78 @@ pub const JsRuntime = struct {
             }
             if (std.mem.eql(u8, prop_name, "match")) {
                 if (args.len >= 1) {
+                    var pat_buf: arena_mod.PalVec(u8) = .{};
+                    defer pat_buf.deinit(self.arena);
+                    var pat: []const u8 = "";
+                    var flg: []const u8 = "";
                     if (args[0].asGcRef()) |sr| {
                         if (JsRegExp.isRegExp(&self.heap, sr)) {
-                            const pat = JsRegExp.patternBytes(&self.heap, sr) orelse "";
-                            const flg = JsRegExp.flagsBytes(&self.heap, sr) orelse "";
-                            if (std.mem.indexOfScalar(u8, flg, 'g') != null) {
-                                const arr = JsArray.alloc(&self.heap, 4) orelse return false;
-                                var pos: usize = 0;
-                                var any = false;
-                                while (pos <= s.len) {
-                                    if (regex_mod.exec(pat, flg, s, pos)) |m| {
-                                        any = true;
-                                        _ = JsArray.push(&self.heap, self.arena, arr, self.makeString(s[m.start..m.end]));
-                                        pos = if (m.end > pos) m.end else pos + 1;
-                                    } else break;
-                                }
-                                out_val.* = if (any) DynVal.fromGcRef(arr) else DynVal.null_val;
-                                return true;
-                            }
-                            if (regex_mod.exec(pat, flg, s, 0)) |m| {
-                                const arr = JsArray.alloc(&self.heap, @intCast(@max(m.cap_count, 2))) orelse return false;
-                                for (0..m.cap_count) |ci| {
-                                    if (m.cap_valid[ci]) {
-                                        _ = JsArray.push(&self.heap, self.arena, arr, self.makeString(s[m.cap_start[ci]..m.cap_end[ci]]));
-                                    } else {
-                                        _ = JsArray.push(&self.heap, self.arena, arr, DynVal.undefined_val);
-                                    }
-                                }
-                                out_val.* = DynVal.fromGcRef(arr);
-                                return true;
-                            }
-                            out_val.* = DynVal.null_val;
-                            return true;
+                            pat = JsRegExp.patternBytes(&self.heap, sr) orelse "";
+                            flg = JsRegExp.flagsBytes(&self.heap, sr) orelse "";
+                        } else {
+                            self.formatValue(args[0], &pat_buf);
+                            pat = pat_buf.items;
                         }
+                    } else if (args[0].bits != DynVal.undefined_val.bits) {
+                        self.formatValue(args[0], &pat_buf);
+                        pat = pat_buf.items;
                     }
+                    if (std.mem.indexOfScalar(u8, flg, 'g') != null) {
+                        const arr = JsArray.alloc(&self.heap, 4) orelse return false;
+                        var pos: usize = 0;
+                        var any = false;
+                        while (pos <= s.len) {
+                            if (regex_mod.exec(pat, flg, s, pos)) |m| {
+                                any = true;
+                                _ = JsArray.push(&self.heap, self.arena, arr, self.makeString(s[m.start..m.end]));
+                                pos = if (m.end > pos) m.end else pos + 1;
+                            } else break;
+                        }
+                        out_val.* = if (any) DynVal.fromGcRef(arr) else DynVal.null_val;
+                        return true;
+                    }
+                    if (regex_mod.exec(pat, flg, s, 0)) |m| {
+                        const arr = JsArray.alloc(&self.heap, @intCast(@max(m.cap_count, 2))) orelse return false;
+                        for (0..m.cap_count) |ci| {
+                            if (m.cap_valid[ci]) {
+                                _ = JsArray.push(&self.heap, self.arena, arr, self.makeString(s[m.cap_start[ci]..m.cap_end[ci]]));
+                            } else {
+                                _ = JsArray.push(&self.heap, self.arena, arr, DynVal.undefined_val);
+                            }
+                        }
+                        out_val.* = DynVal.fromGcRef(arr);
+                        return true;
+                    }
+                    out_val.* = DynVal.null_val;
+                    return true;
                 }
                 out_val.* = DynVal.null_val;
                 return true;
             }
             if (std.mem.eql(u8, prop_name, "search")) {
                 if (args.len >= 1) {
+                    var pat_buf: arena_mod.PalVec(u8) = .{};
+                    defer pat_buf.deinit(self.arena);
+                    var pat: []const u8 = "";
+                    var flg: []const u8 = "";
                     if (args[0].asGcRef()) |sr| {
                         if (JsRegExp.isRegExp(&self.heap, sr)) {
-                            const pat = JsRegExp.patternBytes(&self.heap, sr) orelse "";
-                            const flg = JsRegExp.flagsBytes(&self.heap, sr) orelse "";
-                            if (regex_mod.exec(pat, flg, s, 0)) |m| {
-                                out_val.* = DynVal.fromInt32(@intCast(m.start));
-                                return true;
-                            }
-                            out_val.* = DynVal.fromInt32(-1);
-                            return true;
+                            pat = JsRegExp.patternBytes(&self.heap, sr) orelse "";
+                            flg = JsRegExp.flagsBytes(&self.heap, sr) orelse "";
+                        } else {
+                            self.formatValue(args[0], &pat_buf);
+                            pat = pat_buf.items;
                         }
+                    } else if (args[0].bits != DynVal.undefined_val.bits) {
+                        self.formatValue(args[0], &pat_buf);
+                        pat = pat_buf.items;
                     }
+                    if (regex_mod.exec(pat, flg, s, 0)) |m| {
+                        out_val.* = DynVal.fromInt32(@intCast(m.start));
+                        return true;
+                    }
+                    out_val.* = DynVal.fromInt32(-1);
+                    return true;
                 }
                 out_val.* = DynVal.fromInt32(-1);
                 return true;
@@ -1832,7 +2115,13 @@ pub const JsRuntime = struct {
                 var needle_buf: arena_mod.PalVec(u8) = .{};
                 defer needle_buf.deinit(self.arena);
                 if (args.len >= 1) self.formatValue(args[0], &needle_buf);
-                const pos = std.mem.lastIndexOf(u8, s, needle_buf.items);
+                const max_pos: usize = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) blk_p: {
+                    const pf = self.toNumber(args[1]);
+                    if (std.math.isNan(pf)) break :blk_p s.len;
+                    const pi: i32 = @intFromFloat(@max(0.0, @min(@as(f64, @floatFromInt(s.len)), freestandingTrunc(pf))));
+                    break :blk_p @min(s.len, @as(usize, @intCast(pi)) + needle_buf.items.len);
+                } else s.len;
+                const pos = std.mem.lastIndexOf(u8, s[0..max_pos], needle_buf.items);
                 out_val.* = DynVal.fromInt32(if (pos) |p| @intCast(p) else -1);
                 return true;
             }
@@ -2030,21 +2319,36 @@ pub const JsRuntime = struct {
                     out_val.* = DynVal.undefined_val;
                     return true;
                 }
-                if (std.mem.eql(u8, prop_name, "getBigInt64") or std.mem.eql(u8, prop_name, "getBigUint64")) {
-                    const v: i64 = if (off + 8 <= b.len) (if (le) std.mem.readInt(i64, b[off..][0..8], .little) else std.mem.readInt(i64, b[off..][0..8], .big)) else 0;
+                if (std.mem.eql(u8, prop_name, "getBigInt64")) {
+                    if (off + 8 > b.len) {
+                        return self.throwError("RangeError", "Offset is outside the bounds of the DataView") == .completed;
+                    }
+                    const v: i64 = if (le) std.mem.readInt(i64, b[off..][0..8], .little) else std.mem.readInt(i64, b[off..][0..8], .big);
                     out_val.* = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, v) orelse return false);
                     return true;
                 }
+                if (std.mem.eql(u8, prop_name, "getBigUint64")) {
+                    if (off + 8 > b.len) {
+                        return self.throwError("RangeError", "Offset is outside the bounds of the DataView") == .completed;
+                    }
+                    const v: u64 = if (le) std.mem.readInt(u64, b[off..][0..8], .little) else std.mem.readInt(u64, b[off..][0..8], .big);
+                    out_val.* = DynVal.fromGcRef(JsBigInt.allocU64(&self.heap, v) orelse return false);
+                    return true;
+                }
                 if (std.mem.eql(u8, prop_name, "setBigInt64") or std.mem.eql(u8, prop_name, "setBigUint64")) {
-                    var v: i64 = 0;
+                    if (off + 8 > b.len) {
+                        return self.throwError("RangeError", "Offset is outside the bounds of the DataView") == .completed;
+                    }
+                    var v: u64 = 0;
                     if (args.len >= 2) {
                         if (args[1].asGcRef()) |br| {
-                            if (JsBigInt.value(&self.heap, br)) |bv| v = bv;
-                        } else v = @intFromFloat(self.toNumber(args[1]));
+                            if (JsBigInt.valueU64(&self.heap, br)) |bv| v = bv;
+                        } else {
+                            const iv: i64 = @intFromFloat(self.toNumber(args[1]));
+                            v = @bitCast(iv);
+                        }
                     }
-                    if (off + 8 <= b.len) {
-                        if (le) std.mem.writeInt(i64, b[off..][0..8], v, .little) else std.mem.writeInt(i64, b[off..][0..8], v, .big);
-                    }
+                    if (le) std.mem.writeInt(u64, b[off..][0..8], v, .little) else std.mem.writeInt(u64, b[off..][0..8], v, .big);
                     out_val.* = DynVal.undefined_val;
                     return true;
                 }
@@ -2382,7 +2686,7 @@ pub const JsRuntime = struct {
                 const v = if (args.len >= 2) args[1] else DynVal.undefined_val;
                 const len = JsArray.length(&self.heap, ka);
                 for (0..len) |i| {
-                    if (self.strictEquals(JsArray.getElem(&self.heap, ka, @intCast(i)), k)) {
+                    if (self.sameValueZero(JsArray.getElem(&self.heap, ka, @intCast(i)), k)) {
                         _ = JsArray.setElem(&self.heap, self.arena, va, @intCast(i), v);
                         out_val.* = recv;
                         return true;
@@ -2397,7 +2701,7 @@ pub const JsRuntime = struct {
                 const is_has = std.mem.eql(u8, prop_name, "has");
                 const len = JsArray.length(&self.heap, ka);
                 for (0..len) |i| {
-                    if (self.strictEquals(JsArray.getElem(&self.heap, ka, @intCast(i)), k)) {
+                    if (self.sameValueZero(JsArray.getElem(&self.heap, ka, @intCast(i)), k)) {
                         out_val.* = if (is_has) DynVal.true_val else JsArray.getElem(&self.heap, va, @intCast(i));
                         return true;
                     }
@@ -2462,7 +2766,7 @@ pub const JsRuntime = struct {
             if (std.mem.eql(u8, prop_name, "add")) {
                 const len = JsArray.length(&self.heap, va);
                 for (0..len) |i| {
-                    if (self.strictEquals(JsArray.getElem(&self.heap, va, @intCast(i)), k)) {
+                    if (self.sameValueZero(JsArray.getElem(&self.heap, va, @intCast(i)), k)) {
                         out_val.* = recv;
                         return true;
                     }
@@ -2474,7 +2778,7 @@ pub const JsRuntime = struct {
             if (std.mem.eql(u8, prop_name, "has")) {
                 const len = JsArray.length(&self.heap, va);
                 for (0..len) |i| {
-                    if (self.strictEquals(JsArray.getElem(&self.heap, va, @intCast(i)), k)) {
+                    if (self.sameValueZero(JsArray.getElem(&self.heap, va, @intCast(i)), k)) {
                         out_val.* = DynVal.true_val;
                         return true;
                     }
@@ -2485,7 +2789,7 @@ pub const JsRuntime = struct {
             if (std.mem.eql(u8, prop_name, "delete")) {
                 const len = JsArray.length(&self.heap, va);
                 for (0..len) |i| {
-                    if (self.strictEquals(JsArray.getElem(&self.heap, va, @intCast(i)), k)) {
+                    if (self.sameValueZero(JsArray.getElem(&self.heap, va, @intCast(i)), k)) {
                         var j = i;
                         while (j + 1 < len) : (j += 1) {
                             _ = JsArray.setElem(&self.heap, self.arena, va, @intCast(j), JsArray.getElem(&self.heap, va, @intCast(j + 1)));
@@ -2755,6 +3059,20 @@ pub const JsRuntime = struct {
         out_val: *DynVal,
     ) despatch.HostCallOutcome {
         const ref = callee.asGcRef() orelse return .trap;
+        if (JsProxy.isProxy(&self.heap, ref)) {
+            const target_v = JsProxy.target(&self.heap, ref);
+            const handler_v = JsProxy.handler(&self.heap, ref);
+            if (handler_v.asGcRef()) |hr| {
+                const trap_fn = self.getPropStr(hr, "apply");
+                if (trap_fn.isNonNullGcRef()) {
+                    const a_arr = JsArray.alloc(&self.heap, @intCast(@max(args.len, 2))) orelse return .trap;
+                    for (args) |av| _ = JsArray.push(&self.heap, self.arena, a_arr, av);
+                    const targs = [_]DynVal{ target_v, this_val, DynVal.fromGcRef(a_arr) };
+                    return self.invokeCallable(trap_fn, handler_v, &targs, out_val);
+                }
+            }
+            return self.invokeCallable(target_v, this_val, args, out_val);
+        }
         if (JsNativeFn.nativeId(&self.heap, ref)) |nid| {
             // Check bound `this_val` stored in slot[1] for Promise setters & bound fns.
             const eff_this = if (JsObject.slotSlice(&self.heap, ref)) |sl|
@@ -3002,13 +3320,26 @@ pub const JsRuntime = struct {
         }
     }
 
+    pub fn throwError(self: *JsRuntime, name: []const u8, msg: []const u8) despatch.HostCallOutcome {
+        const obj = JsObject.allocWithProto(&self.heap, 4, DynVal.fromGcRef(self.error_proto)) orelse return .trap;
+        _ = self.setPropStr(obj, "name", self.makeString(name));
+        _ = self.setPropStr(obj, "message", self.makeString(msg));
+        return self.throwException(DynVal.fromGcRef(obj));
+    }
+
     pub fn throwException(self: *JsRuntime, err_val: DynVal) despatch.HostCallOutcome {
         self.last_exception = err_val;
         self.has_exception = true;
-        if (self.try_stack.items.len > 0) {
-            if (self.active_fiber) |fiber| {
-                const h = self.try_stack.items[self.try_stack.items.len - 1];
-                self.try_stack.items.len -= 1;
+        if (self.active_fiber) |fiber| {
+            var idx: usize = self.try_stack.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const h = self.try_stack.items[idx];
+                if (h.fiber != fiber) continue;
+                // Remove entry `idx` from try_stack preserving order
+                const rem = self.try_stack.items.len - 1;
+                if (idx < rem) std.mem.copyForwards(TryHandler, self.try_stack.items[idx..rem], self.try_stack.items[idx + 1 ..]);
+                self.try_stack.items.len = rem;
                 while (fiber.call_depth > h.frame_depth) {
                     if (fiber.top_frame) |tf| {
                         if (tf.user_data != 0) {
@@ -3027,12 +3358,13 @@ pub const JsRuntime = struct {
                         return .completed;
                     }
                 }
+                break;
             }
         }
         return .trap;
     }
 
-    fn settlePromiseAndQueue(self: *JsRuntime, p_ref: GcRef, fulfilled: bool, val: DynVal) void {
+    pub fn settlePromiseAndQueue(self: *JsRuntime, p_ref: GcRef, fulfilled: bool, val: DynVal) void {
         const st = if (fulfilled) JsPromise.STATE_FULFILLED else JsPromise.STATE_REJECTED;
         if (JsPromise.settle(&self.heap, self.arena, p_ref, st, val)) {
             if (JsObject.slotSlice(&self.heap, p_ref)) |slots| {
@@ -3187,6 +3519,7 @@ pub const JsRuntime = struct {
             out_val.* = DynVal.undefined_val;
             return .completed;
         }
+        @setEvalBranchQuota(20000);
         switch (nid) {
             NATIVE_CONSOLE_LOG, NATIVE_CONSOLE_ERROR => {
                 var line: arena_mod.PalVec(u8) = .{};
@@ -3731,8 +4064,16 @@ pub const JsRuntime = struct {
                 return .completed;
             },
             NATIVE_PROMISE_RESOLVE, NATIVE_PROMISE_REJECT => {
-                const p_ref = JsPromise.alloc(&self.heap) orelse return .trap;
                 const v = if (args.len >= 1) args[0] else DynVal.undefined_val;
+                if (nid == NATIVE_PROMISE_RESOLVE) {
+                    if (v.asGcRef()) |vr| {
+                        if (JsPromise.isPromise(&self.heap, vr)) {
+                            out_val.* = v;
+                            return .completed;
+                        }
+                    }
+                }
+                const p_ref = JsPromise.alloc(&self.heap) orelse return .trap;
                 const st = if (nid == NATIVE_PROMISE_RESOLVE) JsPromise.STATE_FULFILLED else JsPromise.STATE_REJECTED;
                 _ = JsPromise.settle(&self.heap, self.arena, p_ref, st, v);
                 out_val.* = DynVal.fromGcRef(p_ref);
@@ -3760,46 +4101,7 @@ pub const JsRuntime = struct {
                 const thrown_val = self.last_exception;
                 self.has_exception = prev_exc;
                 self.last_exception = prev_exc_val;
-                if (threw) {
-                    self.settlePromiseAndQueue(next_p, false, thrown_val);
-                } else if (is_finally) {
-                    self.settlePromiseAndQueue(next_p, is_fulfill, val);
-                } else if (cb_out.asGcRef()) |cr| {
-                    if (JsPromise.isPromise(&self.heap, cr)) {
-                        const cst = JsPromise.state(&self.heap, cr);
-                        if (cst == JsPromise.STATE_FULFILLED) {
-                            self.settlePromiseAndQueue(next_p, true, JsPromise.value(&self.heap, cr));
-                        } else if (cst == JsPromise.STATE_REJECTED) {
-                            self.settlePromiseAndQueue(next_p, false, JsPromise.value(&self.heap, cr));
-                        } else {
-                            // Forward settlement of inner pending promise `cr` -> `next_p`.
-                            const f_i = JsArray.alloc(&self.heap, 4) orelse return .completed;
-                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.fromGcRef(next_p));
-                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.undefined_val);
-                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.true_val);
-                            _ = JsArray.push(&self.heap, self.arena, f_i, DynVal.false_val);
-                            const r_i = JsArray.alloc(&self.heap, 4) orelse return .completed;
-                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.fromGcRef(next_p));
-                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.undefined_val);
-                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.false_val);
-                            _ = JsArray.push(&self.heap, self.arena, r_i, DynVal.false_val);
-                            if (JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(f_i))) |fr| {
-                                if (JsObject.slotSlice(&self.heap, cr)) |sl| {
-                                    if (sl[2].asGcRef()) |fa| _ = JsArray.push(&self.heap, self.arena, fa, DynVal.fromGcRef(fr));
-                                }
-                            }
-                            if (JsNativeFn.alloc(&self.heap, NATIVE_PROMISE_REACT, DynVal.fromGcRef(r_i))) |rr| {
-                                if (JsObject.slotSlice(&self.heap, cr)) |sl| {
-                                    if (sl[3].asGcRef()) |ra| _ = JsArray.push(&self.heap, self.arena, ra, DynVal.fromGcRef(rr));
-                                }
-                            }
-                        }
-                    } else {
-                        self.settlePromiseAndQueue(next_p, true, cb_out);
-                    }
-                } else {
-                    self.settlePromiseAndQueue(next_p, true, cb_out);
-                }
+                self.finishPromiseReaction(next_p, is_fulfill, is_finally, val, threw, if (threw) thrown_val else cb_out);
                 out_val.* = DynVal.undefined_val;
                 return .completed;
             },
@@ -3824,6 +4126,38 @@ pub const JsRuntime = struct {
             },
             NATIVE_MAP_CTOR => {
                 const m = JsMap.alloc(&self.heap) orelse return .trap;
+                if (args.len >= 1) {
+                    if (args[0].asGcRef()) |ar| {
+                        if (JsArray.isArray(&self.heap, ar)) {
+                            if (JsMap.keysArr(&self.heap, m)) |ka| {
+                                if (JsMap.valsArr(&self.heap, m)) |va| {
+                                    const len = JsArray.length(&self.heap, ar);
+                                    for (0..len) |i| {
+                                        if (JsArray.getElem(&self.heap, ar, @intCast(i)).asGcRef()) |pr| {
+                                            if (JsArray.isArray(&self.heap, pr)) {
+                                                const k = JsArray.getElem(&self.heap, pr, 0);
+                                                const v = JsArray.getElem(&self.heap, pr, 1);
+                                                var updated = false;
+                                                const cl = JsArray.length(&self.heap, ka);
+                                                for (0..cl) |j| {
+                                                    if (self.sameValueZero(JsArray.getElem(&self.heap, ka, @intCast(j)), k)) {
+                                                        _ = JsArray.setElem(&self.heap, self.arena, va, @intCast(j), v);
+                                                        updated = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!updated) {
+                                                    _ = JsArray.push(&self.heap, self.arena, ka, k);
+                                                    _ = JsArray.push(&self.heap, self.arena, va, v);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 out_val.* = DynVal.fromGcRef(m);
                 return .completed;
             },
@@ -3839,7 +4173,7 @@ pub const JsRuntime = struct {
                                     var dup = false;
                                     const cur_len = JsArray.length(&self.heap, va);
                                     for (0..cur_len) |j| {
-                                        if (self.strictEquals(JsArray.getElem(&self.heap, va, @intCast(j)), el)) {
+                                        if (self.sameValueZero(JsArray.getElem(&self.heap, va, @intCast(j)), el)) {
                                             dup = true;
                                             break;
                                         }
@@ -3854,49 +4188,66 @@ pub const JsRuntime = struct {
                 return .completed;
             },
             NATIVE_UINT8ARRAY_CTOR => {
+                const kind: i32 = this_val.asInt32() orelse JsTypedView.KIND_UINT8;
+                const esz: u32 = JsTypedView.elemSize(kind);
                 if (args.len >= 1) {
                     if (args[0].asGcRef()) |r| {
                         if (JsBuffer.sliceMut(&self.heap, r)) |b| {
-                            // `new Uint8Array(arrayBuffer, byteOffset?, length?)` shares backing buffer!
+                            // `new TypedArray(arrayBuffer, byteOffset?, length?)` shares backing buffer!
                             const off: u32 = if (args.len >= 2 and args[1].bits != DynVal.undefined_val.bits) @intCast(@max(0, @as(i32, @intFromFloat(self.toNumber(args[1]))))) else 0;
-                            const max_len: u32 = if (off < b.len) @intCast(b.len - off) else 0;
-                            const vlen: u32 = if (args.len >= 3 and args[2].bits != DynVal.undefined_val.bits) @min(@as(u32, @intCast(@max(0, @as(i32, @intFromFloat(self.toNumber(args[2])))))), max_len) else max_len;
-                            if (args.len >= 2) {
-                                const tv = JsTypedView.alloc(&self.heap, r, off, vlen, JsTypedView.KIND_UINT8) orelse return .trap;
+                            const max_bytes: u32 = if (off < b.len) @intCast(b.len - off) else 0;
+                            const vbytes: u32 = if (args.len >= 3 and args[2].bits != DynVal.undefined_val.bits)
+                                @min(@as(u32, @intCast(@max(0, @as(i32, @intFromFloat(self.toNumber(args[2])))))) * esz, max_bytes)
+                            else
+                                (max_bytes / esz) * esz;
+                            if (args.len >= 2 or kind != JsTypedView.KIND_UINT8) {
+                                const tv = JsTypedView.alloc(&self.heap, r, off, vbytes, kind) orelse return .trap;
                                 out_val.* = DynVal.fromGcRef(tv);
                                 return .completed;
                             }
                             const nb = JsBuffer.fromBytes(&self.heap, b) orelse return .trap;
-                            const tv = JsTypedView.alloc(&self.heap, nb, 0, @intCast(b.len), JsTypedView.KIND_UINT8) orelse return .trap;
+                            const tv = JsTypedView.alloc(&self.heap, nb, 0, @intCast(b.len), kind) orelse return .trap;
                             out_val.* = DynVal.fromGcRef(tv);
                             return .completed;
                         }
                         if (JsTypedView.sliceMut(&self.heap, r)) |b| {
-                            const nb = JsBuffer.fromBytes(&self.heap, b) orelse return .trap;
-                            const tv = JsTypedView.alloc(&self.heap, nb, 0, @intCast(b.len), JsTypedView.KIND_UINT8) orelse return .trap;
+                            const src_kind = JsTypedView.viewKind(&self.heap, r);
+                            const src_esz: usize = JsTypedView.elemSize(src_kind);
+                            const count: u32 = @intCast(b.len / src_esz);
+                            const nb = JsBuffer.alloc(&self.heap, count * esz) orelse return .trap;
+                            const dst = JsBuffer.sliceMut(&self.heap, nb) orelse return .trap;
+                            if (src_kind == kind) {
+                                @memcpy(dst[0..b.len], b);
+                            } else {
+                                for (0..count) |i| {
+                                    const ev = self.readTypedElem(src_kind, b, i);
+                                    self.writeTypedElem(kind, dst, i, ev);
+                                }
+                            }
+                            const tv = JsTypedView.alloc(&self.heap, nb, 0, count * esz, kind) orelse return .trap;
                             out_val.* = DynVal.fromGcRef(tv);
                             return .completed;
                         }
                         if (JsArray.isArray(&self.heap, r)) {
                             const len = JsArray.length(&self.heap, r);
-                            const nb = JsBuffer.alloc(&self.heap, len) orelse return .trap;
+                            const nb = JsBuffer.alloc(&self.heap, len * esz) orelse return .trap;
                             const dst = JsBuffer.sliceMut(&self.heap, nb) orelse return .trap;
                             for (0..len) |i| {
-                                dst[i] = @truncate(@as(u32, @bitCast(@as(i32, @intFromFloat(self.toNumber(JsArray.getElem(&self.heap, r, @intCast(i))))))));
+                                self.writeTypedElem(kind, dst, i, JsArray.getElem(&self.heap, r, @intCast(i)));
                             }
-                            const tv = JsTypedView.alloc(&self.heap, nb, 0, len, JsTypedView.KIND_UINT8) orelse return .trap;
+                            const tv = JsTypedView.alloc(&self.heap, nb, 0, len * esz, kind) orelse return .trap;
                             out_val.* = DynVal.fromGcRef(tv);
                             return .completed;
                         }
                     }
                     const n: u32 = @intCast(@max(0, @as(i32, @intFromFloat(self.toNumber(args[0])))));
-                    const nb = JsBuffer.alloc(&self.heap, n) orelse return .trap;
-                    const tv = JsTypedView.alloc(&self.heap, nb, 0, n, JsTypedView.KIND_UINT8) orelse return .trap;
+                    const nb = JsBuffer.alloc(&self.heap, n * esz) orelse return .trap;
+                    const tv = JsTypedView.alloc(&self.heap, nb, 0, n * esz, kind) orelse return .trap;
                     out_val.* = DynVal.fromGcRef(tv);
                     return .completed;
                 }
                 const nb = JsBuffer.alloc(&self.heap, 0) orelse return .trap;
-                const tv = JsTypedView.alloc(&self.heap, nb, 0, 0, JsTypedView.KIND_UINT8) orelse return .trap;
+                const tv = JsTypedView.alloc(&self.heap, nb, 0, 0, kind) orelse return .trap;
                 out_val.* = DynVal.fromGcRef(tv);
                 return .completed;
             },
@@ -4291,30 +4642,52 @@ pub const JsRuntime = struct {
                 return .completed;
             },
             NATIVE_NUMBER_IS_INTEGER => {
+                const mode = this_val.asInt32() orelse 0; // 0=isInteger, 1=isSafeInteger, 2=isNaN
                 if (args.len < 1 or (args[0].asInt32() == null and args[0].asFloat() == null)) {
                     out_val.* = DynVal.false_val;
                     return .completed;
                 }
                 const x = self.toNumber(args[0]);
-                out_val.* = DynVal.fromBool(!std.math.isNan(x) and !std.math.isInf(x) and freestandingTrunc(x) == x);
+                if (mode == 2) {
+                    out_val.* = DynVal.fromBool(std.math.isNan(x));
+                } else if (mode == 1) {
+                    out_val.* = DynVal.fromBool(!std.math.isNan(x) and !std.math.isInf(x) and freestandingTrunc(x) == x and @abs(x) <= 9007199254740991.0);
+                } else {
+                    out_val.* = DynVal.fromBool(!std.math.isNan(x) and !std.math.isInf(x) and freestandingTrunc(x) == x);
+                }
                 return .completed;
             },
             NATIVE_BIGINT_CTOR => {
-                var v: i64 = 0;
                 if (args.len >= 1) {
-                    if (args[0].asInt32()) |iv| {
-                        v = iv;
-                    } else if (args[0].asFloat()) |fv| {
-                        v = @intFromFloat(freestandingTrunc(fv));
-                    } else if (args[0].asGcRef()) |r| {
-                        if (JsBigInt.value(&self.heap, r)) |bv| {
-                            v = bv;
-                        } else if (JsString.bytes(&self.heap, r)) |s| {
-                            v = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 0) catch 0;
+                    if (args[0].asGcRef()) |r| {
+                        if (JsBigInt.isBigInt(&self.heap, r)) {
+                            out_val.* = args[0];
+                            return .completed;
+                        }
+                        if (JsString.bytes(&self.heap, r)) |s| {
+                            const bi = JsBigInt.parseStr(&self.heap, self.arena, s) orelse return self.throwError("SyntaxError", "Cannot convert string to a BigInt");
+                            out_val.* = DynVal.fromGcRef(bi);
+                            return .completed;
                         }
                     }
+                    if (args[0].asInt32()) |iv| {
+                        out_val.* = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, iv) orelse return .trap);
+                        return .completed;
+                    }
+                    if (args[0].asFloat()) |fv| {
+                        out_val.* = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, @intFromFloat(freestandingTrunc(fv))) orelse return .trap);
+                        return .completed;
+                    }
                 }
-                out_val.* = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, v) orelse return .trap);
+                out_val.* = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, 0) orelse return .trap);
+                return .completed;
+            },
+            NATIVE_PROXY_CTOR => {
+                if (args.len < 2 or !args[0].isNonNullGcRef() or !args[1].isNonNullGcRef()) {
+                    return self.throwError("TypeError", "Cannot create proxy with a non-object as target or handler");
+                }
+                const pr = JsProxy.alloc(&self.heap, args[0], args[1]) orelse return .trap;
+                out_val.* = DynVal.fromGcRef(pr);
                 return .completed;
             },
             NATIVE_REGEXP_CTOR => {
@@ -4500,19 +4873,22 @@ pub const JsRuntime = struct {
                 const x = if (args.len >= 1) self.toNumber(args[0]) else std.math.nan(f64);
                 const y = if (args.len >= 2) self.toNumber(args[1]) else std.math.nan(f64);
                 const res: f64 = switch (id) {
-                    1 => freestandingSin(x),
-                    2 => freestandingCos(x),
-                    3 => freestandingTan(x),
+                    1 => freestandingSinCos(x).s,
+                    2 => freestandingSinCos(x).c,
+                    3 => blk_t: {
+                        const sc = freestandingSinCos(x);
+                        break :blk_t sc.s / sc.c;
+                    },
                     4 => std.math.asin(x),
                     5 => std.math.acos(x),
                     6 => std.math.atan(x),
                     7 => std.math.atan2(x, y),
                     8 => freestandingExp(x),
                     9 => std.math.expm1(x),
-                    10 => freestandingLog(x),
+                    10 => freestandingLn(x),
                     11 => std.math.log1p(x),
-                    12 => freestandingLog2(x),
-                    13 => freestandingLog10(x),
+                    12 => freestandingLn(x) * std.math.log2e,
+                    13 => freestandingLn(x) * std.math.log10e,
                     14 => std.math.cbrt(x),
                     15 => blk_h: {
                         var sum: f64 = 0.0;
@@ -4940,9 +5316,16 @@ pub const JsRuntime = struct {
         }
         if (JsTypedView.isTypedView(&self.heap, ref)) {
             if (JsObject.slotSlice(&self.heap, ref)) |slots| {
+                const kind = slots[3].asInt32() orelse JsTypedView.KIND_UINT8;
+                const esz: i32 = @intCast(JsTypedView.elemSize(kind));
                 if (std.mem.eql(u8, pname, "buffer")) return slots[0];
                 if (std.mem.eql(u8, pname, "byteOffset")) return slots[1];
-                if (std.mem.eql(u8, pname, "byteLength") or std.mem.eql(u8, pname, "length")) return slots[2];
+                if (std.mem.eql(u8, pname, "byteLength")) return slots[2];
+                if (std.mem.eql(u8, pname, "length")) {
+                    const blen = slots[2].asInt32() orelse 0;
+                    return DynVal.fromInt32(@divTrunc(blen, esz));
+                }
+                if (std.mem.eql(u8, pname, "BYTES_PER_ELEMENT")) return DynVal.fromInt32(esz);
             }
             if (JsTypedView.customProto(&self.heap, ref).asGcRef()) |cp| {
                 const v = JsObject.getProp(&self.heap, &self.shapes, cp, a);
@@ -4993,6 +5376,7 @@ pub const JsRuntime = struct {
     }
 
     pub fn handleHostCall(ctx: ?*anyopaque, op_raw: u16, raw_args: []const u64, out_raw: *u64) despatch.HostCallOutcome {
+        @setEvalBranchQuota(20000);
         const self: *JsRuntime = @ptrCast(@alignCast(ctx.?));
         const op: JsHostOp = @enumFromInt(op_raw);
         var out_val: DynVal = DynVal.undefined_val;
@@ -5065,7 +5449,20 @@ pub const JsRuntime = struct {
             },
             .get_prop => {
                 const a: atom_mod.Atom = @enumFromInt(dargs[1].asSymbol() orelse 0);
-                const ref = dargs[0].asGcRef() orelse return .completed;
+                var ref = dargs[0].asGcRef() orelse return .completed;
+                if (JsProxy.isProxy(&self.heap, ref)) {
+                    const target_v = JsProxy.target(&self.heap, ref);
+                    const handler_v = JsProxy.handler(&self.heap, ref);
+                    if (handler_v.asGcRef()) |hr| {
+                        const trap_fn = self.getPropStr(hr, "get");
+                        if (trap_fn.isNonNullGcRef()) {
+                            const kstr = self.makeString(self.atoms.slice(a) orelse "");
+                            const targs = [_]DynVal{ target_v, kstr, dargs[0] };
+                            return self.invokeCallable(trap_fn, handler_v, &targs, &out_val);
+                        }
+                    }
+                    ref = target_v.asGcRef() orelse return .completed;
+                }
                 const raw_v = self.getPropOnAny(ref, a);
                 if (raw_v.asGcRef()) |vr| {
                     if (JsAccessor.isAccessor(&self.heap, vr)) {
@@ -5082,7 +5479,24 @@ pub const JsRuntime = struct {
             },
             .set_prop => {
                 const a: atom_mod.Atom = @enumFromInt(dargs[1].asSymbol() orelse 0);
-                if (dargs[0].asGcRef()) |ref| {
+                if (dargs[0].asGcRef()) |ref_in| {
+                    var ref = ref_in;
+                    if (JsProxy.isProxy(&self.heap, ref)) {
+                        const target_v = JsProxy.target(&self.heap, ref);
+                        const handler_v = JsProxy.handler(&self.heap, ref);
+                        if (handler_v.asGcRef()) |hr| {
+                            const trap_fn = self.getPropStr(hr, "set");
+                            if (trap_fn.isNonNullGcRef()) {
+                                const kstr = self.makeString(self.atoms.slice(a) orelse "");
+                                const targs = [_]DynVal{ target_v, kstr, dargs[2], dargs[0] };
+                                var dummy: DynVal = DynVal.undefined_val;
+                                _ = self.invokeCallableSync(trap_fn, handler_v, &targs, &dummy);
+                                out_val = dargs[2];
+                                return .completed;
+                            }
+                        }
+                        ref = target_v.asGcRef() orelse return .completed;
+                    }
                     if (JsRegExp.isRegExp(&self.heap, ref)) {
                         const pname = self.atoms.slice(a) orelse "";
                         if (std.mem.eql(u8, pname, "lastIndex")) {
@@ -5122,10 +5536,35 @@ pub const JsRuntime = struct {
                 out_val = dargs[2];
             },
             .get_elem => {
-                const ref = dargs[0].asGcRef() orelse return .completed;
+                var ref = dargs[0].asGcRef() orelse return .completed;
+                if (JsProxy.isProxy(&self.heap, ref)) {
+                    const target_v = JsProxy.target(&self.heap, ref);
+                    const handler_v = JsProxy.handler(&self.heap, ref);
+                    if (handler_v.asGcRef()) |hr| {
+                        const trap_fn = self.getPropStr(hr, "get");
+                        if (trap_fn.isNonNullGcRef()) {
+                            var kbuf_p: arena_mod.PalVec(u8) = .{};
+                            defer kbuf_p.deinit(self.arena);
+                            self.formatValue(dargs[1], &kbuf_p);
+                            const targs = [_]DynVal{ target_v, self.makeString(kbuf_p.items), dargs[0] };
+                            return self.invokeCallable(trap_fn, handler_v, &targs, &out_val);
+                        }
+                    }
+                    ref = target_v.asGcRef() orelse return .completed;
+                }
                 if (JsArray.isArray(&self.heap, ref)) {
                     if (dargs[1].asInt32()) |idx| {
                         if (idx >= 0) out_val = JsArray.getElem(&self.heap, ref, @intCast(idx));
+                        return .completed;
+                    }
+                }
+                if (JsTypedView.isTypedView(&self.heap, ref)) {
+                    if (dargs[1].asInt32()) |idx| {
+                        if (idx >= 0) {
+                            if (JsTypedView.sliceMut(&self.heap, ref)) |b| {
+                                out_val = self.readTypedElem(JsTypedView.viewKind(&self.heap, ref), b, @intCast(idx));
+                            }
+                        }
                         return .completed;
                     }
                 }
@@ -5163,10 +5602,39 @@ pub const JsRuntime = struct {
                 }
             },
             .set_elem => {
-                const ref = dargs[0].asGcRef() orelse return .completed;
+                var ref = dargs[0].asGcRef() orelse return .completed;
+                if (JsProxy.isProxy(&self.heap, ref)) {
+                    const target_v = JsProxy.target(&self.heap, ref);
+                    const handler_v = JsProxy.handler(&self.heap, ref);
+                    if (handler_v.asGcRef()) |hr| {
+                        const trap_fn = self.getPropStr(hr, "set");
+                        if (trap_fn.isNonNullGcRef()) {
+                            var kbuf_p: arena_mod.PalVec(u8) = .{};
+                            defer kbuf_p.deinit(self.arena);
+                            self.formatValue(dargs[1], &kbuf_p);
+                            const targs = [_]DynVal{ target_v, self.makeString(kbuf_p.items), dargs[2], dargs[0] };
+                            var dummy: DynVal = DynVal.undefined_val;
+                            _ = self.invokeCallableSync(trap_fn, handler_v, &targs, &dummy);
+                            out_val = dargs[2];
+                            return .completed;
+                        }
+                    }
+                    ref = target_v.asGcRef() orelse return .completed;
+                }
                 if (JsArray.isArray(&self.heap, ref)) {
                     if (dargs[1].asInt32()) |idx| {
                         if (idx >= 0) _ = JsArray.setElem(&self.heap, self.arena, ref, @intCast(idx), dargs[2]);
+                        out_val = dargs[2];
+                        return .completed;
+                    }
+                }
+                if (JsTypedView.isTypedView(&self.heap, ref)) {
+                    if (dargs[1].asInt32()) |idx| {
+                        if (idx >= 0) {
+                            if (JsTypedView.sliceMut(&self.heap, ref)) |b| {
+                                self.writeTypedElem(JsTypedView.viewKind(&self.heap, ref), b, @intCast(idx), dargs[2]);
+                            }
+                        }
                         out_val = dargs[2];
                         return .completed;
                     }
@@ -5206,18 +5674,9 @@ pub const JsRuntime = struct {
                         if (std.mem.eql(u8, pname, "apply")) {
                             const margs = dargs[2..argc];
                             const this_a = if (margs.len >= 1) margs[0] else DynVal.undefined_val;
-                            var unpacked: [64]DynVal = undefined;
-                            var ulen: usize = 0;
-                            if (margs.len >= 2) {
-                                if (margs[1].asGcRef()) |ar| {
-                                    if (JsArray.isArray(&self.heap, ar)) {
-                                        const n = @min(JsArray.length(&self.heap, ar), unpacked.len);
-                                        for (0..n) |i| unpacked[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
-                                        ulen = n;
-                                    }
-                                }
-                            }
-                            return self.invokeCallable(recv, this_a, unpacked[0..ulen], &out_val);
+                            var unpacked = if (margs.len >= 2) self.unpackArrayArgs(margs[1]) else UnpackedArgs{};
+                            defer unpacked.deinit(self.arena);
+                            return self.invokeCallable(recv, this_a, unpacked.slice(), &out_val);
                         }
                     }
                     if (JsArray.isArray(&self.heap, rref) and !self.array_proto.isNull()) {
@@ -5343,10 +5802,38 @@ pub const JsRuntime = struct {
                     out_val = self.makeString(sb.items);
                     return .completed;
                 }
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        const rb = dargs[1].asGcRef() orelse return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        if (!JsBigInt.isBigInt(&self.heap, rb)) return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        out_val = DynVal.fromGcRef(JsBigInt.add(&self.heap, self.arena, ra, rb) orelse return .trap);
+                        return .completed;
+                    }
+                }
                 out_val = fromNumber(self.toNumber(dargs[0]) + self.toNumber(dargs[1]));
             },
-            .bin_sub => out_val = fromNumber(self.toNumber(dargs[0]) - self.toNumber(dargs[1])),
-            .bin_mul => out_val = fromNumber(self.toNumber(dargs[0]) * self.toNumber(dargs[1])),
+            .bin_sub => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        const rb = dargs[1].asGcRef() orelse return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        if (!JsBigInt.isBigInt(&self.heap, rb)) return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        out_val = DynVal.fromGcRef(JsBigInt.sub(&self.heap, self.arena, ra, rb) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = fromNumber(self.toNumber(dargs[0]) - self.toNumber(dargs[1]));
+            },
+            .bin_mul => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        const rb = dargs[1].asGcRef() orelse return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        if (!JsBigInt.isBigInt(&self.heap, rb)) return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        out_val = DynVal.fromGcRef(JsBigInt.mul(&self.heap, self.arena, ra, rb) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = fromNumber(self.toNumber(dargs[0]) * self.toNumber(dargs[1]));
+            },
             .bin_div => {
                 if (dargs[0].asGcRef()) |ra| {
                     if (JsBigInt.value(&self.heap, ra)) |ba| {
@@ -5367,15 +5854,76 @@ pub const JsRuntime = struct {
                 }
                 out_val = fromNumber(freestandingFmod(self.toNumber(dargs[0]), self.toNumber(dargs[1])));
             },
-            .bin_pow => out_val = fromNumber(freestandingPow(self.toNumber(dargs[0]), self.toNumber(dargs[1]))),
-            .bin_bit_and => out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) & @as(i32, @intFromFloat(self.toNumber(dargs[1])))),
-            .bin_bit_or => out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) | @as(i32, @intFromFloat(self.toNumber(dargs[1])))),
-            .bin_bit_xor => out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) ^ @as(i32, @intFromFloat(self.toNumber(dargs[1])))),
+            .bin_pow => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        const rb = dargs[1].asGcRef() orelse return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        if (!JsBigInt.isBigInt(&self.heap, rb)) return self.throwError("TypeError", "Cannot mix BigInt and other types");
+                        if (JsBigInt.isNeg(&self.heap, rb)) return self.throwError("RangeError", "Exponent must be positive");
+                        const exp_u = JsBigInt.valueU64(&self.heap, rb) orelse 0;
+                        out_val = DynVal.fromGcRef(JsBigInt.pow(&self.heap, self.arena, ra, exp_u) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = fromNumber(freestandingPow(self.toNumber(dargs[0]), self.toNumber(dargs[1])));
+            },
+            .bin_bit_and => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.value(&self.heap, ra)) |ba| {
+                        const bb: i64 = if (dargs[1].asGcRef()) |rb| (JsBigInt.value(&self.heap, rb) orelse 0) else 0;
+                        out_val = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, ba & bb) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) & @as(i32, @intFromFloat(self.toNumber(dargs[1]))));
+            },
+            .bin_bit_or => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.value(&self.heap, ra)) |ba| {
+                        const bb: i64 = if (dargs[1].asGcRef()) |rb| (JsBigInt.value(&self.heap, rb) orelse 0) else 0;
+                        out_val = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, ba | bb) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) | @as(i32, @intFromFloat(self.toNumber(dargs[1]))));
+            },
+            .bin_bit_xor => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.value(&self.heap, ra)) |ba| {
+                        const bb: i64 = if (dargs[1].asGcRef()) |rb| (JsBigInt.value(&self.heap, rb) orelse 0) else 0;
+                        out_val = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, ba ^ bb) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) ^ @as(i32, @intFromFloat(self.toNumber(dargs[1]))));
+            },
             .bin_shl => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        const bb: i64 = if (dargs[1].asGcRef()) |rb| (JsBigInt.value(&self.heap, rb) orelse 0) else 0;
+                        const res_r = if (bb >= 0)
+                            JsBigInt.shl(&self.heap, self.arena, ra, @intCast(@min(bb, 65536)))
+                        else
+                            JsBigInt.shr(&self.heap, self.arena, ra, @intCast(@min(-bb, 65536)));
+                        out_val = DynVal.fromGcRef(res_r orelse return .trap);
+                        return .completed;
+                    }
+                }
                 const sh: u5 = @truncate(@as(u32, @bitCast(@as(i32, @intFromFloat(self.toNumber(dargs[1]))))));
                 out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) << sh);
             },
             .bin_shr => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        const bb: i64 = if (dargs[1].asGcRef()) |rb| (JsBigInt.value(&self.heap, rb) orelse 0) else 0;
+                        const res_r = if (bb >= 0)
+                            JsBigInt.shr(&self.heap, self.arena, ra, @intCast(@min(bb, 65536)))
+                        else
+                            JsBigInt.shl(&self.heap, self.arena, ra, @intCast(@min(-bb, 65536)));
+                        out_val = DynVal.fromGcRef(res_r orelse return .trap);
+                        return .completed;
+                    }
+                }
                 const sh: u5 = @truncate(@as(u32, @bitCast(@as(i32, @intFromFloat(self.toNumber(dargs[1]))))));
                 out_val = DynVal.fromInt32(@as(i32, @intFromFloat(self.toNumber(dargs[0]))) >> sh);
             },
@@ -5408,6 +5956,7 @@ pub const JsRuntime = struct {
                 out_val = DynVal.fromBool(if (op == .cmp_eq) eq else !eq);
             },
             .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                @setEvalBranchQuota(10000);
                 const res = blk_cmp: {
                     const as = if (dargs[0].asGcRef()) |r| JsString.bytes(&self.heap, r) else null;
                     const bs = if (dargs[1].asGcRef()) |r| JsString.bytes(&self.heap, r) else null;
@@ -5421,8 +5970,20 @@ pub const JsRuntime = struct {
                             else => false,
                         };
                     }
-                    const an = self.toNumber(dargs[0]);
-                    const bn = self.toNumber(dargs[1]);
+                    const a_bi = if (dargs[0].asGcRef()) |r| (if (JsBigInt.isBigInt(&self.heap, r)) r else null) else null;
+                    const b_bi = if (dargs[1].asGcRef()) |r| (if (JsBigInt.isBigInt(&self.heap, r)) r else null) else null;
+                    if (a_bi != null and b_bi != null) {
+                        const ord = JsBigInt.cmp(&self.heap, a_bi.?, b_bi.?);
+                        break :blk_cmp switch (op) {
+                            .cmp_lt => ord == .lt,
+                            .cmp_le => ord != .gt,
+                            .cmp_gt => ord == .gt,
+                            .cmp_ge => ord != .lt,
+                            else => false,
+                        };
+                    }
+                    const an = if (a_bi) |r| @as(f64, @floatFromInt(JsBigInt.value(&self.heap, r) orelse 0)) else self.toNumber(dargs[0]);
+                    const bn = if (b_bi) |r| @as(f64, @floatFromInt(JsBigInt.value(&self.heap, r) orelse 0)) else self.toNumber(dargs[1]);
                     break :blk_cmp switch (op) {
                         .cmp_lt => an < bn,
                         .cmp_le => an <= bn,
@@ -5434,6 +5995,26 @@ pub const JsRuntime = struct {
                 out_val = DynVal.fromBool(res);
             },
             .op_in => {
+                if (dargs[1].asGcRef()) |pr| {
+                    if (JsProxy.isProxy(&self.heap, pr)) {
+                        const target_v = JsProxy.target(&self.heap, pr);
+                        const handler_v = JsProxy.handler(&self.heap, pr);
+                        if (handler_v.asGcRef()) |hr| {
+                            const trap_fn = self.getPropStr(hr, "has");
+                            if (trap_fn.isNonNullGcRef()) {
+                                var kbuf_p: arena_mod.PalVec(u8) = .{};
+                                defer kbuf_p.deinit(self.arena);
+                                self.formatValue(dargs[0], &kbuf_p);
+                                const targs = [_]DynVal{ target_v, self.makeString(kbuf_p.items) };
+                                var tres: DynVal = DynVal.false_val;
+                                _ = self.invokeCallableSync(trap_fn, handler_v, &targs, &tres);
+                                out_val = DynVal.fromBool(self.isTruthy(tres));
+                                return .completed;
+                            }
+                        }
+                        dargs[1] = target_v;
+                    }
+                }
                 const found = if (dargs[1].asGcRef()) |ref| blk: {
                     if (JsArray.isArray(&self.heap, ref)) {
                         if (dargs[0].asInt32()) |idx| {
@@ -5512,10 +6093,26 @@ pub const JsRuntime = struct {
                 }
                 out_val = DynVal.fromBool(match);
             },
-            .un_neg => out_val = fromNumber(-self.toNumber(dargs[0])),
+            .un_neg => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.isBigInt(&self.heap, ra)) {
+                        out_val = DynVal.fromGcRef(JsBigInt.negate(&self.heap, self.arena, ra) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = fromNumber(-self.toNumber(dargs[0]));
+            },
             .un_pos => out_val = fromNumber(self.toNumber(dargs[0])),
             .un_not => out_val = DynVal.fromBool(!self.isTruthy(dargs[0])),
-            .un_bitnot => out_val = DynVal.fromInt32(~@as(i32, @intFromFloat(self.toNumber(dargs[0])))),
+            .un_bitnot => {
+                if (dargs[0].asGcRef()) |ra| {
+                    if (JsBigInt.value(&self.heap, ra)) |ba| {
+                        out_val = DynVal.fromGcRef(JsBigInt.alloc(&self.heap, ~ba) orelse return .trap);
+                        return .completed;
+                    }
+                }
+                out_val = DynVal.fromInt32(~@as(i32, @intFromFloat(self.toNumber(dargs[0]))));
+            },
             .un_typeof => {
                 const ty_s: []const u8 = if (dargs[0].bits == DynVal.undefined_val.bits)
                     "undefined"
@@ -5548,7 +6145,26 @@ pub const JsRuntime = struct {
             },
             .delete_prop => {
                 const a: atom_mod.Atom = @enumFromInt(dargs[1].asSymbol() orelse 0);
-                if (dargs[0].asGcRef()) |ref| {
+                if (dargs[0].asGcRef()) |ref_in| {
+                    var ref = ref_in;
+                    if (JsProxy.isProxy(&self.heap, ref)) {
+                        const target_v = JsProxy.target(&self.heap, ref);
+                        const handler_v = JsProxy.handler(&self.heap, ref);
+                        if (handler_v.asGcRef()) |hr| {
+                            const trap_fn = self.getPropStr(hr, "deleteProperty");
+                            if (trap_fn.isNonNullGcRef()) {
+                                const targs = [_]DynVal{ target_v, self.makeString(self.atoms.slice(a) orelse "") };
+                                var tres: DynVal = DynVal.true_val;
+                                _ = self.invokeCallableSync(trap_fn, handler_v, &targs, &tres);
+                                out_val = DynVal.fromBool(self.isTruthy(tres));
+                                return .completed;
+                            }
+                        }
+                        ref = target_v.asGcRef() orelse {
+                            out_val = DynVal.true_val;
+                            return .completed;
+                        };
+                    }
                     _ = JsObject.deleteOwnProp(&self.heap, &self.shapes, ref, a);
                 }
                 out_val = DynVal.true_val;
@@ -5611,13 +6227,23 @@ pub const JsRuntime = struct {
                 const cblk: u32 = @intCast(dargs[0].asInt32() orelse 0);
                 const depth: u32 = if (self.active_fiber) |f| f.call_depth else 0;
                 _ = self.try_stack.append(self.arena, .{
+                    .fiber = self.active_fiber,
                     .frame_depth = depth,
                     .catch_blk_idx = cblk,
                     .saved_env = self.cur_env,
                 });
             },
             .try_pop => {
-                if (self.try_stack.items.len > 0) self.try_stack.items.len -= 1;
+                var idx: usize = self.try_stack.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    if (self.try_stack.items[idx].fiber == self.active_fiber) {
+                        const rem = self.try_stack.items.len - 1;
+                        if (idx < rem) std.mem.copyForwards(TryHandler, self.try_stack.items[idx..rem], self.try_stack.items[idx + 1 ..]);
+                        self.try_stack.items.len = rem;
+                        break;
+                    }
+                }
             },
             .catch_take => {
                 out_val = self.last_exception;
@@ -5752,71 +6378,50 @@ pub const JsRuntime = struct {
             },
             .call_val_spread => {
                 // args: [callee, this_val, args_array]
-                var unpacked: [64]DynVal = undefined;
-                var ulen: usize = 0;
-                if (dargs[2].asGcRef()) |ar| {
-                    if (JsArray.isArray(&self.heap, ar)) {
-                        const n = @min(JsArray.length(&self.heap, ar), unpacked.len);
-                        for (0..n) |i| unpacked[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
-                        ulen = n;
-                    }
-                }
-                return self.invokeCallable(dargs[0], dargs[1], unpacked[0..ulen], &out_val);
+                var unpacked = self.unpackArrayArgs(dargs[2]);
+                defer unpacked.deinit(self.arena);
+                return self.invokeCallable(dargs[0], dargs[1], unpacked.slice(), &out_val);
             },
             .call_method_spread => {
                 // args: [recv, prop_atom_sym, args_array]
                 const recv = dargs[0];
                 const a: atom_mod.Atom = @enumFromInt(dargs[1].asSymbol() orelse 0);
                 const pname = self.atoms.slice(a) orelse "";
-                var unpacked: [64]DynVal = undefined;
-                var ulen: usize = 0;
-                if (dargs[2].asGcRef()) |ar| {
-                    if (JsArray.isArray(&self.heap, ar)) {
-                        const n = @min(JsArray.length(&self.heap, ar), unpacked.len);
-                        for (0..n) |i| unpacked[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
-                        ulen = n;
-                    }
-                }
+                var unpacked = self.unpackArrayArgs(dargs[2]);
+                defer unpacked.deinit(self.arena);
                 if (recv.asGcRef()) |rref| {
                     if (JsArray.isArray(&self.heap, rref) and !self.array_proto.isNull()) {
                         const proto_fn = self.getPropStr(self.array_proto, pname);
                         if (proto_fn.isNonNullGcRef()) {
-                            return self.invokeCallable(proto_fn, recv, unpacked[0..ulen], &out_val);
+                            return self.invokeCallable(proto_fn, recv, unpacked.slice(), &out_val);
                         }
                     } else if (JsMap.isMap(&self.heap, rref) and !self.map_proto.isNull()) {
                         const proto_fn = self.getPropStr(self.map_proto, pname);
                         if (proto_fn.isNonNullGcRef()) {
-                            return self.invokeCallable(proto_fn, recv, unpacked[0..ulen], &out_val);
+                            return self.invokeCallable(proto_fn, recv, unpacked.slice(), &out_val);
                         }
                     } else if (JsSet.isSet(&self.heap, rref) and !self.set_proto.isNull()) {
                         const proto_fn = self.getPropStr(self.set_proto, pname);
                         if (proto_fn.isNonNullGcRef()) {
-                            return self.invokeCallable(proto_fn, recv, unpacked[0..ulen], &out_val);
+                            return self.invokeCallable(proto_fn, recv, unpacked.slice(), &out_val);
                         }
                     }
                 }
-                if (self.callBuiltinMethod(recv, pname, unpacked[0..ulen], &out_val)) {
+                if (self.callBuiltinMethod(recv, pname, unpacked.slice(), &out_val)) {
                     return .completed;
                 }
                 const ref = recv.asGcRef() orelse return .trap;
                 const callee = self.getPropOnAny(ref, a);
-                return self.invokeCallable(callee, recv, unpacked[0..ulen], &out_val);
+                return self.invokeCallable(callee, recv, unpacked.slice(), &out_val);
             },
             .new_val_spread => {
                 // args: [ctor, args_array]
-                var unpacked: [64]DynVal = undefined;
-                var ulen: usize = 0;
-                if (dargs[1].asGcRef()) |ar| {
-                    if (JsArray.isArray(&self.heap, ar)) {
-                        const n = @min(JsArray.length(&self.heap, ar), unpacked.len);
-                        for (0..n) |i| unpacked[i] = JsArray.getElem(&self.heap, ar, @intCast(i));
-                        ulen = n;
-                    }
-                }
+                var unpacked = self.unpackArrayArgs(dargs[1]);
+                defer unpacked.deinit(self.arena);
                 const ctor = dargs[0];
                 if (ctor.asGcRef()) |cref| {
                     if (JsNativeFn.isNativeFn(&self.heap, cref)) {
-                        return self.invokeCallable(ctor, DynVal.undefined_val, unpacked[0..ulen], &out_val);
+                        return self.invokeCallable(ctor, DynVal.undefined_val, unpacked.slice(), &out_val);
                     }
                     const proto = JsClosure.protoObj(&self.heap, cref);
                     if (JsClosure.funcId(&self.heap, cref)) |fid| {
@@ -5825,7 +6430,7 @@ pub const JsRuntime = struct {
                             if (sup.isNonNullGcRef()) {
                                 var sres: DynVal = DynVal.undefined_val;
                                 const instance = JsObject.allocWithProto(&self.heap, 8, proto) orelse return .trap;
-                                const st = self.invokeCallableSync(sup, DynVal.fromGcRef(instance), unpacked[0..ulen], &sres);
+                                const st = self.invokeCallableSync(sup, DynVal.fromGcRef(instance), unpacked.slice(), &sres);
                                 if (st != .completed) return st;
                                 if (sres.asGcRef()) |sr| {
                                     if (JsTypedView.isTypedView(&self.heap, sr)) {
@@ -5843,7 +6448,7 @@ pub const JsRuntime = struct {
                     }
                     const instance = JsObject.allocWithProto(&self.heap, 8, proto) orelse return .trap;
                     var ret_v: DynVal = DynVal.undefined_val;
-                    const st = self.invokeCallable(ctor, DynVal.fromGcRef(instance), unpacked[0..ulen], &ret_v);
+                    const st = self.invokeCallable(ctor, DynVal.fromGcRef(instance), unpacked.slice(), &ret_v);
                     if (st == .pushed_frame) {
                         if (self.active_fiber) |fiber| {
                             if (fiber.top_frame) |tf| {
@@ -5901,6 +6506,19 @@ pub const JsRuntime = struct {
                 out_val = dargs[0];
             },
             .set_class_static => {
+                if (argc >= 3) {
+                    if (dargs[0].asGcRef()) |ctor_r| {
+                        const ka: atom_mod.Atom = if (dargs[1].asSymbol()) |s|
+                            @enumFromInt(s)
+                        else blk_sk: {
+                            var kbuf: arena_mod.PalVec(u8) = .{};
+                            defer kbuf.deinit(self.arena);
+                            self.formatValue(dargs[1], &kbuf);
+                            break :blk_sk self.atoms.intern(kbuf.items) orelse return .trap;
+                        };
+                        _ = self.setPropOnAny(ctor_r, ka, dargs[2]);
+                    }
+                }
                 out_val = dargs[0];
             },
             .super_call => {

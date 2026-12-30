@@ -138,6 +138,7 @@ const PendingIoKind = enum(u8) {
     utimes_op,
     fstat_fd_op,
     child_spawn_sync,
+    child_sync_write_in,
     child_sync_read_out,
     child_sync_read_err,
     child_sync_wait,
@@ -151,17 +152,29 @@ const ChildSlot = struct {
     exited: bool = false,
 };
 
+const FdSlot = struct {
+    handle: u64 = 0,
+    path: ?[]u8 = null,
+};
+
+const SocketSlot = struct {
+    handle: u64 = 0,
+    bound_port: u32 = 0,
+};
+
 const PendingIo = struct {
     kind: PendingIoKind = .none,
     ov: pal_abi.Overlapped = .{},
     spawn_ov: pal_abi.ProcessSpawnOverlapped = .{},
     file_h: u64 = 0,
+    child_in_h: u64 = 0,
     child_out_h: u64 = 0,
     child_err_h: u64 = 0,
     path_buf: arena_mod.PalVec(u8) = .{},
     path2_buf: arena_mod.PalVec(u8) = .{},
     data_buf: arena_mod.PalVec(u8) = .{},
     err_buf: arena_mod.PalVec(u8) = .{},
+    in_buf: arena_mod.PalVec(u8) = .{},
     chunk: [8192]u8 = undefined,
     stat_out: pal_abi.AbiStat = .{},
     write_off: usize = 0,
@@ -185,6 +198,7 @@ const AsyncOpKind = enum(u8) {
     fs_open,
     fs_read_fd,
     fs_write_fd,
+    fs_watch_read,
     net_lookup,
     net_open,
     net_accept,
@@ -297,7 +311,9 @@ const ESM_BOOTSTRAP_JS =
     \\      const keyBuf = opts.key ? (Buffer.isBuffer(opts.key) ? opts.key : Buffer.from(String(opts.key))) : Buffer.alloc(0);
     \\      const srv = new EventEmitter();
     \\      srv._sockId = 0;
+    \\      srv._addr = null;
     \\      srv.listening = false;
+    \\      srv.address = function() { return srv._addr; };
     \\      if (typeof secureListener === 'function') srv.on('secureConnection', secureListener);
     \\      srv.listen = function(port, host, cb) {
     \\        if (typeof port === 'object') { cb = host; host = port.host || '127.0.0.1'; port = port.port || 0; }
@@ -306,6 +322,8 @@ const ESM_BOOTSTRAP_JS =
     \\        if (typeof cb === 'function') srv.once('listening', cb);
     \\        __rusticated.net.listen(String(host), Number(port)).then((lid) => {
     \\          srv._sockId = lid;
+    \\          const boundPort = (__rusticated.net.port && __rusticated.net.port(lid)) || Number(port);
+    \\          srv._addr = { address: host, family: host.includes(':') ? 'IPv6' : 'IPv4', port: boundPort };
     \\          srv.listening = true;
     \\          srv.emit('listening');
     \\          const acceptNext = () => {
@@ -342,8 +360,8 @@ const ESM_BOOTSTRAP_JS =
     \\    httpsMod.createServer = function(opts, reqListener) {
     \\      if (typeof opts === 'function') { reqListener = opts; opts = {}; }
     \\      const srv = tlsMod.createServer(opts, (tsock) => {
-    \\        if (httpMod && httpMod._handleSocket) {
-    \\          httpMod._handleSocket(srv, tsock, reqListener);
+    \\        if (httpMod && httpMod._attachServerSocket) {
+    \\          httpMod._attachServerSocket(srv, tsock, reqListener);
     \\        } else {
     \\          srv.emit('connection', tsock);
     \\        }
@@ -545,17 +563,6 @@ const ESM_BOOTSTRAP_JS =
     \\      }
     \\    }
     \\    if (typeof console !== 'undefined') {
-    \\      const fmtArgs = (args) => {
-    \\        const out = [];
-    \\        const c = !!(typeof process !== 'undefined' && process.stdout && process.stdout.isTTY);
-    \\        for (let i = 0; i < args.length; i++) {
-    \\          const a = args[i];
-    \\          out.push(typeof a === 'string' ? a : __inspect(a, { colors: c, depth: 2 }));
-    \\        }
-    \\        return out.join(' ');
-    \\      };
-    \\      console.log = (...args) => __rusticated.process.stdoutWrite(fmtArgs(args) + '\n');
-    \\      console.info = console.log;
     \\      console.dir = (obj, opts) => {
     \\        const c = !!(typeof process !== 'undefined' && process.stdout && process.stdout.isTTY);
     \\        const o = Object.assign({ colors: c, depth: 2 }, opts || {});
@@ -572,6 +579,12 @@ pub const NodeGuest = struct {
     rt: js_runtime.JsRuntime,
     phase: GuestPhase = .uninit,
     return_phase: GuestPhase = .draining_timers,
+    pending_react: ?struct {
+        next_p: GcRef,
+        is_fulfill: bool,
+        is_finally: bool,
+        orig_val: DynVal,
+    } = null,
     repl_eval_active: bool = false,
     exit_code: i32 = 0,
     exited: bool = false,
@@ -618,10 +631,10 @@ pub const NodeGuest = struct {
     immediates: arena_mod.PalVec(*PendingTimer) = .{},
     timers: arena_mod.PalVec(*PendingTimer) = .{},
     next_timer_id: u32 = 1,
-    fds: [64]u64 = @splat(0),
-    sockets: [64]u64 = @splat(0),
-    tls_conns: [32]?*tls_host.TlsClientConn = @splat(null),
-    children: [32]ChildSlot = @splat(.{}),
+    fds: arena_mod.PalVec(FdSlot) = .{},
+    sockets: arena_mod.PalVec(SocketSlot) = .{},
+    tls_conns: arena_mod.PalVec(?*tls_host.TlsClientConn) = .{},
+    children: arena_mod.PalVec(ChildSlot) = .{},
     start_time_ns: u64 = 0,
 
     // Native binding IDs (>= 100)
@@ -671,6 +684,15 @@ pub const NodeGuest = struct {
     const NID_CRYPTO_AES_GCM_ENC: u32 = 146;
     const NID_CRYPTO_AES_GCM_DEC: u32 = 147;
     const NID_CRYPTO_TIMING_SAFE_EQ: u32 = 148;
+    const NID_CRYPTO_HKDF: u32 = 149;
+    const NID_CRYPTO_AES_CTR: u32 = 230;
+    const NID_CRYPTO_AES_CBC_ENC: u32 = 231;
+    const NID_CRYPTO_AES_CBC_DEC: u32 = 232;
+    const NID_CRYPTO_CHACHA_ENC: u32 = 233;
+    const NID_CRYPTO_CHACHA_DEC: u32 = 234;
+    const NID_CRYPTO_ED25519_KEYPAIR: u32 = 235;
+    const NID_CRYPTO_ED25519_SIGN: u32 = 236;
+    const NID_CRYPTO_ED25519_VERIFY: u32 = 237;
 
     const NID_FS_OPEN_SYNC: u32 = 150;
     const NID_FS_CLOSE_SYNC: u32 = 151;
@@ -732,6 +754,7 @@ pub const NodeGuest = struct {
     const NID_NET_READ: u32 = 214;
     const NID_NET_WRITE: u32 = 215;
     const NID_NET_CLOSE: u32 = 216;
+    const NID_NET_PORT: u32 = 217;
     const NID_TLS_CONNECT: u32 = 220;
     const NID_TLS_UPGRADE: u32 = 221;
     const NID_TLS_READ: u32 = 222;
@@ -988,18 +1011,29 @@ pub const NodeGuest = struct {
             self.free_timers = nxt;
         }
         self.ov_builtins.deinit(self.arena);
-        for (&self.tls_conns) |*slot| {
+        for (self.fds.items) |*slot| {
+            if (slot.path) |p| {
+                self.arena.freeSlice(p);
+                slot.path = null;
+            }
+        }
+        self.fds.deinit(self.arena);
+        self.sockets.deinit(self.arena);
+        for (self.tls_conns.items) |*slot| {
             if (slot.*) |tc| {
                 tc.deinit(self.arena);
                 self.arena.destroy(tc);
                 slot.* = null;
             }
         }
+        self.tls_conns.deinit(self.arena);
+        self.children.deinit(self.arena);
         self.next_ticks.deinit(self.arena);
         self.pending_io.path_buf.deinit(self.arena);
         self.pending_io.path2_buf.deinit(self.arena);
         self.pending_io.data_buf.deinit(self.arena);
         self.pending_io.err_buf.deinit(self.arena);
+        self.pending_io.in_buf.deinit(self.arena);
         self.script_path.deinit(self.arena);
         self.script_src.deinit(self.arena);
         self.repl_line.deinit(self.arena);
@@ -1009,6 +1043,89 @@ pub const NodeGuest = struct {
         self.fiber.deinit(self.arena);
         self.rt.deinit();
         self.arena.destroy(self);
+    }
+
+    fn allocFdSlot(self: *NodeGuest, host_h: u64, path: []const u8) ?usize {
+        while (self.fds.items.len < 3) {
+            if (!self.fds.append(self.arena, .{})) return null;
+        }
+        var fd_idx: usize = 3;
+        while (fd_idx < self.fds.items.len and self.fds.items[fd_idx].handle != 0) : (fd_idx += 1) {}
+        if (fd_idx >= self.fds.items.len) {
+            if (!self.fds.append(self.arena, .{})) return null;
+        }
+        const slot = &self.fds.items[fd_idx];
+        if (slot.path) |old| {
+            self.arena.freeSlice(old);
+            slot.path = null;
+        }
+        slot.handle = host_h;
+        if (path.len > 0) {
+            if (self.arena.allocSlice(u8, path.len)) |pcopy| {
+                @memcpy(pcopy, path);
+                slot.path = pcopy;
+            }
+        }
+        return fd_idx;
+    }
+
+    inline fn getFdSlot(self: *NodeGuest, fd: usize) ?*FdSlot {
+        if (fd < 3 or fd >= self.fds.items.len or self.fds.items[fd].handle == 0) return null;
+        return &self.fds.items[fd];
+    }
+
+    fn allocSocketSlot(self: *NodeGuest, host_h: u64, bound_port: u32) ?usize {
+        if (self.sockets.items.len == 0) {
+            if (!self.sockets.append(self.arena, .{})) return null;
+        }
+        var sid: usize = 1;
+        while (sid < self.sockets.items.len and self.sockets.items[sid].handle != 0) : (sid += 1) {}
+        if (sid >= self.sockets.items.len) {
+            if (!self.sockets.append(self.arena, .{})) return null;
+        }
+        self.sockets.items[sid] = .{ .handle = host_h, .bound_port = bound_port };
+        return sid;
+    }
+
+    inline fn getSocketSlot(self: *NodeGuest, sid: usize) ?*SocketSlot {
+        if (sid == 0 or sid >= self.sockets.items.len or self.sockets.items[sid].handle == 0) return null;
+        return &self.sockets.items[sid];
+    }
+
+    fn allocTlsSlot(self: *NodeGuest, tc: *tls_host.TlsClientConn) ?usize {
+        if (self.tls_conns.items.len == 0) {
+            if (!self.tls_conns.append(self.arena, null)) return null;
+        }
+        var tid: usize = 1;
+        while (tid < self.tls_conns.items.len and self.tls_conns.items[tid] != null) : (tid += 1) {}
+        if (tid >= self.tls_conns.items.len) {
+            if (!self.tls_conns.append(self.arena, null)) return null;
+        }
+        self.tls_conns.items[tid] = tc;
+        return tid;
+    }
+
+    inline fn getTlsConn(self: *NodeGuest, tid: usize) ?*tls_host.TlsClientConn {
+        if (tid == 0 or tid >= self.tls_conns.items.len) return null;
+        return self.tls_conns.items[tid];
+    }
+
+    fn allocChildSlot(self: *NodeGuest, slot: ChildSlot) ?usize {
+        if (self.children.items.len == 0) {
+            if (!self.children.append(self.arena, .{})) return null;
+        }
+        var cid: usize = 1;
+        while (cid < self.children.items.len and (self.children.items[cid].child_h != 0 or self.children.items[cid].out_h != 0 or self.children.items[cid].err_h != 0)) : (cid += 1) {}
+        if (cid >= self.children.items.len) {
+            if (!self.children.append(self.arena, .{})) return null;
+        }
+        self.children.items[cid] = slot;
+        return cid;
+    }
+
+    inline fn getChildSlot(self: *NodeGuest, cid: usize) ?*ChildSlot {
+        if (cid == 0 or cid >= self.children.items.len) return null;
+        return &self.children.items[cid];
     }
 
     fn isStdinTty(self: *const NodeGuest) bool {
@@ -1424,11 +1541,51 @@ pub const NodeGuest = struct {
         rt.formatValue(arg, &sbuf);
         const s = sbuf.items;
         if (std.mem.eql(u8, s, "w")) return 1 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_TRUNC;
-        if (std.mem.eql(u8, s, "w+") or std.mem.eql(u8, s, "wx+")) return 2 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_TRUNC;
+        if (std.mem.eql(u8, s, "wx") or std.mem.eql(u8, s, "xw")) return 1 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_EXCL | pal_abi.OPEN_FLAG_TRUNC;
+        if (std.mem.eql(u8, s, "w+")) return 2 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_TRUNC;
+        if (std.mem.eql(u8, s, "wx+") or std.mem.eql(u8, s, "xw+")) return 2 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_EXCL | pal_abi.OPEN_FLAG_TRUNC;
         if (std.mem.eql(u8, s, "a")) return 1 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_APPEND;
+        if (std.mem.eql(u8, s, "ax") or std.mem.eql(u8, s, "xa")) return 1 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_EXCL | pal_abi.OPEN_FLAG_APPEND;
         if (std.mem.eql(u8, s, "a+")) return 2 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_APPEND;
-        if (std.mem.eql(u8, s, "r+")) return 2;
+        if (std.mem.eql(u8, s, "ax+") or std.mem.eql(u8, s, "xa+")) return 2 | pal_abi.OPEN_FLAG_CREATE | pal_abi.OPEN_FLAG_EXCL | pal_abi.OPEN_FLAG_APPEND;
+        if (std.mem.eql(u8, s, "r+") or std.mem.eql(u8, s, "rs+")) return 2;
         return 0;
+    }
+
+    fn decodePemOrDer(arena: *arena_mod.PalArena, raw: []const u8, out: *arena_mod.PalVec(u8)) []const u8 {
+        const marker = "-----BEGIN ";
+        const start_m = std.mem.indexOf(u8, raw, marker) orelse return raw;
+        const first_nl = std.mem.indexOfScalarPos(u8, raw, start_m, '\n') orelse return raw;
+        const end_m = std.mem.indexOfPos(u8, raw, first_nl + 1, "-----END ") orelse raw.len;
+        const b64_slice = raw[first_nl + 1 .. end_m];
+        var acc: u32 = 0;
+        var bits: u5 = 0;
+        for (b64_slice) |ch| {
+            const v: u32 = if (ch >= 'A' and ch <= 'Z')
+                ch - 'A'
+            else if (ch >= 'a' and ch <= 'z')
+                ch - 'a' + 26
+            else if (ch >= '0' and ch <= '9')
+                ch - '0' + 52
+            else if (ch == '+')
+                62
+            else if (ch == '/')
+                63
+            else
+                continue;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                _ = out.append(arena, @truncate(acc >> bits));
+            }
+        }
+        return out.items;
+    }
+
+    fn cstrSlice(buf: []const u8) []const u8 {
+        const end = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+        return buf[0..end];
     }
 
     fn writeStream(self: *NodeGuest, is_stderr: bool, data: []const u8) void {
@@ -1565,24 +1722,94 @@ pub const NodeGuest = struct {
         _ = self.rt.setPropStr(timers_obj, "enqueueNextTick", self.rt.makeNativeFn(NID_TIME_NEXT_TICK));
         _ = self.rt.setPropStr(root, "timers", DynVal.fromGcRef(timers_obj));
 
-        // __rusticated.sys (6 string properties)
-        const sys_obj = JsObject.alloc(&self.rt.heap, 8) orelse return false;
+        // __rusticated.sys (populated from PAL AbiPlatformInfo when available)
+        var pinfo: pal_abi.AbiPlatformInfo = .{};
+        const has_pinfo = self.abi.get_platform_info(@ptrCast(&pinfo), @sizeOf(pal_abi.AbiPlatformInfo)) == 0;
+        var hostname_s: []const u8 = "mohabbat";
+        var os_name_s: []const u8 = "Linux";
+        var os_ver_s: []const u8 = "6.0.0";
+        var machine_s: []const u8 = "wasm32";
+        var total_mem: f64 = 512.0 * 1024.0 * 1024.0;
+        var free_mem: f64 = 256.0 * 1024.0 * 1024.0;
+        var ver_buf: [32]u8 = undefined;
+        if (has_pinfo) {
+            const hn = cstrSlice(&pinfo.hostname);
+            if (hn.len > 0) hostname_s = hn;
+            const hd = cstrSlice(&pinfo.user_home_dir);
+            if (hd.len > 0 and std.mem.eql(u8, homedir_s, "/home/user")) homedir_s = hd;
+            const td = cstrSlice(&pinfo.temp_dir);
+            if (td.len > 0 and std.mem.eql(u8, tmpdir_s, "/tmp")) tmpdir_s = td;
+            const on = cstrSlice(&pinfo.os_name);
+            if (on.len > 0) os_name_s = on;
+            if (pinfo.cpu_type == pal_abi.CPU_TYPE_X86_64) machine_s = "x86_64" else if (pinfo.cpu_type == pal_abi.CPU_TYPE_AARCH64) machine_s = "aarch64";
+            var tot: u64 = 0;
+            for (pinfo.memory_slots) |slot| {
+                if (slot.bytes > 0) tot +|= slot.bytes;
+            }
+            if (tot > 0) {
+                total_mem = @floatFromInt(tot);
+                free_mem = total_mem * 0.5;
+            }
+            if (pinfo.os_version[0] != 0 or pinfo.os_version[1] != 0) {
+                var vo: usize = 0;
+                const nums = [_]u16{ pinfo.os_version[0], pinfo.os_version[1], pinfo.os_version[2] };
+                for (nums, 0..) |nv, ni| {
+                    if (ni > 0 and vo < ver_buf.len) {
+                        ver_buf[vo] = '.';
+                        vo += 1;
+                    }
+                    var dtmp: [6]u8 = undefined;
+                    var dn: usize = 0;
+                    var v = nv;
+                    if (v == 0) {
+                        dtmp[0] = '0';
+                        dn = 1;
+                    } else {
+                        while (v > 0 and dn < dtmp.len) : (v /= 10) {
+                            dtmp[dn] = @as(u8, @intCast(v % 10)) + '0';
+                            dn += 1;
+                        }
+                    }
+                    while (dn > 0 and vo < ver_buf.len) {
+                        dn -= 1;
+                        ver_buf[vo] = dtmp[dn];
+                        vo += 1;
+                    }
+                }
+                os_ver_s = ver_buf[0..vo];
+            }
+        }
+        const sys_obj = JsObject.alloc(&self.rt.heap, 16) orelse return false;
         _ = self.rt.setPropStr(sys_obj, "platform", self.rt.makeString("linux"));
         _ = self.rt.setPropStr(sys_obj, "arch", self.rt.makeString("wasm32"));
         _ = self.rt.setPropStr(sys_obj, "homedir", self.rt.makeString(homedir_s));
         _ = self.rt.setPropStr(sys_obj, "tmpdir", self.rt.makeString(tmpdir_s));
-        _ = self.rt.setPropStr(sys_obj, "hostname", self.rt.makeString("mohabbat"));
+        _ = self.rt.setPropStr(sys_obj, "hostname", self.rt.makeString(hostname_s));
+        _ = self.rt.setPropStr(sys_obj, "osName", self.rt.makeString(os_name_s));
+        _ = self.rt.setPropStr(sys_obj, "osVersion", self.rt.makeString(os_ver_s));
+        _ = self.rt.setPropStr(sys_obj, "machine", self.rt.makeString(machine_s));
+        _ = self.rt.setPropStr(sys_obj, "totalmem", js_runtime.JsRuntime.fromNumber(total_mem));
+        _ = self.rt.setPropStr(sys_obj, "freemem", js_runtime.JsRuntime.fromNumber(free_mem));
         _ = self.rt.setPropStr(sys_obj, "eol", self.rt.makeString("\n"));
         _ = self.rt.setPropStr(root, "sys", DynVal.fromGcRef(sys_obj));
 
         // __rusticated.crypto
-        const crypto_obj = JsObject.alloc(&self.rt.heap, 10) orelse return false;
+        const crypto_obj = JsObject.alloc(&self.rt.heap, 20) orelse return false;
         _ = self.rt.setPropStr(crypto_obj, "randomBytes", self.rt.makeNativeFn(NID_CRYPTO_RANDOM_BYTES));
         _ = self.rt.setPropStr(crypto_obj, "hash", self.rt.makeNativeFn(NID_CRYPTO_HASH));
         _ = self.rt.setPropStr(crypto_obj, "hmac", self.rt.makeNativeFn(NID_CRYPTO_HMAC));
         _ = self.rt.setPropStr(crypto_obj, "pbkdf2", self.rt.makeNativeFn(NID_CRYPTO_PBKDF2));
+        _ = self.rt.setPropStr(crypto_obj, "hkdf", self.rt.makeNativeFn(NID_CRYPTO_HKDF));
         _ = self.rt.setPropStr(crypto_obj, "aesGcmEncrypt", self.rt.makeNativeFn(NID_CRYPTO_AES_GCM_ENC));
         _ = self.rt.setPropStr(crypto_obj, "aesGcmDecrypt", self.rt.makeNativeFn(NID_CRYPTO_AES_GCM_DEC));
+        _ = self.rt.setPropStr(crypto_obj, "aesCtr", self.rt.makeNativeFn(NID_CRYPTO_AES_CTR));
+        _ = self.rt.setPropStr(crypto_obj, "aesCbcEncrypt", self.rt.makeNativeFn(NID_CRYPTO_AES_CBC_ENC));
+        _ = self.rt.setPropStr(crypto_obj, "aesCbcDecrypt", self.rt.makeNativeFn(NID_CRYPTO_AES_CBC_DEC));
+        _ = self.rt.setPropStr(crypto_obj, "chachaEncrypt", self.rt.makeNativeFn(NID_CRYPTO_CHACHA_ENC));
+        _ = self.rt.setPropStr(crypto_obj, "chachaDecrypt", self.rt.makeNativeFn(NID_CRYPTO_CHACHA_DEC));
+        _ = self.rt.setPropStr(crypto_obj, "ed25519Keypair", self.rt.makeNativeFn(NID_CRYPTO_ED25519_KEYPAIR));
+        _ = self.rt.setPropStr(crypto_obj, "ed25519Sign", self.rt.makeNativeFn(NID_CRYPTO_ED25519_SIGN));
+        _ = self.rt.setPropStr(crypto_obj, "ed25519Verify", self.rt.makeNativeFn(NID_CRYPTO_ED25519_VERIFY));
         _ = self.rt.setPropStr(crypto_obj, "timingSafeEqual", self.rt.makeNativeFn(NID_CRYPTO_TIMING_SAFE_EQ));
         _ = self.rt.setPropStr(root, "crypto", DynVal.fromGcRef(crypto_obj));
 
@@ -1606,6 +1833,7 @@ pub const NodeGuest = struct {
         _ = self.rt.setPropStr(net_obj, "read", self.rt.makeNativeFn(NID_NET_READ));
         _ = self.rt.setPropStr(net_obj, "write", self.rt.makeNativeFn(NID_NET_WRITE));
         _ = self.rt.setPropStr(net_obj, "close", self.rt.makeNativeFn(NID_NET_CLOSE));
+        _ = self.rt.setPropStr(net_obj, "port", self.rt.makeNativeFn(NID_NET_PORT));
         _ = self.rt.setPropStr(root, "net", DynVal.fromGcRef(net_obj));
 
         // __rusticated.tls
@@ -1943,6 +2171,30 @@ pub const NodeGuest = struct {
         _ = out_cfg.appendSlice(self.arena, "\x00\x00");
     }
 
+    fn decodeDirEntries(self: *NodeGuest, raw: []const u8, with_types: bool, arr: GcRef) void {
+        // PAL `dir_read` wire format across all hosts (Windows, Unix, WASM):
+        // [1 byte kind][N bytes UTF-8 name][0 terminator]
+        var off: usize = 0;
+        while (off < raw.len) {
+            const kind_b = raw[off];
+            off += 1;
+            const nul = std.mem.indexOfScalarPos(u8, raw, off, 0) orelse raw.len;
+            const name = raw[off..nul];
+            off = if (nul < raw.len) nul + 1 else raw.len;
+            if (name.len > 0 and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+                if (with_types) {
+                    if (JsObject.alloc(&self.rt.heap, 4)) |de| {
+                        _ = self.rt.setPropStr(de, "name", self.rt.makeString(name));
+                        _ = self.rt.setPropStr(de, "_kind", DynVal.fromInt32(kind_b));
+                        _ = JsArray.push(&self.rt.heap, self.arena, arr, DynVal.fromGcRef(de));
+                    }
+                } else {
+                    _ = JsArray.push(&self.rt.heap, self.arena, arr, self.rt.makeString(name));
+                }
+            }
+        }
+    }
+
     fn pollPendingIo(self: *NodeGuest) bool {
         if (self.pending_io.kind == .none or self.pending_io.completed) return true;
         const ov_ptr: *const pal_abi.Overlapped = if (self.pending_io.kind == .child_spawn_sync) &self.pending_io.spawn_ov.header else &self.pending_io.ov;
@@ -2057,16 +2309,13 @@ pub const NodeGuest = struct {
                     return true;
                 }
                 const host_h = self.pending_io.ov.result_ext;
-                var fd_idx: usize = 3;
-                while (fd_idx < self.fds.len and self.fds[fd_idx] != 0) : (fd_idx += 1) {}
-                if (fd_idx >= self.fds.len) {
+                const fd_idx = self.allocFdSlot(host_h, self.pending_io.path_buf.items) orelse {
                     self.abi.handle_close(host_h);
                     self.pending_io.last_errno = pal_abi.ERROR_NOMEM;
                     self.pending_io.failed = true;
                     self.pending_io.completed = true;
                     return true;
-                }
-                self.fds[fd_idx] = host_h;
+                };
                 self.pending_io.result_val = DynVal.fromInt32(@intCast(fd_idx));
                 self.pending_io.completed = true;
                 return true;
@@ -2113,41 +2362,29 @@ pub const NodeGuest = struct {
                     return true;
                 }
                 self.pending_io.file_h = self.pending_io.ov.result_ext;
+                self.pending_io.data_buf.clearRetainingCapacity();
                 self.pending_io.ov = .{};
                 self.pending_io.kind = .readdir_read;
                 self.abi.dir_read(&self.pending_io.ov, self.pending_io.file_h, &self.pending_io.chunk, self.pending_io.chunk.len);
                 return self.pollPendingIo();
             },
             .readdir_read => {
+                if (self.pending_io.ov.@"error" == 0) {
+                    const n: usize = @intCast(@min(self.pending_io.ov.result_ext, self.pending_io.chunk.len));
+                    if (n > 0) {
+                        _ = self.pending_io.data_buf.appendSlice(self.arena, self.pending_io.chunk[0..n]);
+                        self.pending_io.ov = .{};
+                        self.abi.dir_read(&self.pending_io.ov, self.pending_io.file_h, &self.pending_io.chunk, self.pending_io.chunk.len);
+                        return self.pollPendingIo();
+                    }
+                }
                 const arr = JsArray.alloc(&self.rt.heap, 8) orelse {
                     self.abi.handle_close(self.pending_io.file_h);
                     self.pending_io.failed = true;
                     self.pending_io.completed = true;
                     return true;
                 };
-                if (self.pending_io.ov.@"error" == 0) {
-                    const n: usize = @intCast(@min(self.pending_io.ov.result_ext, self.pending_io.chunk.len));
-                    var off: usize = 0;
-                    while (off + 8 <= n) {
-                        const kind_b = self.pending_io.chunk[off];
-                        const name_len = std.mem.readInt(u32, self.pending_io.chunk[off + 4 ..][0..4], .little);
-                        off += 8;
-                        if (off + name_len > n) break;
-                        const name = self.pending_io.chunk[off .. off + name_len];
-                        off += name_len;
-                        if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
-                            if (self.pending_io.with_types) {
-                                if (JsObject.alloc(&self.rt.heap, 4)) |de| {
-                                    _ = self.rt.setPropStr(de, "name", self.rt.makeString(name));
-                                    _ = self.rt.setPropStr(de, "_kind", DynVal.fromInt32(kind_b));
-                                    _ = JsArray.push(&self.rt.heap, self.arena, arr, DynVal.fromGcRef(de));
-                                }
-                            } else {
-                                _ = JsArray.push(&self.rt.heap, self.arena, arr, self.rt.makeString(name));
-                            }
-                        }
-                    }
-                }
+                self.decodeDirEntries(self.pending_io.data_buf.items, self.pending_io.with_types, arr);
                 self.abi.handle_close(self.pending_io.file_h);
                 self.pending_io.result_val = DynVal.fromGcRef(arr);
                 self.pending_io.completed = true;
@@ -2161,11 +2398,55 @@ pub const NodeGuest = struct {
                     return true;
                 }
                 self.pending_io.file_h = self.pending_io.spawn_ov.child_handle;
+                self.pending_io.child_in_h = self.pending_io.spawn_ov.in_handle;
                 self.pending_io.child_out_h = self.pending_io.spawn_ov.out_handle;
                 self.pending_io.child_err_h = self.pending_io.spawn_ov.err_handle;
-                if (self.pending_io.spawn_ov.in_handle != 0) self.abi.handle_close(self.pending_io.spawn_ov.in_handle);
                 self.pending_io.data_buf.clearRetainingCapacity();
                 self.pending_io.err_buf.clearRetainingCapacity();
+                if (self.pending_io.child_in_h != 0) {
+                    if (self.pending_io.in_buf.items.len > 0) {
+                        self.pending_io.write_off = 0;
+                        self.pending_io.ov = .{};
+                        self.pending_io.kind = .child_sync_write_in;
+                        self.abi.write(&self.pending_io.ov, self.pending_io.child_in_h, self.pending_io.in_buf.items.ptr, self.pending_io.in_buf.items.len);
+                        return self.pollPendingIo();
+                    }
+                    self.abi.handle_close(self.pending_io.child_in_h);
+                    self.pending_io.child_in_h = 0;
+                }
+                if (self.pending_io.child_out_h != 0) {
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .child_sync_read_out;
+                    self.abi.read(&self.pending_io.ov, self.pending_io.child_out_h, &self.pending_io.chunk, self.pending_io.chunk.len);
+                    return self.pollPendingIo();
+                }
+                if (self.pending_io.child_err_h != 0) {
+                    self.pending_io.ov = .{};
+                    self.pending_io.kind = .child_sync_read_err;
+                    self.abi.read(&self.pending_io.ov, self.pending_io.child_err_h, &self.pending_io.chunk, self.pending_io.chunk.len);
+                    return self.pollPendingIo();
+                }
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .child_sync_wait;
+                self.abi.process_wait(&self.pending_io.ov, self.pending_io.file_h);
+                return self.pollPendingIo();
+            },
+            .child_sync_write_in => {
+                if (self.pending_io.ov.@"error" == 0) {
+                    const n: usize = @intCast(self.pending_io.ov.result_ext);
+                    self.pending_io.write_off += n;
+                    if (n > 0 and self.pending_io.write_off < self.pending_io.in_buf.items.len) {
+                        const rem = self.pending_io.in_buf.items[self.pending_io.write_off..];
+                        self.pending_io.ov = .{};
+                        self.abi.write(&self.pending_io.ov, self.pending_io.child_in_h, rem.ptr, rem.len);
+                        return self.pollPendingIo();
+                    }
+                }
+                if (self.pending_io.child_in_h != 0) {
+                    self.abi.handle_close(self.pending_io.child_in_h);
+                    self.pending_io.child_in_h = 0;
+                }
+                self.pending_io.in_buf.clearRetainingCapacity();
                 if (self.pending_io.child_out_h != 0) {
                     self.pending_io.ov = .{};
                     self.pending_io.kind = .child_sync_read_out;
@@ -2335,6 +2616,7 @@ pub const NodeGuest = struct {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(op.ov.@"error", "scandir", op.path_buf.items));
                     } else {
                         op.file_h = op.ov.result_ext;
+                        op.data_buf.clearRetainingCapacity();
                         op.ov = .{};
                         op.kind = .fs_readdir_read;
                         self.abi.dir_read(&op.ov, op.file_h, &op.chunk, op.chunk.len);
@@ -2342,32 +2624,23 @@ pub const NodeGuest = struct {
                     }
                 },
                 .fs_readdir_read => {
-                    const arr = JsArray.alloc(&self.rt.heap, 8) orelse GcRef.null_ref;
-                    if (op.ov.@"error" == 0 and !arr.isNull()) {
+                    if (op.ov.@"error" == 0) {
                         const n: usize = @intCast(@min(op.ov.result_ext, op.chunk.len));
-                        var off: usize = 0;
-                        while (off + 8 <= n) {
-                            const kind_b = op.chunk[off];
-                            const name_len = std.mem.readInt(u32, op.chunk[off + 4 ..][0..4], .little);
-                            off += 8;
-                            if (off + name_len > n) break;
-                            const name = op.chunk[off .. off + name_len];
-                            off += name_len;
-                            if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
-                                if (op.with_types) {
-                                    if (JsObject.alloc(&self.rt.heap, 4)) |de| {
-                                        _ = self.rt.setPropStr(de, "name", self.rt.makeString(name));
-                                        _ = self.rt.setPropStr(de, "_kind", DynVal.fromInt32(kind_b));
-                                        _ = JsArray.push(&self.rt.heap, self.arena, arr, DynVal.fromGcRef(de));
-                                    }
-                                } else {
-                                    _ = JsArray.push(&self.rt.heap, self.arena, arr, self.rt.makeString(name));
-                                }
-                            }
+                        if (n > 0) {
+                            _ = op.data_buf.appendSlice(self.arena, op.chunk[0..n]);
+                            op.ov = .{};
+                            self.abi.dir_read(&op.ov, op.file_h, &op.chunk, op.chunk.len);
+                            done = false;
                         }
                     }
-                    self.abi.handle_close(op.file_h);
-                    self.settlePromise(op.promise_ref, true, DynVal.fromGcRef(arr));
+                    if (done) {
+                        const arr = JsArray.alloc(&self.rt.heap, 8) orelse GcRef.null_ref;
+                        if (!arr.isNull()) {
+                            self.decodeDirEntries(op.data_buf.items, op.with_types, arr);
+                        }
+                        self.abi.handle_close(op.file_h);
+                        self.settlePromise(op.promise_ref, true, DynVal.fromGcRef(arr));
+                    }
                 },
                 .fs_void => {
                     if (op.ov.@"error" != 0) {
@@ -2391,14 +2664,11 @@ pub const NodeGuest = struct {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(op.ov.@"error", "open", op.path_buf.items));
                     } else {
                         const host_h = op.ov.result_ext;
-                        var fd_idx: usize = 3;
-                        while (fd_idx < self.fds.len and self.fds[fd_idx] != 0) : (fd_idx += 1) {}
-                        if (fd_idx >= self.fds.len) {
+                        if (self.allocFdSlot(host_h, op.path_buf.items)) |fd_idx| {
+                            self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(fd_idx)));
+                        } else {
                             self.abi.handle_close(host_h);
                             self.settlePromise(op.promise_ref, false, self.makeSystemError(pal_abi.ERROR_NOMEM, "open", op.path_buf.items));
-                        } else {
-                            self.fds[fd_idx] = host_h;
-                            self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(fd_idx)));
                         }
                     }
                 },
@@ -2415,6 +2685,31 @@ pub const NodeGuest = struct {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(op.ov.@"error", "write", ""));
                     } else {
                         self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(op.ov.result_ext)));
+                    }
+                },
+                .fs_watch_read => {
+                    if (op.ov.@"error" != 0) {
+                        self.settlePromise(op.promise_ref, false, self.makeSystemError(op.ov.@"error", "watch", ""));
+                    } else {
+                        const n: usize = @intCast(@min(op.ov.result_ext, op.chunk.len));
+                        const arr = JsArray.alloc(&self.rt.heap, 4) orelse GcRef.null_ref;
+                        if (!arr.isNull()) {
+                            var off: usize = 0;
+                            while (off + 16 <= n) {
+                                const ev_mask = std.mem.readInt(u32, op.chunk[off..][0..4], .little);
+                                const plen = std.mem.readInt(u32, op.chunk[off + 8 ..][0..4], .little);
+                                if (off + 16 + plen > n) break;
+                                const fname = op.chunk[off + 16 .. off + 16 + plen];
+                                off += (16 + plen + 3) & ~@as(usize, 3);
+                                const is_rename = (ev_mask & (pal_abi.WATCH_EVENT_CREATE | pal_abi.WATCH_EVENT_REMOVE | pal_abi.WATCH_EVENT_RENAME_FROM | pal_abi.WATCH_EVENT_RENAME_TO)) != 0;
+                                if (JsObject.alloc(&self.rt.heap, 4)) |eo| {
+                                    _ = self.rt.setPropStr(eo, "eventType", self.rt.makeString(if (is_rename) "rename" else "change"));
+                                    _ = self.rt.setPropStr(eo, "filename", self.rt.makeString(fname));
+                                    _ = JsArray.push(&self.rt.heap, self.arena, arr, DynVal.fromGcRef(eo));
+                                }
+                            }
+                        }
+                        self.settlePromise(op.promise_ref, true, DynVal.fromGcRef(arr));
                     }
                 },
                 .net_lookup => {
@@ -2436,14 +2731,12 @@ pub const NodeGuest = struct {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(op.ov.@"error", "net", op.path_buf.items));
                     } else {
                         const host_h = op.ov.result_ext;
-                        var sid: usize = 1;
-                        while (sid < self.sockets.len and self.sockets[sid] != 0) : (sid += 1) {}
-                        if (sid >= self.sockets.len) {
+                        const bound_port: u32 = if (op.kind == .net_open) @truncate(op.ov.continued) else 0;
+                        if (self.allocSocketSlot(host_h, bound_port)) |sid| {
+                            self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(sid)));
+                        } else {
                             self.abi.handle_close(host_h);
                             self.settlePromise(op.promise_ref, false, self.makePlainError("EMFILE: too many open sockets"));
-                        } else {
-                            self.sockets[sid] = host_h;
-                            self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(sid)));
                         }
                     }
                 },
@@ -2454,32 +2747,28 @@ pub const NodeGuest = struct {
                     if (op.spawn_ov.header.@"error" != 0) {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(op.spawn_ov.header.@"error", "spawn", ""));
                     } else {
-                        var cid: usize = 1;
-                        while (cid < self.children.len and (self.children[cid].child_h != 0 or self.children[cid].out_h != 0 or self.children[cid].err_h != 0)) : (cid += 1) {}
-                        if (cid >= self.children.len) {
-                            self.abi.handle_close(op.spawn_ov.child_handle);
-                            self.settlePromise(op.promise_ref, false, self.makePlainError("too many child processes"));
-                        } else {
-                            self.children[cid] = .{
-                                .child_h = op.spawn_ov.child_handle,
-                                .in_h = op.spawn_ov.in_handle,
-                                .out_h = op.spawn_ov.out_handle,
-                                .err_h = op.spawn_ov.err_handle,
-                                .exited = false,
-                            };
+                        if (self.allocChildSlot(.{
+                            .child_h = op.spawn_ov.child_handle,
+                            .in_h = op.spawn_ov.in_handle,
+                            .out_h = op.spawn_ov.out_handle,
+                            .err_h = op.spawn_ov.err_handle,
+                            .exited = false,
+                        })) |cid| {
                             const info = JsObject.alloc(&self.rt.heap, 4) orelse GcRef.null_ref;
                             _ = self.rt.setPropStr(info, "id", DynVal.fromInt32(@intCast(cid)));
                             _ = self.rt.setPropStr(info, "hasIn", DynVal.fromBool(op.spawn_ov.in_handle != 0));
                             _ = self.rt.setPropStr(info, "hasOut", DynVal.fromBool(op.spawn_ov.out_handle != 0));
                             _ = self.rt.setPropStr(info, "hasErr", DynVal.fromBool(op.spawn_ov.err_handle != 0));
                             self.settlePromise(op.promise_ref, true, DynVal.fromGcRef(info));
+                        } else {
+                            self.abi.handle_close(op.spawn_ov.child_handle);
+                            self.settlePromise(op.promise_ref, false, self.makePlainError("too many child processes"));
                         }
                     }
                 },
                 .child_wait => {
                     const status: i32 = @bitCast(@as(u32, @truncate(op.ov.result_ext)));
-                    if (op.sock_id > 0 and op.sock_id < self.children.len) {
-                        const c = &self.children[op.sock_id];
+                    if (self.getChildSlot(op.sock_id)) |c| {
                         if (c.child_h != 0) {
                             self.abi.handle_close(c.child_h);
                             c.child_h = 0;
@@ -2495,20 +2784,21 @@ pub const NodeGuest = struct {
                 },
                 .child_read => {
                     const n: usize = if (op.ov.@"error" == 0) @intCast(@min(op.ov.result_ext, op.chunk.len)) else 0;
-                    if (n == 0 and op.sock_id > 0 and op.sock_id < self.children.len) {
-                        const c = &self.children[op.sock_id];
-                        if (op.with_types) {
-                            if (c.err_h != 0) {
-                                self.abi.handle_close(c.err_h);
-                                c.err_h = 0;
+                    if (n == 0) {
+                        if (self.getChildSlot(op.sock_id)) |c| {
+                            if (op.with_types) {
+                                if (c.err_h != 0) {
+                                    self.abi.handle_close(c.err_h);
+                                    c.err_h = 0;
+                                }
+                            } else {
+                                if (c.out_h != 0) {
+                                    self.abi.handle_close(c.out_h);
+                                    c.out_h = 0;
+                                }
                             }
-                        } else {
-                            if (c.out_h != 0) {
-                                self.abi.handle_close(c.out_h);
-                                c.out_h = 0;
-                            }
+                            if (c.exited and c.out_h == 0 and c.err_h == 0) c.* = .{};
                         }
-                        if (c.exited and c.out_h == 0 and c.err_h == 0) c.* = .{};
                     }
                     self.settlePromise(op.promise_ref, true, self.makeUint8Array(op.chunk[0..n]));
                 },
@@ -2518,12 +2808,11 @@ pub const NodeGuest = struct {
                     } else {
                         const n: usize = @intCast(op.ov.result_ext);
                         op.write_off += n;
-                        if (n > 0 and op.write_off < op.data_buf.items.len and
-                            op.sock_id > 0 and op.sock_id < self.children.len and self.children[op.sock_id].in_h != 0)
-                        {
+                        const in_h: u64 = if (self.getChildSlot(op.sock_id)) |c| c.in_h else 0;
+                        if (n > 0 and op.write_off < op.data_buf.items.len and in_h != 0) {
                             const rem = op.data_buf.items[op.write_off..];
                             op.ov = .{};
-                            self.abi.write(&op.ov, self.children[op.sock_id].in_h, rem.ptr, rem.len);
+                            self.abi.write(&op.ov, in_h, rem.ptr, rem.len);
                             done = false;
                         } else {
                             self.settlePromise(op.promise_ref, true, DynVal.fromInt32(@intCast(op.write_off)));
@@ -2532,7 +2821,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_tcp_connect => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makeSystemError(if (op.ov.@"error" != 0) op.ov.@"error" else pal_abi.ERROR_CONNREFUSED, "connect", op.path_buf.items));
                     } else {
@@ -2555,7 +2844,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_hs_write => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("ECONNRESET: TLS write failed"));
                     } else {
@@ -2575,7 +2864,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_hs_read => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or op.ov.result_ext == 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("ECONNRESET: TLS handshake EOF"));
                     } else {
@@ -2605,7 +2894,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_cert_verify => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("UNABLE_TO_VERIFY_LEAF_SIGNATURE"));
                     } else {
@@ -2629,7 +2918,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_read => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("EBADF: tls closed"));
                     } else if (op.ov.@"error" != 0 or op.ov.result_ext == 0) {
@@ -2657,7 +2946,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_srv_read_ch => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or op.ov.result_ext == 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("ECONNRESET: TLS server ClientHello EOF"));
                     } else {
@@ -2681,7 +2970,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_srv_write_flight => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("ECONNRESET: TLS server flight write failed"));
                     } else {
@@ -2693,7 +2982,7 @@ pub const NodeGuest = struct {
                 },
                 .tls_srv_read_fin => {
                     const tid = op.sock_id;
-                    const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
+                    const tc = self.getTlsConn(tid);
                     if (op.ov.@"error" != 0 or op.ov.result_ext == 0 or tc == null) {
                         self.settlePromise(op.promise_ref, false, self.makePlainError("ECONNRESET: TLS server Finished EOF"));
                     } else {
@@ -2756,7 +3045,7 @@ pub const NodeGuest = struct {
         return op;
     }
 
-    fn beginInvokeOnFiber(self: *NodeGuest, cb: DynVal, args: []const DynVal, return_phase: GuestPhase) bool {
+    fn beginInvokeOnFiber(self: *NodeGuest, cb: DynVal, args: []const DynVal, return_phase: GuestPhase, out_sync: ?*DynVal) bool {
         self.ensureEnvReady();
         self.fiber.deinit(self.arena);
         self.fiber = .{};
@@ -2773,6 +3062,7 @@ pub const NodeGuest = struct {
             self.phase = .running;
             return true;
         }
+        if (out_sync) |p| p.* = out_v;
         return false;
     }
 
@@ -2786,7 +3076,7 @@ pub const NodeGuest = struct {
                 ulen = n;
             }
         }
-        _ = self.beginInvokeOnFiber(cb, unpacked[0..ulen], .draining_timers);
+        _ = self.beginInvokeOnFiber(cb, unpacked[0..ulen], .draining_timers, null);
     }
 
     fn handleNativeCall(
@@ -3071,16 +3361,20 @@ pub const NodeGuest = struct {
             },
             NID_FS_CLOSE_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (fd >= 3 and fd < self.fds.len and self.fds[fd] != 0) {
-                    self.abi.handle_close(self.fds[fd]);
-                    self.fds[fd] = 0;
+                if (self.getFdSlot(fd)) |slot| {
+                    self.abi.handle_close(slot.handle);
+                    slot.handle = 0;
+                    if (slot.path) |p| {
+                        self.arena.freeSlice(p);
+                        slot.path = null;
+                    }
                 }
                 out_val.* = DynVal.undefined_val;
                 return .completed;
             },
             NID_FS_READ_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "read", ""));
+                const slot = self.getFdSlot(fd) orelse return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "read", ""));
                 const want: usize = if (args.len >= 2) @min(@as(usize, @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[1])))))), self.pending_io.chunk.len) else self.pending_io.chunk.len;
                 self.pending_io.ov = .{};
                 if (args.len >= 3 and args[2].bits != DynVal.null_val.bits and args[2].bits != DynVal.undefined_val.bits) {
@@ -3088,7 +3382,7 @@ pub const NodeGuest = struct {
                     self.pending_io.ov.result_ext = @intCast(@max(0, @as(i64, @intFromFloat(rt.toNumber(args[2])))));
                 }
                 self.pending_io.kind = .read_fd_op;
-                self.abi.read(&self.pending_io.ov, self.fds[fd], &self.pending_io.chunk, want);
+                self.abi.read(&self.pending_io.ov, slot.handle, &self.pending_io.chunk, want);
                 if (self.pollPendingIo()) {
                     const failed = self.pending_io.failed;
                     const res = self.pending_io.result_val;
@@ -3103,15 +3397,19 @@ pub const NodeGuest = struct {
             },
             NID_FS_WRITE_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "write", ""));
+                const slot = self.getFdSlot(fd) orelse return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "write", ""));
                 self.pending_io.data_buf.clearRetainingCapacity();
                 if (args.len >= 2) {
                     const b = crypto_host.bytesOf(rt, args[1], &self.pending_io.data_buf);
                     if (self.pending_io.data_buf.items.len == 0 and b.len > 0) _ = self.pending_io.data_buf.appendSlice(self.arena, b);
                 }
                 self.pending_io.ov = .{};
+                if (args.len >= 3 and args[2].bits != DynVal.null_val.bits and args[2].bits != DynVal.undefined_val.bits) {
+                    self.pending_io.ov.flags = pal_abi.WRITE_FLAG_POSITIONAL;
+                    self.pending_io.ov.result_ext = @intCast(@max(0, @as(i64, @intFromFloat(rt.toNumber(args[2])))));
+                }
                 self.pending_io.kind = .write_fd_op;
-                self.abi.write(&self.pending_io.ov, self.fds[fd], self.pending_io.data_buf.items.ptr, self.pending_io.data_buf.items.len);
+                self.abi.write(&self.pending_io.ov, slot.handle, self.pending_io.data_buf.items.ptr, self.pending_io.data_buf.items.len);
                 if (self.pollPendingIo()) {
                     const failed = self.pending_io.failed;
                     const err_code = self.pending_io.last_errno;
@@ -3127,16 +3425,33 @@ pub const NodeGuest = struct {
             },
             NID_FS_FSTAT_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "fstat", ""));
-                return rt.throwException(self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, "fstat", ""));
+                const slot = self.getFdSlot(fd) orelse return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "fstat", ""));
+                const fpath = slot.path orelse return rt.throwException(self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, "fstat", ""));
+                self.pending_io.path_buf.clearRetainingCapacity();
+                _ = self.pending_io.path_buf.appendSlice(self.arena, fpath);
+                self.pending_io.ov = .{};
+                self.pending_io.kind = .fstat_fd_op;
+                self.abi.path_stat(&self.pending_io.ov, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len, 0, @ptrCast(&self.pending_io.stat_out), @sizeOf(pal_abi.AbiStat));
+                if (self.pollPendingIo()) {
+                    const failed = self.pending_io.failed;
+                    const err_code = self.pending_io.last_errno;
+                    const res = self.pending_io.result_val;
+                    self.pending_io.kind = .none;
+                    self.pending_io.completed = false;
+                    self.pending_io.failed = false;
+                    if (failed) return rt.throwException(self.makeSystemError(if (err_code != 0) err_code else pal_abi.ERROR_NOENT, "fstat", fpath));
+                    out_val.* = res;
+                    return .completed;
+                }
+                return .suspend_fiber;
             },
             NID_FS_FTRUNCATE_SYNC => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "ftruncate", ""));
+                const slot = self.getFdSlot(fd) orelse return rt.throwException(self.makeSystemError(pal_abi.ERROR_BADF, "ftruncate", ""));
                 const sz: i64 = if (args.len >= 2) @intFromFloat(rt.toNumber(args[1])) else 0;
                 self.pending_io.ov = .{};
                 self.pending_io.kind = .ftruncate_fd_op;
-                self.abi.handle_truncate(&self.pending_io.ov, self.fds[fd], sz);
+                self.abi.handle_truncate(&self.pending_io.ov, slot.handle, sz);
                 if (self.pollPendingIo()) {
                     const failed = self.pending_io.failed;
                     const err_code = self.pending_io.last_errno;
@@ -3371,16 +3686,16 @@ pub const NodeGuest = struct {
             NID_FS_READ => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const op = self.allocAsyncOp(.fs_read_fd) orelse return .trap;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) {
-                    op.ov.@"error" = pal_abi.ERROR_BADF;
-                    op.ov.flags = pal_abi.FLAG_COMPLETED;
-                } else {
+                if (self.getFdSlot(fd)) |slot| {
                     const want: usize = if (args.len >= 2) @min(@as(usize, @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[1])))))), op.chunk.len) else op.chunk.len;
                     if (args.len >= 3 and args[2].bits != DynVal.null_val.bits and args[2].bits != DynVal.undefined_val.bits) {
                         op.ov.flags = pal_abi.READ_FLAG_POSITIONAL;
                         op.ov.result_ext = @intCast(@max(0, @as(i64, @intFromFloat(rt.toNumber(args[2])))));
                     }
-                    self.abi.read(&op.ov, self.fds[fd], &op.chunk, want);
+                    self.abi.read(&op.ov, slot.handle, &op.chunk, want);
+                } else {
+                    op.ov.@"error" = pal_abi.ERROR_BADF;
+                    op.ov.flags = pal_abi.FLAG_COMPLETED;
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
@@ -3388,36 +3703,52 @@ pub const NodeGuest = struct {
             NID_FS_WRITE => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const op = self.allocAsyncOp(.fs_write_fd) orelse return .trap;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) {
-                    op.ov.@"error" = pal_abi.ERROR_BADF;
-                    op.ov.flags = pal_abi.FLAG_COMPLETED;
-                } else {
+                if (self.getFdSlot(fd)) |slot| {
                     if (args.len >= 2) {
                         const b = crypto_host.bytesOf(rt, args[1], &op.data_buf);
                         if (op.data_buf.items.len == 0 and b.len > 0) _ = op.data_buf.appendSlice(self.arena, b);
                     }
-                    self.abi.write(&op.ov, self.fds[fd], op.data_buf.items.ptr, op.data_buf.items.len);
+                    if (args.len >= 3 and args[2].bits != DynVal.null_val.bits and args[2].bits != DynVal.undefined_val.bits) {
+                        op.ov.flags = pal_abi.WRITE_FLAG_POSITIONAL;
+                        op.ov.result_ext = @intCast(@max(0, @as(i64, @intFromFloat(rt.toNumber(args[2])))));
+                    }
+                    self.abi.write(&op.ov, slot.handle, op.data_buf.items.ptr, op.data_buf.items.len);
+                } else {
+                    op.ov.@"error" = pal_abi.ERROR_BADF;
+                    op.ov.flags = pal_abi.FLAG_COMPLETED;
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_FS_FSTAT => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                const p = JsPromise.alloc(&rt.heap) orelse return .trap;
-                const err_code: u32 = if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) pal_abi.ERROR_BADF else pal_abi.ERROR_UNSUPPORTED;
-                _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(err_code, "fstat", ""));
-                out_val.* = DynVal.fromGcRef(p);
+                const slot = self.getFdSlot(fd) orelse {
+                    const p = JsPromise.alloc(&rt.heap) orelse return .trap;
+                    _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(pal_abi.ERROR_BADF, "fstat", ""));
+                    out_val.* = DynVal.fromGcRef(p);
+                    return .completed;
+                };
+                const fpath = slot.path orelse {
+                    const p = JsPromise.alloc(&rt.heap) orelse return .trap;
+                    _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, "fstat", ""));
+                    out_val.* = DynVal.fromGcRef(p);
+                    return .completed;
+                };
+                const op = self.allocAsyncOp(.fs_stat) orelse return .trap;
+                _ = op.path_buf.appendSlice(self.arena, fpath);
+                self.abi.path_stat(&op.ov, op.path_buf.items.ptr, op.path_buf.items.len, 0, @ptrCast(&op.stat_out), @sizeOf(pal_abi.AbiStat));
+                out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_FS_FTRUNCATE => {
                 const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const sz: i64 = if (args.len >= 2) @intFromFloat(rt.toNumber(args[1])) else 0;
                 const op = self.allocAsyncOp(.fs_void) orelse return .trap;
-                if (fd < 3 or fd >= self.fds.len or self.fds[fd] == 0) {
+                if (self.getFdSlot(fd)) |slot| {
+                    self.abi.handle_truncate(&op.ov, slot.handle, sz);
+                } else {
                     op.ov.@"error" = pal_abi.ERROR_BADF;
                     op.ov.flags = pal_abi.FLAG_COMPLETED;
-                } else {
-                    self.abi.handle_truncate(&op.ov, self.fds[fd], sz);
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
@@ -3435,13 +3766,28 @@ pub const NodeGuest = struct {
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
-            NID_FS_COPY_FILE, NID_FS_TRUNCATE, NID_FS_WATCH_OPEN, NID_FS_WATCH_NEXT => {
+            NID_FS_WATCH_OPEN => {
+                const op = self.allocAsyncOp(.fs_open) orelse return .trap;
+                if (args.len >= 1) rt.formatValue(args[0], &op.path_buf);
+                self.abi.path_open(&op.ov, op.path_buf.items.ptr, op.path_buf.items.len, pal_abi.OPEN_FLAG_DIRECTORY);
+                out_val.* = DynVal.fromGcRef(op.promise_ref);
+                return .completed;
+            },
+            NID_FS_WATCH_NEXT => {
+                const fd: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
+                const op = self.allocAsyncOp(.fs_watch_read) orelse return .trap;
+                if (self.getFdSlot(fd)) |slot| {
+                    self.abi.watch_read(&op.ov, slot.handle, &op.chunk, op.chunk.len);
+                } else {
+                    op.ov.@"error" = pal_abi.ERROR_BADF;
+                    op.ov.flags = pal_abi.FLAG_COMPLETED;
+                }
+                out_val.* = DynVal.fromGcRef(op.promise_ref);
+                return .completed;
+            },
+            NID_FS_COPY_FILE, NID_FS_TRUNCATE => {
                 const p = JsPromise.alloc(&rt.heap) orelse return .trap;
-                const sc: []const u8 = switch (nid) {
-                    NID_FS_COPY_FILE => "copyFile",
-                    NID_FS_TRUNCATE => "truncate",
-                    else => "watch",
-                };
+                const sc: []const u8 = if (nid == NID_FS_COPY_FILE) "copyFile" else "truncate";
                 _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_REJECTED, self.makeSystemError(pal_abi.ERROR_UNSUPPORTED, sc, ""));
                 out_val.* = DynVal.fromGcRef(p);
                 return .completed;
@@ -3572,16 +3918,23 @@ pub const NodeGuest = struct {
             NID_PROC_CHILD_KILL => {
                 const cid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const sig: u32 = if (args.len >= 2) @intCast(@max(1, @as(i32, @intFromFloat(rt.toNumber(args[1]))))) else 15;
-                if (cid > 0 and cid < self.children.len and self.children[cid].child_h != 0) {
-                    self.abi.process_signal(self.children[cid].child_h, sig);
-                    out_val.* = DynVal.true_val;
-                } else {
-                    out_val.* = DynVal.false_val;
+                if (self.getChildSlot(cid)) |c| {
+                    if (c.child_h != 0) {
+                        self.abi.process_signal(c.child_h, sig);
+                        out_val.* = DynVal.true_val;
+                        return .completed;
+                    }
                 }
+                out_val.* = DynVal.false_val;
                 return .completed;
             },
             NID_PROC_CHILD_SPAWN_SYNC => {
                 self.encodeSpawnConfig(rt, args, &self.pending_io.path_buf);
+                self.pending_io.in_buf.clearRetainingCapacity();
+                if (args.len >= 6 and args[5].bits != DynVal.null_val.bits and args[5].bits != DynVal.undefined_val.bits) {
+                    const ib = crypto_host.bytesOf(rt, args[5], &self.pending_io.in_buf);
+                    if (self.pending_io.in_buf.items.len == 0 and ib.len > 0) _ = self.pending_io.in_buf.appendSlice(self.arena, ib);
+                }
                 self.pending_io.spawn_ov = .{};
                 self.pending_io.kind = .child_spawn_sync;
                 self.abi.process_spawn(&self.pending_io.spawn_ov.header, self.pending_io.path_buf.items.ptr, self.pending_io.path_buf.items.len);
@@ -3609,11 +3962,12 @@ pub const NodeGuest = struct {
                 const cid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
                 const op = self.allocAsyncOp(.child_wait) orelse return .trap;
                 op.sock_id = @intCast(cid);
-                if (cid == 0 or cid >= self.children.len or self.children[cid].child_h == 0) {
+                const ch: u64 = if (self.getChildSlot(cid)) |c| c.child_h else 0;
+                if (ch == 0) {
                     op.ov.result_ext = 0;
                     op.ov.flags = pal_abi.FLAG_COMPLETED;
                 } else {
-                    self.abi.process_wait(&op.ov, self.children[cid].child_h);
+                    self.abi.process_wait(&op.ov, ch);
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
@@ -3624,17 +3978,12 @@ pub const NodeGuest = struct {
                 const op = self.allocAsyncOp(.child_read) orelse return .trap;
                 op.sock_id = @intCast(cid);
                 op.with_types = is_err;
-                if (cid == 0 or cid >= self.children.len) {
+                const h: u64 = if (self.getChildSlot(cid)) |c| (if (is_err) c.err_h else c.out_h) else 0;
+                if (h == 0) {
                     op.ov.result_ext = 0;
                     op.ov.flags = pal_abi.FLAG_COMPLETED;
                 } else {
-                    const h = if (is_err) self.children[cid].err_h else self.children[cid].out_h;
-                    if (h == 0) {
-                        op.ov.result_ext = 0;
-                        op.ov.flags = pal_abi.FLAG_COMPLETED;
-                    } else {
-                        self.abi.read(&op.ov, h, &op.chunk, op.chunk.len);
-                    }
+                    self.abi.read(&op.ov, h, &op.chunk, op.chunk.len);
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
@@ -3644,7 +3993,8 @@ pub const NodeGuest = struct {
                 const op = self.allocAsyncOp(.child_write) orelse return .trap;
                 op.sock_id = @intCast(cid);
                 op.write_off = 0;
-                if (cid == 0 or cid >= self.children.len or self.children[cid].in_h == 0) {
+                const in_h: u64 = if (self.getChildSlot(cid)) |c| c.in_h else 0;
+                if (in_h == 0) {
                     op.ov.@"error" = pal_abi.ERROR_BADF;
                     op.ov.flags = pal_abi.FLAG_COMPLETED;
                 } else {
@@ -3656,7 +4006,7 @@ pub const NodeGuest = struct {
                         op.ov.result_ext = 0;
                         op.ov.flags = pal_abi.FLAG_COMPLETED;
                     } else {
-                        self.abi.write(&op.ov, self.children[cid].in_h, op.data_buf.items.ptr, op.data_buf.items.len);
+                        self.abi.write(&op.ov, in_h, op.data_buf.items.ptr, op.data_buf.items.len);
                     }
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
@@ -3664,13 +4014,15 @@ pub const NodeGuest = struct {
             },
             NID_PROC_CHILD_CLOSE_IN => {
                 const cid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (cid > 0 and cid < self.children.len and self.children[cid].in_h != 0) {
-                    self.abi.handle_close(self.children[cid].in_h);
-                    self.children[cid].in_h = 0;
-                    out_val.* = DynVal.true_val;
-                } else {
-                    out_val.* = DynVal.false_val;
+                if (self.getChildSlot(cid)) |c| {
+                    if (c.in_h != 0) {
+                        self.abi.handle_close(c.in_h);
+                        c.in_h = 0;
+                        out_val.* = DynVal.true_val;
+                        return .completed;
+                    }
                 }
+                out_val.* = DynVal.false_val;
                 return .completed;
             },
 
@@ -3860,6 +4212,100 @@ pub const NodeGuest = struct {
                 out_val.* = DynVal.fromBool(crypto_host.timingSafeEqual(rt, args[0], args[1]));
                 return .completed;
             },
+            NID_CRYPTO_HKDF => {
+                if (args.len < 5) return .trap;
+                var alg_b: arena_mod.PalVec(u8) = .{};
+                defer alg_b.deinit(self.arena);
+                var ikm_b: arena_mod.PalVec(u8) = .{};
+                defer ikm_b.deinit(self.arena);
+                var salt_b: arena_mod.PalVec(u8) = .{};
+                defer salt_b.deinit(self.arena);
+                var info_b: arena_mod.PalVec(u8) = .{};
+                defer info_b.deinit(self.arena);
+                rt.formatValue(args[0], &alg_b);
+                const ikm = crypto_host.bytesOf(rt, args[1], &ikm_b);
+                const salt = crypto_host.bytesOf(rt, args[2], &salt_b);
+                const info = crypto_host.bytesOf(rt, args[3], &info_b);
+                const keylen: usize = @intCast(@max(1, @as(i32, @intFromFloat(rt.toNumber(args[4])))));
+                out_val.* = crypto_host.hkdfBytes(rt, alg_b.items, ikm, salt, info, keylen) orelse return rt.throwException(self.makePlainError("hkdf failed"));
+                return .completed;
+            },
+            NID_CRYPTO_AES_CTR => {
+                if (args.len < 3) return .trap;
+                var key_b: arena_mod.PalVec(u8) = .{};
+                defer key_b.deinit(self.arena);
+                var iv_b: arena_mod.PalVec(u8) = .{};
+                defer iv_b.deinit(self.arena);
+                var data_b: arena_mod.PalVec(u8) = .{};
+                defer data_b.deinit(self.arena);
+                out_val.* = crypto_host.aesCtrCrypt(rt, crypto_host.bytesOf(rt, args[0], &key_b), crypto_host.bytesOf(rt, args[1], &iv_b), crypto_host.bytesOf(rt, args[2], &data_b)) orelse return rt.throwException(self.makePlainError("aesCtr failed"));
+                return .completed;
+            },
+            NID_CRYPTO_AES_CBC_ENC, NID_CRYPTO_AES_CBC_DEC => {
+                if (args.len < 3) return .trap;
+                var key_b: arena_mod.PalVec(u8) = .{};
+                defer key_b.deinit(self.arena);
+                var iv_b: arena_mod.PalVec(u8) = .{};
+                defer iv_b.deinit(self.arena);
+                var data_b: arena_mod.PalVec(u8) = .{};
+                defer data_b.deinit(self.arena);
+                const k = crypto_host.bytesOf(rt, args[0], &key_b);
+                const iv = crypto_host.bytesOf(rt, args[1], &iv_b);
+                const d = crypto_host.bytesOf(rt, args[2], &data_b);
+                out_val.* = (if (nid == NID_CRYPTO_AES_CBC_ENC) crypto_host.aesCbcEncrypt(rt, k, iv, d) else crypto_host.aesCbcDecrypt(rt, k, iv, d)) orelse return rt.throwException(self.makePlainError("aesCbc failed"));
+                return .completed;
+            },
+            NID_CRYPTO_CHACHA_ENC, NID_CRYPTO_CHACHA_DEC => {
+                if (args.len < 3) return .trap;
+                var key_b: arena_mod.PalVec(u8) = .{};
+                defer key_b.deinit(self.arena);
+                var iv_b: arena_mod.PalVec(u8) = .{};
+                defer iv_b.deinit(self.arena);
+                var data_b: arena_mod.PalVec(u8) = .{};
+                defer data_b.deinit(self.arena);
+                var aad_b: arena_mod.PalVec(u8) = .{};
+                defer aad_b.deinit(self.arena);
+                const k = crypto_host.bytesOf(rt, args[0], &key_b);
+                const iv = crypto_host.bytesOf(rt, args[1], &iv_b);
+                const d = crypto_host.bytesOf(rt, args[2], &data_b);
+                const aad: []const u8 = if (args.len >= 4 and args[3].bits != DynVal.undefined_val.bits and args[3].bits != DynVal.null_val.bits) crypto_host.bytesOf(rt, args[3], &aad_b) else "";
+                out_val.* = (if (nid == NID_CRYPTO_CHACHA_ENC) crypto_host.chacha20Poly1305Encrypt(rt, k, iv, d, aad) else crypto_host.chacha20Poly1305Decrypt(rt, k, iv, d, aad)) orelse return rt.throwException(self.makePlainError("chacha20-poly1305 failed"));
+                return .completed;
+            },
+            NID_CRYPTO_ED25519_KEYPAIR => {
+                var seed: [32]u8 = undefined;
+                if (args.len >= 1 and args[0].bits != DynVal.undefined_val.bits and args[0].bits != DynVal.null_val.bits) {
+                    var sb: arena_mod.PalVec(u8) = .{};
+                    defer sb.deinit(self.arena);
+                    const s = crypto_host.bytesOf(rt, args[0], &sb);
+                    if (s.len < 32) return rt.throwException(self.makePlainError("Ed25519 seed must be 32 bytes"));
+                    @memcpy(&seed, s[0..32]);
+                } else {
+                    self.abi.get_random(&seed, seed.len);
+                }
+                out_val.* = crypto_host.ed25519KeypairFromSeed(rt, seed) orelse return .trap;
+                return .completed;
+            },
+            NID_CRYPTO_ED25519_SIGN => {
+                if (args.len < 2) return .trap;
+                var kb: arena_mod.PalVec(u8) = .{};
+                defer kb.deinit(self.arena);
+                var mb: arena_mod.PalVec(u8) = .{};
+                defer mb.deinit(self.arena);
+                out_val.* = crypto_host.ed25519Sign(rt, crypto_host.bytesOf(rt, args[0], &kb), crypto_host.bytesOf(rt, args[1], &mb)) orelse return rt.throwException(self.makePlainError("ed25519Sign failed"));
+                return .completed;
+            },
+            NID_CRYPTO_ED25519_VERIFY => {
+                if (args.len < 3) return .trap;
+                var pb: arena_mod.PalVec(u8) = .{};
+                defer pb.deinit(self.arena);
+                var mb: arena_mod.PalVec(u8) = .{};
+                defer mb.deinit(self.arena);
+                var sb: arena_mod.PalVec(u8) = .{};
+                defer sb.deinit(self.arena);
+                out_val.* = DynVal.fromBool(crypto_host.ed25519Verify(crypto_host.bytesOf(rt, args[0], &pb), crypto_host.bytesOf(rt, args[1], &mb), crypto_host.bytesOf(rt, args[2], &sb)));
+                return .completed;
+            },
 
             // === ZLIB ===
             NID_ZLIB_DEFLATE_RAW, NID_ZLIB_INFLATE_RAW, NID_ZLIB_DEFLATE, NID_ZLIB_INFLATE, NID_ZLIB_GZIP, NID_ZLIB_GUNZIP => {
@@ -3917,41 +4363,41 @@ pub const NodeGuest = struct {
             },
             NID_NET_ACCEPT => {
                 const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (sid == 0 or sid >= self.sockets.len or self.sockets[sid] == 0) return rt.throwException(self.makePlainError("EBADF: socket closed"));
+                const slot = self.getSocketSlot(sid) orelse return rt.throwException(self.makePlainError("EBADF: socket closed"));
                 const op = self.allocAsyncOp(.net_accept) orelse return .trap;
-                op.file_h = self.sockets[sid];
-                self.abi.net_accept(&op.ov, self.sockets[sid]);
+                op.file_h = slot.handle;
+                self.abi.net_accept(&op.ov, slot.handle);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_NET_READ => {
                 const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (sid == 0 or sid >= self.sockets.len or self.sockets[sid] == 0) return rt.throwException(self.makePlainError("EBADF: socket closed"));
+                const slot = self.getSocketSlot(sid) orelse return rt.throwException(self.makePlainError("EBADF: socket closed"));
                 const op = self.allocAsyncOp(.net_read) orelse return .trap;
-                op.file_h = self.sockets[sid];
+                op.file_h = slot.handle;
                 const want: usize = if (args.len >= 2) @min(@as(usize, @intCast(@max(1, @as(i32, @intFromFloat(rt.toNumber(args[1])))))), op.chunk.len) else op.chunk.len;
-                self.abi.read(&op.ov, self.sockets[sid], &op.chunk, want);
+                self.abi.read(&op.ov, slot.handle, &op.chunk, want);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_NET_WRITE => {
                 const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (sid == 0 or sid >= self.sockets.len or self.sockets[sid] == 0) return rt.throwException(self.makePlainError("EBADF: socket closed"));
+                const slot = self.getSocketSlot(sid) orelse return rt.throwException(self.makePlainError("EBADF: socket closed"));
                 const op = self.allocAsyncOp(.net_write) orelse return .trap;
-                op.file_h = self.sockets[sid];
+                op.file_h = slot.handle;
                 if (args.len >= 2) {
                     const b = crypto_host.bytesOf(rt, args[1], &op.data_buf);
                     if (op.data_buf.items.len == 0 and b.len > 0) _ = op.data_buf.appendSlice(self.arena, b);
                 }
-                self.abi.write(&op.ov, self.sockets[sid], op.data_buf.items.ptr, op.data_buf.items.len);
+                self.abi.write(&op.ov, slot.handle, op.data_buf.items.ptr, op.data_buf.items.len);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_NET_CLOSE => {
                 const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (sid > 0 and sid < self.sockets.len and self.sockets[sid] != 0) {
-                    const h = self.sockets[sid];
-                    self.sockets[sid] = 0;
+                if (self.getSocketSlot(sid)) |slot| {
+                    const h = slot.handle;
+                    slot.* = .{};
                     for (self.async_ops.items) |op| {
                         if (op.file_h == h) {
                             self.abi.cancel(&op.ov);
@@ -3964,13 +4410,24 @@ pub const NodeGuest = struct {
                 out_val.* = DynVal.undefined_val;
                 return .completed;
             },
+            NID_NET_PORT => {
+                const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
+                if (self.getSocketSlot(sid)) |slot| {
+                    out_val.* = DynVal.fromInt32(@intCast(slot.bound_port));
+                } else {
+                    out_val.* = DynVal.fromInt32(0);
+                }
+                return .completed;
+            },
             NID_TLS_CONNECT => {
-                var tid: usize = 1;
-                while (tid < self.tls_conns.len and self.tls_conns[tid] != null) : (tid += 1) {}
-                if (tid >= self.tls_conns.len) return rt.throwException(self.makePlainError("EMFILE: too many TLS connections"));
                 const tc = self.arena.create(tls_host.TlsClientConn) orelse return .trap;
                 tc.* = .{};
+                const tid = self.allocTlsSlot(tc) orelse {
+                    self.arena.destroy(tc);
+                    return rt.throwException(self.makePlainError("EMFILE: too many TLS connections"));
+                };
                 const op = self.allocAsyncOp(.tls_tcp_connect) orelse {
+                    self.tls_conns.items[tid] = null;
                     self.arena.destroy(tc);
                     return .trap;
                 };
@@ -3982,7 +4439,6 @@ pub const NodeGuest = struct {
                     _ = tc.sni.appendSlice(self.arena, op.path_buf.items);
                 }
                 tc.reject_unauthorized = if (args.len >= 4 and args[3].bits != DynVal.undefined_val.bits) rt.isTruthy(args[3]) else true;
-                self.tls_conns[tid] = tc;
                 op.sock_id = @intCast(tid);
                 self.abi.net_open(&op.ov, op.path_buf.items.ptr, op.path_buf.items.len, port, 1);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
@@ -3990,13 +4446,14 @@ pub const NodeGuest = struct {
             },
             NID_TLS_UPGRADE => {
                 const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (sid == 0 or sid >= self.sockets.len or self.sockets[sid] == 0) return rt.throwException(self.makePlainError("EBADF: invalid socket"));
-                var tid: usize = 1;
-                while (tid < self.tls_conns.len and self.tls_conns[tid] != null) : (tid += 1) {}
-                if (tid >= self.tls_conns.len) return rt.throwException(self.makePlainError("EMFILE: too many TLS connections"));
+                const slot = self.getSocketSlot(sid) orelse return rt.throwException(self.makePlainError("EBADF: invalid socket"));
                 const tc = self.arena.create(tls_host.TlsClientConn) orelse return .trap;
-                tc.* = .{ .sock_h = self.sockets[sid] };
-                self.sockets[sid] = 0; // ownership transferred to TLS conn
+                tc.* = .{ .sock_h = slot.handle };
+                const tid = self.allocTlsSlot(tc) orelse {
+                    self.arena.destroy(tc);
+                    return rt.throwException(self.makePlainError("EMFILE: too many TLS connections"));
+                };
+                slot.* = .{}; // ownership transferred to TLS conn
                 if (args.len >= 2 and args[1].bits != DynVal.null_val.bits and args[1].bits != DynVal.undefined_val.bits) {
                     rt.formatValue(args[1], &tc.sni);
                 }
@@ -4005,11 +4462,11 @@ pub const NodeGuest = struct {
                 self.abi.get_random(&rand64, rand64.len);
                 _ = tc.startHandshake(self.arena, tc.sni.items, rand64);
                 const op = self.allocAsyncOp(.tls_hs_write) orelse {
+                    self.tls_conns.items[tid] = null;
                     tc.deinit(self.arena);
                     self.arena.destroy(tc);
                     return .trap;
                 };
-                self.tls_conns[tid] = tc;
                 op.sock_id = @intCast(tid);
                 _ = op.data_buf.appendSlice(self.arena, tc.tx_out.items);
                 tc.tx_out.clearRetainingCapacity();
@@ -4019,75 +4476,84 @@ pub const NodeGuest = struct {
             },
             NID_TLS_READ => {
                 const tid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
-                if (tc == null) return rt.throwException(self.makePlainError("EBADF: tls closed"));
-                if (tc.?.rx_plain.items.len > 0) {
+                const tc = self.getTlsConn(tid) orelse return rt.throwException(self.makePlainError("EBADF: tls closed"));
+                if (tc.rx_plain.items.len > 0) {
                     const p = JsPromise.alloc(&rt.heap) orelse return .trap;
-                    const v = self.makeUint8Array(tc.?.rx_plain.items);
-                    tc.?.rx_plain.clearRetainingCapacity();
+                    const v = self.makeUint8Array(tc.rx_plain.items);
+                    tc.rx_plain.clearRetainingCapacity();
                     _ = JsPromise.settle(&rt.heap, self.arena, p, JsPromise.STATE_FULFILLED, v);
                     out_val.* = DynVal.fromGcRef(p);
                     return .completed;
                 }
                 const op = self.allocAsyncOp(.tls_read) orelse return .trap;
                 op.sock_id = @intCast(tid);
-                self.abi.read(&op.ov, tc.?.sock_h, &op.chunk, op.chunk.len);
+                self.abi.read(&op.ov, tc.sock_h, &op.chunk, op.chunk.len);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_TLS_WRITE => {
                 const tid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                const tc = if (tid > 0 and tid < self.tls_conns.len) self.tls_conns[tid] else null;
-                if (tc == null) return rt.throwException(self.makePlainError("EBADF: tls closed"));
+                const tc = self.getTlsConn(tid) orelse return rt.throwException(self.makePlainError("EBADF: tls closed"));
                 var plain_b: arena_mod.PalVec(u8) = .{};
                 defer plain_b.deinit(self.arena);
                 const plain = if (args.len >= 2) crypto_host.bytesOf(rt, args[1], &plain_b) else "";
                 const op = self.allocAsyncOp(.tls_write) orelse return .trap;
                 op.sock_id = @intCast(tid);
                 op.write_off = plain.len;
-                if (!tc.?.encryptAppData(self.arena, plain, &op.data_buf)) {
+                if (!tc.encryptAppData(self.arena, plain, &op.data_buf)) {
                     op.ov.@"error" = pal_abi.ERROR_PIPE;
                     op.ov.flags = pal_abi.FLAG_COMPLETED;
                 } else {
-                    self.abi.write(&op.ov, tc.?.sock_h, op.data_buf.items.ptr, op.data_buf.items.len);
+                    self.abi.write(&op.ov, tc.sock_h, op.data_buf.items.ptr, op.data_buf.items.len);
                 }
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
                 return .completed;
             },
             NID_TLS_ACCEPT => {
                 const sid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (sid == 0 or sid >= self.sockets.len or self.sockets[sid] == 0) {
-                    return rt.throwException(self.makePlainError("EBADF: invalid socket for tls.accept"));
-                }
-                const sock_h = self.sockets[sid];
-                self.sockets[sid] = 0;
+                const slot = self.getSocketSlot(sid) orelse return rt.throwException(self.makePlainError("EBADF: invalid socket for tls.accept"));
+                const sock_h = slot.handle;
+                slot.* = .{};
                 var cert_b: arena_mod.PalVec(u8) = .{};
                 defer cert_b.deinit(self.arena);
-                const cert_der = if (args.len >= 2) crypto_host.bytesOf(rt, args[1], &cert_b) else "";
+                const cert_raw = if (args.len >= 2) crypto_host.bytesOf(rt, args[1], &cert_b) else "";
+                var cert_der_vec: arena_mod.PalVec(u8) = .{};
+                defer cert_der_vec.deinit(self.arena);
+                const cert_der = decodePemOrDer(self.arena, cert_raw, &cert_der_vec);
                 var key_b: arena_mod.PalVec(u8) = .{};
                 defer key_b.deinit(self.arena);
                 const key_raw = if (args.len >= 3) crypto_host.bytesOf(rt, args[2], &key_b) else "";
+                var key_der_vec: arena_mod.PalVec(u8) = .{};
+                defer key_der_vec.deinit(self.arena);
+                const key_der = decodePemOrDer(self.arena, key_raw, &key_der_vec);
                 var seed: [32]u8 = @splat(0);
-                if (key_raw.len >= 32) {
-                    @memcpy(&seed, key_raw[0..32]);
+                if (key_der.len == 32) {
+                    @memcpy(&seed, key_der[0..32]);
+                } else if (key_der.len == 48 and key_der[14] == 0x04 and key_der[15] == 0x20) {
+                    // PKCS#8 Ed25519 private key DER (16-byte header + 32-byte seed)
+                    @memcpy(&seed, key_der[16..48]);
+                } else if (key_der.len > 0) {
+                    self.abi.handle_close(sock_h);
+                    return rt.throwException(self.makePlainError("ERR_TLS_UNSUPPORTED_KEY: TLS server requires raw 32-byte or PKCS#8 Ed25519 private key"));
                 } else {
                     self.abi.get_random(&seed, seed.len);
                 }
-                var tid: usize = 0;
-                for (1..self.tls_conns.len) |i| {
-                    if (self.tls_conns[i] == null) {
-                        tid = i;
-                        break;
-                    }
-                }
-                if (tid == 0) return rt.throwException(self.makePlainError("EMFILE: too many TLS sockets"));
                 const tc = self.arena.create(tls_host.TlsClientConn) orelse return .trap;
                 tc.* = .{ .sock_h = sock_h };
+                const tid = self.allocTlsSlot(tc) orelse {
+                    self.abi.handle_close(sock_h);
+                    self.arena.destroy(tc);
+                    return rt.throwException(self.makePlainError("EMFILE: too many TLS sockets"));
+                };
                 var rand64: [64]u8 = undefined;
                 self.abi.get_random(&rand64, rand64.len);
                 _ = tc.startServer(self.arena, cert_der, seed, rand64);
-                self.tls_conns[tid] = tc;
-                const op = self.allocAsyncOp(.tls_srv_read_ch) orelse return .trap;
+                const op = self.allocAsyncOp(.tls_srv_read_ch) orelse {
+                    self.tls_conns.items[tid] = null;
+                    tc.deinit(self.arena);
+                    self.arena.destroy(tc);
+                    return .trap;
+                };
                 op.sock_id = @intCast(tid);
                 self.abi.read(&op.ov, tc.sock_h, &op.chunk, op.chunk.len);
                 out_val.* = DynVal.fromGcRef(op.promise_ref);
@@ -4095,20 +4561,18 @@ pub const NodeGuest = struct {
             },
             NID_TLS_CLOSE => {
                 const tid: usize = if (args.len >= 1) @intCast(@max(0, @as(i32, @intFromFloat(rt.toNumber(args[0]))))) else 0;
-                if (tid > 0 and tid < self.tls_conns.len) {
-                    if (self.tls_conns[tid]) |tc| {
-                        for (self.async_ops.items) |op| {
-                            if (op.sock_id == tid) {
-                                self.abi.cancel(&op.ov);
-                                op.ov.@"error" = pal_abi.ERROR_CANCELED;
-                                op.ov.flags = pal_abi.FLAG_COMPLETED;
-                            }
+                if (self.getTlsConn(tid)) |tc| {
+                    for (self.async_ops.items) |op| {
+                        if (op.sock_id == tid) {
+                            self.abi.cancel(&op.ov);
+                            op.ov.@"error" = pal_abi.ERROR_CANCELED;
+                            op.ov.flags = pal_abi.FLAG_COMPLETED;
                         }
-                        if (tc.sock_h != 0) self.abi.handle_close(tc.sock_h);
-                        tc.deinit(self.arena);
-                        self.arena.destroy(tc);
-                        self.tls_conns[tid] = null;
                     }
+                    if (tc.sock_h != 0) self.abi.handle_close(tc.sock_h);
+                    tc.deinit(self.arena);
+                    self.arena.destroy(tc);
+                    self.tls_conns.items[tid] = null;
                 }
                 out_val.* = DynVal.undefined_val;
                 return .completed;
@@ -4280,6 +4744,15 @@ pub const NodeGuest = struct {
                     },
                     .trapped => {
                         if (self.exited) return .exited;
+                        if (self.pending_react) |pr| {
+                            self.pending_react = null;
+                            const exc = if (self.rt.has_exception) self.rt.last_exception else DynVal.undefined_val;
+                            self.rt.has_exception = false;
+                            self.rt.finishPromiseReaction(pr.next_p, pr.is_fulfill, pr.is_finally, pr.orig_val, true, exc);
+                            self.fiber_active = false;
+                            self.phase = self.return_phase;
+                            return .yielded;
+                        }
                         if (self.repl_eval_active) {
                             self.finishReplResult(false, 0);
                             self.fiber_active = false;
@@ -4297,7 +4770,10 @@ pub const NodeGuest = struct {
                         return .exited;
                     },
                     .completed => {
-                        if (self.repl_eval_active) {
+                        if (self.pending_react) |pr| {
+                            self.pending_react = null;
+                            self.rt.finishPromiseReaction(pr.next_p, pr.is_fulfill, pr.is_finally, pr.orig_val, false, .{ .bits = self.fiber.return_value });
+                        } else if (self.repl_eval_active) {
                             self.finishReplResult(true, self.fiber.return_value);
                         } else if (self.print_result) {
                             var out_b: arena_mod.PalVec(u8) = .{};
@@ -4353,8 +4829,32 @@ pub const NodeGuest = struct {
                     const rem = self.rt.microtasks.items.len - 1;
                     if (rem > 0) std.mem.copyForwards(js_runtime.Microtask, self.rt.microtasks.items[0..rem], self.rt.microtasks.items[1..]);
                     self.rt.microtasks.items.len = rem;
-                    const args = [_]DynVal{mt.arg};
-                    _ = self.beginInvokeOnFiber(mt.cb, &args, .draining_timers);
+                    if (self.rt.unpackPromiseReact(mt.cb)) |info| {
+                        if (!info.cb.isNonNullGcRef()) {
+                            self.rt.settlePromiseAndQueue(info.next_p, info.is_fulfill, mt.arg);
+                        } else {
+                            self.pending_react = .{
+                                .next_p = info.next_p,
+                                .is_fulfill = info.is_fulfill,
+                                .is_finally = info.is_finally,
+                                .orig_val = mt.arg,
+                            };
+                            const call_args = if (info.is_finally) &[_]DynVal{} else &[_]DynVal{mt.arg};
+                            var sync_out: DynVal = DynVal.undefined_val;
+                            const prev_exc = self.rt.has_exception;
+                            self.rt.has_exception = false;
+                            if (!self.beginInvokeOnFiber(info.cb, call_args, .draining_timers, &sync_out)) {
+                                self.pending_react = null;
+                                const threw = self.rt.has_exception;
+                                const exc = self.rt.last_exception;
+                                self.rt.has_exception = prev_exc;
+                                self.rt.finishPromiseReaction(info.next_p, info.is_fulfill, info.is_finally, mt.arg, threw, if (threw) exc else sync_out);
+                            }
+                        }
+                    } else {
+                        const args = [_]DynVal{mt.arg};
+                        _ = self.beginInvokeOnFiber(mt.cb, &args, .draining_timers, null);
+                    }
                     if (self.exited) return .exited;
                     return .yielded;
                 }
@@ -5540,4 +6040,468 @@ test "NodeGuest multi-tick async resumability across nested JS calls, eval, time
     try std.testing.expectEqual(@as(i32, 0), guest_cp.exit_code);
     try std.testing.expectEqualStrings("got=hello-from-cp-stdin:code=0\n", ChildEchoPal.out_buf[0..ChildEchoPal.out_len]);
     try std.testing.expect(ChildEchoPal.stdin_closed);
+}
+
+test "NodeGuest: Grand Plan JS core, Date, TypedArrays, BigInt, JSON, stdlib, platform info" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    const GrandPal = struct {
+        var out_buf: [8192]u8 = undefined;
+        var out_len: usize = 0;
+
+        fn reset() void {
+            out_len = 0;
+        }
+        fn getTime() callconv(pal_abi.pal_cc) u64 {
+            return 1_750_000_000_000 * 1_000_000; // 2025-06-15T17:46:40.000Z
+        }
+        fn getPlatformInfo(ptr: [*]u8, len: usize) callconv(pal_abi.pal_cc) u32 {
+            if (len < @sizeOf(pal_abi.AbiPlatformInfo)) return pal_abi.ERROR_INVALID;
+            const info: *pal_abi.AbiPlatformInfo = @ptrCast(@alignCast(ptr));
+            info.* = .{};
+            @memcpy(info.hostname[0..9], "test-host");
+            @memcpy(info.os_name[0..5], "Linux");
+            info.os_version = .{ 6, 8, 1, 0 };
+            info.cpu_type = pal_abi.CPU_TYPE_AARCH64;
+            info.memory_slots[0].bytes = 2 * 1024 * 1024 * 1024;
+            return 0;
+        }
+        fn write(ov: *pal_abi.Overlapped, h: u64, ptr: [*]const u8, len: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 1 or h == 2) {
+                const n = @min(len, out_buf.len - out_len);
+                @memcpy(out_buf[out_len .. out_len + n], ptr[0..n]);
+                out_len += n;
+            }
+            ov.@"error" = 0;
+            ov.result_ext = len;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn read(ov: *pal_abi.Overlapped, _: u64, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void {
+            ov.@"error" = 0;
+            ov.result_ext = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn pathStat(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void {
+            ov.@"error" = pal_abi.ERROR_NOENT;
+            ov.result_ext = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+    };
+
+    GrandPal.reset();
+    var abi = std.mem.zeroes(pal_abi.PalAbiTable);
+    abi.get_time = GrandPal.getTime;
+    abi.get_random = struct {
+        fn f(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) void {
+            for (0..n) |i| p[i] = @truncate(i *% 37 +% 13);
+        }
+    }.f;
+    abi.get_cwd = struct {
+        fn f(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) u64 {
+            if (n > 0) p[0] = '/';
+            return 1;
+        }
+    }.f;
+    abi.get_platform_info = GrandPal.getPlatformInfo;
+    abi.write = GrandPal.write;
+    abi.read = GrandPal.read;
+    abi.path_stat = GrandPal.pathStat;
+    abi.fd_isatty = struct {
+        fn f(_: u32) callconv(pal_abi.pal_cc) u32 {
+            return 0;
+        }
+    }.f;
+    abi.tty_get_size = struct {
+        fn f(_: u64) callconv(pal_abi.pal_cc) u32 {
+            return (80 << 16) | 24;
+        }
+    }.f;
+
+    const guest = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 8 * 1024 * 1024).?;
+    defer guest.deinit();
+
+    const js =
+        \\const assert = require('node:assert');
+        \\const os = require('node:os');
+        \\const crypto = require('node:crypto');
+        \\const dns = require('node:dns');
+        \\const stream = require('node:stream');
+        \\const fs = require('node:fs');
+        \\// 1. Real Date.now() & Date setters
+        \\assert.strictEqual(Date.now(), 1750000000000);
+        \\const d = new Date(Date.UTC(2025, 0, 15, 10, 20, 30, 500));
+        \\assert.strictEqual(d.toISOString(), '2025-01-15T10:20:30.500Z');
+        \\d.setUTCFullYear(2026);
+        \\assert.strictEqual(d.getUTCFullYear(), 2026);
+        \\// 2. All 11 TypedArrays
+        \\const i16 = new Int16Array([300, -5]);
+        \\assert.strictEqual(i16.length, 2);
+        \\assert.strictEqual(i16[0], 300);
+        \\assert.strictEqual(i16[1], -5);
+        \\const f32 = new Float32Array([1.5, -2.5]);
+        \\assert.strictEqual(f32[0], 1.5);
+        \\const cl = new Uint8ClampedArray([300, -10]);
+        \\assert.strictEqual(cl[0], 255);
+        \\assert.strictEqual(cl[1], 0);
+        \\// 3. BigInt arithmetic & comparisons
+        \\assert.strictEqual(10n + 20n, 30n);
+        \\assert.strictEqual(50n - 8n, 42n);
+        \\assert.strictEqual(6n * 7n, 42n);
+        \\assert.strictEqual(100n > 50n, true);
+        \\assert.strictEqual((0xffn & 0x0fn), 0x0fn);
+        \\// 4. Unbounded apply (>64 args)
+        \\const bigCodes = [];
+        \\for (let i = 0; i < 120; i++) bigCodes.push(65 + (i % 26));
+        \\assert.strictEqual(String.fromCharCode.apply(null, bigCodes).length, 120);
+        \\// 5. Strict JSON.parse + JSON.stringify replacer/space/toJSON/cycle
+        \\let badJson = false;
+        \\try { JSON.parse('1 + 1'); } catch (_) { badJson = true; }
+        \\assert.strictEqual(badJson, true);
+        \\assert.strictEqual(JSON.stringify({ a: 1, b: 2 }, ['a']), '{"a":1}');
+        \\const cyc = {}; cyc.self = cyc;
+        \\let cycErr = false;
+        \\try { JSON.stringify(cyc); } catch (_) { cycErr = true; }
+        \\assert.strictEqual(cycErr, true);
+        \\// 6. WeakMap, Reflect, Object.freeze, String positions & replace $&, Map/Set NaN
+        \\const wm = new WeakMap(); const kObj = {}; wm.set(kObj, 99);
+        \\assert.strictEqual(wm.get(kObj), 99);
+        \\Object.freeze(kObj);
+        \\assert.strictEqual(Object.isFrozen(kObj), true);
+        \\assert.strictEqual('abcabc'.indexOf('a', 1), 3);
+        \\assert.strictEqual('hello world'.replace(/world/, '[$&]'), 'hello [world]');
+        \\assert.strictEqual([1, NaN, 3].includes(NaN), true);
+        \\const m = new Map(); m.set(NaN, 'nan'); assert.strictEqual(m.get(NaN), 'nan');
+        \\// 7. URL.searchParams two-way sync + default port normalization
+        \\const u = new URL('https://example.com:443/path?a=1');
+        \\assert.strictEqual(u.port, '');
+        \\u.searchParams.set('b', '2');
+        \\assert.strictEqual(u.search, '?a=1&b=2');
+        \\// 8. TextDecoder fatal + TextEncoder.encodeInto UTF-16 read
+        \\let badUtf8 = false;
+        \\try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xff, 0xfe])); } catch (_) { badUtf8 = true; }
+        \\assert.strictEqual(badUtf8, true);
+        \\const encDst = new Uint8Array(4);
+        \\const encRes = new TextEncoder().encodeInto('aé', encDst);
+        \\assert.strictEqual(encRes.read, 2);
+        \\assert.strictEqual(encRes.written, 3);
+        \\// 9. os.* from PAL AbiPlatformInfo, crypto.randomInt, console.log %s/%d, Duplex
+        \\assert.strictEqual(os.hostname(), 'test-host');
+        \\assert.strictEqual(os.machine(), 'aarch64');
+        \\assert.strictEqual(os.release(), '6.8.1');
+        \\const ri = crypto.randomInt(10, 20);
+        \\assert.strictEqual(ri >= 10 && ri < 20, true);
+        \\const dup = new stream.Duplex({ write(_c, _e, cb) { cb(); } });
+        \\dup.write('x');
+        \\assert.strictEqual(dup.read(), null);
+        \\// 10. FS error propagation
+        \\let enoent = '';
+        \\try { fs.statSync('/missing'); } catch (e) { enoent = e.code; }
+        \\assert.strictEqual(enoent, 'ENOENT');
+        \\// 11. Promise combinators + dns MX ENOSYS
+        \\Promise.allSettled([Promise.resolve(1), Promise.reject('e')]).then(async (res) => {
+        \\  assert.strictEqual(res[0].status, 'fulfilled');
+        \\  assert.strictEqual(res[1].status, 'rejected');
+        \\  let mxCode = '';
+        \\  try { await dns.promises.resolve('localhost', 'MX'); } catch (e) { mxCode = e.code; }
+        \\  assert.strictEqual(mxCode, 'ENOSYS');
+        \\  console.log('GRAND_OK %s %d', 'pass', 42);
+        \\}).catch((e) => { console.log('PROMISE_ERR:' + (e && e.stack ? e.stack : String(e))); });
+    ;
+    const argv = [_][]const u8{ "node", "-e", js };
+    guest.start(&argv, &.{});
+    var steps: u32 = 0;
+    while (!guest.exited and steps < 500) : (steps += 1) {
+        _ = guest.step(200_000);
+    }
+    try std.testing.expectEqualStrings("GRAND_OK pass 42\n", GrandPal.out_buf[0..GrandPal.out_len]);
+    try std.testing.expectEqual(@as(i32, 0), guest.exit_code);
+}
+
+test "NodeGuest: multi-limb BigInt, Proxy traps, DataView bounds, AES-CBC/CTR/ChaCha20/HKDF/Ed25519 & WebCrypto" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    const CapPal = struct {
+        var out_buf: [4096]u8 = undefined;
+        var out_len: usize = 0;
+
+        fn reset() void {
+            out_len = 0;
+        }
+        fn write(ov: *pal_abi.Overlapped, h: u64, ptr: [*]const u8, len: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 1 or h == 2) {
+                const n = @min(len, out_buf.len - out_len);
+                @memcpy(out_buf[out_len .. out_len + n], ptr[0..n]);
+                out_len += n;
+            }
+            ov.@"error" = 0;
+            ov.result_ext = len;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+    };
+
+    CapPal.reset();
+    var abi = std.mem.zeroes(pal_abi.PalAbiTable);
+    abi.get_time = struct {
+        fn f() callconv(pal_abi.pal_cc) u64 {
+            return 1_750_000_000_000 * 1_000_000;
+        }
+    }.f;
+    abi.get_random = struct {
+        fn f(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) void {
+            for (0..n) |i| p[i] = @truncate(i *% 53 +% 7);
+        }
+    }.f;
+    abi.get_cwd = struct {
+        fn f(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) u64 {
+            if (n > 0) p[0] = '/';
+            return 1;
+        }
+    }.f;
+    abi.get_platform_info = struct {
+        fn f(_: [*]u8, _: usize) callconv(pal_abi.pal_cc) u32 {
+            return pal_abi.ERROR_UNSUPPORTED;
+        }
+    }.f;
+    abi.write = CapPal.write;
+    abi.read = struct {
+        fn f(ov: *pal_abi.Overlapped, _: u64, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void {
+            ov.@"error" = 0;
+            ov.result_ext = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+    }.f;
+    abi.fd_isatty = struct {
+        fn f(_: u32) callconv(pal_abi.pal_cc) u32 {
+            return 0;
+        }
+    }.f;
+    abi.tty_get_size = struct {
+        fn f(_: u64) callconv(pal_abi.pal_cc) u32 {
+            return (80 << 16) | 24;
+        }
+    }.f;
+
+    const guest = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 8 * 1024 * 1024).?;
+    defer guest.deinit();
+
+    const js =
+        \\const assert = require('node:assert');
+        \\const crypto = require('node:crypto');
+        \\// 1. Multi-limb BigInt (> 64-bit)
+        \\const big = 2n ** 100n;
+        \\assert.strictEqual(big.toString(), '1267650600228229401496703205376');
+        \\assert.strictEqual((big + 1n) > big, true);
+        \\assert.strictEqual((big * 2n).toString(16), '20000000000000000000000000');
+        \\assert.strictEqual(BigInt('1267650600228229401496703205376'), big);
+        \\// 2. Proxy traps (get, set, has, deleteProperty, apply)
+        \\const target = { a: 10 };
+        \\const p = new Proxy(target, {
+        \\  get(t, k) { return k in t ? t[k] * 2 : -1; },
+        \\  set(t, k, v) { t[k] = v + 1; return true; },
+        \\  has(t, k) { return k === 'magic' || (k in t); },
+        \\});
+        \\assert.strictEqual(p.a, 20);
+        \\assert.strictEqual(p.missing, -1);
+        \\p.b = 5;
+        \\assert.strictEqual(target.b, 6);
+        \\assert.strictEqual('magic' in p, true);
+        \\const fnP = new Proxy((x) => x + 1, { apply(fn, _t, args) { return fn(args[0]) * 10; } });
+        \\assert.strictEqual(fnP(3), 40);
+        \\// 3. DataView bounds RangeError + unsigned getBigUint64
+        \\const dv = new DataView(new ArrayBuffer(8));
+        \\dv.setBigUint64(0, 0xffffffffffffffffn, false);
+        \\assert.strictEqual(dv.getBigUint64(0, false).toString(16), 'ffffffffffffffff');
+        \\let oob = false;
+        \\try { dv.getBigUint64(4, false); } catch (e) { oob = (e.name === 'RangeError'); }
+        \\assert.strictEqual(oob, true);
+        \\// 4. AES-256-CBC, AES-256-CTR, ChaCha20-Poly1305, HKDF, Ed25519
+        \\const key32 = crypto.randomBytes(32);
+        \\const iv16 = crypto.randomBytes(16);
+        \\const iv12 = crypto.randomBytes(12);
+        \\const cbcE = crypto.createCipheriv('aes-256-cbc', key32, iv16);
+        \\const cbcCt = Buffer.concat([cbcE.update('hello cbc'), cbcE.final()]);
+        \\const cbcD = crypto.createDecipheriv('aes-256-cbc', key32, iv16);
+        \\assert.strictEqual(Buffer.concat([cbcD.update(cbcCt), cbcD.final()]).toString('utf8'), 'hello cbc');
+        \\const ctrE = crypto.createCipheriv('aes-256-ctr', key32, iv16);
+        \\const ctrCt = Buffer.concat([ctrE.update('hello ctr'), ctrE.final()]);
+        \\const ctrD = crypto.createDecipheriv('aes-256-ctr', key32, iv16);
+        \\assert.strictEqual(Buffer.concat([ctrD.update(ctrCt), ctrD.final()]).toString('utf8'), 'hello ctr');
+        \\const ccE = crypto.createCipheriv('chacha20-poly1305', key32, iv12);
+        \\ccE.setAAD(Buffer.from('aad'));
+        \\const ccCt = Buffer.concat([ccE.update('hello chacha'), ccE.final()]);
+        \\const ccTag = ccE.getAuthTag();
+        \\const ccD = crypto.createDecipheriv('chacha20-poly1305', key32, iv12);
+        \\ccD.setAAD(Buffer.from('aad'));
+        \\ccD.setAuthTag(ccTag);
+        \\assert.strictEqual(Buffer.concat([ccD.update(ccCt), ccD.final()]).toString('utf8'), 'hello chacha');
+        \\const hk = new Uint8Array(crypto.hkdfSync('sha256', 'ikm', 'salt', 'info', 32));
+        \\assert.strictEqual(hk.length, 32);
+        \\const kp = crypto.generateKeyPairSync('ed25519');
+        \\const sig = crypto.sign(null, Buffer.from('msg'), kp.privateKey);
+        \\assert.strictEqual(crypto.verify(null, Buffer.from('msg'), kp.publicKey, sig), true);
+        \\assert.strictEqual(crypto.verify(null, Buffer.from('bad'), kp.publicKey, sig), false);
+        \\// 5. WebCrypto subtle generateKey, exportKey, deriveBits, Ed25519 sign/verify
+        \\(async () => {
+        \\  const ekp = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+        \\  const esig = await crypto.subtle.sign('Ed25519', ekp.privateKey, new TextEncoder().encode('webcrypto'));
+        \\  assert.strictEqual(await crypto.subtle.verify('Ed25519', ekp.publicKey, esig, new TextEncoder().encode('webcrypto')), true);
+        \\  const rawPub = await crypto.subtle.exportKey('raw', ekp.publicKey);
+        \\  assert.strictEqual(rawPub.byteLength, 32);
+        \\  console.log('COMPLETION_OK');
+        \\})().catch((e) => console.log('COMPLETION_ERR:' + e));
+    ;
+    const argv = [_][]const u8{ "node", "-e", js };
+    guest.start(&argv, &.{});
+    var steps: u32 = 0;
+    while (!guest.exited and steps < 500) : (steps += 1) {
+        _ = guest.step(200_000);
+    }
+    try std.testing.expectEqualStrings("COMPLETION_OK\n", CapPal.out_buf[0..CapPal.out_len]);
+    try std.testing.expectEqual(@as(i32, 0), guest.exit_code);
+}
+
+test "NodeGuest: dynamic handle tables (>70 fds) & server.listen(0) ephemeral port" {
+    var arena = arena_mod.PalArena.init(arena_mod.TestBacking.vtable());
+    defer arena.deinit();
+
+    const DynPal = struct {
+        var out_buf: [4096]u8 = undefined;
+        var out_len: usize = 0;
+        var next_h: u64 = 1000;
+        var closed_count: u32 = 0;
+
+        fn reset() void {
+            out_len = 0;
+            next_h = 1000;
+            closed_count = 0;
+        }
+        fn write(ov: *pal_abi.Overlapped, h: u64, ptr: [*]const u8, len: usize) callconv(pal_abi.pal_cc) void {
+            if (h == 1 or h == 2) {
+                const n = @min(len, out_buf.len - out_len);
+                @memcpy(out_buf[out_len .. out_len + n], ptr[0..n]);
+                out_len += n;
+            }
+            ov.@"error" = 0;
+            ov.result_ext = len;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn pathOpen(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32) callconv(pal_abi.pal_cc) void {
+            const h = next_h;
+            next_h += 1;
+            ov.@"error" = 0;
+            ov.result_ext = h;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn pathStat(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, _: u32, out_ptr: [*]u8, out_len_b: usize) callconv(pal_abi.pal_cc) void {
+            if (out_len_b >= @sizeOf(pal_abi.AbiStat)) {
+                const st: *pal_abi.AbiStat = @ptrCast(@alignCast(out_ptr));
+                st.* = .{ .size = 123, .kind = 1, .mode = 0o100644 };
+            }
+            ov.@"error" = 0;
+            ov.result_ext = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn netOpen(ov: *pal_abi.Overlapped, _: [*]const u8, _: usize, port: u32, _: u32) callconv(pal_abi.pal_cc) void {
+            const h = next_h;
+            next_h += 1;
+            ov.@"error" = 0;
+            ov.continued = if (port == 0) 49152 else port;
+            ov.result_ext = h;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn netAccept(_: *pal_abi.Overlapped, _: u64) callconv(pal_abi.pal_cc) void {
+            // stays pending until server.close() cancels it
+        }
+        fn cancel(ov: *pal_abi.Overlapped) callconv(pal_abi.pal_cc) void {
+            ov.@"error" = pal_abi.ERROR_CANCELED;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+        fn handleClose(_: u64) callconv(pal_abi.pal_cc) void {
+            closed_count += 1;
+        }
+    };
+
+    DynPal.reset();
+    var abi = std.mem.zeroes(pal_abi.PalAbiTable);
+    abi.get_time = struct {
+        fn f() callconv(pal_abi.pal_cc) u64 {
+            return 1_750_000_000_000 * 1_000_000;
+        }
+    }.f;
+    abi.get_random = struct {
+        fn f(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) void {
+            for (0..n) |i| p[i] = @truncate(i +% 1);
+        }
+    }.f;
+    abi.get_cwd = struct {
+        fn f(p: [*]u8, n: usize) callconv(pal_abi.pal_cc) u64 {
+            if (n > 0) p[0] = '/';
+            return 1;
+        }
+    }.f;
+    abi.get_platform_info = struct {
+        fn f(_: [*]u8, _: usize) callconv(pal_abi.pal_cc) u32 {
+            return pal_abi.ERROR_UNSUPPORTED;
+        }
+    }.f;
+    abi.write = DynPal.write;
+    abi.read = struct {
+        fn f(ov: *pal_abi.Overlapped, _: u64, _: [*]u8, _: usize) callconv(pal_abi.pal_cc) void {
+            ov.@"error" = 0;
+            ov.result_ext = 0;
+            @atomicStore(u32, &ov.flags, pal_abi.FLAG_COMPLETED, .release);
+        }
+    }.f;
+    abi.path_open = DynPal.pathOpen;
+    abi.path_stat = DynPal.pathStat;
+    abi.net_open = DynPal.netOpen;
+    abi.net_accept = DynPal.netAccept;
+    abi.cancel = DynPal.cancel;
+    abi.handle_close = DynPal.handleClose;
+    abi.fd_isatty = struct {
+        fn f(_: u32) callconv(pal_abi.pal_cc) u32 {
+            return 0;
+        }
+    }.f;
+    abi.tty_get_size = struct {
+        fn f(_: u64) callconv(pal_abi.pal_cc) u32 {
+            return (80 << 16) | 24;
+        }
+    }.f;
+
+    const guest = NodeGuest.init(&arena, &abi, arena_mod.TestBacking.vtable(), 8 * 1024 * 1024).?;
+    defer guest.deinit();
+
+    const js =
+        \\const assert = require('node:assert');
+        \\const fs = require('node:fs');
+        \\const net = require('node:net');
+        \\// 1. Open 75 simultaneous fds (exceeds old fixed [64] limit)
+        \\const fds = [];
+        \\for (let i = 0; i < 75; i++) fds.push(fs.openSync('/tmp/file_' + i, 'r'));
+        \\assert.strictEqual(fds.length, 75);
+        \\assert.strictEqual(fds[74] >= 77, true);
+        \\const st = fs.fstatSync(fds[74]);
+        \\assert.strictEqual(st.size, 123);
+        \\for (const fd of fds) fs.closeSync(fd);
+        \\// 2. net.createServer().listen(0) reports real ephemeral port from PAL ov.continued
+        \\const srv = net.createServer();
+        \\srv.listen(0, '127.0.0.1', () => {
+        \\  const addr = srv.address();
+        \\  assert.strictEqual(addr.port, 49152);
+        \\  assert.strictEqual(addr.address, '127.0.0.1');
+        \\  srv.close(() => { console.log('DYN_PORT_OK ' + addr.port); });
+        \\});
+    ;
+    const argv = [_][]const u8{ "node", "-e", js };
+    guest.start(&argv, &.{});
+    var steps: u32 = 0;
+    while (!guest.exited and steps < 500) : (steps += 1) {
+        _ = guest.step(200_000);
+    }
+    try std.testing.expectEqualStrings("DYN_PORT_OK 49152\n", DynPal.out_buf[0..DynPal.out_len]);
+    try std.testing.expectEqual(@as(i32, 0), guest.exit_code);
+    try std.testing.expect(DynPal.closed_count >= 76);
 }

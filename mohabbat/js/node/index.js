@@ -2391,13 +2391,14 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
     }
     const pathStr = translatePath(rawPath, hs.cwd);
     const flagBits = Number(flags);
+    const isDirRemove = (flagBits === 1 || flagBits === 0x200);
     const opId = hs.registerOp(ovPtr);
-    if (flagBits !== 0 && flagBits !== 0x200) {
+    if (flagBits !== 0 && !isDirRemove) {
       hs.enqueue(() => hs.completeOp(ovPtr, opId, wasiEINVAL, 0, 0));
       return;
     }
     fs.promises.lstat(pathStr).then((st) => {
-      if (flagBits === 0x200 && !st.isDirectory()) {
+      if (isDirRemove && !st.isDirectory()) {
         hs.enqueue(() => hs.completeOp(ovPtr, opId, wasiENOTDIR, 0, 0));
         return;
       }
@@ -3076,7 +3077,7 @@ export function makeBrainImports(hostState, argv, ptyAddon = null) {
         });
       };
 
-      resolveExecutableForKwemuAsync(program, spawnArgs, cwd, envObj, hs.mounts).then(
+      resolveExecutableForKwemuAsync(rawProgram, spawnArgs, cwd, envObj, hs.mounts).then(
         (resolvedKw) => launchKwemuOrHost(resolvedKw),
         () => {
           if (hs.isOpActive(ovPtr, opId)) fallbackToHostSpawn();

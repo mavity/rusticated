@@ -27,6 +27,7 @@ pub const KIND_SYMBOL: u32 = 0x8000_000A;
 pub const KIND_BIGINT: u32 = 0x8000_000B;
 pub const KIND_TYPED_VIEW: u32 = 0x8000_000C;
 pub const KIND_ACCESSOR: u32 = 0x8000_000D;
+pub const KIND_PROXY: u32 = 0x8000_000E;
 
 /// Sentinel stored in a deleted `JsObject` slot so `delete obj.k` is O(1).
 pub const DELETED_PROP_VAL = value_mod.DynVal.fromSymbol(0x7FFF_FFFF);
@@ -638,13 +639,38 @@ pub const JsSymbol = struct {
 };
 
 /// JS BigInt (`LayoutKind.blob`, `shape_or_type = KIND_BIGINT`).
-/// Payload: `[val: i64]` little-endian.
+/// Payload: `[sign: u8, pad: 3, limb_count: u32, limbs: [limb_count]u32]` little-endian.
+/// `sign = 0` for >= 0, `sign = 1` for < 0; `0n` has `sign = 0, limb_count = 0`.
 pub const JsBigInt = struct {
-    pub fn alloc(heap: *gc_heap.GcHeap, v: i64) ?value_mod.GcRef {
-        const ref = heap.allocObject(8, .blob, KIND_BIGINT, 0) orelse return null;
+    pub fn allocLimbs(heap: *gc_heap.GcHeap, neg: bool, limbs: []const u32) ?value_mod.GcRef {
+        var n = limbs.len;
+        while (n > 0 and limbs[n - 1] == 0) n -= 1;
+        const payload_bytes: u32 = @intCast(8 + n * 4);
+        const ref = heap.allocObject(payload_bytes, .blob, KIND_BIGINT, 0) orelse return null;
         const raw = heap.payloadBytes(ref) orelse return null;
-        std.mem.writeInt(i64, raw[0..8], v, .little);
+        raw[0] = if (n > 0 and neg) 1 else 0;
+        raw[1] = 0;
+        raw[2] = 0;
+        raw[3] = 0;
+        std.mem.writeInt(u32, raw[4..8], @intCast(n), .little);
+        for (0..n) |i| {
+            std.mem.writeInt(u32, raw[8 + i * 4 ..][0..4], limbs[i], .little);
+        }
         return ref;
+    }
+
+    pub fn alloc(heap: *gc_heap.GcHeap, v: i64) ?value_mod.GcRef {
+        if (v == 0) return allocLimbs(heap, false, &.{});
+        const neg = v < 0;
+        const mag: u64 = if (neg) @as(u64, @bitCast(-%v)) else @intCast(v);
+        var limbs: [2]u32 = .{ @truncate(mag), @truncate(mag >> 32) };
+        return allocLimbs(heap, neg, &limbs);
+    }
+
+    pub fn allocU64(heap: *gc_heap.GcHeap, v: u64) ?value_mod.GcRef {
+        if (v == 0) return allocLimbs(heap, false, &.{});
+        var limbs: [2]u32 = .{ @truncate(v), @truncate(v >> 32) };
+        return allocLimbs(heap, false, &limbs);
     }
 
     pub inline fn isBigInt(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) bool {
@@ -652,10 +678,311 @@ pub const JsBigInt = struct {
         return hdr.layout == .blob and hdr.shape_or_type == KIND_BIGINT;
     }
 
-    pub inline fn value(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?i64 {
+    pub inline fn isNeg(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) bool {
+        if (!isBigInt(heap, ref)) return false;
+        const raw = heap.payloadBytes(ref) orelse return false;
+        return raw[0] != 0;
+    }
+
+    pub inline fn limbCount(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) usize {
+        if (!isBigInt(heap, ref)) return 0;
+        const raw = heap.payloadBytes(ref) orelse return 0;
+        return @intCast(std.mem.readInt(u32, raw[4..8], .little));
+    }
+
+    pub inline fn limbAt(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef, idx: usize) u32 {
+        const raw = heap.payloadBytes(ref) orelse return 0;
+        const off = 8 + idx * 4;
+        return std.mem.readInt(u32, raw[off..][0..4], .little);
+    }
+
+    pub fn valueU64(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?u64 {
         if (!isBigInt(heap, ref)) return null;
-        const raw = heap.payloadBytes(ref) orelse return null;
-        return std.mem.readInt(i64, raw[0..8], .little);
+        const n = limbCount(heap, ref);
+        const lo: u64 = if (n >= 1) limbAt(heap, ref, 0) else 0;
+        const hi: u64 = if (n >= 2) limbAt(heap, ref, 1) else 0;
+        const mag = lo | (hi << 32);
+        return if (isNeg(heap, ref)) (0 -% mag) else mag;
+    }
+
+    pub fn value(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) ?i64 {
+        const u = valueU64(heap, ref) orelse return null;
+        return @bitCast(u);
+    }
+
+    pub fn cmpMag(heap: *const gc_heap.GcHeap, a: value_mod.GcRef, b: value_mod.GcRef) std.math.Order {
+        const na = limbCount(heap, a);
+        const nb = limbCount(heap, b);
+        if (na != nb) return std.math.order(na, nb);
+        var i = na;
+        while (i > 0) {
+            i -= 1;
+            const la = limbAt(heap, a, i);
+            const lb = limbAt(heap, b, i);
+            if (la != lb) return std.math.order(la, lb);
+        }
+        return .eq;
+    }
+
+    pub fn cmp(heap: *const gc_heap.GcHeap, a: value_mod.GcRef, b: value_mod.GcRef) std.math.Order {
+        const na = isNeg(heap, a);
+        const nb = isNeg(heap, b);
+        if (na != nb) return if (na) .lt else .gt;
+        const mo = cmpMag(heap, a, b);
+        return if (na) mo.invert() else mo;
+    }
+
+    pub fn equals(heap: *const gc_heap.GcHeap, a: value_mod.GcRef, b: value_mod.GcRef) bool {
+        return cmp(heap, a, b) == .eq;
+    }
+
+    pub fn negate(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef) ?value_mod.GcRef {
+        const n = limbCount(heap, a);
+        if (n == 0) return allocLimbs(heap, false, &.{});
+        var limbs: arena_mod.PalVec(u32) = .{};
+        defer limbs.deinit(arena);
+        for (0..n) |i| _ = limbs.append(arena, limbAt(heap, a, i));
+        return allocLimbs(heap, !isNeg(heap, a), limbs.items);
+    }
+
+    fn addMag(heap: *const gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, b: value_mod.GcRef, out: *arena_mod.PalVec(u32)) void {
+        const na = limbCount(heap, a);
+        const nb = limbCount(heap, b);
+        const m = @max(na, nb);
+        var carry: u64 = 0;
+        for (0..m) |i| {
+            const la: u64 = if (i < na) limbAt(heap, a, i) else 0;
+            const lb: u64 = if (i < nb) limbAt(heap, b, i) else 0;
+            const sum = la + lb + carry;
+            _ = out.append(arena, @truncate(sum));
+            carry = sum >> 32;
+        }
+        if (carry != 0) _ = out.append(arena, @truncate(carry));
+    }
+
+    // Assumes |a| >= |b|
+    fn subMag(heap: *const gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, b: value_mod.GcRef, out: *arena_mod.PalVec(u32)) void {
+        const na = limbCount(heap, a);
+        const nb = limbCount(heap, b);
+        var borrow: i64 = 0;
+        for (0..na) |i| {
+            const la: i64 = limbAt(heap, a, i);
+            const lb: i64 = if (i < nb) limbAt(heap, b, i) else 0;
+            var diff = la - lb - borrow;
+            if (diff < 0) {
+                diff += 0x1_0000_0000;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            _ = out.append(arena, @intCast(diff));
+        }
+    }
+
+    pub fn add(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, b: value_mod.GcRef) ?value_mod.GcRef {
+        const na = isNeg(heap, a);
+        const nb = isNeg(heap, b);
+        var out: arena_mod.PalVec(u32) = .{};
+        defer out.deinit(arena);
+        if (na == nb) {
+            addMag(heap, arena, a, b, &out);
+            return allocLimbs(heap, na, out.items);
+        }
+        const ord = cmpMag(heap, a, b);
+        if (ord == .eq) return allocLimbs(heap, false, &.{});
+        if (ord == .gt) {
+            subMag(heap, arena, a, b, &out);
+            return allocLimbs(heap, na, out.items);
+        } else {
+            subMag(heap, arena, b, a, &out);
+            return allocLimbs(heap, nb, out.items);
+        }
+    }
+
+    pub fn sub(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, b: value_mod.GcRef) ?value_mod.GcRef {
+        const nb_neg = negate(heap, arena, b) orelse return null;
+        return add(heap, arena, a, nb_neg);
+    }
+
+    pub fn mul(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, b: value_mod.GcRef) ?value_mod.GcRef {
+        const na = limbCount(heap, a);
+        const nb = limbCount(heap, b);
+        if (na == 0 or nb == 0) return allocLimbs(heap, false, &.{});
+        var out: arena_mod.PalVec(u32) = .{};
+        defer out.deinit(arena);
+        for (0..na + nb) |_| _ = out.append(arena, 0);
+        for (0..na) |i| {
+            const la: u64 = limbAt(heap, a, i);
+            var carry: u64 = 0;
+            for (0..nb) |j| {
+                const lb: u64 = limbAt(heap, b, j);
+                const prod = la * lb + out.items[i + j] + carry;
+                out.items[i + j] = @truncate(prod);
+                carry = prod >> 32;
+            }
+            var k = i + nb;
+            while (carry > 0 and k < out.items.len) : (k += 1) {
+                const s = @as(u64, out.items[k]) + carry;
+                out.items[k] = @truncate(s);
+                carry = s >> 32;
+            }
+        }
+        return allocLimbs(heap, isNeg(heap, a) != isNeg(heap, b), out.items);
+    }
+
+    pub fn pow(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, base: value_mod.GcRef, exp_u: u64) ?value_mod.GcRef {
+        var acc = alloc(heap, 1) orelse return null;
+        var b = base;
+        var e = exp_u;
+        while (e > 0) : (e >>= 1) {
+            if ((e & 1) != 0) acc = mul(heap, arena, acc, b) orelse return null;
+            if (e > 1) b = mul(heap, arena, b, b) orelse return null;
+        }
+        return acc;
+    }
+
+    pub fn shl(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, bits: u32) ?value_mod.GcRef {
+        const na = limbCount(heap, a);
+        if (na == 0 or bits == 0) return a;
+        const word_sh = bits / 32;
+        const bit_sh: u5 = @intCast(bits % 32);
+        var out: arena_mod.PalVec(u32) = .{};
+        defer out.deinit(arena);
+        for (0..word_sh) |_| _ = out.append(arena, 0);
+        var carry: u32 = 0;
+        for (0..na) |i| {
+            const w = limbAt(heap, a, i);
+            const lo = if (bit_sh == 0) w else ((w << bit_sh) | carry);
+            carry = if (bit_sh == 0) 0 else @intCast(@as(u64, w) >> @intCast(32 - @as(u6, bit_sh)));
+            _ = out.append(arena, lo);
+        }
+        if (carry != 0) _ = out.append(arena, carry);
+        return allocLimbs(heap, isNeg(heap, a), out.items);
+    }
+
+    pub fn shr(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, a: value_mod.GcRef, bits: u32) ?value_mod.GcRef {
+        const na = limbCount(heap, a);
+        if (na == 0 or bits == 0) return a;
+        const word_sh = bits / 32;
+        if (word_sh >= na) return alloc(heap, if (isNeg(heap, a)) -1 else 0);
+        const bit_sh: u5 = @intCast(bits % 32);
+        var out: arena_mod.PalVec(u32) = .{};
+        defer out.deinit(arena);
+        for (word_sh..na) |i| {
+            const cur = limbAt(heap, a, i);
+            const next = if (i + 1 < na) limbAt(heap, a, i + 1) else 0;
+            const v = if (bit_sh == 0) cur else ((cur >> bit_sh) | @as(u32, @truncate(@as(u64, next) << @intCast(32 - @as(u6, bit_sh)))));
+            _ = out.append(arena, v);
+        }
+        return allocLimbs(heap, isNeg(heap, a), out.items);
+    }
+
+    pub fn formatRadix(heap: *const gc_heap.GcHeap, arena: *arena_mod.PalArena, ref: value_mod.GcRef, radix: u32, out: *arena_mod.PalVec(u8)) void {
+        const n = limbCount(heap, ref);
+        if (n == 0) {
+            _ = out.append(arena, '0');
+            return;
+        }
+        const r: u64 = if (radix >= 2 and radix <= 36) radix else 10;
+        var tmp: arena_mod.PalVec(u32) = .{};
+        defer tmp.deinit(arena);
+        for (0..n) |i| _ = tmp.append(arena, limbAt(heap, ref, i));
+        var digs: arena_mod.PalVec(u8) = .{};
+        defer digs.deinit(arena);
+        const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+        while (tmp.items.len > 0) {
+            var rem: u64 = 0;
+            var i = tmp.items.len;
+            while (i > 0) {
+                i -= 1;
+                const cur = (rem << 32) | tmp.items[i];
+                tmp.items[i] = @intCast(cur / r);
+                rem = cur % r;
+            }
+            while (tmp.items.len > 0 and tmp.items[tmp.items.len - 1] == 0) tmp.items.len -= 1;
+            _ = digs.append(arena, alphabet[@intCast(rem)]);
+        }
+        if (isNeg(heap, ref)) _ = out.append(arena, '-');
+        var k = digs.items.len;
+        while (k > 0) {
+            k -= 1;
+            _ = out.append(arena, digs.items[k]);
+        }
+    }
+
+    pub fn parseStr(heap: *gc_heap.GcHeap, arena: *arena_mod.PalArena, raw: []const u8) ?value_mod.GcRef {
+        var s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len == 0) return alloc(heap, 0);
+        var neg = false;
+        if (s[0] == '-') {
+            neg = true;
+            s = s[1..];
+        } else if (s[0] == '+') {
+            s = s[1..];
+        }
+        var radix: u64 = 10;
+        if (s.len >= 2 and s[0] == '0') {
+            if (s[1] == 'x' or s[1] == 'X') {
+                radix = 16;
+                s = s[2..];
+            } else if (s[1] == 'o' or s[1] == 'O') {
+                radix = 8;
+                s = s[2..];
+            } else if (s[1] == 'b' or s[1] == 'B') {
+                radix = 2;
+                s = s[2..];
+            }
+        }
+        if (s.len == 0) return null;
+        var limbs: arena_mod.PalVec(u32) = .{};
+        defer limbs.deinit(arena);
+        for (s) |ch| {
+            if (ch == '_') continue;
+            const d: u64 = if (ch >= '0' and ch <= '9')
+                ch - '0'
+            else if (ch >= 'a' and ch <= 'z')
+                ch - 'a' + 10
+            else if (ch >= 'A' and ch <= 'Z')
+                ch - 'A' + 10
+            else
+                return null;
+            if (d >= radix) return null;
+            var carry: u64 = d;
+            for (limbs.items) |*w| {
+                const v = @as(u64, w.*) * radix + carry;
+                w.* = @truncate(v);
+                carry = v >> 32;
+            }
+            if (carry != 0) _ = limbs.append(arena, @truncate(carry));
+        }
+        return allocLimbs(heap, neg, limbs.items);
+    }
+};
+
+/// JS Proxy (`LayoutKind.dyn_array`, `shape_or_type = KIND_PROXY`).
+/// Slots: `[target: DynVal, handler: DynVal]`.
+pub const JsProxy = struct {
+    pub fn alloc(heap: *gc_heap.GcHeap, target_v: value_mod.DynVal, handler_v: value_mod.DynVal) ?value_mod.GcRef {
+        const ref = heap.allocObject(2 * @sizeOf(value_mod.DynVal), .dyn_array, KIND_PROXY, 2) orelse return null;
+        const slots = JsObject.slotSlice(heap, ref) orelse return null;
+        slots[0] = target_v;
+        slots[1] = handler_v;
+        return ref;
+    }
+
+    pub inline fn isProxy(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) bool {
+        const hdr = heap.headerPtr(ref) orelse return false;
+        return hdr.layout == .dyn_array and hdr.shape_or_type == KIND_PROXY;
+    }
+
+    pub inline fn target(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) value_mod.DynVal {
+        const slots = JsObject.slotSlice(heap, ref) orelse return value_mod.DynVal.undefined_val;
+        return slots[0];
+    }
+
+    pub inline fn handler(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) value_mod.DynVal {
+        const slots = JsObject.slotSlice(heap, ref) orelse return value_mod.DynVal.undefined_val;
+        return slots[1];
     }
 };
 
@@ -683,6 +1010,31 @@ pub const JsAccessor = struct {
 pub const JsTypedView = struct {
     pub const KIND_DATAVIEW: i32 = 0;
     pub const KIND_UINT8: i32 = 1;
+    pub const KIND_INT8: i32 = 2;
+    pub const KIND_UINT16: i32 = 3;
+    pub const KIND_INT16: i32 = 4;
+    pub const KIND_UINT32: i32 = 5;
+    pub const KIND_INT32: i32 = 6;
+    pub const KIND_FLOAT32: i32 = 7;
+    pub const KIND_FLOAT64: i32 = 8;
+    pub const KIND_BIGINT64: i32 = 9;
+    pub const KIND_BIGUINT64: i32 = 10;
+    pub const KIND_UINT8_CLAMPED: i32 = 11;
+
+    pub inline fn elemSize(kind: i32) u32 {
+        return switch (kind) {
+            KIND_UINT8, KIND_INT8, KIND_UINT8_CLAMPED => 1,
+            KIND_UINT16, KIND_INT16 => 2,
+            KIND_UINT32, KIND_INT32, KIND_FLOAT32 => 4,
+            KIND_FLOAT64, KIND_BIGINT64, KIND_BIGUINT64 => 8,
+            else => 1,
+        };
+    }
+
+    pub inline fn viewKind(heap: *const gc_heap.GcHeap, ref: value_mod.GcRef) i32 {
+        const slots = JsObject.slotSlice(heap, ref) orelse return KIND_UINT8;
+        return if (slots.len > 3) (slots[3].asInt32() orelse KIND_UINT8) else KIND_UINT8;
+    }
 
     pub fn alloc(heap: *gc_heap.GcHeap, backing: value_mod.GcRef, byte_offset: u32, byte_length: u32, kind: i32) ?value_mod.GcRef {
         const ref = heap.allocObject(5 * @sizeOf(value_mod.DynVal), .dyn_array, KIND_TYPED_VIEW, 5) orelse return null;
