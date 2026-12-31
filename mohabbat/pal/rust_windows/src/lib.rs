@@ -33,6 +33,7 @@ const ERROR_NOENT: u32 = 44;
 const ERROR_NOMEM: u32 = 48;
 const ERROR_UNSUPPORTED: u32 = 52;
 const ERROR_NOTDIR: u32 = 54;
+const ERROR_NOTTY: u32 = 59;
 const ERROR_PIPE: u32 = 64;
 
 const OS_KIND_WINDOWS: u16 = 1;
@@ -64,10 +65,17 @@ const CREATE_ALWAYS: u32 = 2;
 const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x1;
+const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x2;
+const HANDLE_FLAG_INHERIT: u32 = 0x1;
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 
 const MAX_HANDLES: usize = 256;
 const MAX_OPS: usize = 256;
@@ -79,6 +87,9 @@ const OP_ACCEPT: u8 = 4;
 const OP_NET_CONNECT: u8 = 5;
 const OP_SOCK_READ: u8 = 6;
 const OP_SOCK_WRITE: u8 = 7;
+const OP_PIPE_READ: u8 = 8;
+const OP_SIGNAL_WAIT: u8 = 9;
+const OP_SYSTEM_INFO_WAIT: u8 = 10;
 
 const FIONBIO: u32 = 0x8004_667E;
 const WSAEWOULDBLOCK: i32 = 10035;
@@ -93,6 +104,7 @@ const HANDLE_DIR: u8 = 2;
 const HANDLE_PIPE: u8 = 3;
 const HANDLE_SOCKET: u8 = 4;
 const HANDLE_PROC: u8 = 5;
+const HANDLE_PTY: u8 = 6;
 
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
@@ -201,6 +213,38 @@ pub type GetFinalPathNameByHandleAFn = extern "C" fn(Handle, *mut u8, u32, u32) 
 pub type SetFileTimeFn = extern "C" fn(Handle, *const u64, *const u64, *const u64) -> i32;
 pub type FindFirstChangeNotifAFn = extern "C" fn(*const u8, i32, u32) -> Handle;
 pub type FindCloseChangeNotifFn = extern "C" fn(Handle) -> i32;
+pub type SetHandleInformationFn = extern "C" fn(Handle, u32, u32) -> i32;
+pub type PeekNamedPipeFn = extern "C" fn(Handle, *mut u8, u32, *mut u32, *mut u32, *mut u32) -> i32;
+pub type GetFileAttributesAFn = extern "C" fn(*const u8) -> u32;
+pub type SetFileAttributesAFn = extern "C" fn(*const u8, u32) -> i32;
+pub type CreateSymbolicLinkAFn = extern "C" fn(*const u8, *const u8, u32) -> u8;
+pub type SetConsoleModeFn = extern "C" fn(Handle, u32) -> i32;
+pub type GetConsoleScreenBufInfoFn = extern "C" fn(Handle, *mut u8) -> i32;
+pub type CtrlHandlerFn = extern "C" fn(u32) -> i32;
+pub type SetConsoleCtrlHandlerFn = extern "C" fn(CtrlHandlerFn, i32) -> i32;
+pub type GetTimeZoneInfoFn = extern "C" fn(*mut u8) -> u32;
+pub type GetAddrInfoFn = extern "C" fn(*const u8, *const u8, *const u8, *mut *mut u8) -> i32;
+pub type FreeAddrInfoFn = extern "C" fn(*mut u8);
+pub type CreatePseudoConsoleFn = extern "C" fn(u32, Handle, Handle, u32, *mut Handle) -> i32;
+pub type ResizePseudoConsoleFn = extern "C" fn(Handle, u32) -> i32;
+pub type ClosePseudoConsoleFn = extern "C" fn(Handle);
+pub type InitProcThreadAttrListFn = extern "C" fn(*mut u8, u32, u32, *mut usize) -> i32;
+pub type UpdateProcThreadAttrFn = extern "C" fn(*mut u8, u32, usize, *mut u8, usize, *mut u8, *mut usize) -> i32;
+pub type DeleteProcThreadAttrListFn = extern "C" fn(*mut u8);
+pub type CertCreateCertCtxFn = extern "C" fn(u32, *const u8, u32) -> Handle;
+pub type CertFreeCertCtxFn = extern "C" fn(Handle) -> i32;
+pub type CertGetCertChainFn = extern "C" fn(Handle, Handle, *mut u8, Handle, *mut u8, u32, *mut u8, *mut Handle) -> i32;
+pub type CertVerifyCertChainPolicyFn = extern "C" fn(usize, Handle, *mut u8, *mut u8) -> i32;
+pub type CertFreeCertChainFn = extern "C" fn(Handle);
+
+#[repr(C)]
+pub struct SecurityAttributes {
+    pub n_length: u32,
+    pub _pad: u32,
+    pub lp_security_descriptor: *mut u8,
+    pub b_inherit_handle: i32,
+    pub _pad2: u32,
+}
 
 #[repr(C)]
 pub struct SockAddrIn {
@@ -374,6 +418,7 @@ struct HandleEntry {
     token: u64,
     raw: Handle,
     find_h: Handle,
+    aux: Handle,
     used: u8,
     kind: u8,
     dir_done: u8,
@@ -452,6 +497,28 @@ struct PalState {
     p_set_file_time: *const u8,
     p_find_first_change_a: *const u8,
     p_find_close_change: *const u8,
+    p_set_handle_info: *const u8,
+    p_peek_named_pipe: *const u8,
+    p_get_file_attr_a: *const u8,
+    p_set_file_attr_a: *const u8,
+    p_create_symlink_a: *const u8,
+    p_set_console_mode: *const u8,
+    p_get_console_sbi: *const u8,
+    p_set_ctrl_handler: *const u8,
+    p_get_tz_info: *const u8,
+    p_getaddrinfo: *const u8,
+    p_freeaddrinfo: *const u8,
+    p_create_pcon: *const u8,
+    p_resize_pcon: *const u8,
+    p_close_pcon: *const u8,
+    p_init_attr_list: *const u8,
+    p_update_attr: *const u8,
+    p_delete_attr_list: *const u8,
+    p_cert_create_ctx: *const u8,
+    p_cert_free_ctx: *const u8,
+    p_cert_get_chain: *const u8,
+    p_cert_verify_policy: *const u8,
+    p_cert_free_chain: *const u8,
     veh_handle: Handle,
     stdin_h: Handle,
     stdout_h: Handle,
@@ -460,6 +527,11 @@ struct PalState {
     pending_count: usize,
     exited: u32,
     reserve_count: u32,
+    pending_signals: u32,
+    has_saved_console_mode: u32,
+    saved_console_mode: u32,
+    has_system_info_hash: u32,
+    system_info_hash: u64,
     reserves: [ReserveRange; MAX_RESERVES],
     handles: [HandleEntry; MAX_HANDLES],
     ops: [PendingOp; MAX_OPS],
@@ -760,6 +832,7 @@ unsafe fn alloc_handle(s: *mut PalState, raw: Handle, kind: u8) -> Option<u64> {
             h.token = tok;
             h.raw = raw;
             h.find_h = ptr::null_mut();
+            h.aux = ptr::null_mut();
             h.kind = kind;
             h.dir_done = 0;
             return Some(tok);
@@ -1031,7 +1104,8 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
     let s = unsafe { state_ptr() };
     if handle >= 3 {
         if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
-            if unsafe { (*s).handles[idx].kind } == HANDLE_SOCKET {
+            let kind = unsafe { (*s).handles[idx].kind };
+            if kind == HANDLE_SOCKET {
                 let rv_raw = unsafe { (*s).p_recv };
                 if rv_raw.is_null() {
                     unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
@@ -1062,6 +1136,54 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
                 }
                 return;
             }
+            if kind == HANDLE_PIPE || kind == HANDLE_PTY {
+                let pnp_raw = unsafe { (*s).p_peek_named_pipe };
+                let rf_raw = unsafe { (*s).p_read_file };
+                if !pnp_raw.is_null() && !rf_raw.is_null() {
+                    let pnp: PeekNamedPipeFn = unsafe { core::mem::transmute(pnp_raw) };
+                    let h = unsafe { (*s).handles[idx].raw };
+                    let mut avail: u32 = 0;
+                    if pnp(h, ptr::null_mut(), 0, ptr::null_mut(), &raw mut avail, ptr::null_mut()) == 0 {
+                        let gle_raw = unsafe { (*s).p_get_last_error };
+                        let raw_err = if !gle_raw.is_null() {
+                            let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                            gle()
+                        } else {
+                            0
+                        };
+                        if raw_err == 109 || raw_err == 233 {
+                            // ERROR_BROKEN_PIPE / ERROR_PIPE_NOT_CONNECTED -> clean EOF
+                            unsafe { complete_inline(ov, 0, 0, 0); }
+                        } else {
+                            unsafe { complete_inline(ov, map_win32_error(raw_err), 0, 0); }
+                        }
+                        return;
+                    }
+                    if avail == 0 {
+                        if let Some(op_idx) = unsafe { alloc_op(s) } {
+                            unsafe {
+                                (*s).ops[op_idx].kind = OP_PIPE_READ;
+                                (*s).ops[op_idx].guest_ov = ov;
+                                (*s).ops[op_idx].handle = h;
+                                (*s).ops[op_idx].buf = buf;
+                                (*s).ops[op_idx].len = len;
+                            }
+                            return;
+                        }
+                        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                        return;
+                    }
+                    let to_read = if (avail as usize) < len { avail } else { len as u32 };
+                    let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
+                    let mut read_n: u32 = 0;
+                    if rf(h, buf, to_read, &raw mut read_n, ptr::null_mut()) != 0 {
+                        unsafe { complete_inline(ov, 0, 0, read_n as u64); }
+                    } else {
+                        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                    }
+                    return;
+                }
+            }
         }
     }
     let rf_raw = unsafe { (*s).p_read_file };
@@ -1069,11 +1191,24 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
         return;
     }
-    let h = match unsafe { resolve_win_handle(s, handle) } {
-        Some(h) => h,
-        None => {
+    let h = if handle >= 3 {
+        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+            if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
+                unsafe { (*s).handles[idx].find_h }
+            } else {
+                unsafe { (*s).handles[idx].raw }
+            }
+        } else {
             unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
             return;
+        }
+    } else {
+        match unsafe { resolve_win_handle(s, handle) } {
+            Some(h) => h,
+            None => {
+                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+                return;
+            }
         }
     };
     let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
@@ -1136,11 +1271,24 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
         unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
         return;
     }
-    let h = match unsafe { resolve_win_handle(s, handle) } {
-        Some(h) => h,
-        None => {
+    let h = if handle >= 3 {
+        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+            if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
+                unsafe { (*s).handles[idx].find_h }
+            } else {
+                unsafe { (*s).handles[idx].raw }
+            }
+        } else {
             unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
             return;
+        }
+    } else {
+        match unsafe { resolve_win_handle(s, handle) } {
+            Some(h) => h,
+            None => {
+                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+                return;
+            }
         }
     };
     let wf: WriteFileFn = unsafe { core::mem::transmute(wf_raw) };
@@ -1168,11 +1316,24 @@ extern "C" fn abi_seek(ov: *mut Overlapped, handle: u64, off: i64, whence: u32) 
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
-    let h = match unsafe { resolve_win_handle(s, handle) } {
-        Some(h) => h,
-        None => {
+    let h = if handle >= 3 {
+        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+            if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
+                unsafe { (*s).handles[idx].find_h }
+            } else {
+                unsafe { (*s).handles[idx].raw }
+            }
+        } else {
             unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
             return;
+        }
+    } else {
+        match unsafe { resolve_win_handle(s, handle) } {
+            Some(h) => h,
+            None => {
+                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+                return;
+            }
         }
     };
     let sp: SetFilePointerExFn = unsafe { core::mem::transmute(sp_raw) };
@@ -1192,11 +1353,24 @@ extern "C" fn abi_handle_truncate(ov: *mut Overlapped, handle: u64, sz: i64) {
         unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
         return;
     }
-    let h = match unsafe { resolve_win_handle(s, handle) } {
-        Some(h) => h,
-        None => {
+    let h = if handle >= 3 {
+        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+            if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
+                unsafe { (*s).handles[idx].find_h }
+            } else {
+                unsafe { (*s).handles[idx].raw }
+            }
+        } else {
             unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
             return;
+        }
+    } else {
+        match unsafe { resolve_win_handle(s, handle) } {
+            Some(h) => h,
+            None => {
+                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+                return;
+            }
         }
     };
     let sp: SetFilePointerExFn = unsafe { core::mem::transmute(sp_raw) };
@@ -1214,25 +1388,40 @@ extern "C" fn abi_handle_close(handle: u64) {
     if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
         let raw = unsafe { (*s).handles[idx].raw };
         let find_h = unsafe { (*s).handles[idx].find_h };
+        let aux = unsafe { (*s).handles[idx].aux };
         let kind = unsafe { (*s).handles[idx].kind };
-        if !find_h.is_null() {
-            let fc_raw = unsafe { (*s).p_find_close };
-            if !fc_raw.is_null() {
-                let fc: FindCloseFn = unsafe { core::mem::transmute(fc_raw) };
-                let _ = fc(find_h);
+        if kind == HANDLE_PTY {
+            let cp_raw = unsafe { (*s).p_close_pcon };
+            if !aux.is_null() && !cp_raw.is_null() {
+                let cp: ClosePseudoConsoleFn = unsafe { core::mem::transmute(cp_raw) };
+                cp(aux);
             }
-        }
-        if kind == HANDLE_SOCKET {
-            let cs_raw = unsafe { (*s).p_closesocket };
-            if !cs_raw.is_null() {
-                let cs: CloseSocketFn = unsafe { core::mem::transmute(cs_raw) };
-                let _ = cs(raw as usize);
+            let ch_raw = unsafe { (*s).p_close_handle };
+            if !ch_raw.is_null() {
+                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                if !raw.is_null() { let _ = ch(raw); }
+                if !find_h.is_null() { let _ = ch(find_h); }
             }
         } else {
-            let ch_raw = unsafe { (*s).p_close_handle };
-            if !raw.is_null() && !ch_raw.is_null() {
-                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
-                let _ = ch(raw);
+            if !find_h.is_null() {
+                let fc_raw = unsafe { (*s).p_find_close };
+                if !fc_raw.is_null() {
+                    let fc: FindCloseFn = unsafe { core::mem::transmute(fc_raw) };
+                    let _ = fc(find_h);
+                }
+            }
+            if kind == HANDLE_SOCKET {
+                let cs_raw = unsafe { (*s).p_closesocket };
+                if !cs_raw.is_null() {
+                    let cs: CloseSocketFn = unsafe { core::mem::transmute(cs_raw) };
+                    let _ = cs(raw as usize);
+                }
+            } else {
+                let ch_raw = unsafe { (*s).p_close_handle };
+                if !raw.is_null() && !ch_raw.is_null() {
+                    let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                    let _ = ch(raw);
+                }
             }
         }
         unsafe {
@@ -1240,6 +1429,7 @@ extern "C" fn abi_handle_close(handle: u64) {
             (*s).handles[idx].token = 0;
             (*s).handles[idx].raw = ptr::null_mut();
             (*s).handles[idx].find_h = ptr::null_mut();
+            (*s).handles[idx].aux = ptr::null_mut();
             (*s).handles[idx].kind = 0;
             (*s).handles[idx].dir_done = 0;
         }
@@ -1876,6 +2066,139 @@ extern "C" fn abi_net_accept(ov: *mut Overlapped, listener: u64) {
     }
 }
 
+extern "C" fn abi_path_symlink(
+    ov: *mut Overlapped,
+    target: *const u8,
+    t_len: usize,
+    link: *const u8,
+    l_len: usize,
+    _flags: u32,
+) {
+    let s = unsafe { state_ptr() };
+    let cs_raw = unsafe { (*s).p_create_symlink_a };
+    if cs_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    let mut b_target = [0u8; 4096];
+    let mut b_link = [0u8; 4096];
+    if !unsafe { copy_c_path(target, t_len, b_target.as_mut_ptr(), 4096) }
+        || !unsafe { copy_c_path(link, l_len, b_link.as_mut_ptr(), 4096) }
+    {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let mut sym_flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    let gfa_raw = unsafe { (*s).p_get_file_attr_a };
+    if !gfa_raw.is_null() {
+        let gfa: GetFileAttributesAFn = unsafe { core::mem::transmute(gfa_raw) };
+        let attrs = gfa(b_target.as_ptr());
+        if attrs != u32::MAX && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            sym_flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+        }
+    }
+    let cs: CreateSymbolicLinkAFn = unsafe { core::mem::transmute(cs_raw) };
+    if cs(b_link.as_ptr(), b_target.as_ptr(), sym_flags) != 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+    } else {
+        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+    }
+}
+
+extern "C" fn abi_path_readlink(
+    ov: *mut Overlapped,
+    path: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) {
+    let s = unsafe { state_ptr() };
+    let cf_raw = unsafe { (*s).p_create_file_a };
+    let gfp_raw = unsafe { (*s).p_get_final_path_a };
+    let ch_raw = unsafe { (*s).p_close_handle };
+    if cf_raw.is_null() || gfp_raw.is_null() || ch_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    if out.is_null() || cap == 0 {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let mut cbuf = [0u8; 4096];
+    if !unsafe { copy_c_path(path, len, cbuf.as_mut_ptr(), 4096) } {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let cf: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
+    let h = cf(
+        cbuf.as_ptr(),
+        0,
+        FILE_SHARE_ALL,
+        ptr::null_mut(),
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        ptr::null_mut(),
+    );
+    if (h as usize) == INVALID_HANDLE_VALUE {
+        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+        return;
+    }
+    let gfp: GetFinalPathNameByHandleAFn = unsafe { core::mem::transmute(gfp_raw) };
+    let mut fbuf = [0u8; 4096];
+    let n = gfp(h, fbuf.as_mut_ptr(), 4095, 0) as usize;
+    let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+    let _ = ch(h);
+    if n == 0 || n >= 4096 {
+        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+        return;
+    }
+    let start = if n >= 4 && fbuf[0] == b'\\' && fbuf[1] == b'\\' && fbuf[2] == b'?' && fbuf[3] == b'\\' {
+        4usize
+    } else {
+        0usize
+    };
+    let eff = n - start;
+    let copy_n = if eff < cap { eff } else { cap };
+    let mut i = 0usize;
+    while i < copy_n {
+        unsafe { *out.add(i) = fbuf[start + i]; }
+        i = i.wrapping_add(1);
+    }
+    unsafe { complete_inline(ov, 0, 0, copy_n as u64); }
+}
+
+extern "C" fn abi_path_chmod(ov: *mut Overlapped, path: *const u8, len: usize, mode: u32) {
+    let s = unsafe { state_ptr() };
+    let gfa_raw = unsafe { (*s).p_get_file_attr_a };
+    let sfa_raw = unsafe { (*s).p_set_file_attr_a };
+    if gfa_raw.is_null() || sfa_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    let mut cbuf = [0u8; 4096];
+    if !unsafe { copy_c_path(path, len, cbuf.as_mut_ptr(), 4096) } {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let gfa: GetFileAttributesAFn = unsafe { core::mem::transmute(gfa_raw) };
+    let cur = gfa(cbuf.as_ptr());
+    if cur == u32::MAX {
+        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+        return;
+    }
+    let next = if (mode & 0o222) == 0 {
+        cur | FILE_ATTRIBUTE_READONLY
+    } else {
+        cur & !FILE_ATTRIBUTE_READONLY
+    };
+    let sfa: SetFileAttributesAFn = unsafe { core::mem::transmute(sfa_raw) };
+    if sfa(cbuf.as_ptr(), next) != 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+    } else {
+        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+    }
+}
+
 extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len: usize, out: *mut u8, cap: usize) {
     if name_ptr.is_null() || name_len == 0 || name_len > 255 || out.is_null() || cap < 13 {
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
@@ -1888,21 +2211,212 @@ extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len:
             && *name_ptr.add(6) == b'o' && *name_ptr.add(7) == b's' && *name_ptr.add(8) == b't' };
     if is_localhost {
         ip4 = [127, 0, 0, 1];
-    } else if !unsafe { parse_ipv4(name_ptr, name_len, &mut ip4) } {
+        unsafe {
+            *(out as *mut u32) = 13;
+            *(out.add(4) as *mut u32) = 1;
+            *out.add(8) = 4;
+            *out.add(9) = ip4[0];
+            *out.add(10) = ip4[1];
+            *out.add(11) = ip4[2];
+            *out.add(12) = ip4[3];
+            complete_inline(ov, 0, 0, 13);
+        }
+        return;
+    }
+    if unsafe { parse_ipv4(name_ptr, name_len, &mut ip4) } {
+        unsafe {
+            *(out as *mut u32) = 13;
+            *(out.add(4) as *mut u32) = 1;
+            *out.add(8) = 4;
+            *out.add(9) = ip4[0];
+            *out.add(10) = ip4[1];
+            *out.add(11) = ip4[2];
+            *out.add(12) = ip4[3];
+            complete_inline(ov, 0, 0, 13);
+        }
+        return;
+    }
+    let s = unsafe { state_ptr() };
+    let gai_raw = unsafe { (*s).p_getaddrinfo };
+    let fai_raw = unsafe { (*s).p_freeaddrinfo };
+    if gai_raw.is_null() || fai_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
+        return;
+    }
+    let mut host_c = [0u8; 256];
+    let mut i = 0usize;
+    while i < name_len {
+        let b = unsafe { *name_ptr.add(i) };
+        if b == 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
+        host_c[i] = b;
+        i = i.wrapping_add(1);
+    }
+    host_c[name_len] = 0;
+    // ADDRINFOA on 64-bit Windows is 48 bytes:
+    // +0 flags(i32), +4 family(i32), +8 socktype(i32), +12 protocol(i32),
+    // +16 addrlen(usize), +24 canonname(*u8), +32 addr(*u8), +40 next(*u8)
+    let mut hints = [0u8; 48];
+    unsafe {
+        *(hints.as_mut_ptr().add(4) as *mut i32) = AF_INET;
+        *(hints.as_mut_ptr().add(8) as *mut i32) = SOCK_STREAM;
+    }
+    let mut res: *mut u8 = ptr::null_mut();
+    let gai: GetAddrInfoFn = unsafe { core::mem::transmute(gai_raw) };
+    if gai(host_c.as_ptr(), ptr::null(), hints.as_ptr(), &raw mut res) != 0 || res.is_null() {
+        unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
+        return;
+    }
+    let mut pos: usize = 8;
+    let mut count: u32 = 0;
+    let mut cur = res;
+    while !cur.is_null() && pos + 5 <= cap {
+        let fam = unsafe { *(cur.add(4) as *const i32) };
+        let sa = unsafe { *(cur.add(32) as *const *const u8) };
+        if fam == AF_INET && !sa.is_null() {
+            unsafe {
+                *out.add(pos) = 4;
+                *out.add(pos + 1) = *sa.add(4);
+                *out.add(pos + 2) = *sa.add(5);
+                *out.add(pos + 3) = *sa.add(6);
+                *out.add(pos + 4) = *sa.add(7);
+            }
+            pos = pos.wrapping_add(5);
+            count = count.wrapping_add(1);
+        }
+        cur = unsafe { *(cur.add(40) as *const *mut u8) };
+    }
+    let fai: FreeAddrInfoFn = unsafe { core::mem::transmute(fai_raw) };
+    fai(res);
+    if count == 0 {
         unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
         return;
     }
     unsafe {
-        *(out as *mut u32) = 13;
-        *(out.add(4) as *mut u32) = 1;
-        *out.add(8) = 4;
-        *out.add(9) = ip4[0];
-        *out.add(10) = ip4[1];
-        *out.add(11) = ip4[2];
-        *out.add(12) = ip4[3];
-        complete_inline(ov, 0, 0, 13);
+        *(out as *mut u32) = pos as u32;
+        *(out.add(4) as *mut u32) = count;
+        complete_inline(ov, 0, 0, pos as u64);
     }
 }
+
+extern "C" fn abi_net_cert_verify(
+    ov: *mut Overlapped,
+    _host: *const u8,
+    _host_len: usize,
+    der: *const u8,
+    der_len: usize,
+) {
+    if der.is_null() || der_len == 0 {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let s = unsafe { state_ptr() };
+    let cc_raw = unsafe { (*s).p_cert_create_ctx };
+    let fc_raw = unsafe { (*s).p_cert_free_ctx };
+    let gc_raw = unsafe { (*s).p_cert_get_chain };
+    let vp_raw = unsafe { (*s).p_cert_verify_policy };
+    let fch_raw = unsafe { (*s).p_cert_free_chain };
+    if cc_raw.is_null() || fc_raw.is_null() || gc_raw.is_null() || vp_raw.is_null() || fch_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    let cc: CertCreateCertCtxFn = unsafe { core::mem::transmute(cc_raw) };
+    let fc: CertFreeCertCtxFn = unsafe { core::mem::transmute(fc_raw) };
+    let gc: CertGetCertChainFn = unsafe { core::mem::transmute(gc_raw) };
+    let vp: CertVerifyCertChainPolicyFn = unsafe { core::mem::transmute(vp_raw) };
+    let fch: CertFreeCertChainFn = unsafe { core::mem::transmute(fch_raw) };
+
+    // X509_ASN_ENCODING | PKCS_7_ASN_ENCODING = 0x00010001
+    let ctx = cc(0x0001_0001, der, der_len as u32);
+    if ctx.is_null() {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let mut chain_para = [0u8; 40]; // CERT_CHAIN_PARA (cbSize = 40 on 64-bit)
+    unsafe { *(chain_para.as_mut_ptr() as *mut u32) = 40; }
+    let mut chain_ctx: Handle = ptr::null_mut();
+    let ok_chain = gc(
+        ptr::null_mut(),
+        ctx,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        chain_para.as_mut_ptr(),
+        0,
+        ptr::null_mut(),
+        &raw mut chain_ctx,
+    ) != 0
+        && !chain_ctx.is_null();
+    if !ok_chain {
+        let _ = fc(ctx);
+        unsafe { complete_inline(ov, ERROR_ACCES, 0, 0); }
+        return;
+    }
+    let mut pol_para = [0u8; 24]; // CERT_CHAIN_POLICY_PARA (cbSize = 24 on 64-bit)
+    unsafe { *(pol_para.as_mut_ptr() as *mut u32) = 24; }
+    let mut pol_status = [0u8; 24]; // CERT_CHAIN_POLICY_STATUS (cbSize = 24 on 64-bit)
+    unsafe { *(pol_status.as_mut_ptr() as *mut u32) = 24; }
+    // CERT_CHAIN_POLICY_BASE = 1
+    let ok_pol = vp(1, chain_ctx, pol_para.as_mut_ptr(), pol_status.as_mut_ptr()) != 0
+        && unsafe { *(pol_status.as_ptr().add(4) as *const u32) } == 0;
+    fch(chain_ctx);
+    let _ = fc(ctx);
+    if ok_pol {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+    } else {
+        unsafe { complete_inline(ov, ERROR_ACCES, 0, 0); }
+    }
+}
+
+unsafe fn bytes_eq(p: *const u8, len: usize, lit: &[u8]) -> bool {
+    if len != lit.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < len {
+        if unsafe { *p.add(i) } != lit[i] {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    true
+}
+
+unsafe fn bytes_starts_with(p: *const u8, len: usize, lit: &[u8]) -> bool {
+    if len < lit.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < lit.len() {
+        if unsafe { *p.add(i) } != lit[i] {
+            return false;
+        }
+        i = i.wrapping_add(1);
+    }
+    true
+}
+
+unsafe fn parse_u64_dec(p: *const u8, len: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut i = 0usize;
+    while i < len {
+        let b = unsafe { *p.add(i) };
+        if b >= b'0' && b <= b'9' {
+            v = v.wrapping_mul(10).wrapping_add((b - b'0') as u64);
+        } else {
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    v
+}
+
+const STDIO_INHERIT: u8 = 0;
+const STDIO_PIPE: u8 = 1;
+const STDIO_NULL: u8 = 2;
+const STDIO_FD: u8 = 3;
+const STDIO_PTY: u8 = 4;
 
 extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len: usize) {
     let s = unsafe { state_ptr() };
@@ -1912,7 +2426,7 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
-    // Build command line from NUL-separated prog + args
+    // 1. Parse program + args (NUL-separated until empty segment)
     let mut cmdline = [0u8; 4096];
     let mut out_pos = 0usize;
     let mut pos = 0usize;
@@ -1937,36 +2451,353 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             cmdline[out_pos] = b' ';
             out_pos = out_pos.wrapping_add(1);
         }
+        let mut need_quote = false;
         let mut j = 0usize;
-        while j < seg_len && out_pos < 4094 {
+        while j < seg_len {
+            let b = unsafe { *cfg_ptr.add(start + j) };
+            if b == b' ' || b == b'\t' {
+                need_quote = true;
+                break;
+            }
+            j = j.wrapping_add(1);
+        }
+        if need_quote && out_pos < 4093 {
+            cmdline[out_pos] = b'"';
+            out_pos = out_pos.wrapping_add(1);
+        }
+        j = 0;
+        while j < seg_len && out_pos < 4093 {
             cmdline[out_pos] = unsafe { *cfg_ptr.add(start + j) };
             out_pos = out_pos.wrapping_add(1);
             j = j.wrapping_add(1);
+        }
+        if need_quote && out_pos < 4094 {
+            cmdline[out_pos] = b'"';
+            out_pos = out_pos.wrapping_add(1);
         }
         first = false;
     }
     cmdline[out_pos] = 0;
 
-    let mut si = [0u8; 104]; // STARTUPINFOA on 64-bit Windows is 104 bytes
-    unsafe { *(si.as_mut_ptr() as *mut u32) = 104; }
+    // 2. Parse optional env vars (NUL-separated until empty segment)
+    let mut env_block = [0u8; 4096];
+    let mut env_pos = 0usize;
+    let mut has_env = false;
+    while pos < cfg_len {
+        let start = pos;
+        while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
+            pos = pos.wrapping_add(1);
+        }
+        let seg_len = pos - start;
+        if pos < cfg_len {
+            pos = pos.wrapping_add(1);
+        }
+        if seg_len == 0 {
+            break;
+        }
+        has_env = true;
+        let mut j = 0usize;
+        while j < seg_len && env_pos < 4093 {
+            env_block[env_pos] = unsafe { *cfg_ptr.add(start + j) };
+            env_pos = env_pos.wrapping_add(1);
+            j = j.wrapping_add(1);
+        }
+        if env_pos < 4094 {
+            env_block[env_pos] = 0;
+            env_pos = env_pos.wrapping_add(1);
+        }
+    }
+    env_block[env_pos] = 0;
+
+    // 3. Parse optional cwd (1 NUL-terminated string, optional extra trailing NUL)
+    let mut cwd_buf = [0u8; 1024];
+    let mut has_cwd = false;
+    if pos < cfg_len {
+        let start = pos;
+        while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
+            pos = pos.wrapping_add(1);
+        }
+        let seg_len = pos - start;
+        if pos < cfg_len {
+            pos = pos.wrapping_add(1);
+        }
+        if seg_len > 0 && seg_len < 1024 {
+            has_cwd = true;
+            let mut j = 0usize;
+            while j < seg_len {
+                cwd_buf[j] = unsafe { *cfg_ptr.add(start + j) };
+                j = j.wrapping_add(1);
+            }
+            cwd_buf[seg_len] = 0;
+            if pos < cfg_len && unsafe { *cfg_ptr.add(pos) } == 0 {
+                pos = pos.wrapping_add(1);
+            }
+        }
+    }
+
+    // 4. Parse optional stdio specs (up to 3: stdin, stdout, stderr)
+    let mut stdio_kind = [STDIO_INHERIT; 3];
+    let mut stdio_fd = [0u64; 3];
+    let mut pty_cols: u16 = 80;
+    let mut pty_rows: u16 = 24;
+    let mut stdio_idx = 0usize;
+    while pos < cfg_len && stdio_idx < 3 {
+        let start = pos;
+        while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
+            pos = pos.wrapping_add(1);
+        }
+        let seg_len = pos - start;
+        if pos < cfg_len {
+            pos = pos.wrapping_add(1);
+        }
+        if seg_len == 0 {
+            break;
+        }
+        let sp = unsafe { cfg_ptr.add(start) };
+        if unsafe { bytes_eq(sp, seg_len, b"pipe") } {
+            stdio_kind[stdio_idx] = STDIO_PIPE;
+        } else if unsafe { bytes_eq(sp, seg_len, b"null") } {
+            stdio_kind[stdio_idx] = STDIO_NULL;
+        } else if unsafe { bytes_starts_with(sp, seg_len, b"fd:") } {
+            stdio_kind[stdio_idx] = STDIO_FD;
+            stdio_fd[stdio_idx] = unsafe { parse_u64_dec(sp.add(3), seg_len - 3) };
+        } else if unsafe { bytes_eq(sp, seg_len, b"pty") || bytes_starts_with(sp, seg_len, b"pty:") } {
+            stdio_kind[stdio_idx] = STDIO_PTY;
+            if seg_len > 4 {
+                let mut k = 4usize;
+                let c_start = k;
+                while k < seg_len && unsafe { *sp.add(k) } != b',' {
+                    k = k.wrapping_add(1);
+                }
+                let c = unsafe { parse_u64_dec(sp.add(c_start), k - c_start) };
+                if c > 0 && c <= 32767 { pty_cols = c as u16; }
+                if k < seg_len {
+                    k = k.wrapping_add(1);
+                    let r_start = k;
+                    while k < seg_len && unsafe { *sp.add(k) } != b',' {
+                        k = k.wrapping_add(1);
+                    }
+                    let r = unsafe { parse_u64_dec(sp.add(r_start), k - r_start) };
+                    if r > 0 && r <= 32767 { pty_rows = r as u16; }
+                }
+            }
+        }
+        stdio_idx = stdio_idx.wrapping_add(1);
+    }
+
+    let use_pty = stdio_kind[0] == STDIO_PTY || stdio_kind[1] == STDIO_PTY;
+    let use_handles = !use_pty && (stdio_kind[0] != STDIO_INHERIT || stdio_kind[1] != STDIO_INHERIT || stdio_kind[2] != STDIO_INHERIT);
+
+    let mut parent_in_h: Handle = ptr::null_mut();
+    let mut parent_out_h: Handle = ptr::null_mut();
+    let mut parent_err_h: Handle = ptr::null_mut();
+    let mut child_close: [Handle; 4] = [ptr::null_mut(); 4];
+    let mut child_close_n = 0usize;
+
+    let mut si_ex = [0u8; 112]; // STARTUPINFOEXA = STARTUPINFOA(104) + lpAttributeList(8)
+    let mut attr_buf = [0u8; 128];
+    let mut attr_list_inited = false;
+    let mut hpcon: Handle = ptr::null_mut();
+    let mut pty_parent_r: Handle = ptr::null_mut();
+    let mut pty_parent_w: Handle = ptr::null_mut();
+    let mut creation_flags: u32 = 0;
+    let mut inherit_handles: i32 = 0;
+
+    if use_pty {
+        let pcp_raw = unsafe { (*s).p_create_pcon };
+        let ial_raw = unsafe { (*s).p_init_attr_list };
+        let ual_raw = unsafe { (*s).p_update_attr };
+        let pipe_raw = unsafe { (*s).p_create_pipe };
+        if pcp_raw.is_null() || ial_raw.is_null() || ual_raw.is_null() || pipe_raw.is_null() {
+            unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+            return;
+        }
+        let pipe_fn: CreatePipeFn = unsafe { core::mem::transmute(pipe_raw) };
+        let mut in_r: Handle = ptr::null_mut();
+        let mut in_w: Handle = ptr::null_mut();
+        let mut out_r: Handle = ptr::null_mut();
+        let mut out_w: Handle = ptr::null_mut();
+        if pipe_fn(&raw mut in_r, &raw mut in_w, ptr::null_mut(), 0) == 0
+            || pipe_fn(&raw mut out_r, &raw mut out_w, ptr::null_mut(), 0) == 0
+        {
+            if !ch_raw.is_null() {
+                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                if !in_r.is_null() { let _ = ch(in_r); }
+                if !in_w.is_null() { let _ = ch(in_w); }
+                if !out_r.is_null() { let _ = ch(out_r); }
+                if !out_w.is_null() { let _ = ch(out_w); }
+            }
+            unsafe { complete_inline(ov, last_err(s), 0, 0); }
+            return;
+        }
+        let coord: u32 = ((pty_rows as u32) << 16) | (pty_cols as u32);
+        let pcp_fn: CreatePseudoConsoleFn = unsafe { core::mem::transmute(pcp_raw) };
+        if pcp_fn(coord, in_r, out_w, 0, &raw mut hpcon) != 0 || hpcon.is_null() {
+            if !ch_raw.is_null() {
+                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                let _ = ch(in_r); let _ = ch(in_w); let _ = ch(out_r); let _ = ch(out_w);
+            }
+            unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+            return;
+        }
+        // ConPTY duplicates in_r and out_w; close our copies after CreateProcessA.
+        child_close[child_close_n] = in_r; child_close_n += 1;
+        child_close[child_close_n] = out_w; child_close_n += 1;
+        pty_parent_r = out_r;
+        pty_parent_w = in_w;
+
+        let ial_fn: InitProcThreadAttrListFn = unsafe { core::mem::transmute(ial_raw) };
+        let ual_fn: UpdateProcThreadAttrFn = unsafe { core::mem::transmute(ual_raw) };
+        let mut attr_sz: usize = 0;
+        let _ = ial_fn(ptr::null_mut(), 1, 0, &raw mut attr_sz);
+        if attr_sz == 0 || attr_sz > 128
+            || ial_fn(attr_buf.as_mut_ptr(), 1, 0, &raw mut attr_sz) == 0
+            || ual_fn(attr_buf.as_mut_ptr(), 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpcon, core::mem::size_of::<Handle>(), ptr::null_mut(), ptr::null_mut()) == 0
+        {
+            if !ch_raw.is_null() {
+                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                let _ = ch(in_r); let _ = ch(in_w); let _ = ch(out_r); let _ = ch(out_w);
+            }
+            let cpc_raw = unsafe { (*s).p_close_pcon };
+            if !cpc_raw.is_null() {
+                let cpc: ClosePseudoConsoleFn = unsafe { core::mem::transmute(cpc_raw) };
+                cpc(hpcon);
+            }
+            unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+            return;
+        }
+        attr_list_inited = true;
+        unsafe {
+            *(si_ex.as_mut_ptr() as *mut u32) = 112; // sizeof(STARTUPINFOEXA)
+            *(si_ex.as_mut_ptr().add(104) as *mut *mut u8) = attr_buf.as_mut_ptr();
+        }
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    } else {
+        unsafe { *(si_ex.as_mut_ptr() as *mut u32) = 104; } // sizeof(STARTUPINFOA)
+        if use_handles {
+            let mut sa = SecurityAttributes {
+                n_length: core::mem::size_of::<SecurityAttributes>() as u32,
+                _pad: 0,
+                lp_security_descriptor: ptr::null_mut(),
+                b_inherit_handle: 1,
+                _pad2: 0,
+            };
+            let mut std_h: [Handle; 3] = [
+                unsafe { (*s).stdin_h },
+                unsafe { (*s).stdout_h },
+                unsafe { (*s).stderr_h },
+            ];
+            let pipe_raw = unsafe { (*s).p_create_pipe };
+            let shi_raw = unsafe { (*s).p_set_handle_info };
+            let cf_raw = unsafe { (*s).p_create_file_a };
+            let mut si_i = 0usize;
+            while si_i < 3 {
+                let k = stdio_kind[si_i];
+                if k == STDIO_PIPE && !pipe_raw.is_null() {
+                    let pipe_fn: CreatePipeFn = unsafe { core::mem::transmute(pipe_raw) };
+                    let mut r_h: Handle = ptr::null_mut();
+                    let mut w_h: Handle = ptr::null_mut();
+                    if pipe_fn(&raw mut r_h, &raw mut w_h, (&raw mut sa) as *mut u8, 0) != 0 {
+                        let (parent_end, child_end) = if si_i == 0 { (w_h, r_h) } else { (r_h, w_h) };
+                        if !shi_raw.is_null() {
+                            let shi: SetHandleInformationFn = unsafe { core::mem::transmute(shi_raw) };
+                            let _ = shi(parent_end, HANDLE_FLAG_INHERIT, 0);
+                        }
+                        std_h[si_i] = child_end;
+                        if child_close_n < 4 {
+                            child_close[child_close_n] = child_end;
+                            child_close_n += 1;
+                        }
+                        if si_i == 0 { parent_in_h = parent_end; }
+                        else if si_i == 1 { parent_out_h = parent_end; }
+                        else { parent_err_h = parent_end; }
+                    }
+                } else if k == STDIO_NULL && !cf_raw.is_null() {
+                    let cf_fn: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
+                    let acc = if si_i == 0 { GENERIC_READ } else { GENERIC_WRITE };
+                    let nh = cf_fn(b"NUL\0".as_ptr(), acc, FILE_SHARE_ALL, (&raw mut sa) as *mut u8, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, ptr::null_mut());
+                    if (nh as usize) != INVALID_HANDLE_VALUE {
+                        std_h[si_i] = nh;
+                        if child_close_n < 4 {
+                            child_close[child_close_n] = nh;
+                            child_close_n += 1;
+                        }
+                    }
+                } else if k == STDIO_FD {
+                    if let Some(fh) = unsafe { resolve_win_handle(s, stdio_fd[si_i]) } {
+                        if !shi_raw.is_null() {
+                            let shi: SetHandleInformationFn = unsafe { core::mem::transmute(shi_raw) };
+                            let _ = shi(fh, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                        }
+                        std_h[si_i] = fh;
+                    }
+                }
+                si_i = si_i.wrapping_add(1);
+            }
+            unsafe {
+                *(si_ex.as_mut_ptr().add(60) as *mut u32) = STARTF_USESTDHANDLES;
+                *(si_ex.as_mut_ptr().add(80) as *mut Handle) = std_h[0];
+                *(si_ex.as_mut_ptr().add(88) as *mut Handle) = std_h[1];
+                *(si_ex.as_mut_ptr().add(96) as *mut Handle) = std_h[2];
+            }
+            inherit_handles = 1;
+        }
+    }
+
     let mut pi = [0u8; 24]; // PROCESS_INFORMATION on 64-bit Windows is 24 bytes
     let cp_fn: CreateProcessAFn = unsafe { core::mem::transmute(cp_raw) };
-    if cp_fn(
+    let ok = cp_fn(
         ptr::null(),
         cmdline.as_mut_ptr(),
         ptr::null_mut(),
         ptr::null_mut(),
-        0,
-        0,
-        ptr::null_mut(),
-        ptr::null(),
-        si.as_mut_ptr(),
+        inherit_handles,
+        creation_flags,
+        if has_env { env_block.as_mut_ptr() } else { ptr::null_mut() },
+        if has_cwd { cwd_buf.as_ptr() } else { ptr::null() },
+        si_ex.as_mut_ptr(),
         pi.as_mut_ptr(),
-    ) == 0
-    {
-        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+    ) != 0;
+
+    if attr_list_inited {
+        let dal_raw = unsafe { (*s).p_delete_attr_list };
+        if !dal_raw.is_null() {
+            let dal: DeleteProcThreadAttrListFn = unsafe { core::mem::transmute(dal_raw) };
+            dal(attr_buf.as_mut_ptr());
+        }
+    }
+    if !ch_raw.is_null() {
+        let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+        let mut ci = 0usize;
+        while ci < child_close_n {
+            if !child_close[ci].is_null() {
+                let _ = ch(child_close[ci]);
+            }
+            ci += 1;
+        }
+    }
+
+    if !ok {
+        let err = unsafe { last_err(s) };
+        if !ch_raw.is_null() {
+            let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+            if !parent_in_h.is_null() { let _ = ch(parent_in_h); }
+            if !parent_out_h.is_null() { let _ = ch(parent_out_h); }
+            if !parent_err_h.is_null() { let _ = ch(parent_err_h); }
+            if !pty_parent_r.is_null() { let _ = ch(pty_parent_r); }
+            if !pty_parent_w.is_null() { let _ = ch(pty_parent_w); }
+        }
+        if !hpcon.is_null() {
+            let cpc_raw = unsafe { (*s).p_close_pcon };
+            if !cpc_raw.is_null() {
+                let cpc: ClosePseudoConsoleFn = unsafe { core::mem::transmute(cpc_raw) };
+                cpc(hpcon);
+            }
+        }
+        unsafe { complete_inline(ov, err, 0, 0); }
         return;
     }
+
     let h_proc = unsafe { *(pi.as_ptr() as *const Handle) };
     let h_thread = unsafe { *(pi.as_ptr().add(8) as *const Handle) };
     if !h_thread.is_null() && !ch_raw.is_null() {
@@ -1984,13 +2815,42 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             return;
         }
     };
+
+    let mut in_tok: u64 = 0;
+    let mut out_tok: u64 = 0;
+    let mut err_tok: u64 = 0;
+    let mut pty_tok: u64 = 0;
+    if use_pty {
+        if let Some(t) = unsafe { alloc_handle(s, pty_parent_r, HANDLE_PTY) } {
+            if let Some(hidx) = unsafe { find_handle_idx(s, t) } {
+                unsafe {
+                    (*s).handles[hidx].find_h = pty_parent_w;
+                    (*s).handles[hidx].aux = hpcon;
+                }
+            }
+            pty_tok = t;
+            in_tok = t;
+            out_tok = t;
+        }
+    } else {
+        if !parent_in_h.is_null() {
+            in_tok = unsafe { alloc_handle(s, parent_in_h, HANDLE_PIPE) }.unwrap_or(0);
+        }
+        if !parent_out_h.is_null() {
+            out_tok = unsafe { alloc_handle(s, parent_out_h, HANDLE_PIPE) }.unwrap_or(0);
+        }
+        if !parent_err_h.is_null() {
+            err_tok = unsafe { alloc_handle(s, parent_err_h, HANDLE_PIPE) }.unwrap_or(0);
+        }
+    }
+
     let pso = ov as *mut ProcessSpawnOverlapped;
     unsafe {
         (*pso).child_handle = proc_tok;
-        (*pso).pty_handle = 0;
-        (*pso).in_handle = 0;
-        (*pso).out_handle = 0;
-        (*pso).err_handle = 0;
+        (*pso).pty_handle = pty_tok;
+        (*pso).in_handle = in_tok;
+        (*pso).out_handle = out_tok;
+        (*pso).err_handle = err_tok;
         complete_inline(ov, 0, 0, proc_tok);
     }
 }
@@ -2083,6 +2943,175 @@ extern "C" fn abi_process_pipe(ov: *mut Overlapped) {
         }
     };
     unsafe { complete_inline(ov, 0, 0, (w_tok << 32) | (r_tok & 0xffff_ffff)); }
+}
+
+extern "C" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    let bit: u32 = if ctrl_type == 0 || ctrl_type == 1 {
+        1u32 << 2 // SIGINT (CTRL_C / CTRL_BREAK)
+    } else if ctrl_type == 2 || ctrl_type == 6 {
+        1u32 << 15 // SIGTERM (CTRL_CLOSE / CTRL_SHUTDOWN)
+    } else {
+        0
+    };
+    if bit != 0 {
+        let s = unsafe { state_ptr() };
+        unsafe {
+            let cur = ptr::read_volatile(&raw const (*s).pending_signals);
+            ptr::write_volatile(&raw mut (*s).pending_signals, cur | bit);
+            __srk_dmb();
+        }
+        return 1;
+    }
+    0
+}
+
+extern "C" fn abi_signal_wait(ov: *mut Overlapped, mask: u32) {
+    let s = unsafe { state_ptr() };
+    let eff_mask = if mask == 0 { (1u32 << 2) | (1u32 << 15) } else { mask };
+    let cur = unsafe { ptr::read_volatile(&raw const (*s).pending_signals) };
+    let hit = cur & eff_mask;
+    if hit != 0 {
+        let sig = hit.trailing_zeros();
+        unsafe {
+            ptr::write_volatile(&raw mut (*s).pending_signals, cur & !(1u32 << sig));
+            complete_inline(ov, 0, 0, sig as u64);
+        }
+        return;
+    }
+    if let Some(op_idx) = unsafe { alloc_op(s) } {
+        unsafe {
+            (*s).ops[op_idx].kind = OP_SIGNAL_WAIT;
+            (*s).ops[op_idx].guest_ov = ov;
+            (*s).ops[op_idx].deadline_ms = eff_mask as u64;
+        }
+    } else {
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+    }
+}
+
+extern "C" fn abi_tty_set_mode(handle: u64, raw_mode: u32) {
+    let s = unsafe { state_ptr() };
+    let gcm_raw = unsafe { (*s).p_get_console_mode };
+    let scm_raw = unsafe { (*s).p_set_console_mode };
+    if gcm_raw.is_null() || scm_raw.is_null() {
+        return;
+    }
+    let h = match unsafe { resolve_win_handle(s, handle) } {
+        Some(h) => h,
+        None => return,
+    };
+    let gcm: GetConsoleModeFn = unsafe { core::mem::transmute(gcm_raw) };
+    let scm: SetConsoleModeFn = unsafe { core::mem::transmute(scm_raw) };
+    let mut mode: u32 = 0;
+    if gcm(h, &raw mut mode) == 0 {
+        return;
+    }
+    unsafe {
+        if (*s).has_saved_console_mode == 0 {
+            (*s).saved_console_mode = mode;
+            (*s).has_saved_console_mode = 1;
+        }
+        if raw_mode != 0 {
+            let new_mode = (mode & !0x0007u32) | 0x0200u32;
+            let _ = scm(h, new_mode);
+        } else {
+            let _ = scm(h, (*s).saved_console_mode);
+        }
+    }
+}
+
+extern "C" fn abi_tty_get_size(handle: u64) -> u32 {
+    let s = unsafe { state_ptr() };
+    let sbi_raw = unsafe { (*s).p_get_console_sbi };
+    if sbi_raw.is_null() {
+        return (80 << 16) | 24;
+    }
+    let h = match unsafe { resolve_win_handle(s, if handle == 0 { 1 } else { handle }) } {
+        Some(h) => h,
+        None => return (80 << 16) | 24,
+    };
+    let sbi_fn: GetConsoleScreenBufInfoFn = unsafe { core::mem::transmute(sbi_raw) };
+    let mut info = [0u8; 24];
+    if sbi_fn(h, info.as_mut_ptr()) == 0 {
+        return (80 << 16) | 24;
+    }
+    let left = i16::from_le_bytes([info[10], info[11]]) as i32;
+    let top = i16::from_le_bytes([info[12], info[13]]) as i32;
+    let right = i16::from_le_bytes([info[14], info[15]]) as i32;
+    let bottom = i16::from_le_bytes([info[16], info[17]]) as i32;
+    let cols = if right >= left { (right - left + 1) as u32 } else { 80 };
+    let rows = if bottom >= top { (bottom - top + 1) as u32 } else { 24 };
+    (cols << 16) | (rows & 0xffff)
+}
+
+extern "C" fn abi_tty_set_size(handle: u64, cols: u32, rows: u32) -> u32 {
+    if cols == 0 || rows == 0 || cols > 32767 || rows > 32767 {
+        return ERROR_INVALID;
+    }
+    let s = unsafe { state_ptr() };
+    if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+        if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
+            let rp_raw = unsafe { (*s).p_resize_pcon };
+            let hpcon = unsafe { (*s).handles[idx].aux };
+            if !rp_raw.is_null() && !hpcon.is_null() {
+                let rp: ResizePseudoConsoleFn = unsafe { core::mem::transmute(rp_raw) };
+                let coord = ((rows & 0xffff) << 16) | (cols & 0xffff);
+                return if rp(hpcon, coord) == 0 { 0 } else { ERROR_IO };
+            }
+        }
+    }
+    ERROR_NOTTY
+}
+
+unsafe fn capture_system_context_hash(s: *mut PalState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let tz_raw = unsafe { (*s).p_get_tz_info };
+    if !tz_raw.is_null() {
+        let tz_fn: GetTimeZoneInfoFn = unsafe { core::mem::transmute(tz_raw) };
+        let mut tzi = [0u8; 172];
+        let res = tz_fn(tzi.as_mut_ptr());
+        let rb = res.to_le_bytes();
+        let mut i = 0usize;
+        while i < 4 {
+            h ^= rb[i] as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i = i.wrapping_add(1);
+        }
+        i = 0;
+        while i < 172 {
+            h ^= tzi[i] as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            i = i.wrapping_add(1);
+        }
+    }
+    h
+}
+
+extern "C" fn abi_system_info_wait(ov: *mut Overlapped) {
+    let s = unsafe { state_ptr() };
+    let mut has_waiter = false;
+    let mut i = 0usize;
+    while i < MAX_OPS {
+        if unsafe { (*s).ops[i].used != 0 && (*s).ops[i].kind == OP_SYSTEM_INFO_WAIT } {
+            has_waiter = true;
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    if !has_waiter || unsafe { (*s).has_system_info_hash } == 0 {
+        unsafe {
+            (*s).system_info_hash = capture_system_context_hash(s);
+            (*s).has_system_info_hash = 1;
+        }
+    }
+    if let Some(op_idx) = unsafe { alloc_op(s) } {
+        unsafe {
+            (*s).ops[op_idx].kind = OP_SYSTEM_INFO_WAIT;
+            (*s).ops[op_idx].guest_ov = ov;
+        }
+    } else {
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+    }
 }
 
 extern "C" fn abi_fd_isatty(fd: u32) -> u32 {
@@ -2312,6 +3341,79 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         min_wait = 5;
                     }
                 }
+            } else if kind == OP_PIPE_READ {
+                let pnp_raw = unsafe { (*s).p_peek_named_pipe };
+                let rf_raw = unsafe { (*s).p_read_file };
+                if !pnp_raw.is_null() && !rf_raw.is_null() {
+                    let pnp: PeekNamedPipeFn = unsafe { core::mem::transmute(pnp_raw) };
+                    let h = unsafe { (*s).ops[i].handle };
+                    let mut avail: u32 = 0;
+                    if pnp(h, ptr::null_mut(), 0, ptr::null_mut(), &raw mut avail, ptr::null_mut()) == 0 {
+                        let gle_raw = unsafe { (*s).p_get_last_error };
+                        let raw_err = if !gle_raw.is_null() {
+                            let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                            gle()
+                        } else {
+                            0
+                        };
+                        let gov = unsafe { (*s).ops[i].guest_ov };
+                        unsafe { free_op(s, i); }
+                        if raw_err == 109 || raw_err == 233 {
+                            unsafe { complete_inline(gov, 0, 0, 0); }
+                        } else {
+                            unsafe { complete_inline(gov, map_win32_error(raw_err), 0, 0); }
+                        }
+                        fired = true;
+                    } else if avail > 0 {
+                        let gov = unsafe { (*s).ops[i].guest_ov };
+                        let buf = unsafe { (*s).ops[i].buf };
+                        let len = unsafe { (*s).ops[i].len };
+                        let to_read = if (avail as usize) < len { avail } else { len as u32 };
+                        let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
+                        let mut read_n: u32 = 0;
+                        unsafe { free_op(s, i); }
+                        if rf(h, buf, to_read, &raw mut read_n, ptr::null_mut()) != 0 {
+                            unsafe { complete_inline(gov, 0, 0, read_n as u64); }
+                        } else {
+                            unsafe { complete_inline(gov, last_err(s), 0, 0); }
+                        }
+                        fired = true;
+                    } else if !has_min || min_wait > 5 {
+                        has_min = true;
+                        min_wait = 5;
+                    }
+                }
+            } else if kind == OP_SIGNAL_WAIT {
+                let mask = unsafe { (*s).ops[i].deadline_ms } as u32;
+                let cur = unsafe { ptr::read_volatile(&raw const (*s).pending_signals) };
+                let hit = cur & mask;
+                if hit != 0 {
+                    let sig = hit.trailing_zeros();
+                    let gov = unsafe { (*s).ops[i].guest_ov };
+                    unsafe {
+                        ptr::write_volatile(&raw mut (*s).pending_signals, cur & !(1u32 << sig));
+                        free_op(s, i);
+                        complete_inline(gov, 0, 0, sig as u64);
+                    }
+                    fired = true;
+                } else if !has_min || min_wait > 20 {
+                    has_min = true;
+                    min_wait = 20;
+                }
+            } else if kind == OP_SYSTEM_INFO_WAIT {
+                let cur_h = unsafe { capture_system_context_hash(s) };
+                if cur_h != unsafe { (*s).system_info_hash } {
+                    let gov = unsafe { (*s).ops[i].guest_ov };
+                    unsafe {
+                        (*s).system_info_hash = cur_h;
+                        free_op(s, i);
+                        complete_inline(gov, 0, 0, 0);
+                    }
+                    fired = true;
+                } else if !has_min || min_wait > 100 {
+                    has_min = true;
+                    min_wait = 100;
+                }
             }
         }
         i = i.wrapping_add(1);
@@ -2351,28 +3453,6 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
     }
 }
 
-extern "C" fn abi_unsup_ov_p_u_u32(ov: *mut Overlapped, _: *const u8, _: usize, _: u32) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_2p_u32(ov: *mut Overlapped, _: *const u8, _: usize, _: *const u8, _: usize, _: u32) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_p_m(ov: *mut Overlapped, _: *const u8, _: usize, _: *mut u8, _: usize) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_2p(ov: *mut Overlapped, _: *const u8, _: usize, _: *const u8, _: usize) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov(ov: *mut Overlapped) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_u32(ov: *mut Overlapped, _: u32) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_noop_u64_u32(_: u64, _: u32) {}
-extern "C" fn abi_zero_u64(_: u64) -> u32 { 0 }
-extern "C" fn abi_zero_u64_2u32(_: u64, _: u32, _: u32) -> u32 { 0 }
-
 #[unsafe(no_mangle)]
 pub extern "C" fn windows_platform_entry() -> i32 {
     let s = unsafe { state_ptr() };
@@ -2384,11 +3464,18 @@ pub extern "C" fn windows_platform_entry() -> i32 {
         (*s).pending_count = 0;
         (*s).exited = 0;
         (*s).reserve_count = 0;
+        (*s).pending_signals = 0;
+        (*s).has_saved_console_mode = 0;
+        (*s).saved_console_mode = 0;
+        (*s).has_system_info_hash = 0;
+        (*s).system_info_hash = 0;
         (*s).veh_handle = ptr::null_mut();
         let mut idx = 0usize;
         while idx < MAX_HANDLES {
             (*s).handles[idx].used = 0;
             (*s).handles[idx].raw = ptr::null_mut();
+            (*s).handles[idx].find_h = ptr::null_mut();
+            (*s).handles[idx].aux = ptr::null_mut();
             idx = idx.wrapping_add(1);
         }
         idx = 0;
@@ -2455,6 +3542,21 @@ pub extern "C" fn windows_platform_entry() -> i32 {
         (*s).p_set_file_time = get_proc(k32, b"SetFileTime\0".as_ptr());
         (*s).p_find_first_change_a = get_proc(k32, b"FindFirstChangeNotificationA\0".as_ptr());
         (*s).p_find_close_change = get_proc(k32, b"FindCloseChangeNotification\0".as_ptr());
+        (*s).p_set_handle_info = get_proc(k32, b"SetHandleInformation\0".as_ptr());
+        (*s).p_peek_named_pipe = get_proc(k32, b"PeekNamedPipe\0".as_ptr());
+        (*s).p_get_file_attr_a = get_proc(k32, b"GetFileAttributesA\0".as_ptr());
+        (*s).p_set_file_attr_a = get_proc(k32, b"SetFileAttributesA\0".as_ptr());
+        (*s).p_create_symlink_a = get_proc(k32, b"CreateSymbolicLinkA\0".as_ptr());
+        (*s).p_set_console_mode = get_proc(k32, b"SetConsoleMode\0".as_ptr());
+        (*s).p_get_console_sbi = get_proc(k32, b"GetConsoleScreenBufferInfo\0".as_ptr());
+        (*s).p_set_ctrl_handler = get_proc(k32, b"SetConsoleCtrlHandler\0".as_ptr());
+        (*s).p_get_tz_info = get_proc(k32, b"GetTimeZoneInformation\0".as_ptr());
+        (*s).p_create_pcon = get_proc(k32, b"CreatePseudoConsole\0".as_ptr());
+        (*s).p_resize_pcon = get_proc(k32, b"ResizePseudoConsole\0".as_ptr());
+        (*s).p_close_pcon = get_proc(k32, b"ClosePseudoConsole\0".as_ptr());
+        (*s).p_init_attr_list = get_proc(k32, b"InitializeProcThreadAttributeList\0".as_ptr());
+        (*s).p_update_attr = get_proc(k32, b"UpdateProcThreadAttribute\0".as_ptr());
+        (*s).p_delete_attr_list = get_proc(k32, b"DeleteProcThreadAttributeList\0".as_ptr());
         (*s).p_bcrypt_gen_random = ptr::null();
         (*s).p_socket = ptr::null();
         (*s).p_setsockopt = ptr::null();
@@ -2468,10 +3570,31 @@ pub extern "C" fn windows_platform_entry() -> i32 {
         (*s).p_closesocket = ptr::null();
         (*s).p_ioctlsocket = ptr::null();
         (*s).p_wsa_last_err = ptr::null();
+        (*s).p_getaddrinfo = ptr::null();
+        (*s).p_freeaddrinfo = ptr::null();
+        (*s).p_cert_create_ctx = ptr::null();
+        (*s).p_cert_free_ctx = ptr::null();
+        (*s).p_cert_get_chain = ptr::null();
+        (*s).p_cert_verify_policy = ptr::null();
+        (*s).p_cert_free_chain = ptr::null();
+
+        if !(*s).p_set_ctrl_handler.is_null() {
+            let sch: SetConsoleCtrlHandlerFn = core::mem::transmute((*s).p_set_ctrl_handler);
+            let _ = sch(console_ctrl_handler, 1);
+        }
 
         let bcrypt = load_lib(b"bcrypt.dll\0".as_ptr());
         if !bcrypt.is_null() {
             (*s).p_bcrypt_gen_random = get_proc(bcrypt, b"BCryptGenRandom\0".as_ptr());
+        }
+
+        let crypt32 = load_lib(b"crypt32.dll\0".as_ptr());
+        if !crypt32.is_null() {
+            (*s).p_cert_create_ctx = get_proc(crypt32, b"CertCreateCertificateContext\0".as_ptr());
+            (*s).p_cert_free_ctx = get_proc(crypt32, b"CertFreeCertificateContext\0".as_ptr());
+            (*s).p_cert_get_chain = get_proc(crypt32, b"CertGetCertificateChain\0".as_ptr());
+            (*s).p_cert_verify_policy = get_proc(crypt32, b"CertVerifyCertificateChainPolicy\0".as_ptr());
+            (*s).p_cert_free_chain = get_proc(crypt32, b"CertFreeCertificateChain\0".as_ptr());
         }
 
         let ws2 = load_lib(b"ws2_32.dll\0".as_ptr());
@@ -2494,6 +3617,8 @@ pub extern "C" fn windows_platform_entry() -> i32 {
             (*s).p_closesocket = get_proc(ws2, b"closesocket\0".as_ptr());
             (*s).p_ioctlsocket = get_proc(ws2, b"ioctlsocket\0".as_ptr());
             (*s).p_wsa_last_err = get_proc(ws2, b"WSAGetLastError\0".as_ptr());
+            (*s).p_getaddrinfo = get_proc(ws2, b"getaddrinfo\0".as_ptr());
+            (*s).p_freeaddrinfo = get_proc(ws2, b"freeaddrinfo\0".as_ptr());
         }
 
         let ci_raw = get_proc(k32, b"CreateIoCompletionPort\0".as_ptr());
@@ -2564,9 +3689,9 @@ pub extern "C" fn windows_platform_entry() -> i32 {
             dir_read: abi_dir_read,
             path_stat: abi_path_stat,
             path_link: abi_path_link,
-            path_symlink: abi_unsup_ov_2p_u32,
-            path_readlink: abi_unsup_ov_p_m,
-            path_chmod: abi_unsup_ov_p_u_u32,
+            path_symlink: abi_path_symlink,
+            path_readlink: abi_path_readlink,
+            path_chmod: abi_path_chmod,
             path_set_times: abi_path_set_times,
             path_remove: abi_path_remove,
             path_mkdir: abi_path_mkdir,
@@ -2574,17 +3699,17 @@ pub extern "C" fn windows_platform_entry() -> i32 {
             net_open: abi_net_open,
             net_accept: abi_net_accept,
             net_lookup: abi_net_lookup,
-            net_cert_verify: abi_unsup_ov_2p,
+            net_cert_verify: abi_net_cert_verify,
             process_spawn: abi_process_spawn,
             process_pipe: abi_process_pipe,
             process_wait: abi_process_wait,
             process_signal: abi_process_signal,
-            signal_wait: abi_unsup_ov_u32,
-            tty_set_mode: abi_noop_u64_u32,
-            tty_get_size: abi_zero_u64,
-            tty_set_size: abi_zero_u64_2u32,
+            signal_wait: abi_signal_wait,
+            tty_set_mode: abi_tty_set_mode,
+            tty_get_size: abi_tty_get_size,
+            tty_set_size: abi_tty_set_size,
             fd_isatty: abi_fd_isatty,
-            system_info_wait: abi_unsup_ov,
+            system_info_wait: abi_system_info_wait,
             watch_read: abi_watch_read,
             node_bytes: host.node_payload,
             node_len: host.node_payload_size,
