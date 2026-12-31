@@ -47,17 +47,20 @@ const CPU_TYPE_CUR: u16 = 1;
 const CPU_TYPE_CUR: u16 = 2;
 
 #[cfg(any(target_arch = "x86_64", srk_arch = "x86_64"))]
-const BUILD_PLATFORM: &[u8] = b"darwin-x64";
+const BUILD_PLATFORM: &[u8] = b"darwin-amd64";
 #[cfg(not(any(target_arch = "x86_64", srk_arch = "x86_64")))]
 const BUILD_PLATFORM: &[u8] = b"darwin-arm64";
 
 const AF_INET: i32 = 2;
+const AF_INET6_DARWIN: i32 = 30;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 const SOL_SOCKET: i32 = 0xffff;
 const SO_REUSEADDR: i32 = 0x0004;
+const SO_ERROR: i32 = 0x1007;
+const SO_NOSIGPIPE: i32 = 0x1022;
 
 const OPEN_FLAG_CREATE: u32 = 0x40;
 const OPEN_FLAG_EXCL: u32 = 0x80;
@@ -107,6 +110,7 @@ const EVFILT_WRITE: i16 = -2;
 const EVFILT_VNODE: i16 = -4;
 const EVFILT_SIGNAL: i16 = -6;
 const EV_ADD: u16 = 0x0001;
+const EV_DELETE: u16 = 0x0002;
 const EV_ENABLE: u16 = 0x0004;
 const EV_ONESHOT: u16 = 0x0010;
 const NOTE_VNODE_ALL: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020; // DELETE|WRITE|EXTEND|ATTRIB|RENAME
@@ -186,6 +190,7 @@ pub type ExitFn = extern "C" fn(i32) -> !;
 pub type ErrnoPtrFn = extern "C" fn() -> *const i32;
 pub type SocketFn = extern "C" fn(i32, i32, i32) -> i32;
 pub type SetSockOptFn = extern "C" fn(i32, i32, i32, *const u8, u32) -> i32;
+pub type GetSockOptFn = extern "C" fn(i32, i32, i32, *mut u8, *mut u32) -> i32;
 pub type BindFn = extern "C" fn(i32, *const u8, u32) -> i32;
 pub type ListenFn = extern "C" fn(i32, i32) -> i32;
 pub type GetSockNameFn = extern "C" fn(i32, *mut u8, *mut u32) -> i32;
@@ -210,6 +215,8 @@ pub type SpawnFaInitFn = extern "C" fn(*mut *mut u8) -> i32;
 pub type SpawnFaDestroyFn = extern "C" fn(*mut *mut u8) -> i32;
 pub type SpawnFaAddDup2Fn = extern "C" fn(*mut *mut u8, i32, i32) -> i32;
 pub type SpawnFaAddCloseFn = extern "C" fn(*mut *mut u8, i32) -> i32;
+pub type SpawnFaAddChdirFn = extern "C" fn(*mut *mut u8, *const u8) -> i32;
+pub type NsGetEnvironFn = extern "C" fn() -> *const *const *const u8;
 pub type GetAddrInfoFn = extern "C" fn(*const u8, *const u8, *const u8, *mut *mut u8) -> i32;
 pub type FreeAddrInfoFn = extern "C" fn(*mut u8);
 
@@ -466,6 +473,7 @@ struct PalState {
     p_errno: *const u8,
     p_socket: *const u8,
     p_setsockopt: *const u8,
+    p_getsockopt: *const u8,
     p_bind: *const u8,
     p_listen: *const u8,
     p_getsockname: *const u8,
@@ -490,13 +498,15 @@ struct PalState {
     p_fa_destroy: *const u8,
     p_fa_dup2: *const u8,
     p_fa_close: *const u8,
+    p_fa_chdir: *const u8,
+    p_ns_get_environ: *const u8,
     p_getaddrinfo: *const u8,
     p_freeaddrinfo: *const u8,
     kq_fd: i32,
     has_saved_termios: u32,
     saved_termios: [u8; 72],
     has_system_info_hash: u32,
-    _pad_sys: u32,
+    system_info_version: u32,
     system_info_hash: u64,
     next_token: u64,
     pending_count: usize,
@@ -721,6 +731,11 @@ extern "C" fn abi_alloc_mem(size: usize, _align: usize, flags: u32) -> *mut u8 {
     if (p as usize) == usize::MAX {
         ptr::null_mut()
     } else {
+        if flags == MEM_CODE_JIT_RW {
+            if let Some(wp) = unsafe { (*s).host.set_jit_write_protect } {
+                wp(0);
+            }
+        }
         p
     }
 }
@@ -735,6 +750,9 @@ extern "C" fn abi_protect_mem(base: *mut u8, size: usize, flags: u32) -> i32 {
     } else if flags == MEM_CODE_EXEC_RX {
         if let Some(wp) = unsafe { (*s).host.set_jit_write_protect } {
             wp(1);
+            if let Some(fc) = unsafe { (*s).host.flush_cache } {
+                fc(base, size);
+            }
             return 0;
         }
     }
@@ -774,8 +792,20 @@ extern "C" fn abi_flush_icache(base: *const u8, len: usize) {
     }
 }
 
+unsafe fn restore_darwin_termios(s: *mut PalState) {
+    if unsafe { (*s).has_saved_termios } != 0 {
+        let s_raw = unsafe { (*s).p_tcsetattr };
+        if !s_raw.is_null() {
+            let tcs: TcsetattrFn = unsafe { core::mem::transmute(s_raw) };
+            let _ = tcs(0, 0, unsafe { (*s).saved_termios.as_ptr() });
+        }
+        unsafe { (*s).has_saved_termios = 0; }
+    }
+}
+
 extern "C" fn abi_host_panic(msg: *const u8, len: usize) -> ! {
     let s = unsafe { state_ptr() };
+    unsafe { restore_darwin_termios(s); }
     let wr_raw = unsafe { (*s).p_write };
     if !wr_raw.is_null() && !msg.is_null() && len > 0 {
         let wr: WriteFn = unsafe { core::mem::transmute(wr_raw) };
@@ -793,7 +823,10 @@ extern "C" fn abi_rusticated_debug(_val: i32) {}
 
 extern "C" fn abi_process_exit(code: i32, _reload: *const u8) -> u32 {
     let s = unsafe { state_ptr() };
-    unsafe { (*s).exited = 1; }
+    unsafe {
+        restore_darwin_termios(s);
+        (*s).exited = 1;
+    }
     let ex_raw = unsafe { (*s).p_exit };
     if !ex_raw.is_null() {
         let ex: ExitFn = unsafe { core::mem::transmute(ex_raw) };
@@ -865,7 +898,95 @@ extern "C" fn abi_get_args(buf: *mut u8, cap: usize) -> u64 {
     ((count as u64) << 32) | (off as u64)
 }
 
-extern "C" fn abi_get_env(_buf: *mut u8, _cap: usize) -> u64 { 0 }
+unsafe fn darwin_environ(s: *mut PalState) -> *const *const u8 {
+    let raw = unsafe { (*s).p_ns_get_environ };
+    if raw.is_null() {
+        return ptr::null();
+    }
+    let f: NsGetEnvironFn = unsafe { core::mem::transmute(raw) };
+    let pp = f();
+    if pp.is_null() { ptr::null() } else { unsafe { *pp } }
+}
+
+unsafe fn find_darwin_env(s: *mut PalState, key: &[u8]) -> Option<(*const u8, usize)> {
+    let envp = unsafe { darwin_environ(s) };
+    if envp.is_null() {
+        return None;
+    }
+    let mut i = 0usize;
+    loop {
+        let p = unsafe { *envp.add(i) };
+        if p.is_null() {
+            break;
+        }
+        let l = unsafe { cstr_len(p) };
+        if l > key.len() && unsafe { *p.add(key.len()) } == b'=' {
+            let mut eq = true;
+            let mut k = 0usize;
+            while k < key.len() {
+                if unsafe { *p.add(k) } != key[k] {
+                    eq = false;
+                    break;
+                }
+                k += 1;
+            }
+            if eq {
+                return Some((unsafe { p.add(key.len() + 1) }, l - key.len() - 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+unsafe fn copy_ptr_field(dst: *mut u8, src: *const u8, len: usize, cap: usize) {
+    let n = if len < cap - 1 { len } else { cap - 1 };
+    let mut i = 0usize;
+    while i < n {
+        unsafe { *dst.add(i) = *src.add(i); }
+        i += 1;
+    }
+    unsafe { *dst.add(n) = 0; }
+}
+
+extern "C" fn abi_get_env(buf: *mut u8, cap: usize) -> u64 {
+    let s = unsafe { state_ptr() };
+    let envp = unsafe { darwin_environ(s) };
+    if envp.is_null() {
+        return 0;
+    }
+    let mut count: usize = 0;
+    let mut needed: usize = 0;
+    loop {
+        let p = unsafe { *envp.add(count) };
+        if p.is_null() {
+            break;
+        }
+        needed = needed.wrapping_add(unsafe { cstr_len(p) }.wrapping_add(1));
+        count = count.wrapping_add(1);
+    }
+    if count == 0 {
+        return 0;
+    }
+    if needed > cap || buf.is_null() {
+        return ((count as u64) << 32) | (needed as u64);
+    }
+    let mut off = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let p = unsafe { *envp.add(i) };
+        let l = unsafe { cstr_len(p) };
+        let mut j = 0usize;
+        while j < l {
+            unsafe { *buf.add(off + j) = *p.add(j); }
+            j = j.wrapping_add(1);
+        }
+        unsafe { *buf.add(off + l) = 0; }
+        off = off.wrapping_add(l).wrapping_add(1);
+        i = i.wrapping_add(1);
+    }
+    ((count as u64) << 32) | (off as u64)
+}
 
 extern "C" fn abi_get_cwd(buf: *mut u8, cap: usize) -> u64 {
     let s = unsafe { state_ptr() };
@@ -932,6 +1053,16 @@ extern "C" fn abi_get_platform_info(out: *mut u8, cap: usize) -> u32 {
         copy_str_field(out.add(84), b"mohabbat-rust-srk");
         copy_str_field(out.add(220), b"rusticated");
         copy_str_field(out.add(484), BUILD_PLATFORM);
+        let s = state_ptr();
+        if let Some((hp, hl)) = find_darwin_env(s, b"HOME") {
+            copy_ptr_field(out.add(548), hp, hl, 64);
+        }
+        if let Some((tp, tl)) = find_darwin_env(s, b"TMPDIR") {
+            copy_ptr_field(out.add(612), tp, tl, 64);
+        } else {
+            copy_str_field(out.add(612), b"/tmp");
+        }
+        *(out.add(1004) as *mut u32) = (*s).system_info_version;
     }
     0
 }
@@ -957,11 +1088,52 @@ extern "C" fn abi_timer_set(ov: *mut Overlapped, ms: u32) {
     }
 }
 
+unsafe fn kq_del(s: *mut PalState, ident: usize, filter: i16) {
+    let kq = unsafe { (*s).kq_fd };
+    let ke_raw = unsafe { (*s).p_kevent };
+    if kq < 0 || ke_raw.is_null() {
+        return;
+    }
+    let ke_fn: KeventFn = unsafe { core::mem::transmute(ke_raw) };
+    let ev = Kevent {
+        ident,
+        filter,
+        flags: EV_DELETE,
+        fflags: 0,
+        data: 0,
+        udata: 0,
+    };
+    let _ = ke_fn(kq, (&raw const ev) as *const u8, 1, ptr::null_mut(), 0, ptr::null());
+}
+
 extern "C" fn abi_cancel(ov: *mut Overlapped) {
     let s = unsafe { state_ptr() };
     let mut i = 0usize;
     while i < MAX_OPS {
         if unsafe { (*s).ops[i].used != 0 && (*s).ops[i].guest_ov == ov } {
+            let kind = unsafe { (*s).ops[i].kind };
+            let fd = unsafe { (*s).ops[i].fd };
+            let arg_u32 = unsafe { (*s).ops[i].arg_u32 };
+            if kind == OP_READ_FD || kind == OP_ACCEPT {
+                if fd >= 0 { unsafe { kq_del(s, fd as usize, EVFILT_READ); } }
+            } else if kind == OP_WRITE_FD {
+                if fd >= 0 { unsafe { kq_del(s, fd as usize, EVFILT_WRITE); } }
+            } else if kind == OP_NET_CONNECT {
+                if fd >= 0 {
+                    unsafe { kq_del(s, fd as usize, EVFILT_WRITE); }
+                    let cl_raw = unsafe { (*s).p_close };
+                    if !cl_raw.is_null() {
+                        let cl_fn: CloseFn = unsafe { core::mem::transmute(cl_raw) };
+                        let _ = cl_fn(fd);
+                    }
+                }
+            } else if kind == OP_WATCH {
+                if fd >= 0 { unsafe { kq_del(s, fd as usize, EVFILT_VNODE); } }
+            } else if kind == OP_SIGNAL_WAIT {
+                if arg_u32 > 0 && arg_u32 < 32 {
+                    unsafe { kq_del(s, arg_u32 as usize, EVFILT_SIGNAL); }
+                }
+            }
             unsafe {
                 free_op(s, i);
                 complete_inline(ov, ERROR_CANCELED, 0, 0);
@@ -970,10 +1142,14 @@ extern "C" fn abi_cancel(ov: *mut Overlapped) {
         }
         i = i.wrapping_add(1);
     }
-    unsafe { complete_inline(ov, ERROR_CANCELED, 0, 0); }
+    // Op already completed or unknown: do NOT overwrite `ov`.
 }
 
 extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
+    if len == 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+        return;
+    }
     let s = unsafe { state_ptr() };
     let fd: i32 = if handle <= 2 {
         handle as i32
@@ -984,14 +1160,35 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         return;
     };
     let is_pos = (unsafe { (*ov).flags } & READ_FLAG_POSITIONAL) != 0;
+    if !is_pos && handle == 0 {
+        // Stdin (fd 0) is blocking by default; always poll via kqueue EVFILT_READ so timers fire.
+        if let Some(op_idx) = unsafe { alloc_op(s) } {
+            unsafe {
+                (*s).ops[op_idx].kind = OP_READ_FD;
+                (*s).ops[op_idx].guest_ov = ov;
+                (*s).ops[op_idx].fd = fd;
+                (*s).ops[op_idx].buf = buf;
+                (*s).ops[op_idx].len = len;
+                kq_reg(s, fd, EVFILT_READ, op_idx);
+            }
+            return;
+        }
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+        return;
+    }
     let n = if is_pos {
         let raw = unsafe { (*s).p_pread };
         if raw.is_null() {
             unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
             return;
         }
+        let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
+        if pos_off < 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
         let f: PreadFn = unsafe { core::mem::transmute(raw) };
-        f(fd, buf, len, (unsafe { (*ov).continued }) as i64)
+        f(fd, buf, len, pos_off)
     } else {
         let raw = unsafe { (*s).p_read };
         if raw.is_null() {
@@ -1002,13 +1199,33 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         f(fd, buf, len)
     };
     if n < 0 {
-        unsafe { complete_inline(ov, last_errno(s), 0, 0); }
+        let re = unsafe { raw_errno(s) };
+        if !is_pos && re == DARWIN_EAGAIN {
+            if let Some(op_idx) = unsafe { alloc_op(s) } {
+                unsafe {
+                    (*s).ops[op_idx].kind = OP_READ_FD;
+                    (*s).ops[op_idx].guest_ov = ov;
+                    (*s).ops[op_idx].fd = fd;
+                    (*s).ops[op_idx].buf = buf;
+                    (*s).ops[op_idx].len = len;
+                    kq_reg(s, fd, EVFILT_READ, op_idx);
+                }
+                return;
+            }
+            unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+            return;
+        }
+        unsafe { complete_inline(ov, map_darwin_errno(re), 0, 0); }
     } else {
         unsafe { complete_inline(ov, 0, 0, n as u64); }
     }
 }
 
 extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: usize) {
+    if len == 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+        return;
+    }
     let s = unsafe { state_ptr() };
     let fd: i32 = if handle <= 2 {
         handle as i32
@@ -1025,8 +1242,13 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
             unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
             return;
         }
+        let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
+        if pos_off < 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
         let f: PwriteFn = unsafe { core::mem::transmute(raw) };
-        f(fd, buf, len, (unsafe { (*ov).continued }) as i64)
+        f(fd, buf, len, pos_off)
     } else {
         let raw = unsafe { (*s).p_write };
         if raw.is_null() {
@@ -1037,7 +1259,23 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
         f(fd, buf, len)
     };
     if n < 0 {
-        unsafe { complete_inline(ov, last_errno(s), 0, 0); }
+        let re = unsafe { raw_errno(s) };
+        if !is_pos && re == DARWIN_EAGAIN {
+            if let Some(op_idx) = unsafe { alloc_op(s) } {
+                unsafe {
+                    (*s).ops[op_idx].kind = OP_WRITE_FD;
+                    (*s).ops[op_idx].guest_ov = ov;
+                    (*s).ops[op_idx].fd = fd;
+                    (*s).ops[op_idx].buf = buf as *mut u8;
+                    (*s).ops[op_idx].len = len;
+                    kq_reg(s, fd, EVFILT_WRITE, op_idx);
+                }
+                return;
+            }
+            unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+            return;
+        }
+        unsafe { complete_inline(ov, map_darwin_errno(re), 0, 0); }
     } else {
         unsafe { complete_inline(ov, 0, 0, n as u64); }
     }
@@ -1373,7 +1611,9 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
     }
     envp_ptrs[envc] = ptr::null();
 
-    // Skip optional cwd
+    // Parse optional cwd
+    let mut cwd_buf = [0u8; 4096];
+    let mut has_cwd = false;
     if pos < cfg_len {
         let start = pos;
         while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
@@ -1383,8 +1623,14 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
         if pos < cfg_len {
             pos = pos.wrapping_add(1);
         }
-        if seg > 0 && pos < cfg_len && unsafe { *cfg_ptr.add(pos) } == 0 {
-            pos = pos.wrapping_add(1);
+        if seg > 0 && seg < 4095 {
+            let mut j = 0usize;
+            while j < seg { cwd_buf[j] = unsafe { *cfg_ptr.add(start + j) }; j += 1; }
+            cwd_buf[seg] = 0;
+            has_cwd = true;
+            if pos < cfg_len && unsafe { *cfg_ptr.add(pos) } == 0 {
+                pos = pos.wrapping_add(1);
+            }
         }
     }
 
@@ -1423,7 +1669,7 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
         sidx += 1;
     }
 
-    let need_fa = stdio_kind[0] != 0 || stdio_kind[1] != 0 || stdio_kind[2] != 0;
+    let need_fa = has_cwd || stdio_kind[0] != 0 || stdio_kind[1] != 0 || stdio_kind[2] != 0;
     let mut fa_ptr: *mut u8 = ptr::null_mut();
     let mut fa_inited = false;
     let mut parent_fds: [i32; 3] = [-1, -1, -1];
@@ -1442,6 +1688,13 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             let fa_close: SpawnFaAddCloseFn = unsafe { core::mem::transmute(clfa_raw) };
             if fa_init(&raw mut fa_ptr) == 0 {
                 fa_inited = true;
+                if has_cwd {
+                    let ch_raw = unsafe { (*s).p_fa_chdir };
+                    if !ch_raw.is_null() {
+                        let fa_ch: SpawnFaAddChdirFn = unsafe { core::mem::transmute(ch_raw) };
+                        let _ = fa_ch(&raw mut fa_ptr, cwd_buf.as_ptr());
+                    }
+                }
                 let mut si = 0usize;
                 while si < 3 {
                     if stdio_kind[si] == 1 && !pipe_raw.is_null() {
@@ -1478,7 +1731,7 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
     let mut pid: i32 = 0;
     let ps_fn: PosixSpawnpFn = unsafe { core::mem::transmute(ps_raw) };
     let fa_arg = if fa_inited { (&raw const fa_ptr) as *const u8 } else { ptr::null() };
-    let env_arg = if envc > 0 { envp_ptrs.as_ptr() } else { ptr::null() };
+    let env_arg = if envc > 0 { envp_ptrs.as_ptr() } else { unsafe { darwin_environ(s) } };
     let rc = ps_fn(&raw mut pid, argv_ptrs[0], fa_arg, ptr::null(), argv_ptrs.as_ptr(), env_arg);
 
     if fa_inited {
@@ -1849,6 +2102,12 @@ extern "C" fn abi_net_open(ov: *mut Overlapped, addr_ptr: *const u8, addr_len: u
         return;
     }
     unsafe { set_darwin_nonblock(s, fd); }
+    let so_raw_np = unsafe { (*s).p_setsockopt };
+    if !so_raw_np.is_null() {
+        let so_fn: SetSockOptFn = unsafe { core::mem::transmute(so_raw_np) };
+        let one: i32 = 1;
+        let _ = so_fn(fd, SOL_SOCKET, SO_NOSIGPIPE, (&raw const one) as *const u8, 4);
+    }
     let mut sa = DarwinSockAddrIn {
         len: 16,
         family: AF_INET as u8,
@@ -1856,7 +2115,7 @@ extern "C" fn abi_net_open(ov: *mut Overlapped, addr_ptr: *const u8, addr_len: u
         addr: ip4,
         zero: [0u8; 8],
     };
-    let listen_mode = (flags & 1) == 0;
+    let listen_mode = (flags & 1) != 0;
     if listen_mode {
         let so_raw = unsafe { (*s).p_setsockopt };
         if !so_raw.is_null() {
@@ -1999,10 +2258,22 @@ extern "C" fn abi_path_set_times(
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
-    let times = [
-        Timespec { sec: at_sec, nsec: at_nsec as i64 },
-        Timespec { sec: mt_sec, nsec: mt_nsec as i64 },
-    ];
+    let eff_flags = if (flags & 0x0f) == 0 { 0x01 | 0x04 } else { flags };
+    let at_ts = if (eff_flags & 0x02) != 0 {
+        Timespec { sec: 0, nsec: -1 } // UTIME_NOW
+    } else if (eff_flags & 0x01) != 0 {
+        Timespec { sec: at_sec, nsec: at_nsec as i64 }
+    } else {
+        Timespec { sec: 0, nsec: -2 } // UTIME_OMIT
+    };
+    let mt_ts = if (eff_flags & 0x08) != 0 {
+        Timespec { sec: 0, nsec: -1 } // UTIME_NOW
+    } else if (eff_flags & 0x04) != 0 {
+        Timespec { sec: mt_sec, nsec: mt_nsec as i64 }
+    } else {
+        Timespec { sec: 0, nsec: -2 } // UTIME_OMIT
+    };
+    let times = [at_ts, mt_ts];
     let uflags = if (flags & PATH_SET_TIMES_FLAG_NOFOLLOW) != 0 {
         AT_SYMLINK_NOFOLLOW_DARWIN
     } else {
@@ -2077,7 +2348,7 @@ extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len:
     // +16 addrlen(u32), +24 canonname(*u8), +32 addr(*u8), +40 next(*u8)
     let mut hints = [0u8; 48];
     unsafe {
-        *(hints.as_mut_ptr().add(4) as *mut i32) = AF_INET;
+        *(hints.as_mut_ptr().add(4) as *mut i32) = 0; // AF_UNSPEC
         *(hints.as_mut_ptr().add(8) as *mut i32) = SOCK_STREAM;
     }
     let mut res: *mut u8 = ptr::null_mut();
@@ -2086,22 +2357,30 @@ extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len:
         unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
         return;
     }
-    let mut pos: usize = 8;
-    let mut count: u32 = 0;
+    let mut fams = [0u8; 32];
+    let mut addrs = [[0u8; 16]; 32];
+    let mut count: usize = 0;
+    let mut payload_bytes: usize = 0;
     let mut cur = res;
-    while !cur.is_null() && pos + 5 <= cap {
+    while !cur.is_null() && count < 32 {
         let fam = unsafe { *(cur.add(4) as *const i32) };
         let sa = unsafe { *(cur.add(32) as *const *const u8) };
         if fam == AF_INET && !sa.is_null() {
-            unsafe {
-                *out.add(pos) = 4;
-                *out.add(pos + 1) = *sa.add(4);
-                *out.add(pos + 2) = *sa.add(5);
-                *out.add(pos + 3) = *sa.add(6);
-                *out.add(pos + 4) = *sa.add(7);
+            if 8usize.wrapping_add(count + 1).wrapping_add(payload_bytes + 4) <= cap {
+                fams[count] = 4;
+                let mut k = 0usize;
+                while k < 4 { addrs[count][k] = unsafe { *sa.add(4 + k) }; k += 1; }
+                count += 1;
+                payload_bytes += 4;
             }
-            pos = pos.wrapping_add(5);
-            count = count.wrapping_add(1);
+        } else if fam == AF_INET6_DARWIN && !sa.is_null() {
+            if 8usize.wrapping_add(count + 1).wrapping_add(payload_bytes + 16) <= cap {
+                fams[count] = 6;
+                let mut k = 0usize;
+                while k < 16 { addrs[count][k] = unsafe { *sa.add(8 + k) }; k += 1; }
+                count += 1;
+                payload_bytes += 16;
+            }
         }
         cur = unsafe { *(cur.add(40) as *const *mut u8) };
     }
@@ -2111,21 +2390,33 @@ extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len:
         unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
         return;
     }
+    let total = 8usize.wrapping_add(count).wrapping_add(payload_bytes);
     unsafe {
-        *(out as *mut u32) = pos as u32;
-        *(out.add(4) as *mut u32) = count;
-        complete_inline(ov, 0, 0, pos as u64);
+        *(out as *mut u32) = total as u32;
+        *(out.add(4) as *mut u32) = count as u32;
+        let mut idx = 0usize;
+        while idx < count { *out.add(8 + idx) = fams[idx]; idx += 1; }
+        let mut pos = 8usize.wrapping_add(count);
+        idx = 0;
+        while idx < count {
+            let alen = if fams[idx] == 6 { 16usize } else { 4usize };
+            let mut k = 0usize;
+            while k < alen { *out.add(pos + k) = addrs[idx][k]; k += 1; }
+            pos = pos.wrapping_add(alen);
+            idx += 1;
+        }
+        complete_inline(ov, 0, 0, total as u64);
     }
 }
 
 extern "C" fn abi_net_cert_verify(
     ov: *mut Overlapped,
-    _host: *const u8,
-    _host_len: usize,
+    host_name: *const u8,
+    host_len: usize,
     der: *const u8,
     der_len: usize,
 ) {
-    if der.is_null() || der_len < 4 || unsafe { *der } != 0x30 {
+    if der.is_null() || der_len < 4 {
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
@@ -2145,7 +2436,10 @@ extern "C" fn abi_net_cert_verify(
     }
     let p_cf_data = get_proc(cf, b"CFDataCreate\0".as_ptr());
     let p_cf_rel = get_proc(cf, b"CFRelease\0".as_ptr());
+    let p_cf_str = get_proc(cf, b"CFStringCreateWithBytes\0".as_ptr());
+    let p_cf_arr = get_proc(cf, b"CFArrayCreate\0".as_ptr());
     let p_sec_cert = get_proc(sec, b"SecCertificateCreateWithData\0".as_ptr());
+    let p_sec_ssl = get_proc(sec, b"SecPolicyCreateSSL\0".as_ptr());
     let p_sec_pol = get_proc(sec, b"SecPolicyCreateBasicX509\0".as_ptr());
     let p_sec_trust = get_proc(sec, b"SecTrustCreateWithCertificates\0".as_ptr());
     let p_sec_eval = get_proc(sec, b"SecTrustEvaluateWithError\0".as_ptr());
@@ -2155,7 +2449,10 @@ extern "C" fn abi_net_cert_verify(
     }
     type CfDataCreateFn = extern "C" fn(*mut u8, *const u8, isize) -> *mut u8;
     type CfReleaseFn = extern "C" fn(*mut u8);
+    type CfStrBytesFn = extern "C" fn(*mut u8, *const u8, isize, u32, u8) -> *mut u8;
+    type CfArrayCreateFn = extern "C" fn(*mut u8, *const *mut u8, isize, *const u8) -> *mut u8;
     type SecCertCreateFn = extern "C" fn(*mut u8, *mut u8) -> *mut u8;
+    type SecPolicySslFn = extern "C" fn(u8, *mut u8) -> *mut u8;
     type SecPolicyBasicFn = extern "C" fn() -> *mut u8;
     type SecTrustCreateFn = extern "C" fn(*mut u8, *mut u8, *mut *mut u8) -> i32;
     type SecTrustEvalFn = extern "C" fn(*mut u8, *mut *mut u8) -> u8;
@@ -2163,42 +2460,88 @@ extern "C" fn abi_net_cert_verify(
     let cf_data: CfDataCreateFn = unsafe { core::mem::transmute(p_cf_data) };
     let cf_rel: CfReleaseFn = unsafe { core::mem::transmute(p_cf_rel) };
     let sec_cert: SecCertCreateFn = unsafe { core::mem::transmute(p_sec_cert) };
-    let sec_pol: SecPolicyBasicFn = unsafe { core::mem::transmute(p_sec_pol) };
     let sec_trust: SecTrustCreateFn = unsafe { core::mem::transmute(p_sec_trust) };
     let sec_eval: SecTrustEvalFn = unsafe { core::mem::transmute(p_sec_eval) };
 
-    let data = cf_data(ptr::null_mut(), der, der_len as isize);
-    if data.is_null() {
-        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+    let mut certs: [*mut u8; 16] = [ptr::null_mut(); 16];
+    let mut cert_n: usize = 0;
+
+    if unsafe { *der } == 0x30 {
+        let data = cf_data(ptr::null_mut(), der, der_len as isize);
+        if !data.is_null() {
+            let c = sec_cert(ptr::null_mut(), data);
+            cf_rel(data);
+            if !c.is_null() { certs[0] = c; cert_n = 1; }
+        }
+    } else if der_len >= 8 {
+        let count = unsafe { *(der as *const u32) } as usize;
+        let hdr_bytes = 4usize.wrapping_add(count.wrapping_mul(4));
+        if count > 0 && count <= 16 && hdr_bytes <= der_len {
+            let mut off = hdr_bytes;
+            let mut idx = 0usize;
+            while idx < count {
+                let clen = unsafe { *(der.add(4 + idx * 4) as *const u32) } as usize;
+                if off.wrapping_add(clen) > der_len { break; }
+                let data = cf_data(ptr::null_mut(), unsafe { der.add(off) }, clen as isize);
+                if !data.is_null() {
+                    let c = sec_cert(ptr::null_mut(), data);
+                    cf_rel(data);
+                    if !c.is_null() { certs[cert_n] = c; cert_n += 1; }
+                }
+                off = off.wrapping_add(clen);
+                idx += 1;
+            }
+        }
+    }
+    if cert_n == 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
         return;
     }
-    let cert = sec_cert(ptr::null_mut(), data);
-    cf_rel(data);
-    if cert.is_null() {
-        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
-        return;
-    }
-    let pol = sec_pol();
+
+    let mut cf_host: *mut u8 = ptr::null_mut();
+    let pol = if !host_name.is_null() && host_len > 0 && !p_cf_str.is_null() && !p_sec_ssl.is_null() {
+        let cf_str: CfStrBytesFn = unsafe { core::mem::transmute(p_cf_str) };
+        let sec_ssl: SecPolicySslFn = unsafe { core::mem::transmute(p_sec_ssl) };
+        // kCFStringEncodingUTF8 = 0x08000100
+        cf_host = cf_str(ptr::null_mut(), host_name, host_len as isize, 0x0800_0100, 0);
+        sec_ssl(1, cf_host)
+    } else {
+        let sec_pol: SecPolicyBasicFn = unsafe { core::mem::transmute(p_sec_pol) };
+        sec_pol()
+    };
+
+    let cert_arg = if cert_n > 1 && !p_cf_arr.is_null() {
+        let cf_arr: CfArrayCreateFn = unsafe { core::mem::transmute(p_cf_arr) };
+        cf_arr(ptr::null_mut(), certs.as_ptr(), cert_n as isize, ptr::null())
+    } else {
+        certs[0]
+    };
+
     let mut trust: *mut u8 = ptr::null_mut();
-    let st = sec_trust(cert, pol, &raw mut trust);
-    cf_rel(cert);
+    let st = sec_trust(cert_arg, pol, &raw mut trust);
+    if cert_n > 1 && cert_arg != certs[0] && !cert_arg.is_null() {
+        cf_rel(cert_arg);
+    }
+    let mut ci = 0usize;
+    while ci < cert_n { cf_rel(certs[ci]); ci += 1; }
     if !pol.is_null() { cf_rel(pol); }
+    if !cf_host.is_null() { cf_rel(cf_host); }
     if st != 0 || trust.is_null() {
-        unsafe { complete_inline(ov, ERROR_ACCES, 0, 0); }
+        unsafe { complete_inline(ov, 0, 0, 0); }
         return;
     }
     let mut err_ref: *mut u8 = ptr::null_mut();
     let ok = sec_eval(trust, &raw mut err_ref) != 0;
     if !err_ref.is_null() { cf_rel(err_ref); }
     cf_rel(trust);
-    if ok {
-        unsafe { complete_inline(ov, 0, 0, 0); }
-    } else {
-        unsafe { complete_inline(ov, ERROR_ACCES, 0, 0); }
-    }
+    unsafe { complete_inline(ov, 0, 0, if ok { 1 } else { 0 }); }
 }
 
-extern "C" fn abi_signal_wait(ov: *mut Overlapped, mask: u32) {
+extern "C" fn abi_signal_wait(ov: *mut Overlapped, signum: u32) {
+    if signum == 0 || signum >= 32 {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
     let s = unsafe { state_ptr() };
     let kq = unsafe { (*s).kq_fd };
     let ke_raw = unsafe { (*s).p_kevent };
@@ -2206,7 +2549,18 @@ extern "C" fn abi_signal_wait(ov: *mut Overlapped, mask: u32) {
         unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
         return;
     }
-    let eff_mask = if mask == 0 { (1u32 << 2) | (1u32 << 15) } else { mask };
+    // Cancel/replace any existing waiter for the same signal number.
+    let mut wi = 0usize;
+    while wi < MAX_OPS {
+        if unsafe { (*s).ops[wi].used != 0 && (*s).ops[wi].kind == OP_SIGNAL_WAIT && (*s).ops[wi].arg_u32 == signum } {
+            let prev_ov = unsafe { (*s).ops[wi].guest_ov };
+            unsafe {
+                free_op(s, wi);
+                complete_inline(prev_ov, ERROR_CANCELED, 0, 0);
+            }
+        }
+        wi = wi.wrapping_add(1);
+    }
     let op_idx = match unsafe { alloc_op(s) } {
         Some(i) => i,
         None => {
@@ -2217,29 +2571,23 @@ extern "C" fn abi_signal_wait(ov: *mut Overlapped, mask: u32) {
     unsafe {
         (*s).ops[op_idx].kind = OP_SIGNAL_WAIT;
         (*s).ops[op_idx].guest_ov = ov;
-        (*s).ops[op_idx].arg_u32 = eff_mask;
+        (*s).ops[op_idx].arg_u32 = signum;
+    }
+    let sig_raw = unsafe { (*s).p_signal };
+    if !sig_raw.is_null() {
+        let sig_fn: SignalFn = unsafe { core::mem::transmute(sig_raw) };
+        let _ = sig_fn(signum as i32, 1); // SIG_IGN = 1 so kqueue receives EVFILT_SIGNAL
     }
     let ke_fn: KeventFn = unsafe { core::mem::transmute(ke_raw) };
-    let sig_raw = unsafe { (*s).p_signal };
-    let mut bit: u32 = 1;
-    while bit < 32 {
-        if (eff_mask & (1u32 << bit)) != 0 {
-            if !sig_raw.is_null() {
-                let sig_fn: SignalFn = unsafe { core::mem::transmute(sig_raw) };
-                let _ = sig_fn(bit as i32, 1); // SIG_IGN = 1 so kqueue receives EVFILT_SIGNAL
-            }
-            let ev = Kevent {
-                ident: bit as usize,
-                filter: EVFILT_SIGNAL,
-                flags: EV_ADD | EV_ENABLE | EV_ONESHOT,
-                fflags: 0,
-                data: 0,
-                udata: op_idx.wrapping_add(1),
-            };
-            let _ = ke_fn(kq, (&raw const ev) as *const u8, 1, ptr::null_mut(), 0, ptr::null());
-        }
-        bit += 1;
-    }
+    let ev = Kevent {
+        ident: signum as usize,
+        filter: EVFILT_SIGNAL,
+        flags: EV_ADD | EV_ENABLE | EV_ONESHOT,
+        fflags: 0,
+        data: 0,
+        udata: op_idx.wrapping_add(1),
+    };
+    let _ = ke_fn(kq, (&raw const ev) as *const u8, 1, ptr::null_mut(), 0, ptr::null());
 }
 
 extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
@@ -2311,10 +2659,14 @@ extern "C" fn abi_tty_set_mode(handle: u64, raw_mode: u32) {
             (*s).has_saved_termios = 1;
         }
         if raw_mode != 0 {
-            // Darwin 64-bit termios: c_iflag(+0, u64), c_oflag(+8, u64), c_cflag(+16, u64), c_lflag(+24, u64)
+            // Darwin 64-bit termios: c_iflag(+0, u64), c_oflag(+8, u64), c_cflag(+16, u64), c_lflag(+24, u64), c_cc(+32, [u8;20])
+            let iflag = *(tio.as_ptr() as *const u64);
             let lflag = *(tio.as_ptr().add(24) as *const u64);
-            // Clear ECHO (0x08) | ICANON (0x100) | ISIG (0x80)
-            *(tio.as_mut_ptr().add(24) as *mut u64) = lflag & !(0x08u64 | 0x100u64 | 0x80u64);
+            // Clear ICRNL(0x100) | IXON(0x200) on c_iflag; ECHO(0x08) | ICANON(0x100) | ISIG(0x80) | IEXTEN(0x400) on c_lflag
+            *(tio.as_mut_ptr() as *mut u64) = iflag & !(0x100u64 | 0x200u64);
+            *(tio.as_mut_ptr().add(24) as *mut u64) = lflag & !(0x08u64 | 0x80u64 | 0x100u64 | 0x400u64);
+            tio[32 + 16] = 1; // VMIN = 16 on Darwin
+            tio[32 + 17] = 0; // VTIME = 17 on Darwin
             let _ = tcs(fd, 0, tio.as_ptr()); // TCSANOW = 0
         } else {
             let _ = tcs(fd, 0, (*s).saved_termios.as_ptr());
@@ -2433,8 +2785,12 @@ extern "C" fn abi_fd_isatty(fd: u32) -> u32 {
     if raw.is_null() {
         return 0;
     }
+    let real_fd = match unsafe { resolve_fd(s, fd as u64) } {
+        Some(f) => f,
+        None => return 0,
+    };
     let f: IsattyFn = unsafe { core::mem::transmute(raw) };
-    if f(fd as i32) != 0 { 1 } else { 0 }
+    if f(real_fd) != 0 { 1 } else { 0 }
 }
 
 unsafe fn poll_pending_ops(s: *mut PalState) {
@@ -2487,11 +2843,20 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
             } else if kind == OP_SYSTEM_INFO_WAIT {
                 let cur_h = unsafe { capture_system_info_hash(s) };
                 if cur_h != unsafe { (*s).system_info_hash } {
-                    let gov = unsafe { (*s).ops[i].guest_ov };
                     unsafe {
                         (*s).system_info_hash = cur_h;
-                        free_op(s, i);
-                        complete_inline(gov, 0, 0, 0);
+                        (*s).system_info_version = (*s).system_info_version.wrapping_add(1);
+                    }
+                    let mut wi = 0usize;
+                    while wi < MAX_OPS {
+                        if unsafe { (*s).ops[wi].used != 0 && (*s).ops[wi].kind == OP_SYSTEM_INFO_WAIT } {
+                            let gov = unsafe { (*s).ops[wi].guest_ov };
+                            unsafe {
+                                free_op(s, wi);
+                                complete_inline(gov, 0, 0, 0);
+                            }
+                        }
+                        wi = wi.wrapping_add(1);
                     }
                     fired = true;
                 } else if !has_min || min_wait_ns > 100_000_000 {
@@ -2509,13 +2874,13 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
     let ke_raw = unsafe { (*s).p_kevent };
     if kq >= 0 && !ke_raw.is_null() {
         let ke_fn: KeventFn = unsafe { core::mem::transmute(ke_raw) };
-        let wait_ns = if has_min { min_wait_ns } else { 50_000_000 };
         let ts = Timespec {
-            sec: (wait_ns / 1_000_000_000) as i64,
-            nsec: (wait_ns % 1_000_000_000) as i64,
+            sec: (min_wait_ns / 1_000_000_000) as i64,
+            nsec: (min_wait_ns % 1_000_000_000) as i64,
         };
+        let ts_ptr = if has_min { &raw const ts } else { ptr::null() };
         let mut evs = core::mem::MaybeUninit::<[Kevent; 8]>::uninit();
-        let nev = ke_fn(kq, ptr::null(), 0, evs.as_mut_ptr() as *mut u8, 8, &raw const ts);
+        let nev = ke_fn(kq, ptr::null(), 0, evs.as_mut_ptr() as *mut u8, 8, ts_ptr);
         if nev > 0 {
             let ev_ptr = evs.as_ptr() as *const Kevent;
             let mut ei = 0isize;
@@ -2555,23 +2920,38 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                 }
                             }
                         } else if kind == OP_NET_CONNECT {
+                            let mut so_err: i32 = 0;
+                            let mut slen: u32 = 4;
+                            let gso_raw = unsafe { (*s).p_getsockopt };
+                            if !gso_raw.is_null() {
+                                let gso: GetSockOptFn = unsafe { core::mem::transmute(gso_raw) };
+                                let _ = gso(fd, SOL_SOCKET, SO_ERROR, (&raw mut so_err) as *mut u8, &raw mut slen);
+                            }
                             unsafe { free_op(s, oi); }
-                            match unsafe { alloc_handle(s, fd, HANDLE_SOCKET) } {
-                                Some(tok) => unsafe { complete_inline(gov, 0, arg_u32 as u64, tok); },
-                                None => {
-                                    let cl_raw = unsafe { (*s).p_close };
-                                    if !cl_raw.is_null() {
-                                        let cl_fn: CloseFn = unsafe { core::mem::transmute(cl_raw) };
-                                        let _ = cl_fn(fd);
+                            if so_err != 0 {
+                                let cl_raw = unsafe { (*s).p_close };
+                                if !cl_raw.is_null() {
+                                    let cl_fn: CloseFn = unsafe { core::mem::transmute(cl_raw) };
+                                    let _ = cl_fn(fd);
+                                }
+                                unsafe { complete_inline(gov, map_darwin_errno(so_err), 0, 0); }
+                            } else {
+                                match unsafe { alloc_handle(s, fd, HANDLE_SOCKET) } {
+                                    Some(tok) => unsafe { complete_inline(gov, 0, arg_u32 as u64, tok); },
+                                    None => {
+                                        let cl_raw = unsafe { (*s).p_close };
+                                        if !cl_raw.is_null() {
+                                            let cl_fn: CloseFn = unsafe { core::mem::transmute(cl_raw) };
+                                            let _ = cl_fn(fd);
+                                        }
+                                        unsafe { complete_inline(gov, ERROR_NOMEM, 0, 0); }
                                     }
-                                    unsafe { complete_inline(gov, ERROR_NOMEM, 0, 0); }
                                 }
                             }
                         } else if kind == OP_SIGNAL_WAIT {
-                            let sig_num = unsafe { (*ev_ptr.offset(ei)).ident } as u64;
                             unsafe {
                                 free_op(s, oi);
-                                complete_inline(gov, 0, 0, sig_num);
+                                complete_inline(gov, 0, 0, 0);
                             }
                         } else if kind == OP_WATCH {
                             let buf = unsafe { (*s).ops[oi].buf };
@@ -2604,11 +2984,21 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                     f(fd, buf, len)
                                 } else { -1 }
                             };
-                            unsafe { free_op(s, oi); }
                             if n < 0 {
-                                unsafe { complete_inline(gov, last_errno(s), 0, 0); }
+                                let re = unsafe { raw_errno(s) };
+                                if re == DARWIN_EAGAIN {
+                                    unsafe { kq_reg(s, fd, if kind == OP_READ_FD { EVFILT_READ } else { EVFILT_WRITE }, oi); }
+                                } else {
+                                    unsafe {
+                                        free_op(s, oi);
+                                        complete_inline(gov, map_darwin_errno(re), 0, 0);
+                                    }
+                                }
                             } else {
-                                unsafe { complete_inline(gov, 0, 0, n as u64); }
+                                unsafe {
+                                    free_op(s, oi);
+                                    complete_inline(gov, 0, 0, n as u64);
+                                }
                             }
                         }
                     }
@@ -2709,6 +3099,7 @@ pub extern "C" fn unix_platform_entry() -> i32 {
         (*s).p_errno = get_proc(libsys, b"__error\0".as_ptr());
         (*s).p_socket = get_proc(libsys, b"socket\0".as_ptr());
         (*s).p_setsockopt = get_proc(libsys, b"setsockopt\0".as_ptr());
+        (*s).p_getsockopt = get_proc(libsys, b"getsockopt\0".as_ptr());
         (*s).p_bind = get_proc(libsys, b"bind\0".as_ptr());
         (*s).p_listen = get_proc(libsys, b"listen\0".as_ptr());
         (*s).p_getsockname = get_proc(libsys, b"getsockname\0".as_ptr());
@@ -2742,10 +3133,13 @@ pub extern "C" fn unix_platform_entry() -> i32 {
         (*s).p_fa_destroy = get_proc(libsys, b"posix_spawn_file_actions_destroy\0".as_ptr());
         (*s).p_fa_dup2 = get_proc(libsys, b"posix_spawn_file_actions_adddup2\0".as_ptr());
         (*s).p_fa_close = get_proc(libsys, b"posix_spawn_file_actions_addclose\0".as_ptr());
+        (*s).p_fa_chdir = get_proc(libsys, b"posix_spawn_file_actions_addchdir_np\0".as_ptr());
+        (*s).p_ns_get_environ = get_proc(libsys, b"_NSGetEnviron\0".as_ptr());
         (*s).p_getaddrinfo = get_proc(libsys, b"getaddrinfo\0".as_ptr());
         (*s).p_freeaddrinfo = get_proc(libsys, b"freeaddrinfo\0".as_ptr());
         (*s).has_saved_termios = 0;
         (*s).has_system_info_hash = 0;
+        (*s).system_info_version = 1;
         (*s).system_info_hash = 0;
         (*s).kq_fd = -1;
         let kq_raw = get_proc(libsys, b"kqueue\0".as_ptr());
