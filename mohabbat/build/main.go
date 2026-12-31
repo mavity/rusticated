@@ -134,6 +134,7 @@ type Options struct {
 	Verbose    bool
 	RunnerMode bool
 	RustPals   bool
+	RustBrot   bool
 	OutputPath string
 	Target     string
 }
@@ -176,6 +177,7 @@ func Main() {
 	fs.BoolVarP(&opts.Verbose, "verbose", "v", false, "Verbose build output")
 	fs.BoolVar(&opts.RunnerMode, "runner", false, "Build payload-free Windows WASM runner")
 	fs.BoolVar(&opts.RustPals, "rust-pals", false, "Use relocation-free Rust+SRK-AOT PAL binaries instead of Zig PALs")
+	fs.BoolVar(&opts.RustBrot, "rust-brot", false, "Use relocation-free Rust+SRK-AOT Linux brot launchers (Darwin remains Zig)")
 	fs.StringVarP(&opts.OutputPath, "out", "o", "", "Output executable path")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: go run . [flags] <target>")
@@ -298,6 +300,7 @@ func Build(opts Options) (string, error) {
 		compileWg         sync.WaitGroup
 		zigErr            error
 		rustPalsErr       error
+		rustBrotErr       error
 		nodeWasmErr       error
 		dotnetErr         error
 		dotnetX64Err      error
@@ -322,6 +325,9 @@ func Build(opts Options) (string, error) {
 		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
 		if zigErr == nil && opts.RustPals {
 			rustPalsErr = runZigBuild(nextDir, "rust-pals", zwasmRootPath, verbose)
+		}
+		if zigErr == nil && opts.RustBrot && !runnerMode {
+			rustBrotErr = runZigBuild(nextDir, "rust-brot", zwasmRootPath, verbose)
 		}
 	}()
 
@@ -492,6 +498,9 @@ func Build(opts Options) (string, error) {
 	if rustPalsErr != nil {
 		errs = append(errs, fmt.Errorf("building Rust PALs: %w", rustPalsErr))
 	}
+	if rustBrotErr != nil {
+		errs = append(errs, fmt.Errorf("building Rust Linux brot: %w", rustBrotErr))
+	}
 	if nodeWasmErr != nil {
 		errs = append(errs, fmt.Errorf("node.wasm: %w", nodeWasmErr))
 	}
@@ -542,6 +551,18 @@ func Build(opts Options) (string, error) {
 	var nodeZstdWasmPath string
 	if !runnerMode {
 		for _, bcfg := range brotConfigs {
+			if opts.RustBrot && bcfg.DarwinStub == "" {
+				arch := "aarch64"
+				if strings.Contains(bcfg.Name, "x86_64") {
+					arch = "x86_64"
+				}
+				flatPath := filepath.Join(zigOutDir, "components", "brot-linux-"+arch+".bin")
+				outPath := filepath.Join(unixOutDir, bcfg.OutFileName)
+				if err := packRustBrotLinux(flatPath, outPath, arch); err != nil {
+					errs = append(errs, fmt.Errorf("rust brot %s: %w", bcfg.Name, err))
+				}
+				continue
+			}
 			if _, err := finalizeZigBrotRunner(zigOutDir, unixOutDir, bcfg); err != nil {
 				errs = append(errs, fmt.Errorf("brot runner %s: %w", bcfg.Name, err))
 			}

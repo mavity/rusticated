@@ -540,5 +540,52 @@ pub fn build(b: *std.Build) void {
             const install_bin = b.addInstallFile(out_bin, b.fmt("components/{s}", .{spec.out_name}));
             rust_pals_step.dependOn(&install_bin.step);
         }
+
+        const rust_brot_step = b.step(
+            "rust-brot",
+            "Build relocation-free Rust Linux brot flat-PIC binaries via rustc_codegen_srk",
+        );
+        const rust_brot_specs = [_]RustPalSpec{
+            .{
+                .out_name = "brot-linux-aarch64.bin",
+                .src_rel = "brot/rust_unix/src/main.rs",
+                .flat_pic_target = "aarch64",
+                .is_x86_64 = false,
+            },
+            .{
+                .out_name = "brot-linux-x86_64.bin",
+                .src_rel = "brot/rust_unix/src/main.rs",
+                .flat_pic_target = "x86_64-sysv",
+                .is_x86_64 = true,
+            },
+        };
+        for (rust_brot_specs) |spec| {
+            const cmd = b.addSystemCommand(&.{"rustc"});
+            cmd.setCwd(b.path("../rustc_codegen_srk"));
+            if (spec.is_x86_64) {
+                cmd.addArgs(&.{ "--cfg", "srk_arch=\"x86_64\"" });
+            }
+            cmd.addArgs(&.{
+                "-Z",
+                b.fmt("codegen-backend={s}", .{cg_backend}),
+                "--crate-type=bin",
+                "--edition=2024",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "panic=abort",
+                "-C",
+                b.fmt("llvm-args=--emit-flat-pic={s}", .{spec.flat_pic_target}),
+                "-o",
+            });
+            const out_bin = cmd.addOutputFileArg(spec.out_name);
+            cmd.addFileArg(b.path(spec.src_rel));
+            if (!std.fs.path.isAbsolute(cg_backend)) {
+                cmd.addFileInput(b.path(b.fmt("../rustc_codegen_srk/{s}", .{cg_backend})));
+            }
+
+            const install_bin = b.addInstallFile(out_bin, b.fmt("components/{s}", .{spec.out_name}));
+            rust_brot_step.dependOn(&install_bin.step);
+        }
     }
 }

@@ -3954,6 +3954,16 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                                 "SRK backend Rvalue::Repeat destination {place:?} has no stack slot"
                             ));
                         };
+                        let is_const_zero = match op {
+                            Operand::Constant(c) => match c.const_ {
+                                Const::Val(ConstValue::Scalar(Scalar::Int(si)), _) => {
+                                    si.to_bits(si.size()) == 0
+                                }
+                                Const::Val(ConstValue::ZeroSized, _) => true,
+                                _ => false,
+                            },
+                            _ => false,
+                        };
                         let val = self.lower_operand(blk_idx, op);
                         if elem_size == 1 {
                             let len_v = self.emit_const_srk(blk_idx, SrkType::I64, count);
@@ -3965,6 +3975,24 @@ impl<'a, 'tcx> FnLowerer<'a, 'tcx> {
                                     InstFlags(InstFlags::CAN_FAULT | InstFlags::HAS_SIDE_EFFECT),
                                     dst_addr,
                                     val,
+                                    len_v,
+                                ),
+                            );
+                        } else if elem_size > 0 && is_const_zero {
+                            let zero_v = self.emit_const_srk(blk_idx, SrkType::I32, 0);
+                            let len_v = self.emit_const_srk(
+                                blk_idx,
+                                SrkType::I64,
+                                count.saturating_mul(elem_size),
+                            );
+                            self.func.emit_inst(
+                                blk_idx,
+                                SrkInst::new(
+                                    Opcode::LinMemoryFill,
+                                    SrkType::Void,
+                                    InstFlags(InstFlags::CAN_FAULT | InstFlags::HAS_SIDE_EFFECT),
+                                    dst_addr,
+                                    zero_v,
                                     len_v,
                                 ),
                             );
