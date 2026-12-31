@@ -177,7 +177,7 @@ func Main() {
 	fs.BoolVarP(&opts.Verbose, "verbose", "v", false, "Verbose build output")
 	fs.BoolVar(&opts.RunnerMode, "runner", false, "Build payload-free Windows WASM runner")
 	fs.BoolVar(&opts.RustPals, "rust-pals", false, "Use relocation-free Rust+SRK-AOT PAL binaries instead of Zig PALs")
-	fs.BoolVar(&opts.RustBrot, "rust-brot", false, "Use relocation-free Rust+SRK-AOT Linux brot launchers (Darwin remains Zig)")
+	fs.BoolVar(&opts.RustBrot, "rust-brot", false, "Use relocation-free Rust+SRK-AOT Linux & Darwin brot launchers")
 	fs.StringVarP(&opts.OutputPath, "out", "o", "", "Output executable path")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: go run . [flags] <target>")
@@ -551,13 +551,20 @@ func Build(opts Options) (string, error) {
 	var nodeZstdWasmPath string
 	if !runnerMode {
 		for _, bcfg := range brotConfigs {
-			if opts.RustBrot && bcfg.DarwinStub == "" {
+			if opts.RustBrot {
 				arch := "aarch64"
 				if strings.Contains(bcfg.Name, "x86_64") {
 					arch = "x86_64"
 				}
-				flatPath := filepath.Join(zigOutDir, "components", "brot-linux-"+arch+".bin")
 				outPath := filepath.Join(unixOutDir, bcfg.OutFileName)
+				if bcfg.DarwinStub != "" {
+					flatPath := filepath.Join(zigOutDir, "components", "brot-darwin-"+arch+".bin")
+					if err := packRustBrotDarwin(flatPath, outPath, arch); err != nil {
+						errs = append(errs, fmt.Errorf("rust Darwin brot %s: %w", bcfg.Name, err))
+					}
+					continue
+				}
+				flatPath := filepath.Join(zigOutDir, "components", "brot-linux-"+arch+".bin")
 				if err := packRustBrotLinux(flatPath, outPath, arch); err != nil {
 					errs = append(errs, fmt.Errorf("rust brot %s: %w", bcfg.Name, err))
 				}

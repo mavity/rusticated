@@ -401,9 +401,13 @@ fn emitAArch64(
         const n_reg_params = @min(f.param_count, arg_regs.len);
         for (0..n_reg_params) |p| {
             if (!a64EmitStoreStackSlot(out, arena, arg_regs[p], @intCast(p))) return .out_of_memory;
-            if (f.blocks.items.len > 0 and p < f.blocks.items[0].param_count) {
+        }
+        if (f.blocks.items.len > 0) {
+            const bp_cnt = @min(n_reg_params, f.blocks.items[0].param_count);
+            for (0..bp_cnt) |p| {
                 const bp_idx = f.blocks.items[0].param_start + @as(u32, @intCast(p));
-                const err = a64StoreLoc(out, arena, ra.locs[bp_idx], n_locals, arg_regs[p]);
+                if (!a64EmitLoadStackSlot(out, arena, .x16, @intCast(p))) return .out_of_memory;
+                const err = a64StoreLoc(out, arena, ra.locs[bp_idx], n_locals, .x16);
                 if (err != .none) return err;
             }
         }

@@ -3,12 +3,8 @@
 #[inline]
 fn read_u32_le(s: &[u8], off: usize) -> u32 {
     unsafe {
-        u32::from_le_bytes([
-            *s.as_ptr().add(off),
-            *s.as_ptr().add(off + 1),
-            *s.as_ptr().add(off + 2),
-            *s.as_ptr().add(off + 3),
-        ])
+        let p = s.as_ptr().add(off);
+        u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
     }
 }
 
@@ -16,9 +12,13 @@ pub fn find_entry<'a>(pool: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     if pool.len() < 16 {
         return None;
     }
-    let m = unsafe { core::slice::from_raw_parts(pool.as_ptr(), 8) };
-    if m != b"MHBTPOOL" {
-        return None;
+    let magic = b"MHBTPOOL";
+    let mut mi = 0usize;
+    while mi < 8 {
+        if pool[mi] != magic[mi] {
+            return None;
+        }
+        mi += 1;
     }
     let version = read_u32_le(pool, 8);
     let count = read_u32_le(pool, 12) as usize;
@@ -38,8 +38,9 @@ pub fn find_entry<'a>(pool: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         if nlen == name.len() {
             let mut eq = true;
             let mut k = 0usize;
+            let np = name.as_ptr();
             while k < nlen {
-                if unsafe { *name_ptr.add(k) } != name[k] {
+                if unsafe { *name_ptr.add(k) } != unsafe { *np.add(k) } {
                     eq = false;
                     break;
                 }
@@ -60,6 +61,7 @@ pub fn find_entry<'a>(pool: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
+#[allow(dead_code)]
 pub fn parse_u64(s: &[u8]) -> Option<u64> {
     if s.is_empty() {
         return None;
@@ -78,6 +80,7 @@ pub fn parse_u64(s: &[u8]) -> Option<u64> {
     Some(val)
 }
 
+#[allow(dead_code)]
 pub fn get_basename(path: &[u8]) -> &[u8] {
     let mut i = path.len();
     while i > 0 {

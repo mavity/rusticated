@@ -31,8 +31,8 @@ pub enum ZstdError {
 }
 
 pub trait ZstdAlloc {
-    /// Allocate a zero-initializable byte region of at least `len` bytes.
-    fn alloc(&mut self, len: usize) -> Option<*mut u8>;
+    /// Allocate a byte region of at least `len` bytes, returning null on failure.
+    fn alloc(&mut self, len: usize) -> *mut u8;
     /// Free a region previously returned by `alloc`.
     fn free(&mut self, ptr: *mut u8, len: usize);
 }
@@ -146,8 +146,9 @@ const ML_CODE_TABLE: [(u32, u8); 53] = [
     (65539, 16),
 ];
 
-struct Reader<'a> {
-    data: &'a [u8],
+struct Reader {
+    ptr: *const u8,
+    len: usize,
     pos: usize,
 }
 
@@ -161,41 +162,57 @@ fn sub_mut<T>(s: &mut [T], start: usize, end: usize) -> &mut [T] {
     unsafe { core::slice::from_raw_parts_mut(s.as_mut_ptr().add(start), end - start) }
 }
 
-impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
+#[inline(always)]
+fn u16_le(b0: u8, b1: u8) -> u16 {
+    u16::from_le_bytes([b0, b1])
+}
+
+#[inline(always)]
+fn u32_le(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
+impl Reader {
     fn remaining(&self) -> usize {
-        self.data.len() - self.pos
+        self.len - self.pos
     }
     fn take_byte(&mut self) -> Result<u8, ZstdError> {
-        if self.pos >= self.data.len() {
+        if self.pos >= self.len {
             return Err(ZstdError::EndOfStream);
         }
-        let b = self.data[self.pos];
+        let b = unsafe { *self.ptr.add(self.pos) };
         self.pos += 1;
         Ok(b)
     }
-    fn take_slice(&mut self, n: usize) -> Result<&'a [u8], ZstdError> {
+    fn take_slice<'a>(&mut self, n: usize) -> Result<&'a [u8], ZstdError> {
         if self.remaining() < n {
             return Err(ZstdError::EndOfStream);
         }
-        let s = sub(self.data, self.pos, self.pos + n);
+        let s = unsafe { core::slice::from_raw_parts(self.ptr.add(self.pos), n) };
         self.pos += n;
         Ok(s)
     }
     fn take_u32_le(&mut self) -> Result<u32, ZstdError> {
-        let s = self.take_slice(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        if self.remaining() < 4 {
+            return Err(ZstdError::EndOfStream);
+        }
+        let p = unsafe { self.ptr.add(self.pos) };
+        let v = unsafe { u32_le(*p, *p.add(1), *p.add(2), *p.add(3)) };
+        self.pos += 4;
+        Ok(v)
     }
     fn take_var_le(&mut self, n: usize) -> Result<u64, ZstdError> {
-        let s = self.take_slice(n)?;
+        if self.remaining() < n {
+            return Err(ZstdError::EndOfStream);
+        }
+        let p = unsafe { self.ptr.add(self.pos) };
         let mut val = 0u64;
         let mut i = 0;
         while i < n {
-            val |= (s[i] as u64) << (i * 8);
+            val |= (unsafe { *p.add(i) } as u64) << (i * 8);
             i += 1;
         }
+        self.pos += n;
         Ok(val)
     }
 }
@@ -239,18 +256,6 @@ impl<'a> FwdBits<'a> {
         self.bit_buf >>= n;
         self.bits -= n;
         Ok(v)
-    }
-    fn peek(&mut self, n: u32) -> u32 {
-        self.refill();
-        if n == 0 {
-            return 0;
-        }
-        let mask = if n == 32 { u32::MAX as u64 } else { (1u64 << n) - 1 };
-        (self.bit_buf & mask) as u32
-    }
-    fn consume(&mut self, n: u32) {
-        self.bit_buf >>= n;
-        self.bits = self.bits.saturating_sub(n);
     }
     fn bytes_consumed(&self) -> usize {
         self.byte_pos - (self.bits / 8) as usize
@@ -339,66 +344,44 @@ fn read_fse_ncount(
         return Err(ZstdError::MalformedAccuracyLog);
     }
     let mut remaining: i32 = 1 << acc_log;
-    let mut threshold: i32 = 1 << acc_log;
-    let mut nb_bits: u32 = (acc_log as u32) + 1;
     let mut sym: usize = 0;
-    let mut prev_zero = false;
 
     while sym < max_sym && remaining > 0 {
-        if prev_zero {
-            let mut repeat = 0usize;
-            loop {
-                let r = br.read(2)? as usize;
-                repeat += r;
-                if r != 3 {
-                    break;
-                }
-            }
-            let mut k = 0usize;
-            while k < repeat && sym < max_sym {
-                norm[sym] = 0;
-                sym += 1;
-                k += 1;
-            }
-            if sym >= max_sym {
-                break;
-            }
-            prev_zero = false;
-            continue;
-        }
-        let max_val = (2 * threshold - 1) - remaining;
-        let low_mask = (threshold - 1) as u32;
-        let raw = br.peek(nb_bits);
-        let small = raw & low_mask;
-        let count: i32;
-        if (small as i32) < max_val {
-            br.consume(nb_bits - 1);
-            count = (small as i32) - 1;
+        let range = (remaining + 1) as u32;
+        let max_bits = high_bit(range) + 1;
+        let small = br.read(max_bits - 1)?;
+        let cutoff = ((1u32 << max_bits) - 1) - range;
+        let value = if small < cutoff {
+            small
         } else {
-            br.consume(nb_bits);
-            let mut v = raw as i32;
-            if v >= threshold {
-                v -= max_val;
+            let hi = br.read(1)?;
+            let value_read = small + (hi << (max_bits - 1));
+            if value_read < (1u32 << (max_bits - 1)) {
+                value_read
+            } else {
+                value_read - cutoff
             }
-            count = v - 1;
-        }
-        if count == -1 {
-            remaining -= 1;
-        } else {
-            remaining -= count;
-        }
+        };
+        let count: i32 = (value as i32) - 1;
+        remaining -= if value != 0 { count } else { 1 };
         if remaining < 0 {
             return Err(ZstdError::MalformedFseTable);
         }
         norm[sym] = count as i16;
-        prev_zero = count == 0;
         sym += 1;
-        while remaining < threshold && nb_bits > 1 {
-            threshold >>= 1;
-            nb_bits -= 1;
-        }
-        if remaining < threshold && threshold == 1 {
-            break;
+        if value == 1 {
+            loop {
+                let repeat = br.read(2)? as usize;
+                let mut k = 0usize;
+                while k < repeat && sym < max_sym {
+                    norm[sym] = 0;
+                    sym += 1;
+                    k += 1;
+                }
+                if repeat < 3 {
+                    break;
+                }
+            }
         }
     }
     if remaining != 0 {
@@ -772,7 +755,10 @@ impl OutBuf {
         while new_cap < needed {
             new_cap = new_cap.checked_mul(2).ok_or(ZstdError::OutOfMemory)?;
         }
-        let new_ptr = alloc.alloc(new_cap).ok_or(ZstdError::OutOfMemory)?;
+        let new_ptr = alloc.alloc(new_cap);
+        if new_ptr.is_null() {
+            return Err(ZstdError::OutOfMemory);
+        }
         if self.pos > 0 && !self.ptr.is_null() {
             unsafe {
                 core::ptr::copy_nonoverlapping(self.ptr, new_ptr, self.pos);
@@ -970,9 +956,9 @@ fn decode_literals(
                 if streams.len() < 6 {
                     return Err(ZstdError::MalformedLiterals);
                 }
-                let s1_len = u16::from_le_bytes([streams[0], streams[1]]) as usize;
-                let s2_len = u16::from_le_bytes([streams[2], streams[3]]) as usize;
-                let s3_len = u16::from_le_bytes([streams[4], streams[5]]) as usize;
+                let s1_len = u16_le(streams[0], streams[1]) as usize;
+                let s2_len = u16_le(streams[2], streams[3]) as usize;
+                let s3_len = u16_le(streams[4], streams[5]) as usize;
                 let body = sub(streams, 6, streams.len());
                 let end1 = s1_len;
                 let end2 = end1.checked_add(s2_len).ok_or(ZstdError::MalformedLiterals)?;
@@ -1038,14 +1024,68 @@ fn load_seq_table(
 
 /// Decompresses a single Zstd frame into a buffer allocated via `alloc`.
 /// Returns `(ptr, len)` on success.
-pub fn decompress_zstd<A: ZstdAlloc>(alloc: &mut A, input: &[u8]) -> Result<(*mut u8, usize), ZstdError> {
-    let mut r = Reader::new(input);
-    let magic = r.take_u32_le()?;
+#[cfg(test)]
+pub fn decompress_zstd<A: ZstdAlloc>(
+    alloc: &mut A,
+    input: &[u8],
+) -> Result<(*mut u8, usize), ZstdError> {
+    decompress_zstd_raw_inner(alloc, input.as_ptr(), input.len())
+}
+
+pub fn decompress_zstd_raw<A: ZstdAlloc>(
+    alloc: &mut A,
+    input_ptr: *const u8,
+    input_len: usize,
+    out_ptr_slot: *mut *mut u8,
+    out_len_slot: *mut usize,
+) -> u8 {
+    match decompress_zstd_raw_inner(alloc, input_ptr, input_len) {
+        Ok((p, l)) => {
+            unsafe {
+                *out_ptr_slot = p;
+                *out_len_slot = l;
+            }
+            0
+        }
+        Err(e) => (e as u8) + 1,
+    }
+}
+
+fn decompress_zstd_raw_inner<A: ZstdAlloc>(
+    alloc: &mut A,
+    input_ptr: *const u8,
+    input_len: usize,
+) -> Result<(*mut u8, usize), ZstdError> {
+    let mut r = Reader {
+        ptr: input_ptr,
+        len: input_len,
+        pos: 0,
+    };
+    let magic = if input_len < 4 {
+        return Err(ZstdError::EndOfStream);
+    } else {
+        unsafe {
+            let v = u32_le(
+                *input_ptr,
+                *input_ptr.add(1),
+                *input_ptr.add(2),
+                *input_ptr.add(3),
+            );
+            r.pos = 4;
+            v
+        }
+    };
     if magic != ZSTD_MAGIC {
         return Err(ZstdError::BadMagic);
     }
 
-    let fhd = r.take_byte()?;
+    let fhd = if r.pos >= r.len {
+        return Err(ZstdError::EndOfStream);
+    } else {
+        let b = unsafe { *r.ptr.add(r.pos) };
+        r.pos += 1;
+        b
+    };
     let dict_id_flag = fhd & 3;
     let checksum_flag = (fhd >> 2) & 1 != 0;
     if (fhd >> 3) & 1 != 0 {
@@ -1076,7 +1116,7 @@ pub fn decompress_zstd<A: ZstdAlloc>(alloc: &mut A, input: &[u8]) -> Result<(*mu
         2 => 4,
         _ => 8,
     };
-    let mut content_size: Option<usize> = None;
+    let mut content_size: usize = 0;
     if fcs_bytes > 0 {
         let mut v = r.take_var_le(fcs_bytes)? as usize;
         if fcs_flag == 1 {
@@ -1085,11 +1125,13 @@ pub fn decompress_zstd<A: ZstdAlloc>(alloc: &mut A, input: &[u8]) -> Result<(*mu
         if v > 256 * 1024 * 1024 {
             return Err(ZstdError::ContentOversize);
         }
-        content_size = Some(v);
+        content_size = v;
     }
 
-    // Allocate scratch buffers from `alloc` so the caller stack stays tiny.
-    let lit_ptr = alloc.alloc(BLOCK_SIZE_MAX).ok_or(ZstdError::OutOfMemory)?;
+    let lit_ptr = alloc.alloc(BLOCK_SIZE_MAX);
+    if lit_ptr.is_null() {
+        return Err(ZstdError::OutOfMemory);
+    }
     let lit_buf = unsafe { core::slice::from_raw_parts_mut(lit_ptr, BLOCK_SIZE_MAX) };
 
     let mut out = OutBuf {
@@ -1097,13 +1139,14 @@ pub fn decompress_zstd<A: ZstdAlloc>(alloc: &mut A, input: &[u8]) -> Result<(*mu
         cap: 0,
         pos: 0,
     };
-    if let Some(csz) = content_size {
-        if csz > 0 {
-            if let Err(e) = out.ensure(alloc, csz) {
-                alloc.free(lit_ptr, BLOCK_SIZE_MAX);
-                return Err(e);
-            }
+    if content_size > 0 {
+        let new_ptr = alloc.alloc(content_size);
+        if new_ptr.is_null() {
+            alloc.free(lit_ptr, BLOCK_SIZE_MAX);
+            return Err(ZstdError::OutOfMemory);
         }
+        out.ptr = new_ptr;
+        out.cap = content_size;
     }
 
     let mut huff = HuffTable::empty();
@@ -1112,182 +1155,188 @@ pub fn decompress_zstd<A: ZstdAlloc>(alloc: &mut A, input: &[u8]) -> Result<(*mu
     let mut ml_tbl = FseTable::empty();
     let mut rep = [1usize, 4usize, 8usize];
 
-    let res = (|| -> Result<(), ZstdError> {
-        loop {
-            let b0 = r.take_byte()? as u32;
-            let b1 = r.take_byte()? as u32;
-            let b2 = r.take_byte()? as u32;
-            let bh = b0 | (b1 << 8) | (b2 << 16);
-            let last_block = (bh & 1) != 0;
-            let block_type = (bh >> 1) & 3;
-            let block_size = (bh >> 3) as usize;
-
-            match block_type {
-                0 => {
-                    // Raw block
-                    if block_size > BLOCK_SIZE_MAX {
-                        return Err(ZstdError::BlockOversize);
-                    }
-                    let s = r.take_slice(block_size)?;
-                    out.push_slice(alloc, s)?;
-                }
-                1 => {
-                    // RLE block
-                    if block_size > BLOCK_SIZE_MAX {
-                        return Err(ZstdError::BlockOversize);
-                    }
-                    let byte = r.take_byte()?;
-                    out.push_repeat(alloc, byte, block_size)?;
-                }
-                2 => {
-                    // Compressed block
-                    if block_size > BLOCK_SIZE_MAX {
-                        return Err(ZstdError::BlockOversize);
-                    }
-                    let block = r.take_slice(block_size)?;
-                    let mut pos = 0usize;
-                    let lit_len = decode_literals(block, &mut pos, &mut huff, lit_buf)?;
-                    if pos >= block.len() {
-                        return Err(ZstdError::MalformedSequence);
-                    }
-                    let mut num_seq = block[pos] as usize;
-                    pos += 1;
-                    if num_seq >= 128 {
-                        if num_seq == 255 {
-                            if pos + 2 > block.len() {
-                                return Err(ZstdError::MalformedSequence);
-                            }
-                            num_seq = (u16::from_le_bytes([block[pos], block[pos + 1]]) as usize) + 0x7F00;
-                            pos += 2;
-                        } else {
-                            if pos >= block.len() {
-                                return Err(ZstdError::MalformedSequence);
-                            }
-                            num_seq = ((num_seq - 128) << 8) + (block[pos] as usize);
-                            pos += 1;
-                        }
-                    }
-
-                    let mut lit_cursor = 0usize;
-                    if num_seq > 0 {
-                        if pos >= block.len() {
-                            return Err(ZstdError::MalformedSequence);
-                        }
-                        let modes = block[pos];
-                        pos += 1;
-                        if (modes & 3) != 0 {
-                            return Err(ZstdError::ReservedBitSet);
-                        }
-                        let ll_mode = (modes >> 6) & 3;
-                        let of_mode = (modes >> 4) & 3;
-                        let ml_mode = (modes >> 2) & 3;
-                        load_seq_table(block, &mut pos, ll_mode, &mut ll_tbl, &LL_DEFAULT_DIST, 6, 36, 9)?;
-                        load_seq_table(block, &mut pos, of_mode, &mut of_tbl, &OF_DEFAULT_DIST, 5, 32, 8)?;
-                        load_seq_table(block, &mut pos, ml_mode, &mut ml_tbl, &ML_DEFAULT_DIST, 6, 53, 9)?;
-
-                        let mut br = RevBits::new(sub(block, pos, block.len()))?;
-                        let mut ll_st = if ll_tbl.is_rle { 0 } else { br.read(ll_tbl.acc_log as u32)? as usize };
-                        let mut of_st = if of_tbl.is_rle { 0 } else { br.read(of_tbl.acc_log as u32)? as usize };
-                        let mut ml_st = if ml_tbl.is_rle { 0 } else { br.read(ml_tbl.acc_log as u32)? as usize };
-
-                        let mut s_idx = 0usize;
-                        while s_idx < num_seq {
-                            let ll_code = ll_tbl.decode_sym(ll_st) as usize;
-                            let of_code = of_tbl.decode_sym(of_st) as u32;
-                            let ml_code = ml_tbl.decode_sym(ml_st) as usize;
-                            if ll_code >= 36 || ml_code >= 53 || of_code >= 32 {
-                                return Err(ZstdError::MalformedSequence);
-                            }
-
-                            let (of_base, of_bits) = (1u32 << of_code, of_code);
-                            let (ml_base, ml_bits) = ML_CODE_TABLE[ml_code];
-                            let (ll_base, ll_bits) = LL_CODE_TABLE[ll_code];
-
-                            let of_extra = br.read(of_bits)?;
-                            let ml_extra = br.read(ml_bits as u32)?;
-                            let ll_extra = br.read(ll_bits as u32)?;
-
-                            let lit_count = (ll_base + ll_extra) as usize;
-                            let match_len = (ml_base + ml_extra) as usize;
-                            let raw_off = (of_base + of_extra) as usize;
-
-                            let offset = if raw_off > 3 {
-                                let o = raw_off - 3;
-                                rep[2] = rep[1];
-                                rep[1] = rep[0];
-                                rep[0] = o;
-                                o
-                            } else {
-                                let idx = raw_off - 1 + if lit_count == 0 { 1 } else { 0 };
-                                let o = match idx {
-                                    0 => rep[0],
-                                    1 => {
-                                        let v = rep[1];
-                                        rep[1] = rep[0];
-                                        rep[0] = v;
-                                        v
-                                    }
-                                    2 => {
-                                        let v = rep[2];
-                                        rep[2] = rep[1];
-                                        rep[1] = rep[0];
-                                        rep[0] = v;
-                                        v
-                                    }
-                                    _ => {
-                                        let v = rep[0].checked_sub(1).ok_or(ZstdError::MalformedSequence)?;
-                                        rep[2] = rep[1];
-                                        rep[1] = rep[0];
-                                        rep[0] = v;
-                                        v
-                                    }
-                                };
-                                o
-                            };
-
-                            if lit_cursor + lit_count > lit_len {
-                                return Err(ZstdError::MalformedSequence);
-                            }
-                            if lit_count > 0 {
-                                out.push_slice(alloc, sub(lit_buf, lit_cursor, lit_cursor + lit_count))?;
-                                lit_cursor += lit_count;
-                            }
-                            out.copy_back(alloc, offset, match_len)?;
-
-                            s_idx += 1;
-                            if s_idx < num_seq {
-                                ll_tbl.update(&mut ll_st, &mut br);
-                                ml_tbl.update(&mut ml_st, &mut br);
-                                of_tbl.update(&mut of_st, &mut br);
-                            }
-                        }
-                    }
-
-                    if lit_cursor < lit_len {
-                        out.push_slice(alloc, sub(lit_buf, lit_cursor, lit_len))?;
-                    }
-                }
-                _ => return Err(ZstdError::ReservedBlock),
-            }
-
-            if last_block {
-                break;
-            }
-        }
-        if checksum_flag {
-            let _ = r.take_u32_le()?;
-        }
-        Ok(())
-    })();
-
-    alloc.free(lit_ptr, BLOCK_SIZE_MAX);
-    match res {
-        Ok(()) => Ok((out.ptr, out.pos)),
-        Err(e) => {
+    macro_rules! bail {
+        ($e:expr) => {{
+            alloc.free(lit_ptr, BLOCK_SIZE_MAX);
             if !out.ptr.is_null() && out.cap > 0 {
                 alloc.free(out.ptr, out.cap);
             }
-            Err(e)
+            return Err($e);
+        }};
+    }
+    macro_rules! try_z {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(e) => bail!(e),
+            }
+        };
+    }
+
+    loop {
+        let b0 = try_z!(r.take_byte()) as u32;
+        let b1 = try_z!(r.take_byte()) as u32;
+        let b2 = try_z!(r.take_byte()) as u32;
+        let bh = b0 | (b1 << 8) | (b2 << 16);
+        let last_block = (bh & 1) != 0;
+        let block_type = (bh >> 1) & 3;
+        let block_size = (bh >> 3) as usize;
+
+        match block_type {
+            0 => {
+                if block_size > BLOCK_SIZE_MAX {
+                    bail!(ZstdError::BlockOversize);
+                }
+                let s = try_z!(r.take_slice(block_size));
+                try_z!(out.push_slice(alloc, s));
+            }
+            1 => {
+                if block_size > BLOCK_SIZE_MAX {
+                    bail!(ZstdError::BlockOversize);
+                }
+                let byte = try_z!(r.take_byte());
+                try_z!(out.push_repeat(alloc, byte, block_size));
+            }
+            2 => {
+                if block_size > BLOCK_SIZE_MAX {
+                    bail!(ZstdError::BlockOversize);
+                }
+                let block = try_z!(r.take_slice(block_size));
+                let mut pos = 0usize;
+                let lit_len = try_z!(decode_literals(block, &mut pos, &mut huff, lit_buf));
+                if pos >= block.len() {
+                    bail!(ZstdError::MalformedSequence);
+                }
+                let mut num_seq = block[pos] as usize;
+                pos += 1;
+                if num_seq >= 128 {
+                    if num_seq == 255 {
+                        if pos + 2 > block.len() {
+                            bail!(ZstdError::MalformedSequence);
+                        }
+                        num_seq = (u16_le(block[pos], block[pos + 1]) as usize) + 0x7F00;
+                        pos += 2;
+                    } else {
+                        if pos >= block.len() {
+                            bail!(ZstdError::MalformedSequence);
+                        }
+                        num_seq = ((num_seq - 128) << 8) + (block[pos] as usize);
+                        pos += 1;
+                    }
+                }
+
+                let mut lit_cursor = 0usize;
+                if num_seq > 0 {
+                    if pos >= block.len() {
+                        bail!(ZstdError::MalformedSequence);
+                    }
+                    let modes = block[pos];
+                    pos += 1;
+                    if (modes & 3) != 0 {
+                        bail!(ZstdError::ReservedBitSet);
+                    }
+                    let ll_mode = (modes >> 6) & 3;
+                    let of_mode = (modes >> 4) & 3;
+                    let ml_mode = (modes >> 2) & 3;
+                    try_z!(load_seq_table(block, &mut pos, ll_mode, &mut ll_tbl, &LL_DEFAULT_DIST, 6, 36, 9));
+                    try_z!(load_seq_table(block, &mut pos, of_mode, &mut of_tbl, &OF_DEFAULT_DIST, 5, 32, 8));
+                    try_z!(load_seq_table(block, &mut pos, ml_mode, &mut ml_tbl, &ML_DEFAULT_DIST, 6, 53, 9));
+
+                    let mut br = try_z!(RevBits::new(sub(block, pos, block.len())));
+                    let mut ll_st = if ll_tbl.is_rle { 0 } else { try_z!(br.read(ll_tbl.acc_log as u32)) as usize };
+                    let mut of_st = if of_tbl.is_rle { 0 } else { try_z!(br.read(of_tbl.acc_log as u32)) as usize };
+                    let mut ml_st = if ml_tbl.is_rle { 0 } else { try_z!(br.read(ml_tbl.acc_log as u32)) as usize };
+
+                    let mut s_idx = 0usize;
+                    while s_idx < num_seq {
+                        let ll_code = ll_tbl.decode_sym(ll_st) as usize;
+                        let of_code = of_tbl.decode_sym(of_st) as u32;
+                        let ml_code = ml_tbl.decode_sym(ml_st) as usize;
+                        if ll_code >= 36 || ml_code >= 53 || of_code >= 32 {
+                            bail!(ZstdError::MalformedSequence);
+                        }
+
+                        let (of_base, of_bits) = (1u32 << of_code, of_code);
+                        let (ml_base, ml_bits) = ML_CODE_TABLE[ml_code];
+                        let (ll_base, ll_bits) = LL_CODE_TABLE[ll_code];
+
+                        let of_extra = try_z!(br.read(of_bits));
+                        let ml_extra = try_z!(br.read(ml_bits as u32));
+                        let ll_extra = try_z!(br.read(ll_bits as u32));
+
+                        let lit_count = (ll_base + ll_extra) as usize;
+                        let match_len = (ml_base + ml_extra) as usize;
+                        let raw_off = (of_base + of_extra) as usize;
+
+                        let offset = if raw_off > 3 {
+                            let o = raw_off - 3;
+                            rep[2] = rep[1];
+                            rep[1] = rep[0];
+                            rep[0] = o;
+                            o
+                        } else {
+                            let idx = raw_off - 1 + if lit_count == 0 { 1 } else { 0 };
+                            match idx {
+                                0 => rep[0],
+                                1 => {
+                                    let v = rep[1];
+                                    rep[1] = rep[0];
+                                    rep[0] = v;
+                                    v
+                                }
+                                2 => {
+                                    let v = rep[2];
+                                    rep[2] = rep[1];
+                                    rep[1] = rep[0];
+                                    rep[0] = v;
+                                    v
+                                }
+                                _ => {
+                                    let v = match rep[0].checked_sub(1) {
+                                        Some(x) => x,
+                                        None => bail!(ZstdError::MalformedSequence),
+                                    };
+                                    rep[2] = rep[1];
+                                    rep[1] = rep[0];
+                                    rep[0] = v;
+                                    v
+                                }
+                            }
+                        };
+
+                        if lit_cursor + lit_count > lit_len {
+                            bail!(ZstdError::MalformedSequence);
+                        }
+                        if lit_count > 0 {
+                            try_z!(out.push_slice(alloc, sub(lit_buf, lit_cursor, lit_cursor + lit_count)));
+                            lit_cursor += lit_count;
+                        }
+                        try_z!(out.copy_back(alloc, offset, match_len));
+
+                        s_idx += 1;
+                        if s_idx < num_seq {
+                            ll_tbl.update(&mut ll_st, &mut br);
+                            ml_tbl.update(&mut ml_st, &mut br);
+                            of_tbl.update(&mut of_st, &mut br);
+                        }
+                    }
+                }
+
+                if lit_cursor < lit_len {
+                    try_z!(out.push_slice(alloc, sub(lit_buf, lit_cursor, lit_len)));
+                }
+            }
+            _ => bail!(ZstdError::ReservedBlock),
+        }
+
+        if last_block {
+            break;
         }
     }
+    if checksum_flag {
+        let _ = try_z!(r.take_u32_le());
+    }
+
+    alloc.free(lit_ptr, BLOCK_SIZE_MAX);
+    Ok((out.ptr, out.pos))
 }

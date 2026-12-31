@@ -543,7 +543,7 @@ pub fn build(b: *std.Build) void {
 
         const rust_brot_step = b.step(
             "rust-brot",
-            "Build relocation-free Rust Linux brot flat-PIC binaries via rustc_codegen_srk",
+            "Build relocation-free Rust Linux & Darwin brot flat-PIC binaries via rustc_codegen_srk",
         );
         const rust_brot_specs = [_]RustPalSpec{
             .{
@@ -555,6 +555,18 @@ pub fn build(b: *std.Build) void {
             .{
                 .out_name = "brot-linux-x86_64.bin",
                 .src_rel = "brot/rust_unix/src/main.rs",
+                .flat_pic_target = "x86_64-sysv",
+                .is_x86_64 = true,
+            },
+            .{
+                .out_name = "brot-darwin-aarch64.bin",
+                .src_rel = "brot/rust_darwin/src/main.rs",
+                .flat_pic_target = "aarch64",
+                .is_x86_64 = false,
+            },
+            .{
+                .out_name = "brot-darwin-x86_64.bin",
+                .src_rel = "brot/rust_darwin/src/main.rs",
                 .flat_pic_target = "x86_64-sysv",
                 .is_x86_64 = true,
             },
@@ -580,6 +592,9 @@ pub fn build(b: *std.Build) void {
             });
             const out_bin = cmd.addOutputFileArg(spec.out_name);
             cmd.addFileArg(b.path(spec.src_rel));
+            cmd.addFileInput(b.path("brot/rust/src/base122.rs"));
+            cmd.addFileInput(b.path("brot/rust/src/pool.rs"));
+            cmd.addFileInput(b.path("brot/rust/src/zstd_dec.rs"));
             if (!std.fs.path.isAbsolute(cg_backend)) {
                 cmd.addFileInput(b.path(b.fmt("../rustc_codegen_srk/{s}", .{cg_backend})));
             }

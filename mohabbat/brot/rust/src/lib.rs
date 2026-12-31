@@ -1,5 +1,8 @@
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 pub mod base122;
 pub mod pool;
 pub mod zstd_dec;
@@ -50,11 +53,11 @@ mod tests {
 
     struct VecAlloc;
     impl zstd_dec::ZstdAlloc for VecAlloc {
-        fn alloc(&mut self, len: usize) -> Option<*mut u8> {
+        fn alloc(&mut self, len: usize) -> *mut u8 {
             let mut v = vec![0u8; len.max(1)];
             let p = v.as_mut_ptr();
             std::mem::forget(v);
-            Some(p)
+            p
         }
         fn free(&mut self, ptr: *mut u8, len: usize) {
             unsafe {

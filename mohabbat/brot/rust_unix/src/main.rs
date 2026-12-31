@@ -150,36 +150,44 @@ fn page_align(n: usize) -> usize {
     (n.wrapping_add(4095)) & !4095usize
 }
 
+#[inline(always)]
+fn mmap_alloc(len: usize) -> *mut u8 {
+    let sz = if len < 4096 { 4096 } else { page_align(len) };
+    let rc = unsafe {
+        __srk_host_syscall6(
+            SYS_MMAP as u64,
+            0,
+            sz as u64,
+            (PROT_READ | PROT_WRITE) as u64,
+            (MAP_PRIVATE | MAP_ANONYMOUS) as u64,
+            u64::MAX,
+            0,
+        )
+    };
+    if rc < 0 && rc >= -4095 {
+        ptr::null_mut()
+    } else {
+        rc as usize as *mut u8
+    }
+}
+
+fn mmap_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let sz = if len < 4096 { 4096 } else { page_align(len) };
+        unsafe {
+            let _ = __srk_host_syscall6(SYS_MUNMAP as u64, ptr as u64, sz as u64, 0, 0, 0, 0);
+        }
+    }
+}
+
 struct MmapAlloc;
 
 impl zstd_dec::ZstdAlloc for MmapAlloc {
-    fn alloc(&mut self, len: usize) -> Option<*mut u8> {
-        let sz = if len < 4096 { 4096 } else { page_align(len) };
-        let rc = unsafe {
-            __srk_syscall6(
-                SYS_MMAP,
-                0,
-                sz,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                (-1isize) as usize,
-                0,
-            )
-        };
-        if rc < 0 && rc >= -4095 {
-            None
-        } else {
-            Some(rc as *mut u8)
-        }
+    fn alloc(&mut self, len: usize) -> *mut u8 {
+        mmap_alloc(len)
     }
-
     fn free(&mut self, ptr: *mut u8, len: usize) {
-        if !ptr.is_null() && len > 0 {
-            let sz = if len < 4096 { 4096 } else { page_align(len) };
-            unsafe {
-                let _ = __srk_syscall6(SYS_MUNMAP, ptr as usize, sz, 0, 0, 0, 0);
-            }
-        }
+        mmap_free(ptr, len);
     }
 }
 
@@ -231,7 +239,7 @@ fn starts_with(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn brot_entry(sp: *const usize) -> i32 {
+pub extern "C" fn _start(sp: *const usize) -> i32 {
     if sp.is_null() {
         die(b"brot: null stack pointer\n", 9);
     }
@@ -323,11 +331,10 @@ pub extern "C" fn brot_entry(sp: *const usize) -> i32 {
 
     let tail_count = argc - (base_idx + 4);
     let user_argc = 1 + tail_count;
-    let mut alloc = MmapAlloc;
-    let user_argv_raw = match zstd_dec::ZstdAlloc::alloc(&mut alloc, user_argc * 8) {
-        Some(p) => p as *mut *const u8,
-        None => die(b"brot: alloc argv failed\n", 18),
-    };
+    let user_argv_raw = mmap_alloc(user_argc * 8) as *mut *const u8;
+    if user_argv_raw.is_null() {
+        die(b"brot: alloc argv failed\n", 18);
+    }
     unsafe {
         *user_argv_raw = me_path_z;
     }
@@ -348,10 +355,10 @@ pub extern "C" fn brot_entry(sp: *const usize) -> i32 {
         die(b"brot: lseek failed\n", 17);
     }
 
-    let comp_ptr = match zstd_dec::ZstdAlloc::alloc(&mut alloc, pool_len) {
-        Some(p) => p,
-        None => die(b"brot: alloc compressed failed\n", 18),
-    };
+    let comp_ptr = mmap_alloc(pool_len);
+    if comp_ptr.is_null() {
+        die(b"brot: alloc compressed failed\n", 18);
+    }
     let mut total_read = 0usize;
     while total_read < pool_len {
         let r = unsafe {
@@ -379,13 +386,20 @@ pub extern "C" fn brot_entry(sp: *const usize) -> i32 {
         Ok(n) => n,
         Err(_) => die(b"brot: base122 decode failed\n", 20),
     };
-    let decoded_in = unsafe { core::slice::from_raw_parts(comp_ptr, decoded_len) };
-    let (raw_pool_ptr, raw_pool_len) =
-        match zstd_dec::decompress_zstd(&mut alloc, decoded_in) {
-            Ok(pair) => pair,
-            Err(_) => die(b"brot: zstd decompress failed\n", 20),
-        };
-    zstd_dec::ZstdAlloc::free(&mut alloc, comp_ptr, pool_len);
+    let mut alloc = MmapAlloc;
+    let mut raw_pool_ptr: *mut u8 = ptr::null_mut();
+    let mut raw_pool_len: usize = 0;
+    let zrc = zstd_dec::decompress_zstd_raw(
+        &mut alloc,
+        comp_ptr,
+        decoded_len,
+        &raw mut raw_pool_ptr,
+        &raw mut raw_pool_len,
+    );
+    if zrc != 0 {
+        die(b"brot: zstd decompress failed\n", 20);
+    }
+    mmap_free(comp_ptr, pool_len);
 
     let raw_pool = unsafe { core::slice::from_raw_parts(raw_pool_ptr, raw_pool_len) };
     let pal_slice = match pool::find_entry(raw_pool, PAL_NAME) {
