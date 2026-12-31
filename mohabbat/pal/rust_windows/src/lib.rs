@@ -79,7 +79,6 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
-const FILE_TYPE_PIPE: u32 = 3;
 const FILE_TYPE_DISK: u32 = 1;
 const AF_INET6: i32 = 23;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -265,6 +264,9 @@ pub type DeviceIoControlFn = extern "C" fn(Handle, u32, *mut u8, u32, *mut u8, u
 pub type GetEnvVarAFn = extern "C" fn(*const u8, *mut u8, u32) -> u32;
 pub type GetTempPathAFn = extern "C" fn(u32, *mut u8) -> u32;
 pub type GetComputerNameAFn = extern "C" fn(*mut u8, *mut u32) -> i32;
+pub type WaitOrTimerCallbackFn = extern "C" fn(*mut u8, u8);
+pub type RegisterWaitFn = extern "C" fn(*mut Handle, Handle, WaitOrTimerCallbackFn, *mut u8, u32, u32) -> i32;
+pub type UnregisterWaitExFn = extern "C" fn(Handle, Handle) -> i32;
 pub type ClassifyFaultFn = extern "C" fn(usize, usize) -> usize;
 
 #[repr(C)]
@@ -466,6 +468,7 @@ struct PendingOp {
     buf: *mut u8,
     len: usize,
     handle: Handle,
+    wait_reg: Handle,
     deadline_ms: u64,
     worker_err: u32,
     worker_canceled: u32,
@@ -569,6 +572,8 @@ struct PalState {
     p_get_env_var_a: *const u8,
     p_get_temp_path_a: *const u8,
     p_get_computer_name_a: *const u8,
+    p_register_wait: *const u8,
+    p_unregister_wait_ex: *const u8,
     rt_header_addr: usize,
     stdin_thread: Handle,
     stdin_req_event: Handle,
@@ -998,6 +1003,7 @@ unsafe fn alloc_op(s: *mut PalState) -> Option<usize> {
                 (*s).ops[i].buf = ptr::null_mut();
                 (*s).ops[i].len = 0;
                 (*s).ops[i].handle = ptr::null_mut();
+                (*s).ops[i].wait_reg = ptr::null_mut();
                 (*s).ops[i].deadline_ms = 0;
                 (*s).ops[i].worker_err = 0;
                 (*s).ops[i].worker_canceled = 0;
@@ -1192,26 +1198,40 @@ extern "C" fn abi_get_platform_info(out: *mut u8, cap: usize) -> u32 {
         copy_str_field(out.add(84), b"mohabbat-rust-srk");
         copy_str_field(out.add(220), b"rusticated");
         copy_str_field(out.add(484), BUILD_PLATFORM);
-        *(out.add(1184) as *mut u64) = (*s).system_info_version;
-
-        // user_home_dir at offset 548 (cap 256)
+        // user_home_dir: [64]u8 at offset 548
         let gev_raw = (*s).p_get_env_var_a;
         if !gev_raw.is_null() {
             let gev: GetEnvVarAFn = core::mem::transmute(gev_raw);
-            let _ = gev(b"USERPROFILE\0".as_ptr(), out.add(548), 255);
+            let mut tmp = [0u8; 260];
+            let n = gev(b"USERPROFILE\0".as_ptr(), tmp.as_mut_ptr(), 259) as usize;
+            if n > 0 && n < 260 {
+                let c = if n < 63 { n } else { 63 };
+                let mut k = 0usize;
+                while k < c { *out.add(548 + k) = tmp[k]; k += 1; }
+                *out.add(548 + c) = 0;
+            }
         }
-        // temp_dir at offset 804 (cap 256)
+        // temp_dir: [64]u8 at offset 612
         let gtp_raw = (*s).p_get_temp_path_a;
         if !gtp_raw.is_null() {
             let gtp: GetTempPathAFn = core::mem::transmute(gtp_raw);
-            let _ = gtp(255, out.add(804));
+            let mut tmp = [0u8; 260];
+            let n = gtp(259, tmp.as_mut_ptr()) as usize;
+            if n > 0 && n < 260 {
+                let c = if n < 63 { n } else { 63 };
+                let mut k = 0usize;
+                while k < c { *out.add(612 + k) = tmp[k]; k += 1; }
+                *out.add(612 + c) = 0;
+            }
         }
-        // hostname at offset 1060 (cap 124)
+        // system_context_version: u32 at offset 1004
+        *(out.add(1004) as *mut u32) = (*s).system_info_version as u32;
+        // hostname: [64]u8 at offset 1264
         let gcn_raw = (*s).p_get_computer_name_a;
         if !gcn_raw.is_null() {
             let gcn: GetComputerNameAFn = core::mem::transmute(gcn_raw);
-            let mut hlen: u32 = 123;
-            let _ = gcn(out.add(1060), &raw mut hlen);
+            let mut hlen: u32 = 63;
+            let _ = gcn(out.add(1264), &raw mut hlen);
         }
     }
     0
@@ -1245,6 +1265,15 @@ extern "C" fn abi_cancel(ov: *mut Overlapped) {
         if unsafe { (*s).ops[i].used != 0 && (*s).ops[i].guest_ov == ov } {
             let kind = unsafe { (*s).ops[i].kind };
             let h = unsafe { (*s).ops[i].handle };
+            let wreg = unsafe { (*s).ops[i].wait_reg };
+            if !wreg.is_null() {
+                unsafe { (*s).ops[i].wait_reg = ptr::null_mut(); }
+                let ur_raw = unsafe { (*s).p_unregister_wait_ex };
+                if !ur_raw.is_null() {
+                    let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
+                    let _ = ur(wreg, ptr::null_mut());
+                }
+            }
             if kind == OP_WATCH {
                 let cc_raw = unsafe { (*s).p_find_close_change };
                 if !h.is_null() && !cc_raw.is_null() {
@@ -1328,7 +1357,23 @@ extern "C" fn stdin_thread_loop(_: *mut u8) -> u32 {
         let len = unsafe { (*s).ops[op_idx].len };
         let mut read_n: u32 = 0;
         let ok = rf(stdin_h, buf, len as u32, &raw mut read_n, ptr::null_mut()) != 0;
-        let err = if ok { 0 } else { unsafe { last_err(s) } };
+        let err = if ok {
+            0
+        } else {
+            let gle_raw = unsafe { (*s).p_get_last_error };
+            let raw_err = if !gle_raw.is_null() {
+                let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                gle()
+            } else {
+                109
+            };
+            if raw_err == 109 || raw_err == 232 || raw_err == 233 {
+                read_n = 0;
+                0
+            } else {
+                map_win32_error(raw_err)
+            }
+        };
         if unsafe { ptr::read_volatile(&raw const (*s).shutting_down) } != 0 {
             break;
         }
@@ -1401,52 +1446,7 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         } else {
             0
         };
-        if ftype == FILE_TYPE_PIPE {
-            let pnp_raw = unsafe { (*s).p_peek_named_pipe };
-            let rf_raw = unsafe { (*s).p_read_file };
-            if !pnp_raw.is_null() && !rf_raw.is_null() {
-                let pnp: PeekNamedPipeFn = unsafe { core::mem::transmute(pnp_raw) };
-                let mut avail: u32 = 0;
-                if pnp(stdin_h, ptr::null_mut(), 0, ptr::null_mut(), &raw mut avail, ptr::null_mut()) == 0 {
-                    let gle_raw = unsafe { (*s).p_get_last_error };
-                    let raw_err = if !gle_raw.is_null() {
-                        let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
-                        gle()
-                    } else {
-                        0
-                    };
-                    if raw_err == 109 || raw_err == 233 {
-                        unsafe { complete_inline(ov, 0, 0, 0); }
-                    } else {
-                        unsafe { complete_inline(ov, map_win32_error(raw_err), 0, 0); }
-                    }
-                    return;
-                }
-                if avail == 0 {
-                    if let Some(op_idx) = unsafe { alloc_op(s) } {
-                        unsafe {
-                            (*s).ops[op_idx].kind = OP_PIPE_READ;
-                            (*s).ops[op_idx].guest_ov = ov;
-                            (*s).ops[op_idx].handle = stdin_h;
-                            (*s).ops[op_idx].buf = buf;
-                            (*s).ops[op_idx].len = len;
-                        }
-                        return;
-                    }
-                    unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
-                    return;
-                }
-                let to_read = if (avail as usize) < len { avail } else { len as u32 };
-                let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
-                let mut read_n: u32 = 0;
-                if rf(stdin_h, buf, to_read, &raw mut read_n, ptr::null_mut()) != 0 {
-                    unsafe { complete_inline(ov, 0, 0, read_n as u64); }
-                } else {
-                    unsafe { complete_inline(ov, last_err(s), 0, 0); }
-                }
-                return;
-            }
-        } else if ftype != FILE_TYPE_DISK {
+        if ftype != FILE_TYPE_DISK {
             if let Some(op_idx) = unsafe { alloc_op(s) } {
                 unsafe {
                     (*s).ops[op_idx].kind = OP_STDIN_READ;
@@ -1458,11 +1458,14 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
                 if unsafe { dispatch_stdin_read(s, op_idx) } {
                     return;
                 }
-                unsafe { free_op(s, op_idx); }
-            } else {
-                unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                unsafe {
+                    free_op(s, op_idx);
+                    complete_inline(ov, ERROR_IO, 0, 0);
+                }
                 return;
             }
+            unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+            return;
         }
     }
     if handle >= 3 {
@@ -2092,6 +2095,17 @@ extern "C" fn abi_path_set_times(
     unsafe { complete_inline(ov, err, 0, 0); }
 }
 
+extern "C" fn handle_wait_iocp_cb(param: *mut u8, _timed_out: u8) {
+    let op_tag = param as usize;
+    let s = unsafe { state_ptr() };
+    let pq_raw = unsafe { (*s).p_post_queued_cs };
+    let iocp = unsafe { (*s).iocp };
+    if !pq_raw.is_null() && !iocp.is_null() && op_tag >= 1 && op_tag <= MAX_OPS {
+        let pq: PostQueuedCsFn = unsafe { core::mem::transmute(pq_raw) };
+        let _ = pq(iocp, 0, op_tag, ptr::null_mut());
+    }
+}
+
 extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
     let s = unsafe { state_ptr() };
     let fp_raw = unsafe { (*s).p_get_final_path_a };
@@ -2129,6 +2143,14 @@ extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len
             (*s).ops[op_idx].buf = buf;
             (*s).ops[op_idx].len = len;
             (*s).ops[op_idx].handle = wh;
+        }
+        let rw_raw = unsafe { (*s).p_register_wait };
+        if !rw_raw.is_null() && !unsafe { (*s).iocp }.is_null() && !unsafe { (*s).p_post_queued_cs }.is_null() {
+            let rw: RegisterWaitFn = unsafe { core::mem::transmute(rw_raw) };
+            let mut reg_h: Handle = ptr::null_mut();
+            if rw(&raw mut reg_h, wh, handle_wait_iocp_cb, (op_idx + 1) as *mut u8, 0xffff_ffff, 0x0000_0008) != 0 {
+                unsafe { (*s).ops[op_idx].wait_reg = reg_h; }
+            }
         }
     } else {
         let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
@@ -3697,6 +3719,14 @@ extern "C" fn abi_process_wait(ov: *mut Overlapped, proc_handle: u64) {
             (*s).ops[op_idx].handle = h_proc;
             (*s).ops[op_idx].deadline_ms = proc_handle;
         }
+        let rw_raw = unsafe { (*s).p_register_wait };
+        if !rw_raw.is_null() && !unsafe { (*s).iocp }.is_null() && !unsafe { (*s).p_post_queued_cs }.is_null() {
+            let rw: RegisterWaitFn = unsafe { core::mem::transmute(rw_raw) };
+            let mut reg_h: Handle = ptr::null_mut();
+            if rw(&raw mut reg_h, h_proc, handle_wait_iocp_cb, (op_idx + 1) as *mut u8, 0xffff_ffff, 0x0000_0008) != 0 {
+                unsafe { (*s).ops[op_idx].wait_reg = reg_h; }
+            }
+        }
     } else {
         unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
     }
@@ -3765,6 +3795,12 @@ extern "C" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
             let cur = ptr::read_volatile(&raw const (*s).pending_signals);
             ptr::write_volatile(&raw mut (*s).pending_signals, cur | bit);
             __srk_dmb();
+            let pq_raw = (*s).p_post_queued_cs;
+            let iocp = (*s).iocp;
+            if !pq_raw.is_null() && !iocp.is_null() {
+                let pq: PostQueuedCsFn = core::mem::transmute(pq_raw);
+                let _ = pq(iocp, 0, 0, ptr::null_mut());
+            }
         }
         return 1;
     }
@@ -3810,6 +3846,9 @@ extern "C" fn abi_signal_wait(ov: *mut Overlapped, signum: u32) {
 }
 
 extern "C" fn abi_tty_set_mode(handle: u64, raw_mode: u32) {
+    if handle != 0 {
+        return;
+    }
     let s = unsafe { state_ptr() };
     let gcm_raw = unsafe { (*s).p_get_console_mode };
     let scm_raw = unsafe { (*s).p_set_console_mode };
@@ -3925,9 +3964,11 @@ extern "C" fn abi_system_info_wait(ov: *mut Overlapped) {
         }
     }
     if let Some(op_idx) = unsafe { alloc_op(s) } {
+        let dl = unsafe { tick_ms(s) }.wrapping_add(250);
         unsafe {
             (*s).ops[op_idx].kind = OP_SYSTEM_INFO_WAIT;
             (*s).ops[op_idx].guest_ov = ov;
+            (*s).ops[op_idx].deadline_ms = dl;
         }
     } else {
         unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
@@ -3975,70 +4016,84 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                     }
                 }
             } else if kind == OP_WATCH {
-                let wf_raw = unsafe { (*s).p_wait_single };
-                let cc_raw = unsafe { (*s).p_find_close_change };
-                if !wf_raw.is_null() {
-                    let wf_fn: WaitForSingleObjectFn = unsafe { core::mem::transmute(wf_raw) };
-                    let wh = unsafe { (*s).ops[i].handle };
-                    if wf_fn(wh, 0) == WAIT_OBJECT_0 {
-                        let gov = unsafe { (*s).ops[i].guest_ov };
-                        let buf = unsafe { (*s).ops[i].buf };
-                        let len = unsafe { (*s).ops[i].len };
-                        if !cc_raw.is_null() {
-                            let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
-                            let _ = cc_fn(wh);
-                        }
-                        unsafe { free_op(s, i); }
-                        if !buf.is_null() && len >= 16 {
-                            unsafe {
-                                *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
-                                *(buf.add(4) as *mut u32) = 0;
-                                *(buf.add(8) as *mut u32) = 0;
-                                *(buf.add(12) as *mut u32) = 0;
-                                complete_inline(gov, 0, 0, 16);
-                            }
-                        } else {
-                            unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
-                        }
-                        fired = true;
-                    } else if !has_min || min_wait > 10 {
+                if !unsafe { (*s).ops[i].wait_reg }.is_null() {
+                    if !has_min {
                         has_min = true;
-                        min_wait = 10;
+                        min_wait = 0xffff_ffff;
+                    }
+                } else {
+                    let wf_raw = unsafe { (*s).p_wait_single };
+                    let cc_raw = unsafe { (*s).p_find_close_change };
+                    if !wf_raw.is_null() {
+                        let wf_fn: WaitForSingleObjectFn = unsafe { core::mem::transmute(wf_raw) };
+                        let wh = unsafe { (*s).ops[i].handle };
+                        if wf_fn(wh, 0) == WAIT_OBJECT_0 {
+                            let gov = unsafe { (*s).ops[i].guest_ov };
+                            let buf = unsafe { (*s).ops[i].buf };
+                            let len = unsafe { (*s).ops[i].len };
+                            if !cc_raw.is_null() {
+                                let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
+                                let _ = cc_fn(wh);
+                            }
+                            unsafe { free_op(s, i); }
+                            if !buf.is_null() && len >= 16 {
+                                unsafe {
+                                    *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
+                                    *(buf.add(4) as *mut u32) = 0;
+                                    *(buf.add(8) as *mut u32) = 0;
+                                    *(buf.add(12) as *mut u32) = 0;
+                                    complete_inline(gov, 0, 0, 16);
+                                }
+                            } else {
+                                unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
+                            }
+                            fired = true;
+                        } else if !has_min || min_wait > 10 {
+                            has_min = true;
+                            min_wait = 10;
+                        }
                     }
                 }
             } else if kind == OP_WAIT_PROC {
-                let wf_raw = unsafe { (*s).p_wait_single };
-                let ge_raw = unsafe { (*s).p_get_exit_code };
-                if !wf_raw.is_null() && !ge_raw.is_null() {
-                    let wf_fn: WaitForSingleObjectFn = unsafe { core::mem::transmute(wf_raw) };
-                    let ge_fn: GetExitCodeProcessFn = unsafe { core::mem::transmute(ge_raw) };
-                    let hp = unsafe { (*s).ops[i].handle };
-                    let wr = wf_fn(hp, 0);
-                    if wr == WAIT_OBJECT_0 {
-                        let gov = unsafe { (*s).ops[i].guest_ov };
-                        let proc_tok = unsafe { (*s).ops[i].deadline_ms };
-                        unsafe { close_proc_pty_hpcon(s, proc_tok); }
-                        let mut code: u32 = 0;
-                        let ok = ge_fn(hp, &raw mut code) != 0 && code != STILL_ACTIVE;
-                        unsafe {
-                            free_op(s, i);
-                            if ok {
-                                complete_inline(gov, 0, 0, code as u64);
-                            } else {
+                if !unsafe { (*s).ops[i].wait_reg }.is_null() {
+                    if !has_min {
+                        has_min = true;
+                        min_wait = 0xffff_ffff;
+                    }
+                } else {
+                    let wf_raw = unsafe { (*s).p_wait_single };
+                    let ge_raw = unsafe { (*s).p_get_exit_code };
+                    if !wf_raw.is_null() && !ge_raw.is_null() {
+                        let wf_fn: WaitForSingleObjectFn = unsafe { core::mem::transmute(wf_raw) };
+                        let ge_fn: GetExitCodeProcessFn = unsafe { core::mem::transmute(ge_raw) };
+                        let hp = unsafe { (*s).ops[i].handle };
+                        let wr = wf_fn(hp, 0);
+                        if wr == WAIT_OBJECT_0 {
+                            let gov = unsafe { (*s).ops[i].guest_ov };
+                            let proc_tok = unsafe { (*s).ops[i].deadline_ms };
+                            unsafe { close_proc_pty_hpcon(s, proc_tok); }
+                            let mut code: u32 = 0;
+                            let ok = ge_fn(hp, &raw mut code) != 0 && code != STILL_ACTIVE;
+                            unsafe {
+                                free_op(s, i);
+                                if ok {
+                                    complete_inline(gov, 0, 0, code as u64);
+                                } else {
+                                    complete_inline(gov, ERROR_IO, 0, 0);
+                                }
+                            }
+                            fired = true;
+                        } else if wr != 0x0000_0102 {
+                            let gov = unsafe { (*s).ops[i].guest_ov };
+                            unsafe {
+                                free_op(s, i);
                                 complete_inline(gov, ERROR_IO, 0, 0);
                             }
+                            fired = true;
+                        } else if !has_min || min_wait > 5 {
+                            has_min = true;
+                            min_wait = 5;
                         }
-                        fired = true;
-                    } else if wr != 0x0000_0102 {
-                        let gov = unsafe { (*s).ops[i].guest_ov };
-                        unsafe {
-                            free_op(s, i);
-                            complete_inline(gov, ERROR_IO, 0, 0);
-                        }
-                        fired = true;
-                    } else if !has_min || min_wait > 5 {
-                        has_min = true;
-                        min_wait = 5;
                     }
                 }
             } else if kind == OP_ACCEPT {
@@ -4217,32 +4272,46 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         complete_inline(gov, 0, 0, 0);
                     }
                     fired = true;
-                } else if !has_min || min_wait > 20 {
+                } else if !has_min {
+                    // console_ctrl_handler wakes IOCP immediately via PostQueuedCompletionStatus.
                     has_min = true;
-                    min_wait = 20;
+                    min_wait = 0xffff_ffff;
                 }
             } else if kind == OP_SYSTEM_INFO_WAIT {
-                let cur_h = unsafe { capture_system_context_hash(s) };
-                if cur_h != unsafe { (*s).system_info_hash } {
-                    unsafe {
-                        (*s).system_info_hash = cur_h;
-                        (*s).system_info_version = (*s).system_info_version.wrapping_add(1);
-                    }
-                    let mut wi = 0usize;
-                    while wi < MAX_OPS {
-                        if unsafe { (*s).ops[wi].used != 0 && (*s).ops[wi].kind == OP_SYSTEM_INFO_WAIT } {
-                            let gov = unsafe { (*s).ops[wi].guest_ov };
-                            unsafe {
-                                free_op(s, wi);
-                                complete_inline(gov, 0, 0, 0);
-                            }
+                let dl = unsafe { (*s).ops[i].deadline_ms };
+                if now >= dl {
+                    let cur_h = unsafe { capture_system_context_hash(s) };
+                    if cur_h != unsafe { (*s).system_info_hash } {
+                        unsafe {
+                            (*s).system_info_hash = cur_h;
+                            (*s).system_info_version = (*s).system_info_version.wrapping_add(1);
                         }
-                        wi = wi.wrapping_add(1);
+                        let mut wi = 0usize;
+                        while wi < MAX_OPS {
+                            if unsafe { (*s).ops[wi].used != 0 && (*s).ops[wi].kind == OP_SYSTEM_INFO_WAIT } {
+                                let gov = unsafe { (*s).ops[wi].guest_ov };
+                                unsafe {
+                                    free_op(s, wi);
+                                    complete_inline(gov, 0, 0, 0);
+                                }
+                            }
+                            wi = wi.wrapping_add(1);
+                        }
+                        fired = true;
+                    } else {
+                        let next_dl = now.wrapping_add(250);
+                        unsafe { (*s).ops[i].deadline_ms = next_dl; }
+                        if !has_min || min_wait > 250 {
+                            has_min = true;
+                            min_wait = 250;
+                        }
                     }
-                    fired = true;
-                } else if !has_min || min_wait > 100 {
-                    has_min = true;
-                    min_wait = 100;
+                } else {
+                    let rem = dl - now;
+                    if !has_min || rem < min_wait {
+                        has_min = true;
+                        min_wait = rem;
+                    }
                 }
             } else if kind == OP_STDIN_READ || kind == OP_ASYNC_WORKER {
                 // Woken immediately via IOCP PostQueuedCompletionStatus.
@@ -4254,14 +4323,18 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
         }
         i = i.wrapping_add(1);
     }
-    if fired || !has_min {
-        return;
-    }
     let gq_raw = unsafe { (*s).p_get_queued_cs };
     let iocp = unsafe { (*s).iocp };
     if !gq_raw.is_null() && !iocp.is_null() {
+        // Always drain any already-queued IOCP completions (timeout=0 if something already fired).
+        let mut timeout: u32 = if fired || !has_min {
+            0
+        } else if min_wait > 0xffff_ffff {
+            0xffff_ffff
+        } else {
+            min_wait as u32
+        };
         let gq: GetQueuedCompletionStatusFn = unsafe { core::mem::transmute(gq_raw) };
-        let mut timeout = if min_wait > 0xffff_ffff { 0xffff_ffff } else { min_wait as u32 };
         loop {
             let mut bytes: u32 = 0;
             let mut key: usize = 0;
@@ -4291,18 +4364,82 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                 complete_inline(gov, werr, 0, wres);
                             }
                         }
+                    } else if kind == OP_WATCH {
+                        let wreg = unsafe { (*s).ops[op_idx].wait_reg };
+                        if !wreg.is_null() {
+                            unsafe { (*s).ops[op_idx].wait_reg = ptr::null_mut(); }
+                            let ur_raw = unsafe { (*s).p_unregister_wait_ex };
+                            if !ur_raw.is_null() {
+                                let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
+                                let _ = ur(wreg, ptr::null_mut());
+                            }
+                        }
+                        let wh = unsafe { (*s).ops[op_idx].handle };
+                        let gov = unsafe { (*s).ops[op_idx].guest_ov };
+                        let buf = unsafe { (*s).ops[op_idx].buf };
+                        let len = unsafe { (*s).ops[op_idx].len };
+                        let cc_raw = unsafe { (*s).p_find_close_change };
+                        if !cc_raw.is_null() && !wh.is_null() {
+                            let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
+                            let _ = cc_fn(wh);
+                        }
+                        unsafe { free_op(s, op_idx); }
+                        if !buf.is_null() && len >= 16 {
+                            unsafe {
+                                *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
+                                *(buf.add(4) as *mut u32) = 0;
+                                *(buf.add(8) as *mut u32) = 0;
+                                *(buf.add(12) as *mut u32) = 0;
+                                complete_inline(gov, 0, 0, 16);
+                            }
+                        } else {
+                            unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
+                        }
+                    } else if kind == OP_WAIT_PROC {
+                        let wreg = unsafe { (*s).ops[op_idx].wait_reg };
+                        if !wreg.is_null() {
+                            unsafe { (*s).ops[op_idx].wait_reg = ptr::null_mut(); }
+                            let ur_raw = unsafe { (*s).p_unregister_wait_ex };
+                            if !ur_raw.is_null() {
+                                let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
+                                let _ = ur(wreg, ptr::null_mut());
+                            }
+                        }
+                        let hp = unsafe { (*s).ops[op_idx].handle };
+                        let gov = unsafe { (*s).ops[op_idx].guest_ov };
+                        let proc_tok = unsafe { (*s).ops[op_idx].deadline_ms };
+                        unsafe { close_proc_pty_hpcon(s, proc_tok); }
+                        let ge_raw = unsafe { (*s).p_get_exit_code };
+                        let mut code: u32 = 0;
+                        let ok = if !ge_raw.is_null() {
+                            let ge_fn: GetExitCodeProcessFn = unsafe { core::mem::transmute(ge_raw) };
+                            ge_fn(hp, &raw mut code) != 0 && code != STILL_ACTIVE
+                        } else {
+                            false
+                        };
+                        unsafe {
+                            free_op(s, op_idx);
+                            if ok {
+                                complete_inline(gov, 0, 0, code as u64);
+                            } else {
+                                complete_inline(gov, ERROR_IO, 0, 0);
+                            }
+                        }
                     }
                 }
             }
             // Drain any additional queued IOCP completions without waiting.
             timeout = 0;
         }
-    } else if min_wait != 0xffff_ffff {
+    } else if !fired && has_min && min_wait != 0xffff_ffff {
         let sleep_raw = unsafe { (*s).p_sleep };
         if !sleep_raw.is_null() {
             let sleep_fn: SleepFn = unsafe { core::mem::transmute(sleep_raw) };
             sleep_fn(min_wait as u32);
         }
+    }
+    if fired {
+        return;
     }
     let after = unsafe { tick_ms(s) };
     i = 0;
@@ -4390,7 +4527,8 @@ pub extern "C" fn windows_platform_entry() -> i32 {
         (*s).p_read_file = get_proc(k32, b"ReadFile\0".as_ptr());
         (*s).p_write_file = get_proc(k32, b"WriteFile\0".as_ptr());
         (*s).p_close_handle = get_proc(k32, b"CloseHandle\0".as_ptr());
-        (*s).p_get_time_ft = get_proc(k32, b"GetSystemTimeAsFileTime\0".as_ptr());
+        let gtp_ft = get_proc(k32, b"GetSystemTimePreciseAsFileTime\0".as_ptr());
+        (*s).p_get_time_ft = if !gtp_ft.is_null() { gtp_ft } else { get_proc(k32, b"GetSystemTimeAsFileTime\0".as_ptr()) };
         (*s).p_sleep = get_proc(k32, b"Sleep\0".as_ptr());
         (*s).p_exit_process = get_proc(k32, b"ExitProcess\0".as_ptr());
         (*s).p_remove_veh = get_proc(k32, b"RemoveVectoredExceptionHandler\0".as_ptr());
@@ -4448,6 +4586,8 @@ pub extern "C" fn windows_platform_entry() -> i32 {
         (*s).p_get_env_var_a = get_proc(k32, b"GetEnvironmentVariableA\0".as_ptr());
         (*s).p_get_temp_path_a = get_proc(k32, b"GetTempPathA\0".as_ptr());
         (*s).p_get_computer_name_a = get_proc(k32, b"GetComputerNameA\0".as_ptr());
+        (*s).p_register_wait = get_proc(k32, b"RegisterWaitForSingleObject\0".as_ptr());
+        (*s).p_unregister_wait_ex = get_proc(k32, b"UnregisterWaitEx\0".as_ptr());
         (*s).p_bcrypt_gen_random = ptr::null();
         (*s).p_socket = ptr::null();
         (*s).p_setsockopt = ptr::null();
