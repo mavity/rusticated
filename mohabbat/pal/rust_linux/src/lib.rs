@@ -48,7 +48,7 @@ const CPU_TYPE_CUR: u16 = 1;
 const CPU_TYPE_CUR: u16 = 2;
 
 #[cfg(any(target_arch = "x86_64", srk_arch = "x86_64"))]
-const BUILD_PLATFORM: &[u8] = b"linux-x64";
+const BUILD_PLATFORM: &[u8] = b"linux-amd64";
 #[cfg(not(any(target_arch = "x86_64", srk_arch = "x86_64")))]
 const BUILD_PLATFORM: &[u8] = b"linux-arm64";
 
@@ -96,6 +96,7 @@ const IPPROTO_UDP: u64 = 17;
 const SOL_SOCKET: u64 = 1;
 const SO_REUSEADDR: u64 = 2;
 const SO_ERROR: u64 = 4;
+const MSG_NOSIGNAL: u64 = 0x4000;
 
 const POLLIN: i16 = 0x0001;
 const POLLOUT: i16 = 0x0004;
@@ -154,6 +155,7 @@ mod nr {
     pub const LISTEN: u64 = 201;
     pub const CONNECT: u64 = 203;
     pub const GETSOCKNAME: u64 = 204;
+    pub const SENDTO: u64 = 206;
     pub const SETSOCKOPT: u64 = 208;
     pub const GETSOCKOPT: u64 = 209;
     pub const MUNMAP: u64 = 215;
@@ -181,6 +183,7 @@ mod nr {
     pub const PWRITE64: u64 = 18;
     pub const SOCKET: u64 = 41;
     pub const CONNECT: u64 = 42;
+    pub const SENDTO: u64 = 44;
     pub const BIND: u64 = 49;
     pub const LISTEN: u64 = 50;
     pub const GETSOCKNAME: u64 = 51;
@@ -228,7 +231,8 @@ use nr::{
     MKDIRAT as NR_MKDIRAT, MMAP as NR_MMAP, MPROTECT as NR_MPROTECT, MUNMAP as NR_MUNMAP,
     NEWFSTATAT as NR_NEWFSTATAT, OPENAT as NR_OPENAT, PIPE2 as NR_PIPE2, PPOLL as NR_PPOLL,
     PREAD64 as NR_PREAD64, PWRITE64 as NR_PWRITE64, READ as NR_READ, READLINKAT as NR_READLINKAT,
-    RENAMEAT as NR_RENAMEAT, RT_SIGPROCMASK as NR_RT_SIGPROCMASK, SETSOCKOPT as NR_SETSOCKOPT,
+    RENAMEAT as NR_RENAMEAT, RT_SIGPROCMASK as NR_RT_SIGPROCMASK, SENDTO as NR_SENDTO,
+    SETSOCKOPT as NR_SETSOCKOPT,
     SIGNALFD4 as NR_SIGNALFD4, SOCKET as NR_SOCKET, SYMLINKAT as NR_SYMLINKAT,
     UNLINKAT as NR_UNLINKAT, UTIMENSAT as NR_UTIMENSAT, WAIT4 as NR_WAIT4, WRITE as NR_WRITE,
 };
@@ -257,6 +261,7 @@ const OP_WAIT_PROC: u8 = 6;
 const OP_SIGNAL_WAIT: u8 = 7;
 const OP_DNS_LOOKUP: u8 = 8;
 const OP_WATCH_READ: u8 = 9;
+const OP_SYSTEM_INFO_WAIT: u8 = 10;
 
 const HANDLE_FILE: u8 = 1;
 const HANDLE_DIR: u8 = 2;
@@ -510,9 +515,10 @@ const _: () = assert!(core::mem::size_of::<PalAbiTable>() == 424);
 struct HandleEntry {
     token: u64,
     fd: i32,
+    watch_fd: i32,
     used: u8,
     kind: u8,
-    _pad: [u8; 2],
+    _pad: [u8; 6],
 }
 
 #[repr(C)]
@@ -717,6 +723,7 @@ unsafe fn alloc_handle(s: *mut PalState, fd: i32, kind: u8) -> Option<u64> {
             h.used = 1;
             h.token = tok;
             h.fd = fd;
+            h.watch_fd = -1;
             h.kind = kind;
             return Some(tok);
         }
@@ -831,7 +838,19 @@ extern "C" fn abi_flush_icache(base: *const u8, len: usize) {
     }
 }
 
+unsafe fn restore_termios(s: *mut PalState) {
+    if unsafe { (*s).has_saved_termios } != 0 {
+        let saved = unsafe { (*s).saved_termios };
+        unsafe {
+            let _ = __srk_host_syscall3(NR_IOCTL, 0, TCSETS, (&raw const saved) as usize as u64);
+            (*s).has_saved_termios = 0;
+        }
+    }
+}
+
 extern "C" fn abi_host_panic(msg: *const u8, len: usize) -> ! {
+    let s = unsafe { state_ptr() };
+    unsafe { restore_termios(s); }
     unsafe {
         if !msg.is_null() && len > 0 {
             let _ = __srk_host_syscall3(NR_WRITE, 2, msg as usize as u64, len as u64);
@@ -844,8 +863,10 @@ extern "C" fn abi_host_panic(msg: *const u8, len: usize) -> ! {
 extern "C" fn abi_rusticated_debug(_val: i32) {}
 
 extern "C" fn abi_process_exit(code: i32, _reload: *const u8) -> u32 {
+    let s = unsafe { state_ptr() };
     unsafe {
-        (*state_ptr()).exited = 1;
+        restore_termios(s);
+        (*s).exited = 1;
         let _ = __srk_host_syscall1(NR_EXIT_GROUP, (code as u32 & 0xff) as u64);
     }
     0
@@ -932,6 +953,47 @@ unsafe fn copy_str_field(dst: *mut u8, src: &[u8]) {
     }
 }
 
+unsafe fn find_env_val(s: *mut PalState, key: &[u8]) -> Option<(*const u8, usize)> {
+    let envp = unsafe { (*s).host.envp };
+    let envc = unsafe { (*s).host.envc };
+    if envp.is_null() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < envc {
+        let p = unsafe { *envp.add(i) };
+        if !p.is_null() {
+            let l = unsafe { cstr_len(p) };
+            if l > key.len() && unsafe { *p.add(key.len()) } == b'=' {
+                let mut eq = true;
+                let mut k = 0usize;
+                while k < key.len() {
+                    if unsafe { *p.add(k) } != key[k] {
+                        eq = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if eq {
+                    return Some((unsafe { p.add(key.len() + 1) }, l - key.len() - 1));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+unsafe fn copy_ptr_field(dst: *mut u8, src: *const u8, len: usize, cap: usize) {
+    let n = if len < cap - 1 { len } else { cap - 1 };
+    let mut i = 0usize;
+    while i < n {
+        unsafe { *dst.add(i) = *src.add(i); }
+        i += 1;
+    }
+    unsafe { *dst.add(n) = 0; }
+}
+
 extern "C" fn abi_get_platform_info(out: *mut u8, cap: usize) -> u32 {
     if out.is_null() || cap < 1328 {
         return ERROR_INVALID;
@@ -941,6 +1003,7 @@ extern "C" fn abi_get_platform_info(out: *mut u8, cap: usize) -> u32 {
         unsafe { *out.add(i) = 0; }
         i = i.wrapping_add(1);
     }
+    let s = unsafe { state_ptr() };
     unsafe {
         // Matching `AbiPlatformInfo` layout in `mohabbat/pal/abi/guest.zig`.
         *out.add(4) = b'/';
@@ -954,6 +1017,15 @@ extern "C" fn abi_get_platform_info(out: *mut u8, cap: usize) -> u32 {
         copy_str_field(out.add(84), b"mohabbat-rust-srk");
         copy_str_field(out.add(220), b"rusticated");
         copy_str_field(out.add(484), BUILD_PLATFORM);
+        if let Some((hp, hl)) = find_env_val(s, b"HOME") {
+            copy_ptr_field(out.add(548), hp, hl, 64);
+        }
+        if let Some((tp, tl)) = find_env_val(s, b"TMPDIR") {
+            copy_ptr_field(out.add(612), tp, tl, 64);
+        } else {
+            copy_str_field(out.add(612), b"/tmp");
+        }
+        *(out.add(1004) as *mut u32) = 1;
     }
     0
 }
@@ -984,6 +1056,11 @@ extern "C" fn abi_cancel(ov: *mut Overlapped) {
     let mut i = 0usize;
     while i < MAX_OPS {
         if unsafe { (*s).ops[i].used != 0 && (*s).ops[i].guest_ov == ov } {
+            let kind = unsafe { (*s).ops[i].kind };
+            let fd = unsafe { (*s).ops[i].fd };
+            if (kind == OP_DNS_LOOKUP || kind == OP_NET_CONNECT) && fd >= 0 {
+                unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); }
+            }
             unsafe {
                 free_op(s, i);
                 complete_inline(ov, ERROR_CANCELED, 0, 0);
@@ -992,10 +1069,14 @@ extern "C" fn abi_cancel(ov: *mut Overlapped) {
         }
         i = i.wrapping_add(1);
     }
-    unsafe { complete_inline(ov, ERROR_CANCELED, 0, 0); }
+    // Op already completed or unknown: do NOT overwrite `ov`.
 }
 
 extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
+    if len == 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+        return;
+    }
     let s = unsafe { state_ptr() };
     let fd: i32 = if handle <= 2 {
         handle as i32
@@ -1006,9 +1087,28 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         return;
     };
     let is_pos = (unsafe { (*ov).flags } & READ_FLAG_POSITIONAL) != 0;
+    if !is_pos && handle == 0 {
+        // Stdin (fd 0) is blocking by default on Linux; always poll via ppoll so timers can fire.
+        if let Some(op_idx) = unsafe { alloc_op(s) } {
+            unsafe {
+                (*s).ops[op_idx].kind = OP_READ_FD;
+                (*s).ops[op_idx].guest_ov = ov;
+                (*s).ops[op_idx].fd = fd;
+                (*s).ops[op_idx].buf = buf;
+                (*s).ops[op_idx].len = len;
+            }
+            return;
+        }
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+        return;
+    }
     let res = if is_pos {
-        let offset = unsafe { (*ov).continued };
-        unsafe { __srk_host_syscall4(NR_PREAD64, fd as u64, buf as usize as u64, len as u64, offset) }
+        let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
+        if pos_off < 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
+        unsafe { __srk_host_syscall4(NR_PREAD64, fd as u64, buf as usize as u64, len as u64, pos_off as u64) }
     } else {
         unsafe { __srk_host_syscall3(NR_READ, fd as u64, buf as usize as u64, len as u64) }
     };
@@ -1035,10 +1135,16 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
 }
 
 extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: usize) {
+    if len == 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+        return;
+    }
     let s = unsafe { state_ptr() };
+    let mut is_sock = false;
     let fd: i32 = if handle <= 2 {
         handle as i32
     } else if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+        is_sock = unsafe { (*s).handles[idx].kind } == HANDLE_SOCKET;
         unsafe { (*s).handles[idx].fd }
     } else {
         unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
@@ -1046,8 +1152,14 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
     };
     let is_pos = (unsafe { (*ov).flags } & WRITE_FLAG_POSITIONAL) != 0;
     let res = if is_pos {
-        let offset = unsafe { (*ov).continued };
-        unsafe { __srk_host_syscall4(NR_PWRITE64, fd as u64, buf as usize as u64, len as u64, offset) }
+        let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
+        if pos_off < 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
+        unsafe { __srk_host_syscall4(NR_PWRITE64, fd as u64, buf as usize as u64, len as u64, pos_off as u64) }
+    } else if is_sock {
+        unsafe { __srk_host_syscall6(NR_SENDTO, fd as u64, buf as usize as u64, len as u64, MSG_NOSIGNAL, 0, 0) }
     } else {
         unsafe { __srk_host_syscall3(NR_WRITE, fd as u64, buf as usize as u64, len as u64) }
     };
@@ -1061,6 +1173,7 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
                     (*s).ops[op_idx].fd = fd;
                     (*s).ops[op_idx].buf = buf as *mut u8;
                     (*s).ops[op_idx].len = len;
+                    (*s).ops[op_idx].arg_u32 = if is_sock { 1 } else { 0 };
                 }
                 return;
             }
@@ -1119,7 +1232,11 @@ extern "C" fn abi_handle_close(handle: u64) {
     let s = unsafe { state_ptr() };
     if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
         let fd = unsafe { (*s).handles[idx].fd };
+        let wfd = unsafe { (*s).handles[idx].watch_fd };
         let kind = unsafe { (*s).handles[idx].kind };
+        if wfd >= 0 {
+            unsafe { let _ = __srk_host_syscall1(NR_CLOSE, wfd as u64); }
+        }
         if fd >= 0 && kind != HANDLE_PROC {
             unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); }
         }
@@ -1127,6 +1244,7 @@ extern "C" fn abi_handle_close(handle: u64) {
             (*s).handles[idx].used = 0;
             (*s).handles[idx].token = 0;
             (*s).handles[idx].fd = -1;
+            (*s).handles[idx].watch_fd = -1;
             (*s).handles[idx].kind = 0;
         }
     }
@@ -1582,7 +1700,7 @@ extern "C" fn abi_net_open(ov: *mut Overlapped, addr_ptr: *const u8, addr_len: u
         return;
     }
     let fd = sock_res as i32;
-    let listen_mode = (flags & 1) == 0;
+    let listen_mode = (flags & 1) != 0;
     if listen_mode {
         let one: i32 = 1;
         unsafe {
@@ -2101,51 +2219,55 @@ extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len
             return;
         }
     };
-    let dir_fd = unsafe { (*s).handles[idx].fd };
-    let mut link_path = [0u8; 64];
-    if !unsafe { fmt_proc_self_fd(dir_fd, link_path.as_mut_ptr()) } {
-        unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
-        return;
-    }
-    let mut real_path = [0u8; 4096];
-    let rl = unsafe {
-        __srk_host_syscall4(
-            NR_READLINKAT,
-            AT_FDCWD as u64,
-            link_path.as_ptr() as usize as u64,
-            real_path.as_mut_ptr() as usize as u64,
-            4095,
-        )
-    };
-    let re = sys_errno(rl);
-    if re != 0 || rl <= 0 {
-        unsafe { complete_inline(ov, map_linux_errno(re), 0, 0); }
-        return;
-    }
-    real_path[rl as usize] = 0;
-
-    let ifd_res = unsafe { __srk_host_syscall1(NR_INOTIFY_INIT1, IN_NONBLOCK | IN_CLOEXEC) };
-    let ie = sys_errno(ifd_res);
-    if ie != 0 {
-        unsafe { complete_inline(ov, map_linux_errno(ie), 0, 0); }
-        return;
-    }
-    let ifd = ifd_res as i32;
-    let wr = unsafe {
-        __srk_host_syscall3(
-            NR_INOTIFY_ADD_WATCH,
-            ifd as u64,
-            real_path.as_ptr() as usize as u64,
-            IN_ALL_EVENTS,
-        )
-    };
-    let we = sys_errno(wr);
-    if we != 0 {
-        unsafe {
-            let _ = __srk_host_syscall1(NR_CLOSE, ifd as u64);
-            complete_inline(ov, map_linux_errno(we), 0, 0);
+    let mut ifd = unsafe { (*s).handles[idx].watch_fd };
+    if ifd < 0 {
+        let dir_fd = unsafe { (*s).handles[idx].fd };
+        let mut link_path = [0u8; 64];
+        if !unsafe { fmt_proc_self_fd(dir_fd, link_path.as_mut_ptr()) } {
+            unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+            return;
         }
-        return;
+        let mut real_path = [0u8; 4096];
+        let rl = unsafe {
+            __srk_host_syscall4(
+                NR_READLINKAT,
+                AT_FDCWD as u64,
+                link_path.as_ptr() as usize as u64,
+                real_path.as_mut_ptr() as usize as u64,
+                4095,
+            )
+        };
+        let re = sys_errno(rl);
+        if re != 0 || rl <= 0 {
+            unsafe { complete_inline(ov, map_linux_errno(re), 0, 0); }
+            return;
+        }
+        real_path[rl as usize] = 0;
+
+        let ifd_res = unsafe { __srk_host_syscall1(NR_INOTIFY_INIT1, IN_NONBLOCK | IN_CLOEXEC) };
+        let ie = sys_errno(ifd_res);
+        if ie != 0 {
+            unsafe { complete_inline(ov, map_linux_errno(ie), 0, 0); }
+            return;
+        }
+        ifd = ifd_res as i32;
+        let wr = unsafe {
+            __srk_host_syscall3(
+                NR_INOTIFY_ADD_WATCH,
+                ifd as u64,
+                real_path.as_ptr() as usize as u64,
+                IN_ALL_EVENTS,
+            )
+        };
+        let we = sys_errno(wr);
+        if we != 0 {
+            unsafe {
+                let _ = __srk_host_syscall1(NR_CLOSE, ifd as u64);
+                complete_inline(ov, map_linux_errno(we), 0, 0);
+            }
+            return;
+        }
+        unsafe { (*s).handles[idx].watch_fd = ifd; }
     }
     if let Some(op_idx) = unsafe { alloc_op(s) } {
         unsafe {
@@ -2156,10 +2278,7 @@ extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len
             (*s).ops[op_idx].len = len;
         }
     } else {
-        unsafe {
-            let _ = __srk_host_syscall1(NR_CLOSE, ifd as u64);
-            complete_inline(ov, ERROR_NOMEM, 0, 0);
-        }
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
     }
 }
 
@@ -2262,12 +2381,28 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
     }
     argv_ptrs[argc] = ptr::null();
 
-    // Skip env section
-    while let Some((_, el)) = unsafe { next_nul_span(cfg_ptr, cfg_len, &mut pos) } {
+    // Parse optional env section (NUL-separated until empty segment)
+    let mut env_storage = [0u8; 4096];
+    let mut envp_ptrs: [*const u8; 64] = [ptr::null(); 64];
+    let mut env_off = 0usize;
+    let mut envc = 0usize;
+    while let Some((ep, el)) = unsafe { next_nul_span(cfg_ptr, cfg_len, &mut pos) } {
         if el == 0 {
             break;
         }
+        if envc < 63 && env_off.wrapping_add(el).wrapping_add(1) <= 4096 {
+            let mut j = 0usize;
+            while j < el {
+                env_storage[env_off + j] = unsafe { *ep.add(j) };
+                j = j.wrapping_add(1);
+            }
+            env_storage[env_off + el] = 0;
+            envp_ptrs[envc] = unsafe { env_storage.as_ptr().add(env_off) };
+            env_off = env_off.wrapping_add(el).wrapping_add(1);
+            envc = envc.wrapping_add(1);
+        }
     }
+    envp_ptrs[envc] = ptr::null();
 
     let mut cwd_buf = [0u8; 4096];
     let mut has_cwd = false;
@@ -2280,17 +2415,66 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             }
             cwd_buf[cl] = 0;
             has_cwd = true;
+            if pos < cfg_len && unsafe { *cfg_ptr.add(pos) } == 0 {
+                pos = pos.wrapping_add(1);
+            }
         }
+    }
+
+    // Parse optional stdio specs (pipe / null / fd:<tok> / inherit); default to pipe if omitted for backwards compat.
+    let mut stdio_kind = [1u8; 3]; // 0=inherit, 1=pipe, 2=null, 3=fd
+    let mut stdio_fd = [0u64; 3];
+    let mut sidx = 0usize;
+    let mut saw_stdio = false;
+    while let Some((sp, sl)) = unsafe { next_nul_span(cfg_ptr, cfg_len, &mut pos) } {
+        if sl == 0 || sidx >= 3 {
+            break;
+        }
+        if !saw_stdio {
+            stdio_kind = [0u8; 3];
+            saw_stdio = true;
+        }
+        if sl == 4 && unsafe { *sp == b'p' && *sp.add(1) == b'i' && *sp.add(2) == b'p' && *sp.add(3) == b'e' } {
+            stdio_kind[sidx] = 1;
+        } else if sl == 4 && unsafe { *sp == b'n' && *sp.add(1) == b'u' && *sp.add(2) == b'l' && *sp.add(3) == b'l' } {
+            stdio_kind[sidx] = 2;
+        } else if sl > 3 && unsafe { *sp == b'f' && *sp.add(1) == b'd' && *sp.add(2) == b':' } {
+            stdio_kind[sidx] = 3;
+            let mut v: u64 = 0;
+            let mut k = 3usize;
+            while k < sl {
+                let b = unsafe { *sp.add(k) };
+                if b >= b'0' && b <= b'9' { v = v.wrapping_mul(10).wrapping_add((b - b'0') as u64); } else { break; }
+                k += 1;
+            }
+            stdio_fd[sidx] = v;
+        }
+        sidx += 1;
     }
 
     let mut in_fds: [i32; 2] = [-1, -1];
     let mut out_fds: [i32; 2] = [-1, -1];
     let mut err_fds: [i32; 2] = [-1, -1];
-    if sys_errno(unsafe { __srk_host_syscall2(NR_PIPE2, in_fds.as_mut_ptr() as usize as u64, 0) }) != 0
-        || sys_errno(unsafe { __srk_host_syscall2(NR_PIPE2, out_fds.as_mut_ptr() as usize as u64, 0) }) != 0
-        || sys_errno(unsafe { __srk_host_syscall2(NR_PIPE2, err_fds.as_mut_ptr() as usize as u64, 0) }) != 0
-    {
-        unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+    let mut pipe_err = false;
+    if stdio_kind[0] == 1 && sys_errno(unsafe { __srk_host_syscall2(NR_PIPE2, in_fds.as_mut_ptr() as usize as u64, 0) }) != 0 {
+        pipe_err = true;
+    }
+    if !pipe_err && stdio_kind[1] == 1 && sys_errno(unsafe { __srk_host_syscall2(NR_PIPE2, out_fds.as_mut_ptr() as usize as u64, 0) }) != 0 {
+        pipe_err = true;
+    }
+    if !pipe_err && stdio_kind[2] == 1 && sys_errno(unsafe { __srk_host_syscall2(NR_PIPE2, err_fds.as_mut_ptr() as usize as u64, 0) }) != 0 {
+        pipe_err = true;
+    }
+    if pipe_err {
+        unsafe {
+            if in_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, in_fds[0] as u64); }
+            if in_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, in_fds[1] as u64); }
+            if out_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, out_fds[0] as u64); }
+            if out_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, out_fds[1] as u64); }
+            if err_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, err_fds[0] as u64); }
+            if err_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, err_fds[1] as u64); }
+            complete_inline(ov, ERROR_IO, 0, 0);
+        }
         return;
     }
 
@@ -2298,12 +2482,12 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
     let pe = sys_errno(pid_res);
     if pe != 0 {
         unsafe {
-            let _ = __srk_host_syscall1(NR_CLOSE, in_fds[0] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, in_fds[1] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, out_fds[0] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, out_fds[1] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, err_fds[0] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, err_fds[1] as u64);
+            if in_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, in_fds[0] as u64); }
+            if in_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, in_fds[1] as u64); }
+            if out_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, out_fds[0] as u64); }
+            if out_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, out_fds[1] as u64); }
+            if err_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, err_fds[0] as u64); }
+            if err_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, err_fds[1] as u64); }
             complete_inline(ov, map_linux_errno(pe), 0, 0);
         }
         return;
@@ -2312,23 +2496,53 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
     let pid = pid_res as i32;
     if pid == 0 {
         unsafe {
-            let _ = __srk_host_syscall1(NR_CLOSE, in_fds[1] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, out_fds[0] as u64);
-            let _ = __srk_host_syscall1(NR_CLOSE, err_fds[0] as u64);
-            let _ = __srk_host_syscall3(NR_DUP3, in_fds[0] as u64, 0, 0);
-            let _ = __srk_host_syscall3(NR_DUP3, out_fds[1] as u64, 1, 0);
-            let _ = __srk_host_syscall3(NR_DUP3, err_fds[1] as u64, 2, 0);
+            if in_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, in_fds[1] as u64); }
+            if out_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, out_fds[0] as u64); }
+            if err_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, err_fds[0] as u64); }
+            if in_fds[0] >= 0 {
+                let _ = __srk_host_syscall3(NR_DUP3, in_fds[0] as u64, 0, 0);
+                let _ = __srk_host_syscall1(NR_CLOSE, in_fds[0] as u64);
+            } else if stdio_kind[0] == 2 {
+                let nfd = __srk_host_syscall4(NR_OPENAT, AT_FDCWD as u64, b"/dev/null\0".as_ptr() as usize as u64, O_RDONLY as u64, 0);
+                if nfd >= 0 { let _ = __srk_host_syscall3(NR_DUP3, nfd as u64, 0, 0); let _ = __srk_host_syscall1(NR_CLOSE, nfd as u64); }
+            } else if stdio_kind[0] == 3 {
+                if let Some(hi) = find_handle_idx(s, stdio_fd[0]) {
+                    let _ = __srk_host_syscall3(NR_DUP3, (*s).handles[hi].fd as u64, 0, 0);
+                }
+            }
+            if out_fds[1] >= 0 {
+                let _ = __srk_host_syscall3(NR_DUP3, out_fds[1] as u64, 1, 0);
+                let _ = __srk_host_syscall1(NR_CLOSE, out_fds[1] as u64);
+            } else if stdio_kind[1] == 2 {
+                let nfd = __srk_host_syscall4(NR_OPENAT, AT_FDCWD as u64, b"/dev/null\0".as_ptr() as usize as u64, O_WRONLY as u64, 0);
+                if nfd >= 0 { let _ = __srk_host_syscall3(NR_DUP3, nfd as u64, 1, 0); let _ = __srk_host_syscall1(NR_CLOSE, nfd as u64); }
+            } else if stdio_kind[1] == 3 {
+                if let Some(hi) = find_handle_idx(s, stdio_fd[1]) {
+                    let _ = __srk_host_syscall3(NR_DUP3, (*s).handles[hi].fd as u64, 1, 0);
+                }
+            }
+            if err_fds[1] >= 0 {
+                let _ = __srk_host_syscall3(NR_DUP3, err_fds[1] as u64, 2, 0);
+                let _ = __srk_host_syscall1(NR_CLOSE, err_fds[1] as u64);
+            } else if stdio_kind[2] == 2 {
+                let nfd = __srk_host_syscall4(NR_OPENAT, AT_FDCWD as u64, b"/dev/null\0".as_ptr() as usize as u64, O_WRONLY as u64, 0);
+                if nfd >= 0 { let _ = __srk_host_syscall3(NR_DUP3, nfd as u64, 2, 0); let _ = __srk_host_syscall1(NR_CLOSE, nfd as u64); }
+            } else if stdio_kind[2] == 3 {
+                if let Some(hi) = find_handle_idx(s, stdio_fd[2]) {
+                    let _ = __srk_host_syscall3(NR_DUP3, (*s).handles[hi].fd as u64, 2, 0);
+                }
+            }
             if has_cwd {
                 let _ = __srk_host_syscall1(NR_CHDIR, cwd_buf.as_ptr() as usize as u64);
             }
-            let envp = (*s).host.envp as usize as u64;
+            let envp = if envc > 0 { envp_ptrs.as_ptr() as usize as u64 } else { (*s).host.envp as usize as u64 };
             let _ = __srk_host_syscall3(
                 NR_EXECVE,
                 argv_ptrs[0] as usize as u64,
                 argv_ptrs.as_ptr() as usize as u64,
                 envp,
             );
-            // Fallback `/bin/<prog>` and `/usr/bin/<prog>` when prog has no '/'
+            // Search $PATH (plus /usr/bin, /bin) when prog has no '/'
             let mut has_slash = false;
             let mut si = 0usize;
             while si < prog_len {
@@ -2338,37 +2552,41 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
                 }
                 si = si.wrapping_add(1);
             }
-            if !has_slash && prog_len + 10 < 4096 {
+            if !has_slash {
                 let mut fb = [0u8; 4096];
-                fb[0] = b'/'; fb[1] = b'b'; fb[2] = b'i'; fb[3] = b'n'; fb[4] = b'/';
-                let mut j = 0usize;
-                while j < prog_len {
-                    fb[5 + j] = arg_storage[j];
-                    j = j.wrapping_add(1);
+                if let Some((path_ptr, path_len)) = find_env_val(s, b"PATH") {
+                    let mut p = 0usize;
+                    while p <= path_len {
+                        let start = p;
+                        while p < path_len && *path_ptr.add(p) != b':' {
+                            p += 1;
+                        }
+                        let dlen = p - start;
+                        if dlen > 0 && dlen + 1 + prog_len < 4095 {
+                            let mut j = 0usize;
+                            while j < dlen { fb[j] = *path_ptr.add(start + j); j += 1; }
+                            fb[dlen] = b'/';
+                            j = 0;
+                            while j < prog_len { fb[dlen + 1 + j] = arg_storage[j]; j += 1; }
+                            fb[dlen + 1 + prog_len] = 0;
+                            let _ = __srk_host_syscall3(NR_EXECVE, fb.as_ptr() as usize as u64, argv_ptrs.as_ptr() as usize as u64, envp);
+                        }
+                        p += 1;
+                    }
                 }
-                fb[5 + prog_len] = 0;
-                argv_ptrs[0] = fb.as_ptr();
-                let _ = __srk_host_syscall3(
-                    NR_EXECVE,
-                    fb.as_ptr() as usize as u64,
-                    argv_ptrs.as_ptr() as usize as u64,
-                    envp,
-                );
-                fb[0] = b'/'; fb[1] = b'u'; fb[2] = b's'; fb[3] = b'r';
-                fb[4] = b'/'; fb[5] = b'b'; fb[6] = b'i'; fb[7] = b'n'; fb[8] = b'/';
-                j = 0;
-                while j < prog_len {
-                    fb[9 + j] = arg_storage[j];
-                    j = j.wrapping_add(1);
+                if prog_len + 10 < 4096 {
+                    fb[0] = b'/'; fb[1] = b'b'; fb[2] = b'i'; fb[3] = b'n'; fb[4] = b'/';
+                    let mut j = 0usize;
+                    while j < prog_len { fb[5 + j] = arg_storage[j]; j += 1; }
+                    fb[5 + prog_len] = 0;
+                    let _ = __srk_host_syscall3(NR_EXECVE, fb.as_ptr() as usize as u64, argv_ptrs.as_ptr() as usize as u64, envp);
+                    fb[0] = b'/'; fb[1] = b'u'; fb[2] = b's'; fb[3] = b'r';
+                    fb[4] = b'/'; fb[5] = b'b'; fb[6] = b'i'; fb[7] = b'n'; fb[8] = b'/';
+                    j = 0;
+                    while j < prog_len { fb[9 + j] = arg_storage[j]; j += 1; }
+                    fb[9 + prog_len] = 0;
+                    let _ = __srk_host_syscall3(NR_EXECVE, fb.as_ptr() as usize as u64, argv_ptrs.as_ptr() as usize as u64, envp);
                 }
-                fb[9 + prog_len] = 0;
-                argv_ptrs[0] = fb.as_ptr();
-                let _ = __srk_host_syscall3(
-                    NR_EXECVE,
-                    fb.as_ptr() as usize as u64,
-                    argv_ptrs.as_ptr() as usize as u64,
-                    envp,
-                );
             }
             let _ = __srk_host_syscall1(NR_EXIT_GROUP, 127);
         }
@@ -2376,13 +2594,13 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
     }
 
     unsafe {
-        let _ = __srk_host_syscall1(NR_CLOSE, in_fds[0] as u64);
-        let _ = __srk_host_syscall1(NR_CLOSE, out_fds[1] as u64);
-        let _ = __srk_host_syscall1(NR_CLOSE, err_fds[1] as u64);
+        if in_fds[0] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, in_fds[0] as u64); }
+        if out_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, out_fds[1] as u64); }
+        if err_fds[1] >= 0 { let _ = __srk_host_syscall1(NR_CLOSE, err_fds[1] as u64); }
     }
-    set_nonblock(in_fds[1]);
-    set_nonblock(out_fds[0]);
-    set_nonblock(err_fds[0]);
+    if in_fds[1] >= 0 { set_nonblock(in_fds[1]); }
+    if out_fds[0] >= 0 { set_nonblock(out_fds[0]); }
+    if err_fds[0] >= 0 { set_nonblock(err_fds[0]); }
 
     let proc_tok = match unsafe { alloc_handle(s, pid, HANDLE_PROC) } {
         Some(t) => t,
@@ -2391,9 +2609,9 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             return;
         }
     };
-    let in_tok = unsafe { alloc_handle(s, in_fds[1], HANDLE_PIPE) }.unwrap_or(0);
-    let out_tok = unsafe { alloc_handle(s, out_fds[0], HANDLE_PIPE) }.unwrap_or(0);
-    let err_tok = unsafe { alloc_handle(s, err_fds[0], HANDLE_PIPE) }.unwrap_or(0);
+    let in_tok = if in_fds[1] >= 0 { unsafe { alloc_handle(s, in_fds[1], HANDLE_PIPE) }.unwrap_or(0) } else { 0 };
+    let out_tok = if out_fds[0] >= 0 { unsafe { alloc_handle(s, out_fds[0], HANDLE_PIPE) }.unwrap_or(0) } else { 0 };
+    let err_tok = if err_fds[0] >= 0 { unsafe { alloc_handle(s, err_fds[0], HANDLE_PIPE) }.unwrap_or(0) } else { 0 };
 
     let pso = ov as *mut ProcessSpawnOverlapped;
     unsafe {
@@ -2461,6 +2679,18 @@ extern "C" fn abi_signal_wait(ov: *mut Overlapped, signum: u32) {
         return;
     }
     let s = unsafe { state_ptr() };
+    // Cancel/replace any existing waiter for the same signal number.
+    let mut wi = 0usize;
+    while wi < MAX_OPS {
+        if unsafe { (*s).ops[wi].used != 0 && (*s).ops[wi].kind == OP_SIGNAL_WAIT && (*s).ops[wi].arg_u32 == signum } {
+            let prev_ov = unsafe { (*s).ops[wi].guest_ov };
+            unsafe {
+                free_op(s, wi);
+                complete_inline(prev_ov, ERROR_CANCELED, 0, 0);
+            }
+        }
+        wi = wi.wrapping_add(1);
+    }
     unsafe {
         (*s).signal_mask |= 1u64 << (signum - 1);
         let mask = (*s).signal_mask;
@@ -2576,10 +2806,19 @@ extern "C" fn abi_fd_isatty(fd: u32) -> u32 {
     if res == 0 { 1 } else { 0 }
 }
 
-extern "C" fn abi_unsup_ov_2p(ov: *mut Overlapped, _: *const u8, _: usize, _: *const u8, _: usize) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+extern "C" fn abi_system_info_wait(ov: *mut Overlapped) {
+    let s = unsafe { state_ptr() };
+    if let Some(op_idx) = unsafe { alloc_op(s) } {
+        unsafe {
+            (*s).ops[op_idx].kind = OP_SYSTEM_INFO_WAIT;
+            (*s).ops[op_idx].guest_ov = ov;
+        }
+    } else {
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+    }
 }
-extern "C" fn abi_unsup_ov(ov: *mut Overlapped) {
+
+extern "C" fn abi_unsup_ov_2p(ov: *mut Overlapped, _: *const u8, _: usize, _: *const u8, _: usize) {
     unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
 }
 
@@ -2594,6 +2833,7 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
     let mut has_min_wait = false;
     let mut min_wait_ns: u64 = 0;
     let mut fired_any = false;
+    let mut added_signal_fd = false;
 
     let mut i = 0usize;
     while i < MAX_OPS {
@@ -2683,14 +2923,15 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                 }
             } else if kind == OP_SIGNAL_WAIT {
                 let sfd = unsafe { (*s).signal_fd };
-                if sfd >= 0 {
+                if sfd >= 0 && !added_signal_fd {
                     unsafe {
                         (*pfds.add(pfd_count)).fd = sfd;
                         (*pfds.add(pfd_count)).events = POLLIN;
                         (*pfds.add(pfd_count)).revents = 0;
-                        *pfd_op_idx.add(pfd_count) = i;
+                        *pfd_op_idx.add(pfd_count) = usize::MAX;
                     }
                     pfd_count = pfd_count.wrapping_add(1);
+                    added_signal_fd = true;
                 }
             }
         }
@@ -2726,6 +2967,34 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
             let rev = unsafe { (*pfds.add(pi)).revents };
             if (rev & (POLLIN | POLLOUT | POLLERR | POLLHUP)) != 0 {
                 let oi = unsafe { *pfd_op_idx.add(pi) };
+                if oi == usize::MAX {
+                    // Drain signalfd and dispatch each received signal to its matching waiter.
+                    let sfd = unsafe { (*s).signal_fd };
+                    loop {
+                        let mut sinfo = [0u8; 128];
+                        let sr = unsafe {
+                            __srk_host_syscall3(NR_READ, sfd as u64, sinfo.as_mut_ptr() as usize as u64, 128)
+                        };
+                        if sr < 4 {
+                            break;
+                        }
+                        let got_sig = unsafe { *(sinfo.as_ptr() as *const u32) };
+                        let mut si = 0usize;
+                        while si < MAX_OPS {
+                            if unsafe { (*s).ops[si].used != 0 && (*s).ops[si].kind == OP_SIGNAL_WAIT && (*s).ops[si].arg_u32 == got_sig } {
+                                let gov = unsafe { (*s).ops[si].guest_ov };
+                                unsafe {
+                                    free_op(s, si);
+                                    complete_inline(gov, 0, 0, 0);
+                                }
+                                break;
+                            }
+                            si = si.wrapping_add(1);
+                        }
+                    }
+                    pi = pi.wrapping_add(1);
+                    continue;
+                }
                 if unsafe { (*s).ops[oi].used } != 0 {
                     let kind = unsafe { (*s).ops[oi].kind };
                     let fd = unsafe { (*s).ops[oi].fd };
@@ -2736,15 +3005,21 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                     if kind == OP_READ_FD || kind == OP_WRITE_FD {
                         let io_res = if kind == OP_READ_FD {
                             unsafe { __srk_host_syscall3(NR_READ, fd as u64, buf as usize as u64, len as u64) }
+                        } else if arg_u32 != 0 {
+                            unsafe { __srk_host_syscall6(NR_SENDTO, fd as u64, buf as usize as u64, len as u64, MSG_NOSIGNAL, 0, 0) }
                         } else {
                             unsafe { __srk_host_syscall3(NR_WRITE, fd as u64, buf as usize as u64, len as u64) }
                         };
-                        unsafe { free_op(s, oi); }
                         let e = sys_errno(io_res);
-                        if e != 0 {
-                            unsafe { complete_inline(gov, map_linux_errno(e), 0, 0); }
+                        if e == 11 {
+                            // Spurious wakeup / EAGAIN: keep pending.
                         } else {
-                            unsafe { complete_inline(gov, 0, 0, io_res as u64); }
+                            unsafe { free_op(s, oi); }
+                            if e != 0 {
+                                unsafe { complete_inline(gov, map_linux_errno(e), 0, 0); }
+                            } else {
+                                unsafe { complete_inline(gov, 0, 0, io_res as u64); }
+                            }
                         }
                     } else if kind == OP_ACCEPT {
                         let ares = unsafe {
@@ -2819,10 +3094,12 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         let rn = unsafe {
                             __srk_host_syscall3(NR_READ, fd as u64, raw.as_mut_ptr() as usize as u64, 4096)
                         };
-                        unsafe {
-                            let _ = __srk_host_syscall1(NR_CLOSE, fd as u64);
-                            free_op(s, oi);
+                        let re = sys_errno(rn);
+                        if re == 11 {
+                            pi = pi.wrapping_add(1);
+                            continue;
                         }
+                        unsafe { free_op(s, oi); }
                         if rn <= 0 || len < 16 {
                             unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
                         } else {
@@ -2854,7 +3131,7 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                 while plen < nfield && unsafe { *name_ptr.add(plen) } != 0 {
                                     plen = plen.wrapping_add(1);
                                 }
-                                let need = 16usize.wrapping_add(plen);
+                                let need = (16usize.wrapping_add(plen).wrapping_add(3)) & !3usize;
                                 if out_pos.wrapping_add(need) > len {
                                     break;
                                 }
@@ -2866,6 +3143,10 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                     let mut k = 0usize;
                                     while k < plen {
                                         *buf.add(out_pos + 16 + k) = *name_ptr.add(k);
+                                        k = k.wrapping_add(1);
+                                    }
+                                    while 16 + k < need {
+                                        *buf.add(out_pos + 16 + k) = 0;
                                         k = k.wrapping_add(1);
                                     }
                                 }
@@ -2882,21 +3163,6 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                 }
                             } else {
                                 unsafe { complete_inline(gov, 0, 0, out_pos as u64); }
-                            }
-                        }
-                    } else if kind == OP_SIGNAL_WAIT {
-                        let mut sinfo = [0u8; 128];
-                        let sfd = unsafe { (*s).signal_fd };
-                        let sr = unsafe {
-                            __srk_host_syscall3(NR_READ, sfd as u64, sinfo.as_mut_ptr() as usize as u64, 128)
-                        };
-                        if sr >= 4 {
-                            let got_sig = unsafe { *(sinfo.as_ptr() as *const u32) };
-                            if got_sig == arg_u32 {
-                                unsafe {
-                                    free_op(s, oi);
-                                    complete_inline(gov, 0, 0, 0);
-                                }
                             }
                         }
                     }
@@ -2939,6 +3205,7 @@ pub extern "C" fn unix_platform_entry() -> i32 {
         while i < MAX_HANDLES {
             (*s).handles[i].used = 0;
             (*s).handles[i].fd = -1;
+            (*s).handles[i].watch_fd = -1;
             i = i.wrapping_add(1);
         }
         i = 0;
@@ -3016,7 +3283,7 @@ pub extern "C" fn unix_platform_entry() -> i32 {
             tty_get_size: abi_tty_get_size,
             tty_set_size: abi_tty_set_size,
             fd_isatty: abi_fd_isatty,
-            system_info_wait: abi_unsup_ov,
+            system_info_wait: abi_system_info_wait,
             watch_read: abi_watch_read,
             node_bytes: host.node_bytes,
             node_len: host.node_len,
