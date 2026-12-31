@@ -884,3 +884,145 @@ pub extern "C" fn pal_entry(out_origin: *mut u64) -> u64 {
         VirtualFree(page2, 0, 0x8000);
     }
 }
+
+#[test]
+fn compiles_and_executes_narrow_casts_slice_indexing_and_stack_args() {
+    let test_dir = TestDir::new();
+    let (compiler, compiler_dir) = rustc_toolchain();
+    let backend = build_backend(&test_dir.path().join("backend-target"));
+    let src = test_dir.path().join("regress_probe.rs");
+    fs::write(
+        &src,
+        r#"#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    loop {}
+}
+
+#[inline(never)]
+extern "C" fn sum10(
+    a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+    a5: u64, a6: u64, a7: u64, a8: u64, a9: u64,
+) -> u64 {
+    a0 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6 + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10
+}
+
+#[inline(never)]
+fn slice_hash(s: &[u8]) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i = 0usize;
+    while i < s.len() {
+        acc = acc.wrapping_add(s[i] as u64);
+        i += 1;
+    }
+    // Also exercise ConstantIndex on a slice parameter.
+    acc.wrapping_add(s[0] as u64).wrapping_add(s[s.len() - 1] as u64)
+}
+
+#[inline(never)]
+fn narrow_casts(val: u32) -> u64 {
+    let b0 = (val >> 24) as u8;
+    let b1 = (val >> 16) as u8;
+    let b2 = (val >> 8) as u8;
+    let b3 = val as u8;
+    let hi1 = (b1 >> 4) as u64;
+    let hi2 = (b2 >> 4) as u64;
+    let hi3 = (b3 >> 4) as u64;
+    let s8 = (0x1FFu32 as i8) as i64; // -1
+    let u16v = (0x1234_5678u32 as u16) as u64; // 0x5678
+    let s16 = (0x1_FFFEu32 as i16) as i64; // -2
+    ((b0 as u64) << 16)
+        .wrapping_add(hi1 * 100 + hi2 * 10 + hi3)
+        .wrapping_add(u16v)
+        .wrapping_add((s8 + s16) as u64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pal_entry(out: *mut u64) -> u64 {
+    let s10 = sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    let sh = slice_hash(b"val");
+    let nc = narrow_casts(0x5453_5552);
+    unsafe {
+        *out.add(0) = s10;
+        *out.add(1) = sh;
+        *out.add(2) = nc;
+    }
+    s10.wrapping_add(sh).wrapping_add(nc)
+}
+"#,
+    )
+    .expect("write regress_probe.rs");
+
+    // Compile for AArch64, x86_64-win64 (>4 args), and x86_64-sysv (>6 args).
+    for (suffix, target_arg) in [
+        ("aarch64", "--emit-flat-pic=aarch64"),
+        ("x64_win64", "--emit-flat-pic=x86_64-win64"),
+        ("x64_sysv", "--emit-flat-pic=x86_64-sysv"),
+    ] {
+        let out_blob = test_dir.path().join(format!("regress_{suffix}.bin"));
+        let output = Command::new(&compiler)
+            .current_dir(&compiler_dir)
+            .arg("--edition=2024")
+            .arg("--crate-type=cdylib")
+            .arg("--crate-name=regress_probe")
+            .arg("--target=aarch64-pc-windows-gnullvm")
+            .arg("-C")
+            .arg("opt-level=1")
+            .arg("-C")
+            .arg("panic=abort")
+            .arg("-C")
+            .arg(format!("llvm-args={target_arg}"))
+            .arg(format!("-Zcodegen-backend={}", backend.display()))
+            .arg("-o")
+            .arg(&out_blob)
+            .arg(&src)
+            .output()
+            .expect("run rustc for regression probe");
+        assert!(
+            output.status.success(),
+            "flat-PIC rustc ({target_arg}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let blob = fs::read(&out_blob).expect("read regression blob");
+        assert!(blob.len() >= 32, "blob for {target_arg} too small: {}", blob.len());
+
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        if suffix == "aarch64" {
+            unsafe {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+                    fn VirtualProtect(addr: *mut u8, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+                    fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+                    fn FlushInstructionCache(proc: *mut u8, base: *const u8, size: usize) -> i32;
+                    fn GetCurrentProcess() -> *mut u8;
+                }
+                let page_sz = (blob.len() + 4095) & !4095;
+                let page = VirtualAlloc(std::ptr::null_mut(), page_sz, 0x3000, 0x04);
+                assert!(!page.is_null());
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), page, blob.len());
+                let mut old_prot = 0u32;
+                assert_ne!(VirtualProtect(page, page_sz, 0x20, &mut old_prot), 0);
+                FlushInstructionCache(GetCurrentProcess(), page, blob.len());
+
+                let entry: extern "C" fn(*mut u64) -> u64 = std::mem::transmute(page);
+                let mut parts = [0u64; 3];
+                let got = entry(parts.as_mut_ptr());
+                // sum10(1..=10) = 1+4+9+16+25+36+49+64+81+100 = 385
+                // slice_hash("val") = (118+97+108) + 118 + 108 = 549
+                // narrow_casts(0x54535552): (0x54 << 16) + (5*100 + 5*10 + 5) + 0x5678 + (-3i64 as u64)
+                let exp_nc = ((0x54u64 << 16) + 555 + 0x5678).wrapping_sub(3);
+                assert_eq!(parts[0], 385, "sum10 mismatch (parts={parts:?})");
+                assert_eq!(parts[1], 549, "slice_hash mismatch (parts={parts:?})");
+                assert_eq!(parts[2], exp_nc, "narrow_casts mismatch (parts={parts:?})");
+                let expected = 385u64.wrapping_add(549).wrapping_add(exp_nc);
+                assert_eq!(got, expected);
+
+                VirtualFree(page, 0, 0x8000);
+            }
+        }
+    }
+}

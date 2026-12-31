@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -170,4 +171,66 @@ func buildRustZstdWasm(nextDir, outDir string, verbose bool) (string, error) {
 	srcPath := filepath.Join(nextDir, "zig-out", "node", "zstd-rust.wasm")
 	outPath := filepath.Join(outDir, "zstd.wasm")
 	return stageZigArtifact(srcPath, outPath, 0o644)
+}
+
+func rustcCodegenSrkLibName() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "rustc_codegen_srk.dll"
+	case "darwin":
+		return "librustc_codegen_srk.dylib"
+	default:
+		return "librustc_codegen_srk.so"
+	}
+}
+
+func ensureRustcCodegenSrk(repoRoot, nextDir string, verbose bool) error {
+	cgDir := filepath.Join(repoRoot, "rustc_codegen_srk")
+	libPath := filepath.Join(cgDir, "target", "release", rustcCodegenSrkLibName())
+	needBuild := false
+	libInfo, err := os.Stat(libPath)
+	if err != nil {
+		needBuild = true
+	} else {
+		libMod := libInfo.ModTime()
+		watchPaths := []string{
+			filepath.Join(cgDir, "Cargo.toml"),
+			filepath.Join(cgDir, "build.rs"),
+			filepath.Join(nextDir, "hourglass", "jit", "compile.zig"),
+			filepath.Join(nextDir, "hourglass", "jit", "regalloc.zig"),
+			filepath.Join(nextDir, "hourglass", "backend", "aarch64.zig"),
+			filepath.Join(nextDir, "hourglass", "backend", "x86_64.zig"),
+			filepath.Join(nextDir, "hourglass", "backend", "srk_aot.zig"),
+		}
+		if entries, rerr := os.ReadDir(filepath.Join(cgDir, "src")); rerr == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					watchPaths = append(watchPaths, filepath.Join(cgDir, "src", e.Name()))
+				}
+			}
+		}
+		for _, wp := range watchPaths {
+			if wi, serr := os.Stat(wp); serr == nil && wi.ModTime().After(libMod) {
+				needBuild = true
+				break
+			}
+		}
+	}
+	if !needBuild {
+		return nil
+	}
+	cmd := exec.Command("cargo", "build", "--release")
+	cmd.Dir = cgDir
+	if verbose {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("cargo build --release in rustc_codegen_srk: %w", err)
+		}
+		return nil
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("cargo build --release in rustc_codegen_srk: %w\n%s", err, string(out))
+	}
+	return nil
 }

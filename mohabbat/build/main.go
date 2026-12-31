@@ -323,6 +323,12 @@ func Build(opts Options) (string, error) {
 			return
 		}
 		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
+		if zigErr == nil && (opts.RustPals || (opts.RustBrot && !runnerMode)) {
+			if err := ensureRustcCodegenSrk(repoRoot, nextDir, verbose); err != nil {
+				rustPalsErr = err
+				return
+			}
+		}
 		if zigErr == nil && opts.RustPals {
 			rustPalsErr = runZigBuild(nextDir, "rust-pals", zwasmRootPath, verbose)
 		}
