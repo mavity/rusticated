@@ -78,9 +78,12 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const FILE_TYPE_DISK: u32 = 1;
 const AF_INET6: i32 = 23;
+const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+const PIPE_ACCESS_INBOUND_OV: u32 = 0x0000_0001 | FILE_FLAG_OVERLAPPED;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x1;
 const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x2;
@@ -90,7 +93,7 @@ const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 
 const MAX_HANDLES: usize = 256;
-const MAX_OPS: usize = 256;
+const MAX_OPS: usize = 192;
 const OP_NONE: u8 = 0;
 const OP_TIMER: u8 = 1;
 const OP_WATCH: u8 = 2;
@@ -104,13 +107,14 @@ const OP_SIGNAL_WAIT: u8 = 9;
 const OP_SYSTEM_INFO_WAIT: u8 = 10;
 const OP_STDIN_READ: u8 = 11;
 const OP_ASYNC_WORKER: u8 = 12;
+const OP_IOCP_READ: u8 = 13;
+const OP_IOCP_WRITE: u8 = 14;
+const OP_IOCP_WATCH: u8 = 15;
 
 const WORK_NONE: u8 = 0;
 const WORK_PATH_OPEN: u8 = 1;
 const WORK_PATH_STAT: u8 = 2;
 const WORK_DIR_READ: u8 = 3;
-const WORK_FILE_READ: u8 = 4;
-const WORK_FILE_WRITE: u8 = 5;
 
 const WORKER_THREADS: usize = 4;
 const WORK_Q_CAP: usize = 256;
@@ -121,7 +125,6 @@ const WSAEINPROGRESS: i32 = 10036;
 const WSAEISCONN: i32 = 10056;
 
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-const FILE_NOTIFY_ALL: u32 = 0x0013; // FILE_NAME | DIR_NAME | SIZE | LAST_WRITE
 
 const HANDLE_FILE: u8 = 1;
 const HANDLE_DIR: u8 = 2;
@@ -208,6 +211,16 @@ pub type CreatePipeFn = extern "C" fn(*mut Handle, *mut Handle, *mut u8, u32) ->
 pub type GetConsoleModeFn = extern "C" fn(Handle, *mut u32) -> i32;
 pub type CreateIoCompletionPortFn = extern "C" fn(Handle, Handle, usize, u32) -> Handle;
 pub type GetQueuedCompletionStatusFn = extern "C" fn(Handle, *mut u32, *mut usize, *mut *mut u8, u32) -> i32;
+pub type GetQueuedCompletionStatusExFn = extern "C" fn(Handle, *mut OverlappedEntry, u32, *mut u32, u32, i32) -> i32;
+pub type GetOverlappedResultFn = extern "C" fn(Handle, *mut WinOverlapped, *mut u32, i32) -> i32;
+pub type CancelIoExFn = extern "C" fn(Handle, *mut WinOverlapped) -> i32;
+pub type GetFileSizeExFn = extern "C" fn(Handle, *mut i64) -> i32;
+pub type CreateNamedPipeAFn = extern "C" fn(*const u8, u32, u32, u32, u32, u32, u32, *mut u8) -> Handle;
+pub type ReadDirChangesWFn = extern "C" fn(Handle, *mut u8, u32, i32, u32, *mut u32, *mut WinOverlapped, *mut u8) -> i32;
+pub type GetCurrentProcessIdFn = extern "C" fn() -> u32;
+pub type WsaSocketAFn = extern "C" fn(i32, i32, i32, *mut u8, u32, u32) -> usize;
+pub type WsaRecvFn = extern "C" fn(usize, *mut WsaBuf, u32, *mut u32, *mut u32, *mut WinOverlapped, *mut u8) -> i32;
+pub type WsaSendFn = extern "C" fn(usize, *mut WsaBuf, u32, *mut u32, u32, *mut WinOverlapped, *mut u8) -> i32;
 pub type BCryptGenRandomFn = extern "C" fn(Handle, *mut u8, u32, u32) -> i32;
 pub type GetEnvStringsAFn = extern "C" fn() -> *const u8;
 pub type FreeEnvStringsAFn = extern "C" fn(*const u8) -> i32;
@@ -317,12 +330,31 @@ struct ReserveRange {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct WinOverlapped {
     pub internal: usize,
     pub internal_high: usize,
     pub offset: u32,
     pub offset_high: u32,
     pub h_event: Handle,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OverlappedEntry {
+    pub completion_key: usize,
+    pub overlapped: *mut WinOverlapped,
+    pub internal: usize,
+    pub bytes_transferred: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaBuf {
+    pub len: u32,
+    pub _pad: u32,
+    pub buf: *mut u8,
 }
 
 #[repr(C)]
@@ -464,19 +496,24 @@ struct HandleEntry {
     raw: Handle,
     find_h: Handle,
     aux: Handle,
+    watch_h: Handle,
     pty_tok: u64,
+    seq_pos: u64,
     used: u8,
     kind: u8,
+    is_overlapped: u8,
+    append_mode: u8,
     dir_done: u8,
     dir_has_pending: u8,
     dir_pending_kind: u8,
     dir_pending_len: u8,
-    _pad: [u8; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PendingOp {
+    win_ov: WinOverlapped,
+    wsa_buf: WsaBuf,
     guest_ov: *mut Overlapped,
     buf: *mut u8,
     len: usize,
@@ -485,15 +522,19 @@ struct PendingOp {
     handle: Handle,
     wait_reg: Handle,
     deadline_ms: u64,
+    handle_tok: u64,
+    file_offset: u64,
     arg_u32: u32,
+    wsa_flags: u32,
     worker_err: u32,
     worker_canceled: u32,
-    _pad0: u32,
     worker_result: u64,
     kind: u8,
     work_kind: u8,
+    advance_seq: u8,
+    append_write: u8,
     used: u8,
-    _pad: [u8; 5],
+    _pad: [u8; 3],
 }
 
 #[repr(C)]
@@ -596,6 +637,19 @@ struct PalState {
     p_release_sem: *const u8,
     p_acquire_srw: *const u8,
     p_release_srw: *const u8,
+    p_create_iocp: *const u8,
+    p_get_queued_ex: *const u8,
+    p_get_ov_res: *const u8,
+    p_cancel_io_ex: *const u8,
+    p_get_file_size_ex: *const u8,
+    p_create_named_pipe_a: *const u8,
+    p_read_dir_changes_w: *const u8,
+    p_get_cur_pid: *const u8,
+    p_wsa_socket_a: *const u8,
+    p_wsa_recv: *const u8,
+    p_wsa_send: *const u8,
+    pipe_seq: u32,
+    _pad_pseq: u32,
     work_sem: Handle,
     work_lock: usize,
     work_q_head: usize,
@@ -979,8 +1033,12 @@ unsafe fn alloc_handle(s: *mut PalState, raw: Handle, kind: u8) -> Option<u64> {
             h.raw = raw;
             h.find_h = ptr::null_mut();
             h.aux = ptr::null_mut();
+            h.watch_h = ptr::null_mut();
             h.pty_tok = 0;
+            h.seq_pos = 0;
             h.kind = kind;
+            h.is_overlapped = 0;
+            h.append_mode = 0;
             h.dir_done = 0;
             h.dir_has_pending = 0;
             h.dir_pending_kind = 0;
@@ -1026,6 +1084,10 @@ unsafe fn alloc_op(s: *mut PalState) -> Option<usize> {
     while i < MAX_OPS {
         if unsafe { (*s).ops[i].used } == 0 {
             unsafe {
+                (*s).ops[i].win_ov = WinOverlapped {
+                    internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ptr::null_mut(),
+                };
+                (*s).ops[i].wsa_buf = WsaBuf { len: 0, _pad: 0, buf: ptr::null_mut() };
                 (*s).ops[i].used = 1;
                 (*s).ops[i].kind = OP_NONE;
                 (*s).ops[i].guest_ov = ptr::null_mut();
@@ -1036,11 +1098,16 @@ unsafe fn alloc_op(s: *mut PalState) -> Option<usize> {
                 (*s).ops[i].handle = ptr::null_mut();
                 (*s).ops[i].wait_reg = ptr::null_mut();
                 (*s).ops[i].deadline_ms = 0;
+                (*s).ops[i].handle_tok = 0;
+                (*s).ops[i].file_offset = 0;
                 (*s).ops[i].arg_u32 = 0;
+                (*s).ops[i].wsa_flags = 0;
                 (*s).ops[i].worker_err = 0;
                 (*s).ops[i].worker_canceled = 0;
                 (*s).ops[i].worker_result = 0;
                 (*s).ops[i].work_kind = WORK_NONE;
+                (*s).ops[i].advance_seq = 0;
+                (*s).ops[i].append_write = 0;
                 (*s).pending_count = (*s).pending_count.wrapping_add(1);
             }
             return Some(i);
@@ -1348,6 +1415,21 @@ extern "C" fn abi_cancel(ov: *mut Overlapped) {
                     complete_inline(ov, ERROR_CANCELED, 0, 0);
                 }
                 return;
+            } else if kind == OP_IOCP_READ || kind == OP_IOCP_WRITE || kind == OP_IOCP_WATCH {
+                unsafe {
+                    ptr::write_volatile(&raw mut (*s).ops[i].worker_canceled, 1);
+                    (*s).ops[i].guest_ov = ptr::null_mut();
+                    if (*s).pending_count > 0 {
+                        (*s).pending_count = (*s).pending_count.wrapping_sub(1);
+                    }
+                    let cie_raw = (*s).p_cancel_io_ex;
+                    if !cie_raw.is_null() && !h.is_null() {
+                        let cie: CancelIoExFn = core::mem::transmute(cie_raw);
+                        let _ = cie(h, &raw mut (*s).ops[i].win_ov);
+                    }
+                    complete_inline(ov, ERROR_CANCELED, 0, 0);
+                }
+                return;
             }
             unsafe {
                 free_op(s, i);
@@ -1460,6 +1542,75 @@ unsafe fn submit_fs_work(s: *mut PalState, op_idx: usize) -> bool {
     pushed
 }
 
+unsafe fn bind_handle_iocp(s: *mut PalState, h: Handle) -> bool {
+    let ci_raw = unsafe { (*s).p_create_iocp };
+    let iocp = unsafe { (*s).iocp };
+    if ci_raw.is_null() || iocp.is_null() || h.is_null() || (h as usize) == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let ci: CreateIoCompletionPortFn = unsafe { core::mem::transmute(ci_raw) };
+    !ci(h, iocp, 0, 0).is_null()
+}
+
+unsafe fn create_overlapped_pipe(
+    s: *mut PalState,
+    sa_read: *mut u8,
+    sa_write: *mut u8,
+    ov_read: bool,
+    ov_write: bool,
+) -> Option<(Handle, Handle)> {
+    let cnp_raw = unsafe { (*s).p_create_named_pipe_a };
+    let cf_raw = unsafe { (*s).p_create_file_a };
+    let ch_raw = unsafe { (*s).p_close_handle };
+    if cnp_raw.is_null() || cf_raw.is_null() {
+        return None;
+    }
+    let pid = if !unsafe { (*s).p_get_cur_pid }.is_null() {
+        let gp: GetCurrentProcessIdFn = unsafe { core::mem::transmute((*s).p_get_cur_pid) };
+        gp()
+    } else {
+        1
+    };
+    let seq = unsafe {
+        (*s).pipe_seq = (*s).pipe_seq.wrapping_add(1);
+        (*s).pipe_seq
+    };
+    // Format `\\.\pipe\mohabbat-r-<pid>-<seq>`
+    let mut name = [0u8; 64];
+    let pfx = b"\\\\.\\pipe\\mohabbat-r-";
+    let mut pos = 0usize;
+    while pos < pfx.len() { name[pos] = pfx[pos]; pos += 1; }
+    let mut v = pid;
+    let mut tmp = [0u8; 12];
+    let mut n = 0usize;
+    if v == 0 { tmp[0] = b'0'; n = 1; } else { while v > 0 { tmp[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; } }
+    while n > 0 { n -= 1; name[pos] = tmp[n]; pos += 1; }
+    name[pos] = b'-'; pos += 1;
+    v = seq;
+    n = 0;
+    if v == 0 { tmp[0] = b'0'; n = 1; } else { while v > 0 { tmp[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; } }
+    while n > 0 { n -= 1; name[pos] = tmp[n]; pos += 1; }
+    name[pos] = 0;
+
+    let cnp: CreateNamedPipeAFn = unsafe { core::mem::transmute(cnp_raw) };
+    let cf: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
+    let open_mode = if ov_read { PIPE_ACCESS_INBOUND_OV } else { 0x0000_0001 };
+    let r_h = cnp(name.as_ptr(), open_mode, 0, 1, 65536, 65536, 0, sa_read);
+    if (r_h as usize) == INVALID_HANDLE_VALUE || r_h.is_null() {
+        return None;
+    }
+    let w_flags = if ov_write { FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED } else { FILE_ATTRIBUTE_NORMAL };
+    let w_h = cf(name.as_ptr(), GENERIC_WRITE, 0, sa_write, OPEN_EXISTING, w_flags, ptr::null_mut());
+    if (w_h as usize) == INVALID_HANDLE_VALUE || w_h.is_null() {
+        if !ch_raw.is_null() {
+            let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+            let _ = ch(r_h);
+        }
+        return None;
+    }
+    Some((r_h, w_h))
+}
+
 unsafe fn exec_fs_work_item(s: *mut PalState, op_idx: usize) {
     let wk = unsafe { (*s).ops[op_idx].work_kind };
     let mut err: u32 = 0;
@@ -1482,22 +1633,19 @@ unsafe fn exec_fs_work_item(s: *mut PalState, op_idx: usize) {
             let is_trunc = (flags & OPEN_FLAG_TRUNC) != 0;
             let is_dir = (flags & OPEN_FLAG_DIRECTORY) != 0;
             let disp = if is_create && is_excl { CREATE_NEW } else if is_create && is_trunc { CREATE_ALWAYS } else if is_create { OPEN_ALWAYS } else if is_trunc { TRUNCATE_EXISTING } else { OPEN_EXISTING };
-            let attrs = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_ATTRIBUTE_NORMAL };
+            let attrs = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED };
             let cf: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
             let h = cf(cbuf.as_ptr(), access, FILE_SHARE_ALL, ptr::null_mut(), disp, attrs, ptr::null_mut());
             if (h as usize) == INVALID_HANDLE_VALUE {
                 err = unsafe { last_err(s) };
             } else {
-                if (flags & OPEN_FLAG_APPEND) != 0 {
-                    let sp_raw = unsafe { (*s).p_set_file_ptr_ex };
-                    if !sp_raw.is_null() {
-                        let sp: SetFilePointerExFn = unsafe { core::mem::transmute(sp_raw) };
-                        let mut end_pos: i64 = 0;
-                        let _ = sp(h, 0, &raw mut end_pos, 2);
-                    }
+                let mut ov_flag: u64 = 0;
+                if !is_dir && unsafe { bind_handle_iocp(s, h) } {
+                    ov_flag = 1 << 8;
                 }
+                let app_flag: u64 = if (flags & OPEN_FLAG_APPEND) != 0 { 1 << 9 } else { 0 };
                 unsafe { (*s).ops[op_idx].handle = h; }
-                res = if is_dir { HANDLE_DIR as u64 } else { HANDLE_FILE as u64 };
+                res = (if is_dir { HANDLE_DIR as u64 } else { HANDLE_FILE as u64 }) | ov_flag | app_flag;
             }
         }
     } else if wk == WORK_PATH_STAT {
@@ -1547,56 +1695,6 @@ unsafe fn exec_fs_work_item(s: *mut PalState, op_idx: usize) {
                     (*st_out).blocks = (size.wrapping_add(511) / 512) as i64;
                     (*st_out).valid_mask = 0x1f;
                 }
-            }
-        }
-    } else if wk == WORK_FILE_READ {
-        let rf_raw = unsafe { (*s).p_read_file };
-        if rf_raw.is_null() {
-            err = ERROR_IO;
-        } else {
-            let h = unsafe { (*s).ops[op_idx].handle };
-            let buf = unsafe { (*s).ops[op_idx].buf };
-            let len = unsafe { (*s).ops[op_idx].len };
-            let is_pos = unsafe { (*s).ops[op_idx].arg_u32 } != 0;
-            let pos_off = unsafe { (*s).ops[op_idx].deadline_ms };
-            let mut wov = WinOverlapped {
-                internal: 0, internal_high: 0,
-                offset: if is_pos { pos_off as u32 } else { 0 },
-                offset_high: if is_pos { (pos_off >> 32) as u32 } else { 0 },
-                h_event: ptr::null_mut(),
-            };
-            let ov_ptr = if is_pos { (&raw mut wov) as *mut u8 } else { ptr::null_mut() };
-            let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
-            let mut read_n: u32 = 0;
-            if rf(h, buf, len as u32, &raw mut read_n, ov_ptr) != 0 {
-                res = read_n as u64;
-            } else {
-                err = unsafe { last_err(s) };
-            }
-        }
-    } else if wk == WORK_FILE_WRITE {
-        let wf_raw = unsafe { (*s).p_write_file };
-        if wf_raw.is_null() {
-            err = ERROR_IO;
-        } else {
-            let h = unsafe { (*s).ops[op_idx].handle };
-            let buf = unsafe { (*s).ops[op_idx].buf } as *const u8;
-            let len = unsafe { (*s).ops[op_idx].len };
-            let is_pos = unsafe { (*s).ops[op_idx].arg_u32 } != 0;
-            let pos_off = unsafe { (*s).ops[op_idx].deadline_ms };
-            let mut wov = WinOverlapped {
-                internal: 0, internal_high: 0,
-                offset: if is_pos { pos_off as u32 } else { 0 },
-                offset_high: if is_pos { (pos_off >> 32) as u32 } else { 0 },
-                h_event: ptr::null_mut(),
-            };
-            let ov_ptr = if is_pos { (&raw mut wov) as *mut u8 } else { ptr::null_mut() };
-            let wf: WriteFileFn = unsafe { core::mem::transmute(wf_raw) };
-            let mut written: u32 = 0;
-            if wf(h, buf, len as u32, &raw mut written, ov_ptr) != 0 {
-                res = written as u64;
-            } else {
-                err = unsafe { last_err(s) };
             }
         }
     } else if wk == WORK_DIR_READ {
@@ -1864,86 +1962,190 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         }
     }
     if handle >= 3 {
-        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
-            let kind = unsafe { (*s).handles[idx].kind };
-            if kind == HANDLE_SOCKET {
-                let rv_raw = unsafe { (*s).p_recv };
-                if rv_raw.is_null() {
-                    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-                    return;
-                }
-                let rv: RecvFn = unsafe { core::mem::transmute(rv_raw) };
-                let sock = unsafe { (*s).handles[idx].raw } as usize;
-                let n = rv(sock, buf, len as i32, 0);
-                if n < 0 {
-                    let we = unsafe { wsa_last_err(s) };
-                    if we == WSAEWOULDBLOCK {
-                        if let Some(op_idx) = unsafe { alloc_op(s) } {
-                            unsafe {
-                                (*s).ops[op_idx].kind = OP_SOCK_READ;
-                                (*s).ops[op_idx].guest_ov = ov;
-                                (*s).ops[op_idx].handle = sock as Handle;
-                                (*s).ops[op_idx].buf = buf;
-                                (*s).ops[op_idx].len = len;
-                            }
-                            return;
-                        }
+        let idx = match unsafe { find_handle_idx(s, handle) } {
+            Some(i) => i,
+            None => {
+                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+                return;
+            }
+        };
+        let kind = unsafe { (*s).handles[idx].kind };
+        let is_ov = unsafe { (*s).handles[idx].is_overlapped } != 0;
+        if kind == HANDLE_SOCKET {
+            let sock = unsafe { (*s).handles[idx].raw } as usize;
+            let wr_raw = unsafe { (*s).p_wsa_recv };
+            if is_ov && !wr_raw.is_null() {
+                let op_idx = match unsafe { alloc_op(s) } {
+                    Some(i) => i,
+                    None => {
                         unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
                         return;
                     }
-                    unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
-                } else {
-                    unsafe { complete_inline(ov, 0, 0, n as u64); }
+                };
+                unsafe {
+                    (*s).ops[op_idx].kind = OP_IOCP_READ;
+                    (*s).ops[op_idx].guest_ov = ov;
+                    (*s).ops[op_idx].handle = sock as Handle;
+                    (*s).ops[op_idx].handle_tok = handle;
+                    (*s).ops[op_idx].buf = buf;
+                    (*s).ops[op_idx].len = len;
+                    (*s).ops[op_idx].wsa_buf = WsaBuf { len: len as u32, _pad: 0, buf };
+                    (*s).ops[op_idx].wsa_flags = 0;
+                }
+                let wr: WsaRecvFn = unsafe { core::mem::transmute(wr_raw) };
+                let rc = wr(
+                    sock,
+                    unsafe { &raw mut (*s).ops[op_idx].wsa_buf },
+                    1,
+                    ptr::null_mut(),
+                    unsafe { &raw mut (*s).ops[op_idx].wsa_flags },
+                    unsafe { &raw mut (*s).ops[op_idx].win_ov },
+                    ptr::null_mut(),
+                );
+                if rc == 0 || unsafe { wsa_last_err(s) } == 997 {
+                    return; // IOCP will deliver completion
+                }
+                let we = unsafe { wsa_last_err(s) };
+                unsafe {
+                    free_op(s, op_idx);
+                    complete_inline(ov, if we > 0 { map_win32_error(we as u32) } else { ERROR_IO }, 0, 0);
                 }
                 return;
             }
-            if kind == HANDLE_PIPE || kind == HANDLE_PTY {
-                let pnp_raw = unsafe { (*s).p_peek_named_pipe };
-                let rf_raw = unsafe { (*s).p_read_file };
-                if !pnp_raw.is_null() && !rf_raw.is_null() {
-                    let pnp: PeekNamedPipeFn = unsafe { core::mem::transmute(pnp_raw) };
-                    let h = unsafe { (*s).handles[idx].raw };
-                    let mut avail: u32 = 0;
-                    if pnp(h, ptr::null_mut(), 0, ptr::null_mut(), &raw mut avail, ptr::null_mut()) == 0 {
-                        let gle_raw = unsafe { (*s).p_get_last_error };
-                        let raw_err = if !gle_raw.is_null() {
-                            let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
-                            gle()
-                        } else {
-                            0
-                        };
-                        if raw_err == 109 || raw_err == 233 {
-                            // ERROR_BROKEN_PIPE / ERROR_PIPE_NOT_CONNECTED -> clean EOF
-                            unsafe { complete_inline(ov, 0, 0, 0); }
-                        } else {
-                            unsafe { complete_inline(ov, map_win32_error(raw_err), 0, 0); }
+            let rv_raw = unsafe { (*s).p_recv };
+            if rv_raw.is_null() {
+                unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+                return;
+            }
+            let rv: RecvFn = unsafe { core::mem::transmute(rv_raw) };
+            let n = rv(sock, buf, len as i32, 0);
+            if n < 0 {
+                let we = unsafe { wsa_last_err(s) };
+                if we == WSAEWOULDBLOCK {
+                    if let Some(op_idx) = unsafe { alloc_op(s) } {
+                        unsafe {
+                            (*s).ops[op_idx].kind = OP_SOCK_READ;
+                            (*s).ops[op_idx].guest_ov = ov;
+                            (*s).ops[op_idx].handle = sock as Handle;
+                            (*s).ops[op_idx].buf = buf;
+                            (*s).ops[op_idx].len = len;
                         }
                         return;
                     }
-                    if avail == 0 {
-                        if let Some(op_idx) = unsafe { alloc_op(s) } {
-                            unsafe {
-                                (*s).ops[op_idx].kind = OP_PIPE_READ;
-                                (*s).ops[op_idx].guest_ov = ov;
-                                (*s).ops[op_idx].handle = h;
-                                (*s).ops[op_idx].buf = buf;
-                                (*s).ops[op_idx].len = len;
-                            }
-                            return;
-                        }
-                        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
-                        return;
-                    }
-                    let to_read = if (avail as usize) < len { avail } else { len as u32 };
-                    let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
-                    let mut read_n: u32 = 0;
-                    if rf(h, buf, to_read, &raw mut read_n, ptr::null_mut()) != 0 {
-                        unsafe { complete_inline(ov, 0, 0, read_n as u64); }
+                    unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                    return;
+                }
+                unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+            } else {
+                unsafe { complete_inline(ov, 0, 0, n as u64); }
+            }
+            return;
+        }
+        let rf_raw = unsafe { (*s).p_read_file };
+        if rf_raw.is_null() {
+            unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+            return;
+        }
+        let h = unsafe { (*s).handles[idx].raw };
+        if is_ov && (kind == HANDLE_FILE || kind == HANDLE_PIPE || kind == HANDLE_PTY) {
+            let is_pos = kind == HANDLE_FILE && (unsafe { (*ov).flags } & READ_FLAG_POSITIONAL) != 0;
+            let file_off: u64 = if kind != HANDLE_FILE {
+                0
+            } else if is_pos {
+                let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
+                if pos_off < 0 {
+                    unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+                    return;
+                }
+                pos_off as u64
+            } else {
+                unsafe { (*s).handles[idx].seq_pos }
+            };
+            let op_idx = match unsafe { alloc_op(s) } {
+                Some(i) => i,
+                None => {
+                    unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                    return;
+                }
+            };
+            unsafe {
+                (*s).ops[op_idx].kind = OP_IOCP_READ;
+                (*s).ops[op_idx].guest_ov = ov;
+                (*s).ops[op_idx].handle = h;
+                (*s).ops[op_idx].handle_tok = handle;
+                (*s).ops[op_idx].buf = buf;
+                (*s).ops[op_idx].len = len;
+                (*s).ops[op_idx].file_offset = file_off;
+                (*s).ops[op_idx].advance_seq = if kind == HANDLE_FILE && !is_pos { 1 } else { 0 };
+                (*s).ops[op_idx].win_ov.offset = file_off as u32;
+                (*s).ops[op_idx].win_ov.offset_high = (file_off >> 32) as u32;
+            }
+            let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
+            let ok = rf(h, buf, len as u32, ptr::null_mut(), unsafe { (&raw mut (*s).ops[op_idx].win_ov) as *mut u8 });
+            if ok != 0 {
+                return; // IOCP will deliver completion
+            }
+            let gle_raw = unsafe { (*s).p_get_last_error };
+            let raw_err = if !gle_raw.is_null() {
+                let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                gle()
+            } else {
+                5
+            };
+            if raw_err == 997 {
+                return; // ERROR_IO_PENDING -> IOCP
+            }
+            unsafe { free_op(s, op_idx); }
+            if raw_err == 38 || raw_err == 109 || raw_err == 232 || raw_err == 233 {
+                unsafe { complete_inline(ov, 0, 0, 0); }
+            } else {
+                unsafe { complete_inline(ov, map_win32_error(raw_err), 0, 0); }
+            }
+            return;
+        }
+        if kind == HANDLE_PIPE || kind == HANDLE_PTY {
+            let pnp_raw = unsafe { (*s).p_peek_named_pipe };
+            if !pnp_raw.is_null() {
+                let pnp: PeekNamedPipeFn = unsafe { core::mem::transmute(pnp_raw) };
+                let mut avail: u32 = 0;
+                if pnp(h, ptr::null_mut(), 0, ptr::null_mut(), &raw mut avail, ptr::null_mut()) == 0 {
+                    let gle_raw = unsafe { (*s).p_get_last_error };
+                    let raw_err = if !gle_raw.is_null() {
+                        let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                        gle()
                     } else {
-                        unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                        0
+                    };
+                    if raw_err == 109 || raw_err == 233 {
+                        unsafe { complete_inline(ov, 0, 0, 0); }
+                    } else {
+                        unsafe { complete_inline(ov, map_win32_error(raw_err), 0, 0); }
                     }
                     return;
                 }
+                if avail == 0 {
+                    if let Some(op_idx) = unsafe { alloc_op(s) } {
+                        unsafe {
+                            (*s).ops[op_idx].kind = OP_PIPE_READ;
+                            (*s).ops[op_idx].guest_ov = ov;
+                            (*s).ops[op_idx].handle = h;
+                            (*s).ops[op_idx].buf = buf;
+                            (*s).ops[op_idx].len = len;
+                        }
+                        return;
+                    }
+                    unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                    return;
+                }
+                let to_read = if (avail as usize) < len { avail } else { len as u32 };
+                let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
+                let mut read_n: u32 = 0;
+                if rf(h, buf, to_read, &raw mut read_n, ptr::null_mut()) != 0 {
+                    unsafe { complete_inline(ov, 0, 0, read_n as u64); }
+                } else {
+                    unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                }
+                return;
             }
         }
     }
@@ -1952,24 +2154,11 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
         return;
     }
-    let h = if handle >= 3 {
-        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
-            if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
-                unsafe { (*s).handles[idx].find_h }
-            } else {
-                unsafe { (*s).handles[idx].raw }
-            }
-        } else {
+    let h = match unsafe { resolve_win_handle(s, handle) } {
+        Some(h) => h,
+        None => {
             unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
             return;
-        }
-    } else {
-        match unsafe { resolve_win_handle(s, handle) } {
-            Some(h) => h,
-            None => {
-                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
-                return;
-            }
         }
     };
     let is_pos = (unsafe { (*ov).flags } & READ_FLAG_POSITIONAL) != 0;
@@ -1981,24 +2170,6 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
     if is_pos && pos_off < 0 {
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
-    }
-    if handle >= 3 {
-        if let Some(op_idx) = unsafe { alloc_op(s) } {
-            unsafe {
-                (*s).ops[op_idx].kind = OP_ASYNC_WORKER;
-                (*s).ops[op_idx].work_kind = WORK_FILE_READ;
-                (*s).ops[op_idx].guest_ov = ov;
-                (*s).ops[op_idx].handle = h;
-                (*s).ops[op_idx].buf = buf;
-                (*s).ops[op_idx].len = len;
-                (*s).ops[op_idx].arg_u32 = if is_pos { 1 } else { 0 };
-                (*s).ops[op_idx].deadline_ms = pos_off as u64;
-            }
-            if unsafe { submit_fs_work(s, op_idx) } {
-                return;
-            }
-            unsafe { free_op(s, op_idx); }
-        }
     }
     let rf: ReadFileFn = unsafe { core::mem::transmute(rf_raw) };
     let mut wov = WinOverlapped {
@@ -2024,38 +2195,154 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
     }
     let s = unsafe { state_ptr() };
     if handle >= 3 {
-        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
-            if unsafe { (*s).handles[idx].kind } == HANDLE_SOCKET {
-                let sn_raw = unsafe { (*s).p_send };
-                if sn_raw.is_null() {
-                    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-                    return;
-                }
-                let sn: SendFn = unsafe { core::mem::transmute(sn_raw) };
-                let sock = unsafe { (*s).handles[idx].raw } as usize;
-                let n = sn(sock, buf, len as i32, 0);
-                if n < 0 {
-                    let we = unsafe { wsa_last_err(s) };
-                    if we == WSAEWOULDBLOCK {
-                        if let Some(op_idx) = unsafe { alloc_op(s) } {
-                            unsafe {
-                                (*s).ops[op_idx].kind = OP_SOCK_WRITE;
-                                (*s).ops[op_idx].guest_ov = ov;
-                                (*s).ops[op_idx].handle = sock as Handle;
-                                (*s).ops[op_idx].buf = buf as *mut u8;
-                                (*s).ops[op_idx].len = len;
-                            }
-                            return;
-                        }
+        let idx = match unsafe { find_handle_idx(s, handle) } {
+            Some(i) => i,
+            None => {
+                unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+                return;
+            }
+        };
+        let kind = unsafe { (*s).handles[idx].kind };
+        let is_ov = unsafe { (*s).handles[idx].is_overlapped } != 0;
+        if kind == HANDLE_SOCKET {
+            let sock = unsafe { (*s).handles[idx].raw } as usize;
+            let ws_raw = unsafe { (*s).p_wsa_send };
+            if is_ov && !ws_raw.is_null() {
+                let op_idx = match unsafe { alloc_op(s) } {
+                    Some(i) => i,
+                    None => {
                         unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
                         return;
                     }
-                    unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
-                } else {
-                    unsafe { complete_inline(ov, 0, 0, n as u64); }
+                };
+                unsafe {
+                    (*s).ops[op_idx].kind = OP_IOCP_WRITE;
+                    (*s).ops[op_idx].guest_ov = ov;
+                    (*s).ops[op_idx].handle = sock as Handle;
+                    (*s).ops[op_idx].handle_tok = handle;
+                    (*s).ops[op_idx].buf = buf as *mut u8;
+                    (*s).ops[op_idx].len = len;
+                    (*s).ops[op_idx].wsa_buf = WsaBuf { len: len as u32, _pad: 0, buf: buf as *mut u8 };
+                }
+                let ws: WsaSendFn = unsafe { core::mem::transmute(ws_raw) };
+                let rc = ws(
+                    sock,
+                    unsafe { &raw mut (*s).ops[op_idx].wsa_buf },
+                    1,
+                    ptr::null_mut(),
+                    0,
+                    unsafe { &raw mut (*s).ops[op_idx].win_ov },
+                    ptr::null_mut(),
+                );
+                if rc == 0 || unsafe { wsa_last_err(s) } == 997 {
+                    return; // IOCP will deliver completion
+                }
+                let we = unsafe { wsa_last_err(s) };
+                unsafe {
+                    free_op(s, op_idx);
+                    complete_inline(ov, if we > 0 { map_win32_error(we as u32) } else { ERROR_IO }, 0, 0);
                 }
                 return;
             }
+            let sn_raw = unsafe { (*s).p_send };
+            if sn_raw.is_null() {
+                unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+                return;
+            }
+            let sn: SendFn = unsafe { core::mem::transmute(sn_raw) };
+            let n = sn(sock, buf, len as i32, 0);
+            if n < 0 {
+                let we = unsafe { wsa_last_err(s) };
+                if we == WSAEWOULDBLOCK {
+                    if let Some(op_idx) = unsafe { alloc_op(s) } {
+                        unsafe {
+                            (*s).ops[op_idx].kind = OP_SOCK_WRITE;
+                            (*s).ops[op_idx].guest_ov = ov;
+                            (*s).ops[op_idx].handle = sock as Handle;
+                            (*s).ops[op_idx].buf = buf as *mut u8;
+                            (*s).ops[op_idx].len = len;
+                        }
+                        return;
+                    }
+                    unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                    return;
+                }
+                unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+            } else {
+                unsafe { complete_inline(ov, 0, 0, n as u64); }
+            }
+            return;
+        }
+        let wf_raw = unsafe { (*s).p_write_file };
+        if wf_raw.is_null() {
+            unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+            return;
+        }
+        let h = if kind == HANDLE_PTY {
+            unsafe { (*s).handles[idx].find_h }
+        } else {
+            unsafe { (*s).handles[idx].raw }
+        };
+        if is_ov && (kind == HANDLE_FILE || kind == HANDLE_PIPE || kind == HANDLE_PTY) {
+            let is_pos = kind == HANDLE_FILE && (unsafe { (*ov).flags } & WRITE_FLAG_POSITIONAL) != 0;
+            let is_append = kind == HANDLE_FILE && unsafe { (*s).handles[idx].append_mode } != 0;
+            let file_off: u64 = if kind != HANDLE_FILE || is_append {
+                0
+            } else if is_pos {
+                let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
+                if pos_off < 0 {
+                    unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+                    return;
+                }
+                pos_off as u64
+            } else {
+                unsafe { (*s).handles[idx].seq_pos }
+            };
+            let op_idx = match unsafe { alloc_op(s) } {
+                Some(i) => i,
+                None => {
+                    unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                    return;
+                }
+            };
+            unsafe {
+                (*s).ops[op_idx].kind = OP_IOCP_WRITE;
+                (*s).ops[op_idx].guest_ov = ov;
+                (*s).ops[op_idx].handle = h;
+                (*s).ops[op_idx].handle_tok = handle;
+                (*s).ops[op_idx].buf = buf as *mut u8;
+                (*s).ops[op_idx].len = len;
+                (*s).ops[op_idx].file_offset = file_off;
+                (*s).ops[op_idx].advance_seq = if kind == HANDLE_FILE && !is_pos { 1 } else { 0 };
+                (*s).ops[op_idx].append_write = if is_append { 1 } else { 0 };
+                if is_append {
+                    (*s).ops[op_idx].win_ov.offset = 0xffff_ffff;
+                    (*s).ops[op_idx].win_ov.offset_high = 0xffff_ffff;
+                } else {
+                    (*s).ops[op_idx].win_ov.offset = file_off as u32;
+                    (*s).ops[op_idx].win_ov.offset_high = (file_off >> 32) as u32;
+                }
+            }
+            let wf: WriteFileFn = unsafe { core::mem::transmute(wf_raw) };
+            let ok = wf(h, buf, len as u32, ptr::null_mut(), unsafe { (&raw mut (*s).ops[op_idx].win_ov) as *mut u8 });
+            if ok != 0 {
+                return; // IOCP will deliver completion
+            }
+            let gle_raw = unsafe { (*s).p_get_last_error };
+            let raw_err = if !gle_raw.is_null() {
+                let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                gle()
+            } else {
+                5
+            };
+            if raw_err == 997 {
+                return; // ERROR_IO_PENDING -> IOCP
+            }
+            unsafe {
+                free_op(s, op_idx);
+                complete_inline(ov, map_win32_error(raw_err), 0, 0);
+            }
+            return;
         }
     }
     let wf_raw = unsafe { (*s).p_write_file };
@@ -2093,24 +2380,6 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
-    if handle >= 3 {
-        if let Some(op_idx) = unsafe { alloc_op(s) } {
-            unsafe {
-                (*s).ops[op_idx].kind = OP_ASYNC_WORKER;
-                (*s).ops[op_idx].work_kind = WORK_FILE_WRITE;
-                (*s).ops[op_idx].guest_ov = ov;
-                (*s).ops[op_idx].handle = h;
-                (*s).ops[op_idx].buf = buf as *mut u8;
-                (*s).ops[op_idx].len = len;
-                (*s).ops[op_idx].arg_u32 = if is_pos { 1 } else { 0 };
-                (*s).ops[op_idx].deadline_ms = pos_off as u64;
-            }
-            if unsafe { submit_fs_work(s, op_idx) } {
-                return;
-            }
-            unsafe { free_op(s, op_idx); }
-        }
-    }
     let wf: WriteFileFn = unsafe { core::mem::transmute(wf_raw) };
     let mut wov = WinOverlapped {
         internal: 0,
@@ -2130,29 +2399,59 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
 
 extern "C" fn abi_seek(ov: *mut Overlapped, handle: u64, off: i64, whence: u32) {
     let s = unsafe { state_ptr() };
-    let sp_raw = unsafe { (*s).p_set_file_ptr_ex };
-    if sp_raw.is_null() || whence > 2 {
+    if whence > 2 {
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
-    let h = if handle >= 3 {
-        if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
-            if unsafe { (*s).handles[idx].kind } == HANDLE_PTY {
-                unsafe { (*s).handles[idx].find_h }
-            } else {
-                unsafe { (*s).handles[idx].raw }
-            }
-        } else {
-            unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
-            return;
-        }
-    } else {
-        match unsafe { resolve_win_handle(s, handle) } {
-            Some(h) => h,
+    if handle >= 3 {
+        let idx = match unsafe { find_handle_idx(s, handle) } {
+            Some(i) => i,
             None => {
                 unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
                 return;
             }
+        };
+        if unsafe { (*s).handles[idx].is_overlapped != 0 && (*s).handles[idx].kind == HANDLE_FILE } {
+            let base: i64 = if whence == 0 {
+                0
+            } else if whence == 1 {
+                unsafe { (*s).handles[idx].seq_pos as i64 }
+            } else {
+                let gfs_raw = unsafe { (*s).p_get_file_size_ex };
+                if gfs_raw.is_null() {
+                    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+                    return;
+                }
+                let gfs: GetFileSizeExFn = unsafe { core::mem::transmute(gfs_raw) };
+                let mut sz: i64 = 0;
+                if gfs(unsafe { (*s).handles[idx].raw }, &raw mut sz) == 0 {
+                    unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                    return;
+                }
+                sz
+            };
+            let next = base.wrapping_add(off);
+            if next < 0 {
+                unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+                return;
+            }
+            unsafe {
+                (*s).handles[idx].seq_pos = next as u64;
+                complete_inline(ov, 0, 0, next as u64);
+            }
+            return;
+        }
+    }
+    let sp_raw = unsafe { (*s).p_set_file_ptr_ex };
+    if sp_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let h = match unsafe { resolve_win_handle(s, handle) } {
+        Some(h) => h,
+        None => {
+            unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+            return;
         }
     };
     let sp: SetFilePointerExFn = unsafe { core::mem::transmute(sp_raw) };
@@ -2208,7 +2507,15 @@ extern "C" fn abi_handle_close(handle: u64) {
         let raw = unsafe { (*s).handles[idx].raw };
         let find_h = unsafe { (*s).handles[idx].find_h };
         let aux = unsafe { (*s).handles[idx].aux };
+        let watch_h = unsafe { (*s).handles[idx].watch_h };
         let kind = unsafe { (*s).handles[idx].kind };
+        if !watch_h.is_null() {
+            let ch_raw = unsafe { (*s).p_close_handle };
+            if !ch_raw.is_null() {
+                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                let _ = ch(watch_h);
+            }
+        }
         if kind == HANDLE_PTY {
             let cp_raw = unsafe { (*s).p_close_pcon };
             if !aux.is_null() && !cp_raw.is_null() {
@@ -2249,7 +2556,11 @@ extern "C" fn abi_handle_close(handle: u64) {
             (*s).handles[idx].raw = ptr::null_mut();
             (*s).handles[idx].find_h = ptr::null_mut();
             (*s).handles[idx].aux = ptr::null_mut();
+            (*s).handles[idx].watch_h = ptr::null_mut();
             (*s).handles[idx].kind = 0;
+            (*s).handles[idx].is_overlapped = 0;
+            (*s).handles[idx].append_mode = 0;
+            (*s).handles[idx].seq_pos = 0;
             (*s).handles[idx].dir_done = 0;
         }
     }
@@ -2565,13 +2876,107 @@ extern "C" fn handle_wait_iocp_cb(param: *mut u8, _timed_out: u8) {
     }
 }
 
+unsafe fn pack_win_watch_events(src: *const u8, src_len: usize, dst: *mut u8, dst_cap: usize) -> usize {
+    if dst.is_null() || dst_cap < 16 {
+        return 0;
+    }
+    if src.is_null() || src_len < 12 {
+        unsafe {
+            *(dst as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
+            *(dst.add(4) as *mut u32) = 0;
+            *(dst.add(8) as *mut u32) = 0;
+            *(dst.add(12) as *mut u32) = 0;
+        }
+        return 16;
+    }
+    let mut written: usize = 0;
+    let mut off: usize = 0;
+    while off.wrapping_add(12) <= src_len {
+        let next_off = unsafe { *(src.add(off) as *const u32) } as usize;
+        let action = unsafe { *(src.add(off + 4) as *const u32) };
+        let name_bytes = unsafe { *(src.add(off + 8) as *const u32) } as usize;
+        if off.wrapping_add(12).wrapping_add(name_bytes) > src_len {
+            break;
+        }
+        let ev_bits: u32 = if action == 1 {
+            1 << 0 // WATCH_EVENT_CREATE
+        } else if action == 2 {
+            1 << 2 // WATCH_EVENT_REMOVE
+        } else if action == 4 {
+            1 << 3 // WATCH_EVENT_RENAME_FROM
+        } else if action == 5 {
+            1 << 4 // WATCH_EVENT_RENAME_TO
+        } else {
+            1 << 1 // WATCH_EVENT_MODIFY
+        };
+        let mut utf8 = [0u8; 512];
+        let mut ulen = 0usize;
+        let wcount = name_bytes / 2;
+        let mut wi = 0usize;
+        while wi < wcount && ulen + 3 < 512 {
+            let cu = unsafe { *(src.add(off + 12 + wi * 2) as *const u16) };
+            if cu == b'\\' as u16 {
+                utf8[ulen] = b'/';
+                ulen += 1;
+            } else if cu < 0x80 {
+                utf8[ulen] = cu as u8;
+                ulen += 1;
+            } else if cu < 0x800 {
+                utf8[ulen] = (0xC0 | (cu >> 6)) as u8;
+                utf8[ulen + 1] = (0x80 | (cu & 0x3F)) as u8;
+                ulen += 2;
+            } else {
+                utf8[ulen] = (0xE0 | (cu >> 12)) as u8;
+                utf8[ulen + 1] = (0x80 | ((cu >> 6) & 0x3F)) as u8;
+                utf8[ulen + 2] = (0x80 | (cu & 0x3F)) as u8;
+                ulen += 3;
+            }
+            wi += 1;
+        }
+        let rec_size = (16usize.wrapping_add(ulen).wrapping_add(3)) & !3usize;
+        if written.wrapping_add(rec_size) > dst_cap {
+            if written > 0 {
+                return written;
+            }
+            unsafe {
+                *(dst as *mut u32) = 1u32 << 31;
+                *(dst.add(4) as *mut u32) = 0;
+                *(dst.add(8) as *mut u32) = 0;
+                *(dst.add(12) as *mut u32) = 0;
+            }
+            return 16;
+        }
+        unsafe {
+            *(dst.add(written) as *mut u32) = ev_bits;
+            *(dst.add(written + 4) as *mut u32) = 0;
+            *(dst.add(written + 8) as *mut u32) = ulen as u32;
+            *(dst.add(written + 12) as *mut u32) = 0;
+            let mut k = 0usize;
+            while k < ulen { *dst.add(written + 16 + k) = utf8[k]; k += 1; }
+            while 16 + k < rec_size { *dst.add(written + 16 + k) = 0; k += 1; }
+        }
+        written = written.wrapping_add(rec_size);
+        if next_off == 0 {
+            break;
+        }
+        off = off.wrapping_add(next_off);
+    }
+    if written == 0 {
+        unsafe {
+            *(dst as *mut u32) = 1u32 << 31;
+            *(dst.add(4) as *mut u32) = 0;
+            *(dst.add(8) as *mut u32) = 0;
+            *(dst.add(12) as *mut u32) = 0;
+        }
+        return 16;
+    }
+    written
+}
+
 extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
     let s = unsafe { state_ptr() };
-    let fp_raw = unsafe { (*s).p_get_final_path_a };
-    let fc_raw = unsafe { (*s).p_find_first_change_a };
-    let cc_raw = unsafe { (*s).p_find_close_change };
-    if fp_raw.is_null() || fc_raw.is_null() || cc_raw.is_null() {
-        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+    if buf.is_null() || len < 16 {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
     let idx = match unsafe { find_handle_idx(s, handle) } {
@@ -2581,41 +2986,92 @@ extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len
             return;
         }
     };
-    let mut pbuf = [0u8; 4096];
-    let fp_fn: GetFinalPathNameByHandleAFn = unsafe { core::mem::transmute(fp_raw) };
-    let plen = fp_fn(unsafe { (*s).handles[idx].raw }, pbuf.as_mut_ptr(), 4095, 0) as usize;
-    if plen == 0 || plen >= 4095 {
-        unsafe { complete_inline(ov, last_err(s), 0, 0); }
-        return;
-    }
-    pbuf[plen] = 0;
-    let fc_fn: FindFirstChangeNotifAFn = unsafe { core::mem::transmute(fc_raw) };
-    let wh = fc_fn(pbuf.as_ptr(), 0, FILE_NOTIFY_ALL);
-    if (wh as usize) == INVALID_HANDLE_VALUE {
-        unsafe { complete_inline(ov, last_err(s), 0, 0); }
-        return;
-    }
-    if let Some(op_idx) = unsafe { alloc_op(s) } {
+    let rdc_raw = unsafe { (*s).p_read_dir_changes_w };
+    let fp_raw = unsafe { (*s).p_get_final_path_a };
+    let cf_raw = unsafe { (*s).p_create_file_a };
+    if !rdc_raw.is_null() && !fp_raw.is_null() && !cf_raw.is_null() {
+        let mut wh = unsafe { (*s).handles[idx].watch_h };
+        if wh.is_null() {
+            let mut pbuf = [0u8; 4096];
+            let fp_fn: GetFinalPathNameByHandleAFn = unsafe { core::mem::transmute(fp_raw) };
+            let plen = fp_fn(unsafe { (*s).handles[idx].raw }, pbuf.as_mut_ptr(), 4095, 0) as usize;
+            if plen == 0 || plen >= 4095 {
+                unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                return;
+            }
+            pbuf[plen] = 0;
+            let cf: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
+            // FILE_LIST_DIRECTORY (1), FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED (0x4200_0000)
+            let h = cf(pbuf.as_ptr(), 0x0000_0001, FILE_SHARE_ALL, ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, ptr::null_mut());
+            if (h as usize) == INVALID_HANDLE_VALUE || h.is_null() {
+                unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                return;
+            }
+            if !unsafe { bind_handle_iocp(s, h) } {
+                let ch_raw = unsafe { (*s).p_close_handle };
+                if !ch_raw.is_null() {
+                    let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                    let _ = ch(h);
+                }
+                unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
+                return;
+            }
+            wh = h;
+            unsafe { (*s).handles[idx].watch_h = wh; }
+        }
+        let alloc_fn = match unsafe { (*s).host.alloc } {
+            Some(f) => f,
+            None => {
+                unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                return;
+            }
+        };
+        let stage_sz: usize = 8192;
+        let stage = alloc_fn(stage_sz);
+        if stage.is_null() {
+            unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+            return;
+        }
+        let op_idx = match unsafe { alloc_op(s) } {
+            Some(i) => i,
+            None => {
+                if let Some(ff) = unsafe { (*s).host.free } { ff(stage); }
+                unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+                return;
+            }
+        };
         unsafe {
-            (*s).ops[op_idx].kind = OP_WATCH;
+            (*s).ops[op_idx].kind = OP_IOCP_WATCH;
             (*s).ops[op_idx].guest_ov = ov;
+            (*s).ops[op_idx].handle = wh;
             (*s).ops[op_idx].buf = buf;
             (*s).ops[op_idx].len = len;
-            (*s).ops[op_idx].handle = wh;
+            (*s).ops[op_idx].buf2 = stage;
+            (*s).ops[op_idx].len2 = stage_sz;
         }
-        let rw_raw = unsafe { (*s).p_register_wait };
-        if !rw_raw.is_null() && !unsafe { (*s).iocp }.is_null() && !unsafe { (*s).p_post_queued_cs }.is_null() {
-            let rw: RegisterWaitFn = unsafe { core::mem::transmute(rw_raw) };
-            let mut reg_h: Handle = ptr::null_mut();
-            if rw(&raw mut reg_h, wh, handle_wait_iocp_cb, (op_idx + 1) as *mut u8, 0xffff_ffff, 0x0000_0008) != 0 {
-                unsafe { (*s).ops[op_idx].wait_reg = reg_h; }
-            }
+        let rdc: ReadDirChangesWFn = unsafe { core::mem::transmute(rdc_raw) };
+        let ok = rdc(wh, stage, stage_sz as u32, 0, 0x0000_005f, ptr::null_mut(), unsafe { &raw mut (*s).ops[op_idx].win_ov }, ptr::null_mut());
+        if ok != 0 {
+            return; // IOCP will deliver completion
         }
-    } else {
-        let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
-        let _ = cc_fn(wh);
-        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+        let gle_raw = unsafe { (*s).p_get_last_error };
+        let raw_err = if !gle_raw.is_null() {
+            let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+            gle()
+        } else {
+            1
+        };
+        if raw_err == 997 {
+            return; // ERROR_IO_PENDING -> IOCP
+        }
+        if let Some(ff) = unsafe { (*s).host.free } { ff(stage); }
+        unsafe {
+            free_op(s, op_idx);
+            complete_inline(ov, map_win32_error(raw_err), 0, 0);
+        }
+        return;
     }
+    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
 }
 
 extern "C" fn abi_path_stat(
@@ -2910,13 +3366,26 @@ extern "C" fn abi_net_open(ov: *mut Overlapped, addr_ptr: *const u8, addr_len: u
         return;
     }
     let is_udp = (flags & (1 << 2)) != 0;
-    let sk_fn: SocketFn = unsafe { core::mem::transmute(sk_raw) };
     let cs_fn: CloseSocketFn = unsafe { core::mem::transmute(cs_raw) };
-    let sock = sk_fn(
-        AF_INET,
-        if is_udp { SOCK_DGRAM } else { SOCK_STREAM },
-        if is_udp { IPPROTO_UDP } else { IPPROTO_TCP },
-    );
+    let wsa_sk_raw = unsafe { (*s).p_wsa_socket_a };
+    let sock = if !wsa_sk_raw.is_null() {
+        let wsa_sk: WsaSocketAFn = unsafe { core::mem::transmute(wsa_sk_raw) };
+        wsa_sk(
+            AF_INET,
+            if is_udp { SOCK_DGRAM } else { SOCK_STREAM },
+            if is_udp { IPPROTO_UDP } else { IPPROTO_TCP },
+            ptr::null_mut(),
+            0,
+            WSA_FLAG_OVERLAPPED,
+        )
+    } else {
+        let sk_fn: SocketFn = unsafe { core::mem::transmute(sk_raw) };
+        sk_fn(
+            AF_INET,
+            if is_udp { SOCK_DGRAM } else { SOCK_STREAM },
+            if is_udp { IPPROTO_UDP } else { IPPROTO_TCP },
+        )
+    };
     if sock == INVALID_HANDLE_VALUE {
         unsafe { complete_inline(ov, ERROR_IO, 0, 0); }
         return;
@@ -2991,7 +3460,14 @@ extern "C" fn abi_net_open(ov: *mut Overlapped, addr_ptr: *const u8, addr_len: u
         return;
     }
     match unsafe { alloc_handle(s, sock as Handle, HANDLE_SOCKET) } {
-        Some(tok) => unsafe { complete_inline(ov, 0, port as u64, tok); },
+        Some(tok) => {
+            if let Some(hidx) = unsafe { find_handle_idx(s, tok) } {
+                if unsafe { bind_handle_iocp(s, sock as Handle) } {
+                    unsafe { (*s).handles[hidx].is_overlapped = 1; }
+                }
+            }
+            unsafe { complete_inline(ov, 0, port as u64, tok); }
+        }
         None => {
             let _ = cs_fn(sock);
             unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
@@ -3036,7 +3512,14 @@ extern "C" fn abi_net_accept(ov: *mut Overlapped, listener: u64) {
     }
     unsafe { set_sock_nonblock(s, csock); }
     match unsafe { alloc_handle(s, csock as Handle, HANDLE_SOCKET) } {
-        Some(tok) => unsafe { complete_inline(ov, 0, 0, tok); },
+        Some(tok) => {
+            if let Some(hidx) = unsafe { find_handle_idx(s, tok) } {
+                if unsafe { bind_handle_iocp(s, csock as Handle) } {
+                    unsafe { (*s).handles[hidx].is_overlapped = 1; }
+                }
+            }
+            unsafe { complete_inline(ov, 0, 0, tok); }
+        }
         None => {
             let cs_fn: CloseSocketFn = unsafe { core::mem::transmute(cs_raw) };
             let _ = cs_fn(csock);
@@ -3883,23 +4366,36 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
             return;
         }
-        let pipe_fn: CreatePipeFn = unsafe { core::mem::transmute(pipe_raw) };
         let mut in_r: Handle = ptr::null_mut();
         let mut in_w: Handle = ptr::null_mut();
         let mut out_r: Handle = ptr::null_mut();
         let mut out_w: Handle = ptr::null_mut();
-        if pipe_fn(&raw mut in_r, &raw mut in_w, ptr::null_mut(), 0) == 0
-            || pipe_fn(&raw mut out_r, &raw mut out_w, ptr::null_mut(), 0) == 0
-        {
-            if !ch_raw.is_null() {
-                let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
-                if !in_r.is_null() { let _ = ch(in_r); }
-                if !in_w.is_null() { let _ = ch(in_w); }
-                if !out_r.is_null() { let _ = ch(out_r); }
-                if !out_w.is_null() { let _ = ch(out_w); }
+        let pty_ov = if let (Some((ir, iw)), Some((or, ow))) = (
+            unsafe { create_overlapped_pipe(s, ptr::null_mut(), ptr::null_mut(), false, true) },
+            unsafe { create_overlapped_pipe(s, ptr::null_mut(), ptr::null_mut(), true, false) },
+        ) {
+            in_r = ir; in_w = iw; out_r = or; out_w = ow;
+            true
+        } else {
+            let pipe_fn: CreatePipeFn = unsafe { core::mem::transmute(pipe_raw) };
+            if pipe_fn(&raw mut in_r, &raw mut in_w, ptr::null_mut(), 0) == 0
+                || pipe_fn(&raw mut out_r, &raw mut out_w, ptr::null_mut(), 0) == 0
+            {
+                if !ch_raw.is_null() {
+                    let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                    if !in_r.is_null() { let _ = ch(in_r); }
+                    if !in_w.is_null() { let _ = ch(in_w); }
+                    if !out_r.is_null() { let _ = ch(out_r); }
+                    if !out_w.is_null() { let _ = ch(out_w); }
+                }
+                unsafe { complete_inline(ov, last_err(s), 0, 0); }
+                return;
             }
-            unsafe { complete_inline(ov, last_err(s), 0, 0); }
-            return;
+            false
+        };
+        if pty_ov {
+            let _ = unsafe { bind_handle_iocp(s, out_r) };
+            let _ = unsafe { bind_handle_iocp(s, in_w) };
         }
         let coord: u32 = ((pty_rows as u32) << 16) | (pty_cols as u32);
         let pcp_fn: CreatePseudoConsoleFn = unsafe { core::mem::transmute(pcp_raw) };
@@ -4098,6 +4594,9 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
                 unsafe {
                     (*s).handles[hidx].find_h = pty_parent_w;
                     (*s).handles[hidx].aux = hpcon;
+                    if !(*s).p_create_named_pipe_a.is_null() {
+                        (*s).handles[hidx].is_overlapped = 1;
+                    }
                 }
             }
             if let Some(pidx) = unsafe { find_handle_idx(s, proc_tok) } {
@@ -4227,17 +4726,26 @@ extern "C" fn abi_process_signal(proc_handle: u64, signum: u32) {
 
 extern "C" fn abi_process_pipe(ov: *mut Overlapped) {
     let s = unsafe { state_ptr() };
-    let cp_raw = unsafe { (*s).p_create_pipe };
-    if cp_raw.is_null() {
-        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-        return;
-    }
-    let cp: CreatePipeFn = unsafe { core::mem::transmute(cp_raw) };
     let mut r_h: Handle = ptr::null_mut();
     let mut w_h: Handle = ptr::null_mut();
-    if cp(&raw mut r_h, &raw mut w_h, ptr::null_mut(), 0) == 0 {
-        unsafe { complete_inline(ov, last_err(s), 0, 0); }
-        return;
+    let mut is_ov: u8 = 0;
+    if let Some((rh, wh)) = unsafe { create_overlapped_pipe(s, ptr::null_mut(), ptr::null_mut(), true, true) } {
+        r_h = rh;
+        w_h = wh;
+        if unsafe { bind_handle_iocp(s, r_h) && bind_handle_iocp(s, w_h) } {
+            is_ov = 1;
+        }
+    } else {
+        let cp_raw = unsafe { (*s).p_create_pipe };
+        if cp_raw.is_null() {
+            unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+            return;
+        }
+        let cp: CreatePipeFn = unsafe { core::mem::transmute(cp_raw) };
+        if cp(&raw mut r_h, &raw mut w_h, ptr::null_mut(), 0) == 0 {
+            unsafe { complete_inline(ov, last_err(s), 0, 0); }
+            return;
+        }
     }
     let r_tok = match unsafe { alloc_handle(s, r_h, HANDLE_PIPE) } {
         Some(t) => t,
@@ -4254,6 +4762,10 @@ extern "C" fn abi_process_pipe(ov: *mut Overlapped) {
             return;
         }
     };
+    if is_ov != 0 {
+        if let Some(ri) = unsafe { find_handle_idx(s, r_tok) } { unsafe { (*s).handles[ri].is_overlapped = 1; } }
+        if let Some(wi) = unsafe { find_handle_idx(s, w_tok) } { unsafe { (*s).handles[wi].is_overlapped = 1; } }
+    }
     unsafe { complete_inline(ov, 0, 0, (w_tok << 32) | (r_tok & 0xffff_ffff)); }
 }
 
@@ -4584,7 +5096,14 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         let gov = unsafe { (*s).ops[i].guest_ov };
                         unsafe { free_op(s, i); }
                         match unsafe { alloc_handle(s, csock as Handle, HANDLE_SOCKET) } {
-                            Some(tok) => unsafe { complete_inline(gov, 0, 0, tok); },
+                            Some(tok) => {
+                                if let Some(hidx) = unsafe { find_handle_idx(s, tok) } {
+                                    if unsafe { bind_handle_iocp(s, csock as Handle) } {
+                                        unsafe { (*s).handles[hidx].is_overlapped = 1; }
+                                    }
+                                }
+                                unsafe { complete_inline(gov, 0, 0, tok); }
+                            }
                             None => {
                                 let cs_fn: CloseSocketFn = unsafe { core::mem::transmute(cs_raw) };
                                 let _ = cs_fn(csock);
@@ -4618,7 +5137,14 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         let gov = unsafe { (*s).ops[i].guest_ov };
                         unsafe { free_op(s, i); }
                         match unsafe { alloc_handle(s, sock as Handle, HANDLE_SOCKET) } {
-                            Some(tok) => unsafe { complete_inline(gov, 0, port, tok); },
+                            Some(tok) => {
+                                if let Some(hidx) = unsafe { find_handle_idx(s, tok) } {
+                                    if unsafe { bind_handle_iocp(s, sock as Handle) } {
+                                        unsafe { (*s).handles[hidx].is_overlapped = 1; }
+                                    }
+                                }
+                                unsafe { complete_inline(gov, 0, port, tok); }
+                            }
                             None => {
                                 let cs_fn: CloseSocketFn = unsafe { core::mem::transmute(cs_raw) };
                                 let _ = cs_fn(sock);
@@ -4789,8 +5315,8 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         min_wait = rem;
                     }
                 }
-            } else if kind == OP_STDIN_READ || kind == OP_ASYNC_WORKER {
-                // Woken immediately via IOCP PostQueuedCompletionStatus.
+            } else if kind == OP_STDIN_READ || kind == OP_ASYNC_WORKER || kind == OP_IOCP_READ || kind == OP_IOCP_WRITE || kind == OP_IOCP_WATCH {
+                // Woken immediately via kernel IOCP.
                 if !has_min {
                     has_min = true;
                     min_wait = 0xffff_ffff;
@@ -4799,10 +5325,10 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
         }
         i = i.wrapping_add(1);
     }
+    let gqe_raw = unsafe { (*s).p_get_queued_ex };
     let gq_raw = unsafe { (*s).p_get_queued_cs };
     let iocp = unsafe { (*s).iocp };
-    if !gq_raw.is_null() && !iocp.is_null() {
-        // Always drain any already-queued IOCP completions (timeout=0 if something already fired).
+    if (!gqe_raw.is_null() || !gq_raw.is_null()) && !iocp.is_null() {
         let mut timeout: u32 = if fired || !has_min {
             0
         } else if min_wait > 0xffff_ffff {
@@ -4810,124 +5336,250 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
         } else {
             min_wait as u32
         };
-        let gq: GetQueuedCompletionStatusFn = unsafe { core::mem::transmute(gq_raw) };
+        let ops_base = unsafe { (*s).ops.as_ptr() as usize };
+        let op_stride = core::mem::size_of::<PendingOp>();
+        let ops_end = ops_base.wrapping_add(MAX_OPS.wrapping_mul(op_stride));
         loop {
-            let mut bytes: u32 = 0;
-            let mut key: usize = 0;
-            let mut ov_out: *mut u8 = ptr::null_mut();
-            let got = gq(iocp, &raw mut bytes, &raw mut key, &raw mut ov_out, timeout);
-            if got == 0 {
+            let mut entries = [OverlappedEntry {
+                completion_key: 0, overlapped: ptr::null_mut(), internal: 0, bytes_transferred: 0, _pad: 0,
+            }; 32];
+            let mut removed: u32 = 0;
+            let got = if !gqe_raw.is_null() {
+                let gqe: GetQueuedCompletionStatusExFn = unsafe { core::mem::transmute(gqe_raw) };
+                gqe(iocp, entries.as_mut_ptr(), 32, &raw mut removed, timeout, 0) != 0 && removed > 0
+            } else {
+                let gq: GetQueuedCompletionStatusFn = unsafe { core::mem::transmute(gq_raw) };
+                let mut bytes: u32 = 0;
+                let mut key: usize = 0;
+                let mut ov_out: *mut u8 = ptr::null_mut();
+                if gq(iocp, &raw mut bytes, &raw mut key, &raw mut ov_out, timeout) != 0 {
+                    entries[0].completion_key = key;
+                    entries[0].overlapped = ov_out as *mut WinOverlapped;
+                    entries[0].bytes_transferred = bytes;
+                    removed = 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !got {
                 break;
             }
-            if key >= 1 && key <= MAX_OPS {
-                let op_idx = key - 1;
-                if unsafe { (*s).ops[op_idx].used } != 0 {
-                    let kind = unsafe { (*s).ops[op_idx].kind };
-                    if kind == OP_STDIN_READ || kind == OP_ASYNC_WORKER {
-                        let canceled = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_canceled) };
-                        let gov = unsafe { (*s).ops[op_idx].guest_ov };
-                        let wk = unsafe { (*s).ops[op_idx].work_kind };
-                        let raw_h = unsafe { (*s).ops[op_idx].handle };
-                        let werr = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_err) };
-                        let wres = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_result) };
-                        if canceled != 0 || gov.is_null() {
-                            if wk == WORK_PATH_OPEN && werr == 0 && !raw_h.is_null() {
-                                let ch_raw = unsafe { (*s).p_close_handle };
-                                if !ch_raw.is_null() {
-                                    let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
-                                    let _ = ch(raw_h);
+            let mut ei = 0usize;
+            while ei < removed as usize {
+                let key = entries[ei].completion_key;
+                let ov_addr = entries[ei].overlapped as usize;
+                let mut op_idx_opt: Option<usize> = None;
+                if key >= 1 && key <= MAX_OPS {
+                    op_idx_opt = Some(key - 1);
+                } else if ov_addr >= ops_base && ov_addr < ops_end {
+                    let off = ov_addr - ops_base;
+                    if off % op_stride == 0 {
+                        op_idx_opt = Some(off / op_stride);
+                    }
+                }
+                if let Some(op_idx) = op_idx_opt {
+                    if unsafe { (*s).ops[op_idx].used } != 0 {
+                        let kind = unsafe { (*s).ops[op_idx].kind };
+                        if kind == OP_IOCP_READ || kind == OP_IOCP_WRITE || kind == OP_IOCP_WATCH {
+                            let canceled = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_canceled) };
+                            let gov = unsafe { (*s).ops[op_idx].guest_ov };
+                            let io_h = unsafe { (*s).ops[op_idx].handle };
+                            let htok = unsafe { (*s).ops[op_idx].handle_tok };
+                            let foff = unsafe { (*s).ops[op_idx].file_offset };
+                            let adv = unsafe { (*s).ops[op_idx].advance_seq };
+                            let app = unsafe { (*s).ops[op_idx].append_write };
+                            let dst_buf = unsafe { (*s).ops[op_idx].buf };
+                            let dst_len = unsafe { (*s).ops[op_idx].len };
+                            let stage_buf = unsafe { (*s).ops[op_idx].buf2 } as *mut u8;
+                            let mut actual: u32 = entries[ei].bytes_transferred;
+                            let mut io_err: u32 = 0;
+                            let gor_raw = unsafe { (*s).p_get_ov_res };
+                            if !gor_raw.is_null() {
+                                let gor: GetOverlappedResultFn = unsafe { core::mem::transmute(gor_raw) };
+                                if gor(io_h, unsafe { &raw mut (*s).ops[op_idx].win_ov }, &raw mut actual, 0) == 0 {
+                                    let gle_raw = unsafe { (*s).p_get_last_error };
+                                    let raw_err = if !gle_raw.is_null() {
+                                        let gle: GetLastErrorFn = unsafe { core::mem::transmute(gle_raw) };
+                                        gle()
+                                    } else {
+                                        5
+                                    };
+                                    if kind == OP_IOCP_READ && (raw_err == 38 || raw_err == 109 || raw_err == 232 || raw_err == 233) {
+                                        io_err = 0;
+                                        actual = 0;
+                                    } else if kind == OP_IOCP_WATCH && raw_err == 1022 {
+                                        io_err = 0;
+                                        actual = 0;
+                                    } else {
+                                        io_err = map_win32_error(raw_err);
+                                    }
                                 }
                             }
-                            unsafe {
-                                (*s).ops[op_idx].used = 0;
-                                (*s).ops[op_idx].kind = OP_NONE;
-                                (*s).ops[op_idx].work_kind = WORK_NONE;
-                                (*s).ops[op_idx].worker_canceled = 0;
+                            if canceled != 0 || gov.is_null() {
+                                if kind == OP_IOCP_WATCH && !stage_buf.is_null() {
+                                    if let Some(ff) = unsafe { (*s).host.free } { ff(stage_buf); }
+                                }
+                                unsafe {
+                                    (*s).ops[op_idx].used = 0;
+                                    (*s).ops[op_idx].kind = OP_NONE;
+                                    (*s).ops[op_idx].worker_canceled = 0;
+                                }
+                            } else if kind == OP_IOCP_WATCH {
+                                let w_n = if io_err == 0 {
+                                    unsafe { pack_win_watch_events(stage_buf, actual as usize, dst_buf, dst_len) }
+                                } else {
+                                    0
+                                };
+                                if !stage_buf.is_null() {
+                                    if let Some(ff) = unsafe { (*s).host.free } { ff(stage_buf); }
+                                }
+                                unsafe {
+                                    free_op(s, op_idx);
+                                    complete_inline(gov, io_err, 0, w_n as u64);
+                                }
+                            } else {
+                                if adv != 0 && io_err == 0 {
+                                    if let Some(hidx) = unsafe { find_handle_idx(s, htok) } {
+                                        if app != 0 {
+                                            let gfs_raw = unsafe { (*s).p_get_file_size_ex };
+                                            if !gfs_raw.is_null() {
+                                                let gfs: GetFileSizeExFn = unsafe { core::mem::transmute(gfs_raw) };
+                                                let mut end_sz: i64 = 0;
+                                                if gfs(io_h, &raw mut end_sz) != 0 && end_sz >= 0 {
+                                                    unsafe { (*s).handles[hidx].seq_pos = end_sz as u64; }
+                                                }
+                                            }
+                                        } else {
+                                            unsafe { (*s).handles[hidx].seq_pos = foff.wrapping_add(actual as u64); }
+                                        }
+                                    }
+                                }
+                                unsafe {
+                                    free_op(s, op_idx);
+                                    complete_inline(gov, io_err, 0, actual as u64);
+                                }
                             }
-                        } else if wk == WORK_PATH_OPEN && werr == 0 {
-                            unsafe { free_op(s, op_idx); }
-                            match unsafe { alloc_handle(s, raw_h, wres as u8) } {
-                                Some(tok) => unsafe { complete_inline(gov, 0, 0, tok); },
-                                None => {
+                        } else if kind == OP_STDIN_READ || kind == OP_ASYNC_WORKER {
+                            let canceled = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_canceled) };
+                            let gov = unsafe { (*s).ops[op_idx].guest_ov };
+                            let wk = unsafe { (*s).ops[op_idx].work_kind };
+                            let raw_h = unsafe { (*s).ops[op_idx].handle };
+                            let werr = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_err) };
+                            let wres = unsafe { ptr::read_volatile(&raw const (*s).ops[op_idx].worker_result) };
+                            if canceled != 0 || gov.is_null() {
+                                if wk == WORK_PATH_OPEN && werr == 0 && !raw_h.is_null() {
                                     let ch_raw = unsafe { (*s).p_close_handle };
                                     if !ch_raw.is_null() {
                                         let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
                                         let _ = ch(raw_h);
                                     }
-                                    unsafe { complete_inline(gov, ERROR_NOMEM, 0, 0); }
+                                }
+                                unsafe {
+                                    (*s).ops[op_idx].used = 0;
+                                    (*s).ops[op_idx].kind = OP_NONE;
+                                    (*s).ops[op_idx].work_kind = WORK_NONE;
+                                    (*s).ops[op_idx].worker_canceled = 0;
+                                }
+                            } else if wk == WORK_PATH_OPEN && werr == 0 {
+                                let h_kind = (wres & 0xff) as u8;
+                                let h_ov = if (wres & (1 << 8)) != 0 { 1u8 } else { 0u8 };
+                                let h_app = if (wres & (1 << 9)) != 0 { 1u8 } else { 0u8 };
+                                unsafe { free_op(s, op_idx); }
+                                match unsafe { alloc_handle(s, raw_h, h_kind) } {
+                                    Some(tok) => {
+                                        if let Some(hidx) = unsafe { find_handle_idx(s, tok) } {
+                                            unsafe {
+                                                (*s).handles[hidx].is_overlapped = h_ov;
+                                                (*s).handles[hidx].append_mode = h_app;
+                                            }
+                                        }
+                                        unsafe { complete_inline(gov, 0, 0, tok); }
+                                    }
+                                    None => {
+                                        let ch_raw = unsafe { (*s).p_close_handle };
+                                        if !ch_raw.is_null() {
+                                            let ch: CloseHandleFn = unsafe { core::mem::transmute(ch_raw) };
+                                            let _ = ch(raw_h);
+                                        }
+                                        unsafe { complete_inline(gov, ERROR_NOMEM, 0, 0); }
+                                    }
+                                }
+                            } else {
+                                unsafe {
+                                    free_op(s, op_idx);
+                                    complete_inline(gov, werr, 0, wres);
                                 }
                             }
-                        } else {
+                        } else if kind == OP_WATCH {
+                            let wreg = unsafe { (*s).ops[op_idx].wait_reg };
+                            if !wreg.is_null() {
+                                unsafe { (*s).ops[op_idx].wait_reg = ptr::null_mut(); }
+                                let ur_raw = unsafe { (*s).p_unregister_wait_ex };
+                                if !ur_raw.is_null() {
+                                    let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
+                                    let _ = ur(wreg, ptr::null_mut());
+                                }
+                            }
+                            let wh = unsafe { (*s).ops[op_idx].handle };
+                            let gov = unsafe { (*s).ops[op_idx].guest_ov };
+                            let buf = unsafe { (*s).ops[op_idx].buf };
+                            let len = unsafe { (*s).ops[op_idx].len };
+                            let cc_raw = unsafe { (*s).p_find_close_change };
+                            if !cc_raw.is_null() && !wh.is_null() {
+                                let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
+                                let _ = cc_fn(wh);
+                            }
+                            unsafe { free_op(s, op_idx); }
+                            if !buf.is_null() && len >= 16 {
+                                unsafe {
+                                    *(buf as *mut u32) = 1u32 << 31;
+                                    *(buf.add(4) as *mut u32) = 0;
+                                    *(buf.add(8) as *mut u32) = 0;
+                                    *(buf.add(12) as *mut u32) = 0;
+                                    complete_inline(gov, 0, 0, 16);
+                                }
+                            } else {
+                                unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
+                            }
+                        } else if kind == OP_WAIT_PROC {
+                            let wreg = unsafe { (*s).ops[op_idx].wait_reg };
+                            if !wreg.is_null() {
+                                unsafe { (*s).ops[op_idx].wait_reg = ptr::null_mut(); }
+                                let ur_raw = unsafe { (*s).p_unregister_wait_ex };
+                                if !ur_raw.is_null() {
+                                    let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
+                                    let _ = ur(wreg, ptr::null_mut());
+                                }
+                            }
+                            let hp = unsafe { (*s).ops[op_idx].handle };
+                            let gov = unsafe { (*s).ops[op_idx].guest_ov };
+                            let proc_tok = unsafe { (*s).ops[op_idx].deadline_ms };
+                            unsafe { close_proc_pty_hpcon(s, proc_tok); }
+                            let ge_raw = unsafe { (*s).p_get_exit_code };
+                            let mut code: u32 = 0;
+                            let ok = if !ge_raw.is_null() {
+                                let ge_fn: GetExitCodeProcessFn = unsafe { core::mem::transmute(ge_raw) };
+                                ge_fn(hp, &raw mut code) != 0 && code != STILL_ACTIVE
+                            } else {
+                                false
+                            };
                             unsafe {
                                 free_op(s, op_idx);
-                                complete_inline(gov, werr, 0, wres);
-                            }
-                        }
-                    } else if kind == OP_WATCH {
-                        let wreg = unsafe { (*s).ops[op_idx].wait_reg };
-                        if !wreg.is_null() {
-                            unsafe { (*s).ops[op_idx].wait_reg = ptr::null_mut(); }
-                            let ur_raw = unsafe { (*s).p_unregister_wait_ex };
-                            if !ur_raw.is_null() {
-                                let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
-                                let _ = ur(wreg, ptr::null_mut());
-                            }
-                        }
-                        let wh = unsafe { (*s).ops[op_idx].handle };
-                        let gov = unsafe { (*s).ops[op_idx].guest_ov };
-                        let buf = unsafe { (*s).ops[op_idx].buf };
-                        let len = unsafe { (*s).ops[op_idx].len };
-                        let cc_raw = unsafe { (*s).p_find_close_change };
-                        if !cc_raw.is_null() && !wh.is_null() {
-                            let cc_fn: FindCloseChangeNotifFn = unsafe { core::mem::transmute(cc_raw) };
-                            let _ = cc_fn(wh);
-                        }
-                        unsafe { free_op(s, op_idx); }
-                        if !buf.is_null() && len >= 16 {
-                            unsafe {
-                                *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
-                                *(buf.add(4) as *mut u32) = 0;
-                                *(buf.add(8) as *mut u32) = 0;
-                                *(buf.add(12) as *mut u32) = 0;
-                                complete_inline(gov, 0, 0, 16);
-                            }
-                        } else {
-                            unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
-                        }
-                    } else if kind == OP_WAIT_PROC {
-                        let wreg = unsafe { (*s).ops[op_idx].wait_reg };
-                        if !wreg.is_null() {
-                            unsafe { (*s).ops[op_idx].wait_reg = ptr::null_mut(); }
-                            let ur_raw = unsafe { (*s).p_unregister_wait_ex };
-                            if !ur_raw.is_null() {
-                                let ur: UnregisterWaitExFn = unsafe { core::mem::transmute(ur_raw) };
-                                let _ = ur(wreg, ptr::null_mut());
-                            }
-                        }
-                        let hp = unsafe { (*s).ops[op_idx].handle };
-                        let gov = unsafe { (*s).ops[op_idx].guest_ov };
-                        let proc_tok = unsafe { (*s).ops[op_idx].deadline_ms };
-                        unsafe { close_proc_pty_hpcon(s, proc_tok); }
-                        let ge_raw = unsafe { (*s).p_get_exit_code };
-                        let mut code: u32 = 0;
-                        let ok = if !ge_raw.is_null() {
-                            let ge_fn: GetExitCodeProcessFn = unsafe { core::mem::transmute(ge_raw) };
-                            ge_fn(hp, &raw mut code) != 0 && code != STILL_ACTIVE
-                        } else {
-                            false
-                        };
-                        unsafe {
-                            free_op(s, op_idx);
-                            if ok {
-                                complete_inline(gov, 0, 0, code as u64);
-                            } else {
-                                complete_inline(gov, ERROR_IO, 0, 0);
+                                if ok {
+                                    complete_inline(gov, 0, 0, code as u64);
+                                } else {
+                                    complete_inline(gov, ERROR_IO, 0, 0);
+                                }
                             }
                         }
                     }
                 }
+                ei += 1;
             }
-            // Drain any additional queued IOCP completions without waiting.
+            if removed < 32 {
+                break;
+            }
             timeout = 0;
         }
     } else if !fired && has_min && min_wait != 0xffff_ffff {
@@ -5096,6 +5748,18 @@ pub extern "C" fn windows_platform_entry() -> i32 {
         (*s).p_release_sem = get_proc(k32, b"ReleaseSemaphore\0".as_ptr());
         (*s).p_acquire_srw = get_proc(k32, b"AcquireSRWLockExclusive\0".as_ptr());
         (*s).p_release_srw = get_proc(k32, b"ReleaseSRWLockExclusive\0".as_ptr());
+        (*s).p_create_iocp = get_proc(k32, b"CreateIoCompletionPort\0".as_ptr());
+        (*s).p_get_queued_ex = get_proc(k32, b"GetQueuedCompletionStatusEx\0".as_ptr());
+        (*s).p_get_ov_res = get_proc(k32, b"GetOverlappedResult\0".as_ptr());
+        (*s).p_cancel_io_ex = get_proc(k32, b"CancelIoEx\0".as_ptr());
+        (*s).p_get_file_size_ex = get_proc(k32, b"GetFileSizeEx\0".as_ptr());
+        (*s).p_create_named_pipe_a = get_proc(k32, b"CreateNamedPipeA\0".as_ptr());
+        (*s).p_read_dir_changes_w = get_proc(k32, b"ReadDirectoryChangesW\0".as_ptr());
+        (*s).p_get_cur_pid = get_proc(k32, b"GetCurrentProcessId\0".as_ptr());
+        (*s).p_wsa_socket_a = ptr::null();
+        (*s).p_wsa_recv = ptr::null();
+        (*s).p_wsa_send = ptr::null();
+        (*s).pipe_seq = 0;
         (*s).p_bcrypt_gen_random = ptr::null();
         (*s).p_socket = ptr::null();
         (*s).p_setsockopt = ptr::null();
@@ -5164,6 +5828,9 @@ pub extern "C" fn windows_platform_entry() -> i32 {
             (*s).p_wsa_last_err = get_proc(ws2, b"WSAGetLastError\0".as_ptr());
             (*s).p_getaddrinfo = get_proc(ws2, b"getaddrinfo\0".as_ptr());
             (*s).p_freeaddrinfo = get_proc(ws2, b"freeaddrinfo\0".as_ptr());
+            (*s).p_wsa_socket_a = get_proc(ws2, b"WSASocketA\0".as_ptr());
+            (*s).p_wsa_recv = get_proc(ws2, b"WSARecv\0".as_ptr());
+            (*s).p_wsa_send = get_proc(ws2, b"WSASend\0".as_ptr());
         }
 
         let ci_raw = get_proc(k32, b"CreateIoCompletionPort\0".as_ptr());
