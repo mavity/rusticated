@@ -108,15 +108,15 @@ pub async fn resolve_credentials(url: &RemoteUrl) -> Option<GitCredential> {
             password: p.clone(),
         });
     }
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        let trimmed = home.trim_end_matches(['/', '\\']);
-        if let Ok(raw) = std::fs::read_to_string(&format!("{trimmed}/.git-credentials")).await {
+    if let Some(home) = std::system_info::user_home_dir() {
+        let home_path = std::path::Path::new(&home);
+        if let Ok(raw) = std::fs::read_to_string(home_path.join(".git-credentials").as_str()).await {
             if let Some(c) = parse_git_credentials(&raw, &url.host) {
                 return Some(c);
             }
         }
         for fname in [".netrc", "_netrc"] {
-            if let Ok(raw) = std::fs::read_to_string(&format!("{trimmed}/{fname}")).await {
+            if let Ok(raw) = std::fs::read_to_string(home_path.join(fname).as_str()).await {
                 if let Some(c) = parse_netrc(&raw, &url.host) {
                     return Some(c);
                 }

@@ -187,16 +187,15 @@ impl ModelConfig {
         format!("{}/{} ({}, {})", self.provider, self.model, self.endpoint, key_status)
     }
 
-    /// Returns `~/.kabibi/config.json` (or `None` if neither `HOME` nor `USERPROFILE` is set).
+    /// Returns `~/.kabibi/config.json` using host `user_home_dir` and `std::path::Path`.
     pub fn config_path() -> Option<String> {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()?;
-        let trimmed = home.trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() {
-            return None;
-        }
-        Some(format!("{trimmed}/.kabibi/config.json"))
+        let home = std::system_info::user_home_dir()?;
+        Some(
+            std::path::Path::new(&home)
+                .join(".kabibi")
+                .join("config.json")
+                .to_string(),
+        )
     }
 
     /// Serializes this `ModelConfig` as compact JSON.
@@ -224,16 +223,16 @@ impl ModelConfig {
         })
     }
 
-    /// Returns Go-compatible `~/.config/kabibi/ai.json` path (when HOME/USERPROFILE is set).
+    /// Returns Go-compatible `~/.config/kabibi/ai.json` path using host `user_home_dir`.
     pub fn xdg_config_path() -> Option<String> {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()?;
-        let trimmed = home.trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() {
-            return None;
-        }
-        Some(format!("{trimmed}/.config/kabibi/ai.json"))
+        let home = std::system_info::user_home_dir()?;
+        Some(
+            std::path::Path::new(&home)
+                .join(".config")
+                .join("kabibi")
+                .join("ai.json")
+                .to_string(),
+        )
     }
 
     /// Loads persisted config from `~/.config/kabibi/ai.json` or `~/.kabibi/config.json`
@@ -280,8 +279,8 @@ impl ModelConfig {
     pub async fn save_to_disk(&self) -> Result<String, String> {
         let path = Self::config_path()
             .ok_or_else(|| String::from("HOME/USERPROFILE not set; cannot persist config"))?;
-        if let Some((dir, _)) = path.rsplit_once('/') {
-            let _ = std::fs::create_dir(dir).await;
+        if let Some(dir) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir(dir.as_str()).await;
         }
         std::fs::write(&path, self.to_json_for_disk().as_bytes())
             .await

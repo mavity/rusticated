@@ -282,11 +282,7 @@ pub async fn repo_badge_info_cancellable<F: Fn() -> bool>(
 
 fn expand_tilde_path(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        if let Some(home) = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
-        {
+        if let Some(home) = std::system_info::user_home_dir() {
             return join_path(&home, rest);
         }
     }
@@ -299,20 +295,18 @@ fn default_xdg_excludes_path() -> Option<String> {
             return Some(join_path(&xdg, "git/ignore"));
         }
     }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))?;
+    let home = std::system_info::user_home_dir()?;
     Some(join_path(&home, ".config/git/ignore"))
 }
 
 /// Reads the `HEAD` blob contents for `file_path` (when inside a Git repository)
 /// so `Editor` can automatically populate its Git `HEAD` vs working-tree diff base.
 pub async fn head_blob_for_file(file_path: &str) -> Option<Vec<u8>> {
-    let parent = match file_path.rfind(['/', '\\']) {
-        Some(pos) if pos > 0 => &file_path[..pos],
-        _ => ".",
-    };
+    let parent = std::path::Path::new(file_path)
+        .parent()
+        .map(std::path::Path::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
     let mut repo = Repository::discover(parent).await?;
     let rel = repo_relative_path(&repo.workdir, file_path);
     if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
@@ -396,14 +390,22 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
 }
 
 fn repo_relative_path(workdir: &str, dir: &str) -> String {
-    let wd = workdir.replace('\\', "/");
-    let d = dir.replace('\\', "/");
+    let case_sensitive = std::system_info::is_case_sensitive();
+    let wd = std::path::normalize_separators(workdir);
+    let d = std::path::normalize_separators(dir);
     let wd_trim = wd.trim_end_matches('/');
     let d_trim = d.trim_end_matches('/');
-    if d_trim.eq_ignore_ascii_case(wd_trim) {
+    let eq = |a: &str, b: &str| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    };
+    if eq(d_trim, wd_trim) {
         return String::new();
     }
-    if d_trim.len() > wd_trim.len() && d_trim[..wd_trim.len()].eq_ignore_ascii_case(wd_trim) {
+    if d_trim.len() > wd_trim.len() && eq(&d_trim[..wd_trim.len()], wd_trim) {
         let rest = &d_trim[wd_trim.len()..];
         if let Some(after) = rest.strip_prefix('/') {
             return after.to_string();

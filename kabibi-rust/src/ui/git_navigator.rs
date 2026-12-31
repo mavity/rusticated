@@ -595,7 +595,7 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
     let (git_path, _) = gix_discover::upwards(std::path::Path::new(repo_dir))
         .await
         .map_err(|e| format!("not a git repository: {e}"))?;
-    let git_dir = git_path.as_ref().to_path_buf();
+    let (git_dir, _) = git_path.into_repository_and_work_tree_directories();
     let objects_dir = git_dir.join("objects");
     let store = gix_odb::Store::at_opts(
         objects_dir,
@@ -613,47 +613,88 @@ pub async fn load_git_nav_state(repo_dir: &str, max_commits: usize) -> Result<Gi
 
     // Collect ref chips keyed by commit OID hex
     let mut ref_map: BTreeMap<String, Vec<GitRefChip>> = BTreeMap::new();
-    let head_oid = if let Ok(mut head_ref) = refs.find("HEAD").await {
-        if let Ok(id) = head_ref.peel_to_id(&refs, &odb).await {
-            let hex = id.to_string();
-            ref_map.entry(hex.clone()).or_default().push(GitRefChip {
-                name: String::from("HEAD"),
-                kind: GitRefKind::Head,
-            });
-            Some(id)
-        } else {
+    let mut last_ref_err: Option<String> = None;
+    let head_oid = match refs.find("HEAD").await {
+        Ok(mut head_ref) => match head_ref.peel_to_id(&refs, &odb).await {
+            Ok(id) => {
+                let hex = id.to_string();
+                ref_map.entry(hex.clone()).or_default().push(GitRefChip {
+                    name: String::from("HEAD"),
+                    kind: GitRefKind::Head,
+                });
+                Some(id)
+            }
+            Err(e) => {
+                last_ref_err = Some(format!("peel HEAD: {e}"));
+                None
+            }
+        },
+        Err(e) => {
+            last_ref_err = Some(format!("find HEAD: {e}"));
             None
         }
-    } else {
-        None
     };
 
     let mut walk_tips: Vec<gix_hash::ObjectId> = Vec::new();
     if let Some(tip) = head_oid {
         walk_tips.push(tip);
     }
-    if let Ok(platform) = refs.iter() {
-        if let Ok(mut iter) = platform.all().await {
-            while let Some(Ok(mut r)) = iter.next().await {
-                let full = r.name.as_bstr().to_string();
-                let (kind, short) = if let Some(b) = full.strip_prefix("refs/heads/") {
-                    (GitRefKind::Branch, b.to_string())
-                } else if let Some(t) = full.strip_prefix("refs/tags/") {
-                    (GitRefKind::Tag, t.to_string())
-                } else {
-                    continue;
-                };
-                if let Ok(id) = r.peel_to_id(&refs, &odb).await {
-                    if kind == GitRefKind::Branch && !walk_tips.contains(&id) {
-                        walk_tips.push(id);
+    match refs.iter() {
+        Ok(platform) => match platform.all().await {
+            Ok(mut iter) => {
+                while let Some(res) = iter.next().await {
+                    let mut r = match res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if last_ref_err.is_none() {
+                                last_ref_err = Some(format!("iter ref: {e}"));
+                            }
+                            continue;
+                        }
+                    };
+                    let full = r.name.as_bstr().to_string();
+                    let (kind, short) = if let Some(b) = full.strip_prefix("refs/heads/") {
+                        (GitRefKind::Branch, b.to_string())
+                    } else if let Some(t) = full.strip_prefix("refs/tags/") {
+                        (GitRefKind::Tag, t.to_string())
+                    } else {
+                        continue;
+                    };
+                    match r.peel_to_id(&refs, &odb).await {
+                        Ok(id) => {
+                            if kind == GitRefKind::Branch && !walk_tips.contains(&id) {
+                                walk_tips.push(id);
+                            }
+                            ref_map
+                                .entry(id.to_string())
+                                .or_default()
+                                .push(GitRefChip { name: short, kind });
+                        }
+                        Err(e) => {
+                            if last_ref_err.is_none() {
+                                last_ref_err = Some(format!("peel {full}: {e}"));
+                            }
+                        }
                     }
-                    ref_map.entry(id.to_string()).or_default().push(GitRefChip { name: short, kind });
                 }
+            }
+            Err(e) => {
+                if last_ref_err.is_none() {
+                    last_ref_err = Some(format!("refs all: {e}"));
+                }
+            }
+        },
+        Err(e) => {
+            if last_ref_err.is_none() {
+                last_ref_err = Some(format!("refs iter: {e}"));
             }
         }
     }
 
     if walk_tips.is_empty() {
+        if let Some(err) = last_ref_err {
+            return Err(format!("load refs ({}): {err}", git_dir.display()));
+        }
         return Ok(GitNavState::new(repo_dir.to_string(), Vec::new()));
     }
 
@@ -882,8 +923,9 @@ pub async fn load_snapshot_entries(
     let (git_path, _) = gix_discover::upwards(std::path::Path::new(repo_dir))
         .await
         .map_err(|e| format!("open repo: {e}"))?;
+    let (git_dir, _) = git_path.into_repository_and_work_tree_directories();
     let store = gix_odb::Store::at_opts(
-        git_path.as_ref().join("objects"),
+        git_dir.join("objects"),
         gix_hash::Kind::Sha1,
         &mut std::iter::empty(),
         gix_odb::store::init::Options {
@@ -985,8 +1027,9 @@ pub async fn read_commit_blob(
     let (git_path, _) = gix_discover::upwards(std::path::Path::new(repo_dir))
         .await
         .ok()?;
+    let (git_dir, _) = git_path.into_repository_and_work_tree_directories();
     let store = gix_odb::Store::at_opts(
-        git_path.as_ref().join("objects"),
+        git_dir.join("objects"),
         gix_hash::Kind::Sha1,
         &mut std::iter::empty(),
         gix_odb::store::init::Options {

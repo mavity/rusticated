@@ -263,15 +263,11 @@ pub fn expand_ps1(ps1: &str, cwd: &str) -> String {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| String::from("user"));
-    let host = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| String::from("kabibi"));
+    let host = std::system_info::hostname().unwrap_or_else(|| String::from("kabibi"));
     let short_dir = format_prompt_prefix(cwd);
     let short_dir = short_dir.trim_end_matches(PROMPT_GLYPH);
-    let base_dir = cwd
-        .replace('\\', "/")
-        .rsplit('/')
-        .find(|s| !s.is_empty())
+    let base_dir = std::path::Path::new(cwd)
+        .file_name()
         .unwrap_or("/")
         .to_string();
 
@@ -307,16 +303,33 @@ pub fn format_prompt_prefix(cwd: &str) -> String {
     if cwd.is_empty() {
         return String::from(PROMPT_GLYPH);
     }
-    let normalized = cwd.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("Users") {
-        let rest = parts[3..].join("/");
-        if rest.is_empty() {
+    if let Some(home) = std::system_info::user_home_dir() {
+        let cwd_norm = std::path::normalize_separators(cwd);
+        let home_norm = std::path::normalize_separators(&home);
+        let c_trim = cwd_norm.trim_end_matches('/');
+        let h_trim = home_norm.trim_end_matches('/');
+        let same = if std::system_info::is_case_sensitive() {
+            c_trim == h_trim
+        } else {
+            c_trim.eq_ignore_ascii_case(h_trim)
+        };
+        if same {
             return format!("~{PROMPT_GLYPH}");
         }
-        return format!("~/{rest}{PROMPT_GLYPH}");
+        if c_trim.len() > h_trim.len() {
+            let prefix_eq = if std::system_info::is_case_sensitive() {
+                &c_trim[..h_trim.len()] == h_trim
+            } else {
+                c_trim[..h_trim.len()].eq_ignore_ascii_case(h_trim)
+            };
+            if prefix_eq {
+                if let Some(rest) = c_trim[h_trim.len()..].strip_prefix('/') {
+                    return format!("~/{rest}{PROMPT_GLYPH}");
+                }
+            }
+        }
     }
-    if let Some(tail) = parts.last() {
+    if let Some(tail) = std::path::Path::new(cwd).file_name() {
         return format!("{tail}{PROMPT_GLYPH}");
     }
     String::from(PROMPT_GLYPH)

@@ -550,17 +550,9 @@ fn shell_quote_token(s: &str) -> String {
 }
 
 fn parent_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    match trimmed.rfind(['/', '\\']) {
-        Some(0) => String::from("/"),
-        Some(pos) => {
-            if pos == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
-                format!("{}\\", &trimmed[..2])
-            } else {
-                trimmed[..pos].to_string()
-            }
-        }
-        None => trimmed.to_string(),
+    match std::path::Path::new(path).parent() {
+        Some(p) if !p.as_str().is_empty() => p.as_str().to_string(),
+        _ => path.to_string(),
     }
 }
 

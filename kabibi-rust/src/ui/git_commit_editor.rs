@@ -498,7 +498,7 @@ impl GitCommitEditor {
         let (git_path, _) = gix_discover::upwards(std::path::Path::new(&self.repo_dir))
             .await
             .map_err(|e| format!("open repo: {e}"))?;
-        let git_dir = git_path.as_ref().to_path_buf();
+        let (git_dir, _) = git_path.into_repository_and_work_tree_directories();
         let store = gix_odb::Store::at_opts(
             git_dir.join("objects"),
             gix_hash::Kind::Sha1,

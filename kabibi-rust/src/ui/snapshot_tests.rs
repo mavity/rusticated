@@ -1062,4 +1062,36 @@ fn test_shell_live_vt_markdown_ps1_streaming_pager_ai_json_tools_smart_http_and_
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].fstype, "ext4");
     assert!(dispatch_vscode_rpc(r#"{"id":"9","method":"ping"}"#, "/work").contains("\"pong\""));
+
+    // 7. Runtime platform path & live Git Navigator via standard `gix_discover::upwards`
+    if std::system_info::is_windows_host() {
+        assert!(std::path::Path::new(r"C:\Users\mihai\rustica").is_absolute());
+        assert_eq!(
+            std::path::Path::new(r"C:\Users\mihai\rustica").parent(),
+            Some(std::path::Path::new(r"C:\Users\mihai"))
+        );
+        assert_eq!(
+            std::path::Path::new(r"C:\Users").parent(),
+            Some(std::path::Path::new(r"C:\"))
+        );
+        assert_eq!(std::path::Path::new(r"C:\").parent(), None);
+        assert_eq!(
+            std::path::Path::new(r"C:\Users\mihai\rustica").join(".git").as_str(),
+            r"C:\Users\mihai\rustica\.git"
+        );
+    }
+    std::spawn!(async {
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_str = cwd.to_string();
+            if std::fs::metadata(&std::path::Path::new(&cwd_str).join(".git").to_string())
+                .await
+                .is_ok()
+            {
+                let nav = crate::ui::git_navigator::load_git_nav_state(&cwd_str, 5)
+                    .await
+                    .expect("load_git_nav_state must succeed via gix_discover::upwards on host cwd");
+                assert!(!nav.commits.is_empty(), "expected commits from live repo");
+            }
+        }
+    });
 }

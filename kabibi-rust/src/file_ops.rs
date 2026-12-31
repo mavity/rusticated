@@ -1,25 +1,17 @@
 use std::io;
 
 pub fn join_path(dir: &str, name: &str) -> String {
-    if name.starts_with('/') || (name.len() >= 2 && name.as_bytes()[1] == b':') {
+    if std::path::Path::new(name).is_absolute() {
         return name.to_string();
     }
     if dir == "." || dir.is_empty() {
         return name.to_string();
     }
-    if dir.ends_with('/') || dir.ends_with('\\') {
-        format!("{}{}", dir, name)
-    } else {
-        format!("{}/{}", dir, name)
-    }
+    std::path::Path::new(dir).join(name).to_string()
 }
 
 pub fn base_name(path: &str) -> &str {
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    match trimmed.rsplit_once(['/', '\\']) {
-        Some((_, tail)) if !tail.is_empty() => tail,
-        _ => trimmed,
-    }
+    std::path::Path::new(path).file_name().unwrap_or(path)
 }
 
 /// Summary returned by recursive checked copy operations.

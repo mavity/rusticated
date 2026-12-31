@@ -468,23 +468,19 @@ pub fn set_current_dir<P: AsRef<crate::path::Path>>(path: P) -> crate::io::Resul
 }
 
 #[cfg(target_family = "wasm")]
-/// Joins a sequence of path components using the WASM host path conventions.
-pub fn join_paths<I, T>(_paths: I) -> Result<crate::string::String, ()>
+/// Joins a sequence of path components using the WASM host's runtime `list_sep`.
+pub fn join_paths<I, T>(paths: I) -> Result<crate::string::String, ()>
 where
     I: IntoIterator<Item = T>,
     T: AsRef<crate::path::Path>,
 {
     let mut result = crate::string::String::new();
     let mut first = true;
+    let sep = crate::system_info::list_sep();
 
-    #[cfg(windows)]
-    let separator = ";";
-    #[cfg(not(windows))]
-    let separator = ":";
-
-    for path in _paths {
+    for path in paths {
         if !first {
-            result.push_str(separator);
+            result.push(sep);
         }
         first = false;
         result.push_str(path.as_ref().as_str());

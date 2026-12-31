@@ -172,11 +172,7 @@ impl Repository {
             _ => git_dir.clone(),
         };
         let mut config = RepoConfig::default();
-        if let Some(home) = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
-        {
+        if let Some(home) = std::system_info::user_home_dir() {
             if let Ok(global_text) = std::fs::read_to_string(&join_path(&home, ".gitconfig")).await
             {
                 let g = RepoConfig::parse(&global_text);

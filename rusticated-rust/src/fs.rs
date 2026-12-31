@@ -758,7 +758,8 @@ impl OpenOptions {
             flags |= 0o2000; // O_APPEND
         }
 
-        let path_bytes = path.as_ref().as_bytes().to_vec();
+        let path_str = path.as_ref();
+        let path_bytes = path_str.as_bytes().to_vec();
         let (err, handle, _, _) =
             crate::rt::wasm::OverlappedBufferFuture::new(path_bytes, move |ov, ptr, len| {
                 unsafe { crate::abi::imports::path_open(ov, ptr, len, flags) };
@@ -768,7 +769,8 @@ impl OpenOptions {
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        Ok(File { handle })
+        let metadata = metadata_wasm(path_str, 0).await.ok();
+        Ok(File { handle, metadata })
     }
 }
 
@@ -778,6 +780,8 @@ impl OpenOptions {
 #[derive(Debug)]
 pub struct File {
     pub(crate) handle: u64,
+    #[cfg(target_family = "wasm")]
+    pub(crate) metadata: Option<Metadata>,
 }
 
 impl Drop for File {
@@ -851,7 +855,16 @@ impl File {
 
     /// Returns metadata for the open file handle.
     pub fn metadata(&self) -> io::Result<Metadata> {
-        Err(io::Error::other("not implemented"))
+        #[cfg(target_family = "wasm")]
+        {
+            self.metadata
+                .clone()
+                .ok_or_else(|| io::Error::other("metadata unavailable"))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Err(io::Error::other("not implemented"))
+        }
     }
 
     /// Returns the raw file descriptor or handle value.
@@ -1953,32 +1966,27 @@ pub fn open_null_file() -> io::Result<File> {
 }
 /// Returns whether path expansion should be case-insensitive on this platform.
 pub fn default_case_insensitive_path_expansion() -> bool {
-    false
+    !crate::system_info::is_case_sensitive()
 }
 /// Resolves the executable path for a child process, if known.
 pub fn resolve_executable<P: AsRef<str>>(_path: P) -> Option<String> {
     None
 }
 /// Splits a path for matching against wildcard patterns.
-pub fn split_path_for_pattern(_path: &str) -> Vec<&str> {
-    Vec::new()
+pub fn split_path_for_pattern(path: &str) -> Vec<&str> {
+    crate::path::split_for_pattern(path)
 }
 /// Returns the root component of a pattern path when present.
-pub fn pattern_path_root(_path: &str) -> Option<String> {
-    None
+pub fn pattern_path_root(path: &str) -> Option<String> {
+    crate::path::pattern_root(path).map(|p| p.to_string())
 }
 /// Normalizes path separators for the current platform.
 pub fn normalize_path_separators(path: &str) -> alloc::borrow::Cow<'_, str> {
-    alloc::borrow::Cow::Borrowed(path)
+    crate::path::normalize_separators(path)
 }
 /// Appends a path component to the pattern path builder.
 pub fn push_path_for_pattern(path: &mut crate::path::PathBuf, piece: &str) {
-    let mut s = path.to_string();
-    if !s.is_empty() && !s.ends_with('/') && !s.ends_with('\\') {
-        s.push('/');
-    }
-    s.push_str(piece);
-    *path = crate::path::PathBuf::from(s);
+    crate::path::push_for_pattern(path, piece);
 }
 
 /// Async create a directory at `path`.

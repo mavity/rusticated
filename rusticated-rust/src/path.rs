@@ -112,23 +112,22 @@ impl Path {
         PathBuf::from(self.as_str())
     }
 
-    /// Returns `true` if this path is absolute.
+    /// Returns `true` if this path is absolute on the active host platform.
     #[must_use]
     pub fn is_absolute(&self) -> bool {
-        self.0.starts_with('/') || {
-            #[cfg(windows)]
-            {
-                // Windows: `C:\` or `\\server`
-                let b = self.0.as_bytes();
-                (b.len() >= 3
-                    && b[0].is_ascii_alphabetic()
-                    && b[1] == b':'
-                    && (b[2] == b'\\' || b[2] == b'/'))
-                    || (b.len() >= 2 && b[0] == b'\\' && b[1] == b'\\')
-            }
-            #[cfg(not(windows))]
-            false
+        if self.0.starts_with('/') {
+            return true;
         }
+        if crate::system_info::is_windows_host() {
+            // Windows: `C:\`, `C:/`, or `\\server`
+            let b = self.0.as_bytes();
+            return (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || (b.len() >= 2 && b[0] == b'\\' && b[1] == b'\\');
+        }
+        false
     }
 
     /// Returns `true` if the path is relative.
@@ -176,9 +175,28 @@ impl Path {
     #[must_use]
     pub fn parent(&self) -> Option<&Path> {
         let s = strip_trailing_separators(self.as_str());
+        // Preserve Windows drive roots (`C:\` or `C:/`) as having no parent.
+        if crate::system_info::is_windows_host() {
+            let b = s.as_bytes();
+            if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return None;
+            }
+            if b.len() == 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+            {
+                return None;
+            }
+        }
         let i = rfind_sep(s)?;
         let parent = if i == 0 {
             &s[..1] // root "/"
+        } else if crate::system_info::is_windows_host()
+            && i == 2
+            && s.as_bytes().get(1) == Some(&b':')
+        {
+            &s[..3] // drive root "C:\" or "C:/"
         } else {
             &s[..i]
         };
@@ -232,8 +250,7 @@ impl Path {
         if s.starts_with(sep_prefix.as_str()) {
             return Some(Path::new(&s[sep_prefix.len()..]));
         }
-        #[cfg(windows)]
-        {
+        if crate::system_info::is_windows_host() {
             let win_sep_prefix = alloc::format!("{prefix}\\");
             if s.starts_with(win_sep_prefix.as_str()) {
                 return Some(Path::new(&s[win_sep_prefix.len()..]));
@@ -660,16 +677,17 @@ impl PathBuf {
         Self(String::with_capacity(capacity))
     }
 
-    /// Extends the path with a component.
+    /// Extends the path with a component using the host platform's path separator.
     pub fn push<P: AsRef<Path>>(&mut self, component: P) {
-        let comp = component.as_ref().as_str();
-        if comp.starts_with('/') || comp.starts_with('\\') {
+        let comp_path = component.as_ref();
+        let comp = comp_path.as_str();
+        if comp_path.is_absolute() || comp.starts_with('/') || comp.starts_with('\\') {
             self.0.clear();
             self.0.push_str(comp);
             return;
         }
         if !self.0.is_empty() && !matches!(self.0.as_bytes().last(), Some(b'/' | b'\\')) {
-            self.0.push('/');
+            self.0.push(crate::system_info::path_sep());
         }
         self.0.push_str(comp);
     }
@@ -825,144 +843,97 @@ impl core::fmt::Display for PathBuf {
     }
 }
 
-#[cfg(any(windows, target_os = "redox"))]
-const PATH_SEPARATORS: [char; 2] = ['/', '\\'];
-
-#[cfg(not(any(windows, target_os = "redox")))]
-const PATH_SEPARATOR: char = '/';
+const WIN_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
 
 /// Returns true if `s` contains any host path-separator character.
 ///
 /// Unix: `/` only. Windows: `/` or `\`.
 #[must_use]
 pub fn contains_separator(s: &str) -> bool {
-    #[cfg(any(windows, target_os = "redox"))]
-    {
-        s.contains(PATH_SEPARATORS)
-    }
-    #[cfg(not(any(windows, target_os = "redox")))]
-    {
-        s.contains(PATH_SEPARATOR)
+    if crate::system_info::is_windows_host() {
+        s.contains(WIN_PATH_SEPARATORS)
+    } else {
+        s.contains('/')
     }
 }
 
 /// Returns true if `s` ends with a host path-separator character.
 #[must_use]
 pub fn ends_with_separator(s: &str) -> bool {
-    #[cfg(any(windows, target_os = "redox"))]
-    {
-        s.ends_with(PATH_SEPARATORS)
-    }
-    #[cfg(not(any(windows, target_os = "redox")))]
-    {
-        s.ends_with(PATH_SEPARATOR)
+    if crate::system_info::is_windows_host() {
+        s.ends_with(WIN_PATH_SEPARATORS)
+    } else {
+        s.ends_with('/')
     }
 }
 
 /// Returns `s` with a single trailing host path-separator stripped, if any.
 #[must_use]
 pub fn strip_separator_suffix(s: &str) -> &str {
-    #[cfg(any(windows, target_os = "redox"))]
-    {
-        s.strip_suffix(PATH_SEPARATORS).unwrap_or(s)
-    }
-    #[cfg(not(any(windows, target_os = "redox")))]
-    {
-        s.strip_suffix(PATH_SEPARATOR).unwrap_or(s)
+    if crate::system_info::is_windows_host() {
+        s.strip_suffix(WIN_PATH_SEPARATORS).unwrap_or(s)
+    } else {
+        s.strip_suffix('/').unwrap_or(s)
     }
 }
 
 /// Byte index of the last host path-separator in `s`, or `None`.
 #[must_use]
 pub fn rfind_separator(s: &str) -> Option<usize> {
-    #[cfg(any(windows, target_os = "redox"))]
-    {
-        s.rfind(PATH_SEPARATORS)
-    }
-    #[cfg(not(any(windows, target_os = "redox")))]
-    {
-        s.rfind(PATH_SEPARATOR)
+    if crate::system_info::is_windows_host() {
+        s.rfind(WIN_PATH_SEPARATORS)
+    } else {
+        s.rfind('/')
     }
 }
 
 /// Splits `s` on host path-separator characters.
-///
-/// Used by glob expansion in `brush-core` to break a pattern into
-/// per-directory pieces.
-pub fn split_for_pattern(s: &str) -> impl Iterator<Item = &str> {
-    #[cfg(any(windows, target_os = "redox"))]
-    {
-        s.split(PATH_SEPARATORS)
-    }
-    #[cfg(not(any(windows, target_os = "redox")))]
-    {
-        s.split(PATH_SEPARATOR)
+pub fn split_for_pattern(s: &str) -> crate::vec::Vec<&str> {
+    if crate::system_info::is_windows_host() {
+        s.split(WIN_PATH_SEPARATORS).collect()
+    } else {
+        s.split('/').collect()
     }
 }
 
-/// If `first_component` (typically the result of splitting a pattern's first
-/// piece) indicates the host's notion of an absolute path root, returns the
-/// matching root path.
-///
-/// Unix: an empty `first_component` means a leading `/`, rooted at `/`.
-/// Windows: also recognizes a two-character drive prefix like `C:`,
-/// returning `C:/`.
+/// If `first_component` indicates the host's notion of an absolute path root,
+/// returns the matching root path.
 #[must_use]
 pub fn pattern_root(first_component: &str) -> Option<PathBuf> {
     if first_component.is_empty() {
         return Some(PathBuf::from("/"));
     }
 
-    #[cfg(windows)]
+    if crate::system_info::is_windows_host()
+        && first_component.len() == 2
+        && first_component.as_bytes()[0].is_ascii_alphabetic()
+        && first_component.as_bytes()[1] == b':'
     {
-        if first_component.len() == 2
-            && first_component.as_bytes()[0].is_ascii_alphabetic()
-            && first_component.as_bytes()[1] == b':'
-        {
-            let mut root = String::with_capacity(3);
-            root.push_str(first_component);
-            root.push('/');
-            return Some(PathBuf::from(root));
-        }
+        let mut root = String::with_capacity(3);
+        root.push_str(first_component);
+        root.push(crate::system_info::path_sep());
+        return Some(PathBuf::from(root));
     }
 
     None
 }
 
-/// Pushes `component` onto `path` for pattern expansion, avoiding
-/// `PathBuf::push`'s drive-letter and root-replacement quirks on Windows.
-///
-/// Unix: equivalent to `PathBuf::push`. Windows: always appends as a child,
-/// using `/` as the inserted separator (mixed separators in the result are
-/// fine because [`normalize_separators`] is applied before display).
+/// Pushes `component` onto `path` for pattern expansion using the host separator.
 pub fn push_for_pattern(path: &mut PathBuf, component: &str) {
-    #[cfg(not(windows))]
-    {
-        path.push(component);
+    let bytes = path.as_bytes();
+    let needs_sep = !bytes.is_empty() && !matches!(bytes.last(), Some(b'/' | b'\\'));
+    let buf = path.as_mut_string();
+    if needs_sep {
+        buf.push(crate::system_info::path_sep());
     }
-    #[cfg(windows)]
-    {
-        let bytes = path.as_bytes();
-        let needs_sep = !bytes.is_empty() && !matches!(bytes.last(), Some(b'/' | b'\\'));
-        let buf = path.as_mut_string();
-        if needs_sep {
-            buf.push_str("/");
-        }
-        buf.push_str(component);
-    }
+    buf.push_str(component);
 }
 
 /// Normalizes path separators for shell output.
-///
-/// Unix: pass-through. Windows: replaces `\` with `/`, since backslash is
-/// the shell escape character.
 #[must_use]
 pub fn normalize_separators(s: &str) -> Cow<'_, str> {
-    #[cfg(windows)]
-    {
-        if s.contains('\\') {
-            return Cow::Owned(s.replace('\\', "/"));
-        }
+    if crate::system_info::is_windows_host() && s.contains('\\') {
+        return Cow::Owned(s.replace('\\', "/"));
     }
     Cow::Borrowed(s)
 }

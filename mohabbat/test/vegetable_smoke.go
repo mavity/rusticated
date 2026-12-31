@@ -92,6 +92,7 @@ func (r *testRun) runKabibiRustVegetableSmoke() {
 	}
 
 	r.runKabibiRustPtySmoke(outputPath)
+	r.runKabibiRustGitNavPtySmoke(outputPath)
 }
 
 func (r *testRun) runKabibiVegetableSmokeCase(path string, test vegetableSmokeCase) {
@@ -440,6 +441,126 @@ func (r *testRun) runKabibiRustPtySmoke(kabibiRustExe string) {
 	}
 	if len(problems) > 0 {
 		detail := fmt.Sprintf("%s (log: %s)", strings.Join(problems, "; "), ptyLogPath)
+		_ = r.sink.emit(testEvent{Kind: "fail", Runner: "kabibi", Target: target, Suite: suiteName, Name: suiteName, Detail: detail})
+		r.firstError = errors.Join(r.firstError, fmt.Errorf("%s: %s", suiteName, detail))
+		return
+	}
+	_ = r.sink.emit(testEvent{Kind: "pass", Runner: "kabibi", Target: target, Suite: suiteName, Name: suiteName})
+}
+
+func (r *testRun) runKabibiRustGitNavPtySmoke(kabibiRustExe string) {
+	const suiteName = "kabibi-rust interactive PTY opens .git commit navigator in repo root"
+	target := "native-" + runtime.GOOS + "-" + runtime.GOARCH
+	if runtime.GOOS != "windows" {
+		r.disable("kabibi", target, suiteName, "runtime.GOOS="+runtime.GOOS, "interactive PTY smoke currently uses Windows ConPTY")
+		return
+	}
+
+	_ = r.sink.emit(testEvent{
+		Kind: "run", Runner: "kabibi", Target: target, Suite: suiteName, Name: suiteName,
+	})
+
+	cmd := exec.Command(kabibiRustExe, "--disable-ai")
+	cmd.Dir = r.root
+	cmd.Env = setEnvironment(os.Environ(), map[string]string{"MOHABBAT_VERBOSE": "0"})
+	pt, err := startSmokePty(cmd, 120, 30)
+	if err != nil {
+		detail := fmt.Sprintf("start PTY for %s: %v", kabibiRustExe, err)
+		_ = r.sink.emit(testEvent{Kind: "fail", Runner: "kabibi", Target: target, Suite: suiteName, Name: suiteName, Detail: detail})
+		r.firstError = errors.Join(r.firstError, fmt.Errorf("%s: %s", suiteName, detail))
+		return
+	}
+	defer pt.Close()
+
+	var (
+		mu  sync.Mutex
+		out bytes.Buffer
+	)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := pt.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				out.Write(buf[:n])
+				mu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	hasOutput := func(sub string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Contains(out.String(), sub)
+	}
+
+	bootDeadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(bootDeadline) {
+		if hasOutput("K A B I B I") && hasOutput("፧") {
+			time.Sleep(250 * time.Millisecond)
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Open panels with Ctrl+O, wait for `.git` entry to appear.
+	_, _ = pt.Write([]byte("\x0f"))
+	panelDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(panelDeadline) {
+		if hasOutput(".git") {
+			time.Sleep(200 * time.Millisecond)
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Jump to `.git` via Alt+. followed by 'g', then press Enter to open Git Navigator.
+	_, _ = pt.Write([]byte("\x1b.g"))
+	time.Sleep(300 * time.Millisecond)
+	_, _ = pt.Write([]byte("\r"))
+
+	navDeadline := time.Now().Add(15 * time.Second)
+	foundNav := false
+	foundErr := false
+	for time.Now().Before(navDeadline) {
+		if hasOutput("not a git repository") || hasOutput("Failed to access") {
+			foundErr = true
+			break
+		}
+		if hasOutput("Author:") && hasOutput("Files (") {
+			foundNav = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Exit cleanly with Ctrl+Q.
+	_, _ = pt.Write([]byte("\x11"))
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- pt.Wait() }()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		_ = pt.Close()
+	}
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+	}
+
+	ptyLogPath := filepath.Join(r.logDir, "kabibi-rust-gitnav-pty.log")
+	mu.Lock()
+	rawOut := append([]byte(nil), out.Bytes()...)
+	mu.Unlock()
+	_ = os.WriteFile(ptyLogPath, rawOut, 0o644)
+
+	if foundErr || !foundNav {
+		detail := fmt.Sprintf("foundErr=%v foundNav=%v (log: %s)", foundErr, foundNav, ptyLogPath)
 		_ = r.sink.emit(testEvent{Kind: "fail", Runner: "kabibi", Target: target, Suite: suiteName, Name: suiteName, Detail: detail})
 		r.firstError = errors.Join(r.firstError, fmt.Errorf("%s: %s", suiteName, detail))
 		return

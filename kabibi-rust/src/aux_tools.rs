@@ -21,18 +21,10 @@ pub async fn open_url(url: &str) -> Result<(), String> {
     if !is_safe_web_url(url) {
         return Err(format!("refusing to open non-http(s) URL: {url}"));
     }
-    let is_windows = std::env::var("OS")
-        .map(|v| v.to_lowercase().contains("windows"))
-        .unwrap_or(false)
-        || std::env::var("USERPROFILE").is_ok();
     let is_wsl = std::env::var("WSL_DISTRO_NAME").is_ok();
-
-    let (prog, args): (&str, Vec<&str>) = if is_windows || is_wsl {
+    let (prog, args): (&str, Vec<&str>) = if std::system_info::is_windows_host() || is_wsl {
         ("cmd.exe", vec!["/c", "start", "", url])
-    } else if std::env::var("HOME")
-        .map(|h| h.starts_with("/Users/"))
-        .unwrap_or(false)
-    {
+    } else if std::system_info::is_darwin_host() {
         ("open", vec![url])
     } else {
         ("xdg-open", vec![url])
