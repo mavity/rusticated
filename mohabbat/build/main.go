@@ -176,8 +176,8 @@ func Main() {
 	fs := pflag.NewFlagSet("mohabbat build", pflag.ContinueOnError)
 	fs.BoolVarP(&opts.Verbose, "verbose", "v", false, "Verbose build output")
 	fs.BoolVar(&opts.RunnerMode, "runner", false, "Build payload-free Windows WASM runner")
-	fs.BoolVar(&opts.RustPals, "rust-pals", false, "Use relocation-free Rust+SRK-AOT PAL binaries instead of Zig PALs")
-	fs.BoolVar(&opts.RustBrot, "rust-brot", false, "Use relocation-free Rust+SRK-AOT Linux & Darwin brot launchers")
+	fs.BoolVar(&opts.RustPals, "rust-pals", true, "Use relocation-free Rust+SRK-AOT PAL binaries instead of Zig PALs")
+	fs.BoolVar(&opts.RustBrot, "rust-brot", true, "Use relocation-free Rust+SRK-AOT Linux & Darwin brot launchers and Rust zstd.wasm")
 	fs.StringVarP(&opts.OutputPath, "out", "o", "", "Output executable path")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: go run . [flags] <target>")
@@ -322,7 +322,14 @@ func Build(opts Options) (string, error) {
 			zigErr = fmt.Errorf("preparing zwasm source overlay: %w", err)
 			return
 		}
-		zigErr = runZigBuild(nextDir, zigStep, zwasmRootPath, verbose)
+		var zigExtra []string
+		if opts.RustPals {
+			zigExtra = append(zigExtra, "-Dskip-zig-pals=true")
+		}
+		if opts.RustBrot && !runnerMode {
+			zigExtra = append(zigExtra, "-Dskip-zig-brot=true")
+		}
+		zigErr = runZigBuildWithArgs(nextDir, zigStep, zwasmRootPath, zigExtra, verbose)
 		if zigErr == nil && (opts.RustPals || (opts.RustBrot && !runnerMode)) {
 			if err := ensureRustcCodegenSrk(repoRoot, nextDir, verbose); err != nil {
 				rustPalsErr = err

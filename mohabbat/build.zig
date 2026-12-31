@@ -179,7 +179,21 @@ pub fn build(b: *std.Build) void {
     hg_core_mod.addAnonymousImport("npm_cli_js", .{ .root_source_file = b.path("node/src/npm_cli.js") });
     _ = zwasm_root_path;
 
+    const skip_zig_pals = b.option(
+        bool,
+        "skip-zig-pals",
+        "Skip compiling legacy Zig PAL flat binaries",
+    ) orelse false;
+    const skip_zig_brot = b.option(
+        bool,
+        "skip-zig-brot",
+        "Skip compiling legacy Zig brot runners and zstd.wasm",
+    ) orelse false;
+
     for (flat_specs) |spec| {
+        if (skip_zig_pals and std.mem.startsWith(u8, spec.name, "platform-")) {
+            continue;
+        }
         const out = addFlatComponent(b, spec, pal_abi_x86, hg_core_mod);
         if (spec.is_runtime or std.mem.startsWith(u8, spec.name, "platform-windows-")) {
             const install_runner = b.addInstallFile(out.elf, b.fmt("components/{s}.elf", .{spec.name}));
@@ -198,24 +212,26 @@ pub fn build(b: *std.Build) void {
         .{ .out_name = "brot-aarch64-apple-darwin", .arch = .aarch64, .os_tag = .macos, .darwin_stub = true },
     };
 
-    for (brot_specs) |spec| {
-        const mod = b.createModule(.{
-            .root_source_file = b.path("brot/unix/src/main.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = spec.arch, .os_tag = spec.os_tag }),
-            .optimize = .ReleaseSmall,
-            .stack_protector = false,
-            .single_threaded = true,
-        });
-        if (spec.darwin_stub) {
-            mod.addObjectFile(darwin_stub);
+    if (!skip_zig_brot) {
+        for (brot_specs) |spec| {
+            const mod = b.createModule(.{
+                .root_source_file = b.path("brot/unix/src/main.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = spec.arch, .os_tag = spec.os_tag }),
+                .optimize = .ReleaseSmall,
+                .stack_protector = false,
+                .single_threaded = true,
+            });
+            if (spec.darwin_stub) {
+                mod.addObjectFile(darwin_stub);
+            }
+            const exe = b.addExecutable(.{
+                .name = spec.out_name,
+                .root_module = mod,
+            });
+            exe.pie = true;
+            const install = b.addInstallFile(exe.getEmittedBin(), b.fmt("unix/{s}", .{spec.out_name}));
+            b.getInstallStep().dependOn(&install.step);
         }
-        const exe = b.addExecutable(.{
-            .name = spec.out_name,
-            .root_module = mod,
-        });
-        exe.pie = true;
-        const install = b.addInstallFile(exe.getEmittedBin(), b.fmt("unix/{s}", .{spec.out_name}));
-        b.getInstallStep().dependOn(&install.step);
     }
 
     // zstd.wasm
@@ -251,7 +267,9 @@ pub fn build(b: *std.Build) void {
         });
         zstd_exe.entry = .disabled;
         const install_zstd = b.addInstallFile(zstd_exe.getEmittedBin(), "node/zstd.wasm");
-        b.getInstallStep().dependOn(&install_zstd.step);
+        if (!skip_zig_brot) {
+            b.getInstallStep().dependOn(&install_zstd.step);
+        }
         zstd_step.dependOn(&install_zstd.step);
     }
 

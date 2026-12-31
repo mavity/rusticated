@@ -45,6 +45,10 @@ type ZigNodePtyConfig struct {
 }
 
 func runZigBuild(nextDir, step, zwasmRootPath string, verbose bool) error {
+	return runZigBuildWithArgs(nextDir, step, zwasmRootPath, nil, verbose)
+}
+
+func runZigBuildWithArgs(nextDir, step, zwasmRootPath string, extraArgs []string, verbose bool) error {
 	args := []string{"build"}
 	if step != "" {
 		args = append(args, step)
@@ -52,6 +56,7 @@ func runZigBuild(nextDir, step, zwasmRootPath string, verbose bool) error {
 	if zwasmRootPath != "" {
 		args = append(args, "-Dzwasm-root="+zwasmRootPath)
 	}
+	args = append(args, extraArgs...)
 	cmd := exec.Command("zig", args...)
 	cmd.Dir = nextDir
 	if verbose {
