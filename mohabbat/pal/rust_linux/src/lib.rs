@@ -166,6 +166,8 @@ mod nr {
     pub const ACCEPT4: u64 = 242;
     pub const WAIT4: u64 = 260;
     pub const GETRANDOM: u64 = 278;
+    pub const IO_URING_SETUP: u64 = 425;
+    pub const IO_URING_ENTER: u64 = 426;
 }
 
 #[cfg(any(target_arch = "x86_64", srk_arch = "x86_64"))]
@@ -218,6 +220,8 @@ mod nr {
     pub const PIPE2: u64 = 293;
     pub const INOTIFY_INIT1: u64 = 294;
     pub const GETRANDOM: u64 = 318;
+    pub const IO_URING_SETUP: u64 = 425;
+    pub const IO_URING_ENTER: u64 = 426;
 }
 
 use nr::{
@@ -227,6 +231,7 @@ use nr::{
     FTRUNCATE as NR_FTRUNCATE, GETCWD as NR_GETCWD, GETDENTS64 as NR_GETDENTS64,
     GETRANDOM as NR_GETRANDOM, GETSOCKNAME as NR_GETSOCKNAME, GETSOCKOPT as NR_GETSOCKOPT,
     INOTIFY_ADD_WATCH as NR_INOTIFY_ADD_WATCH, INOTIFY_INIT1 as NR_INOTIFY_INIT1,
+    IO_URING_ENTER as NR_IO_URING_ENTER, IO_URING_SETUP as NR_IO_URING_SETUP,
     IOCTL as NR_IOCTL, KILL as NR_KILL, LINKAT as NR_LINKAT, LISTEN as NR_LISTEN, LSEEK as NR_LSEEK,
     MKDIRAT as NR_MKDIRAT, MMAP as NR_MMAP, MPROTECT as NR_MPROTECT, MUNMAP as NR_MUNMAP,
     NEWFSTATAT as NR_NEWFSTATAT, OPENAT as NR_OPENAT, PIPE2 as NR_PIPE2, PPOLL as NR_PPOLL,
@@ -244,9 +249,31 @@ const PROT_NONE: u64 = 0;
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 0x01;
 const MAP_PRIVATE: u64 = 0x02;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_NORESERVE: u64 = 0x4000;
+const MAP_POPULATE: u64 = 0x8000;
+
+const IORING_OFF_SQ_RING: u64 = 0;
+const IORING_OFF_CQ_RING: u64 = 0x8000_000;
+const IORING_OFF_SQES: u64 = 0x1000_0000;
+const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
+const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+const IORING_OP_NOP: u8 = 0;
+const IORING_OP_POLL_ADD: u8 = 6;
+const IORING_OP_POLL_REMOVE: u8 = 7;
+const IORING_OP_TIMEOUT: u8 = 11;
+const IORING_OP_READ: u8 = 22;
+const IORING_OP_WRITE: u8 = 23;
+
+const URING_TAG_IO: u64 = 1u64 << 60;
+const URING_TAG_POLL: u64 = 2u64 << 60;
+const URING_TAG_SIGNAL: u64 = 3u64 << 60;
+const URING_TAG_TIMEOUT: u64 = 4u64 << 60;
+const URING_TAG_MASK: u64 = 0xfu64 << 60;
 
 const MAX_HANDLES: usize = 256;
 const MAX_OPS: usize = 256;
@@ -262,6 +289,7 @@ const OP_SIGNAL_WAIT: u8 = 7;
 const OP_DNS_LOOKUP: u8 = 8;
 const OP_WATCH_READ: u8 = 9;
 const OP_SYSTEM_INFO_WAIT: u8 = 10;
+const OP_URING_IO: u8 = 11;
 
 const HANDLE_FILE: u8 = 1;
 const HANDLE_DIR: u8 = 2;
@@ -363,6 +391,113 @@ pub struct Termios {
 pub struct Timespec {
     pub sec: i64,
     pub nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringSqe {
+    pub opcode: u8,
+    pub flags: u8,
+    pub ioprio: u16,
+    pub fd: i32,
+    pub off: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub op_flags: u32,
+    pub user_data: u64,
+    pub buf_index: u16,
+    pub personality: u16,
+    pub splice_fd_in: i32,
+    pub addr3: u64,
+    pub _pad2: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringCqe {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringSqRingOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub flags: u32,
+    pub dropped: u32,
+    pub array: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringCqRingOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub overflow: u32,
+    pub cqes: u32,
+    pub flags: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringParams {
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub flags: u32,
+    pub sq_thread_cpu: u32,
+    pub sq_thread_idle: u32,
+    pub features: u32,
+    pub wq_fd: u32,
+    pub resv: [u32; 3],
+    pub sq_off: IoUringSqRingOffsets,
+    pub cq_off: IoUringCqRingOffsets,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoUringGetEventsArg {
+    pub sigmask: u64,
+    pub sigmask_sz: u32,
+    pub pad: u32,
+    pub ts: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<IoUringSqe>() == 64);
+const _: () = assert!(core::mem::size_of::<IoUringCqe>() == 16);
+const _: () = assert!(core::mem::size_of::<IoUringParams>() == 120);
+const _: () = assert!(core::mem::size_of::<IoUringGetEventsArg>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoUringState {
+    ring_fd: i32,
+    features: u32,
+    usable: u8,
+    single_mmap: u8,
+    _pad0: [u8; 2],
+    sq_mask: u32,
+    sq_entries: u32,
+    cq_mask: u32,
+    cq_entries: u32,
+    sq_pending: u32,
+    poll_gen: u32,
+    sq_head: *mut u32,
+    sq_tail: *mut u32,
+    sq_array: *mut u32,
+    sqes: *mut IoUringSqe,
+    cq_head: *mut u32,
+    cq_tail: *mut u32,
+    cqes: *const IoUringCqe,
 }
 
 #[repr(C)]
@@ -532,12 +667,14 @@ struct PendingOp {
     arg_u32: u32,
     kind: u8,
     used: u8,
-    _pad: [u8; 2],
+    canceled: u8,
+    _pad: u8,
 }
 
 #[repr(C)]
 struct PalState {
     host: UnixPlatformHost,
+    uring: IoUringState,
     next_token: u64,
     pending_count: usize,
     exited: u32,
@@ -754,6 +891,7 @@ unsafe fn alloc_op(s: *mut PalState) -> Option<usize> {
             unsafe {
                 (*s).ops[i].used = 1;
                 (*s).ops[i].kind = OP_NONE;
+                (*s).ops[i].canceled = 0;
                 (*s).ops[i].guest_ov = ptr::null_mut();
                 (*s).ops[i].buf = ptr::null_mut();
                 (*s).ops[i].len = 0;
@@ -1051,6 +1189,157 @@ extern "C" fn abi_timer_set(ov: *mut Overlapped, ms: u32) {
     }
 }
 
+unsafe fn uring_map_ring(fd: i32, size: usize, offset: u64) -> *mut u8 {
+    let mut res = unsafe {
+        __srk_host_syscall6(NR_MMAP, 0, size as u64, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd as u64, offset)
+    };
+    if sys_errno(res) != 0 {
+        res = unsafe {
+            __srk_host_syscall6(NR_MMAP, 0, size as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, offset)
+        };
+        if sys_errno(res) != 0 {
+            return ptr::null_mut();
+        }
+    }
+    res as usize as *mut u8
+}
+
+#[inline(always)]
+fn empty_sqe() -> IoUringSqe {
+    IoUringSqe {
+        opcode: 0, flags: 0, ioprio: 0, fd: 0, off: 0, addr: 0, len: 0,
+        op_flags: 0, user_data: 0, buf_index: 0, personality: 0,
+        splice_fd_in: 0, addr3: 0, _pad2: 0,
+    }
+}
+
+unsafe fn uring_push_sqe(u: *mut IoUringState, sqe: IoUringSqe) -> bool {
+    if unsafe { (*u).usable } == 0 {
+        return false;
+    }
+    let head = unsafe { ptr::read_volatile((*u).sq_head) };
+    let tail = unsafe { ptr::read_volatile((*u).sq_tail) };
+    let used = tail.wrapping_sub(head);
+    if used >= unsafe { (*u).sq_entries } {
+        return false;
+    }
+    let idx = tail & unsafe { (*u).sq_mask };
+    unsafe {
+        *(*u).sqes.add(idx as usize) = sqe;
+        *(*u).sq_array.add(idx as usize) = idx;
+        __srk_dmb();
+        ptr::write_volatile((*u).sq_tail, tail.wrapping_add(1));
+        (*u).sq_pending = (*u).sq_pending.wrapping_add(1);
+    }
+    true
+}
+
+unsafe fn uring_enter(u: *mut IoUringState, to_submit: u32, min_complete: u32, flags: u32, arg: u64, arg_sz: u64) -> i64 {
+    unsafe {
+        __srk_host_syscall6(
+            NR_IO_URING_ENTER,
+            (*u).ring_fd as u64,
+            to_submit as u64,
+            min_complete as u64,
+            flags as u64,
+            arg,
+            arg_sz,
+        )
+    }
+}
+
+unsafe fn uring_init(u: *mut IoUringState, entries: u32) {
+    unsafe {
+        (*u).ring_fd = -1;
+        (*u).usable = 0;
+        (*u).sq_pending = 0;
+        (*u).poll_gen = 1;
+    }
+    let mut params = IoUringParams {
+        sq_entries: 0, cq_entries: 0, flags: 0, sq_thread_cpu: 0, sq_thread_idle: 0,
+        features: 0, wq_fd: 0, resv: [0; 3],
+        sq_off: IoUringSqRingOffsets { head: 0, tail: 0, ring_mask: 0, ring_entries: 0, flags: 0, dropped: 0, array: 0, resv1: 0, user_addr: 0 },
+        cq_off: IoUringCqRingOffsets { head: 0, tail: 0, ring_mask: 0, ring_entries: 0, overflow: 0, cqes: 0, flags: 0, resv1: 0, user_addr: 0 },
+    };
+    let fd_res = unsafe { __srk_host_syscall2(NR_IO_URING_SETUP, entries as u64, (&raw mut params) as usize as u64) };
+    if sys_errno(fd_res) != 0 || params.sq_entries == 0 || params.cq_entries == 0 {
+        return;
+    }
+    let fd = fd_res as i32;
+    let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+    let mut sq_sz = (params.sq_off.array as usize).wrapping_add((params.sq_entries as usize).wrapping_mul(4));
+    let mut cq_sz = (params.cq_off.cqes as usize).wrapping_add((params.cq_entries as usize).wrapping_mul(16));
+    if single_mmap {
+        let m = if sq_sz > cq_sz { sq_sz } else { cq_sz };
+        sq_sz = m;
+        cq_sz = m;
+    }
+    let sqes_sz = (params.sq_entries as usize).wrapping_mul(64);
+    let sq_ptr = unsafe { uring_map_ring(fd, sq_sz, IORING_OFF_SQ_RING) };
+    if sq_ptr.is_null() {
+        unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); }
+        return;
+    }
+    let cq_ptr = if single_mmap { sq_ptr } else { unsafe { uring_map_ring(fd, cq_sz, IORING_OFF_CQ_RING) } };
+    if cq_ptr.is_null() {
+        unsafe {
+            let _ = __srk_host_syscall2(NR_MUNMAP, sq_ptr as usize as u64, sq_sz as u64);
+            let _ = __srk_host_syscall1(NR_CLOSE, fd as u64);
+        }
+        return;
+    }
+    let sqes_ptr = unsafe { uring_map_ring(fd, sqes_sz, IORING_OFF_SQES) };
+    if sqes_ptr.is_null() {
+        unsafe {
+            if !single_mmap { let _ = __srk_host_syscall2(NR_MUNMAP, cq_ptr as usize as u64, cq_sz as u64); }
+            let _ = __srk_host_syscall2(NR_MUNMAP, sq_ptr as usize as u64, sq_sz as u64);
+            let _ = __srk_host_syscall1(NR_CLOSE, fd as u64);
+        }
+        return;
+    }
+    unsafe {
+        (*u).ring_fd = fd;
+        (*u).features = params.features;
+        (*u).single_mmap = if single_mmap { 1 } else { 0 };
+        (*u).sq_head = sq_ptr.add(params.sq_off.head as usize) as *mut u32;
+        (*u).sq_tail = sq_ptr.add(params.sq_off.tail as usize) as *mut u32;
+        (*u).sq_mask = *(sq_ptr.add(params.sq_off.ring_mask as usize) as *const u32);
+        (*u).sq_entries = params.sq_entries;
+        (*u).sq_array = sq_ptr.add(params.sq_off.array as usize) as *mut u32;
+        (*u).sqes = sqes_ptr as *mut IoUringSqe;
+        (*u).cq_head = cq_ptr.add(params.cq_off.head as usize) as *mut u32;
+        (*u).cq_tail = cq_ptr.add(params.cq_off.tail as usize) as *mut u32;
+        (*u).cq_mask = *(cq_ptr.add(params.cq_off.ring_mask as usize) as *const u32);
+        (*u).cq_entries = params.cq_entries;
+        (*u).cqes = cq_ptr.add(params.cq_off.cqes as usize) as *const IoUringCqe;
+        (*u).usable = 1;
+    }
+    // Probe with NOP to confirm io_uring_enter is permitted.
+    let mut nop = empty_sqe();
+    nop.opcode = IORING_OP_NOP;
+    nop.user_data = 0x5255_5354_494f_0001;
+    if !unsafe { uring_push_sqe(u, nop) } {
+        unsafe { (*u).usable = 0; }
+        return;
+    }
+    let to_sub = unsafe { (*u).sq_pending };
+    unsafe { (*u).sq_pending = 0; }
+    let eres = unsafe { uring_enter(u, to_sub, 1, IORING_ENTER_GETEVENTS, 0, 0) };
+    if sys_errno(eres) != 0 {
+        unsafe { (*u).usable = 0; }
+        return;
+    }
+    let head = unsafe { ptr::read_volatile((*u).cq_head) };
+    let tail = unsafe { ptr::read_volatile((*u).cq_tail) };
+    unsafe {
+        __srk_dmb();
+        ptr::write_volatile((*u).cq_head, tail);
+    }
+    if head == tail {
+        unsafe { (*u).usable = 0; }
+    }
+}
+
 extern "C" fn abi_cancel(ov: *mut Overlapped) {
     let s = unsafe { state_ptr() };
     let mut i = 0usize;
@@ -1058,6 +1347,17 @@ extern "C" fn abi_cancel(ov: *mut Overlapped) {
         if unsafe { (*s).ops[i].used != 0 && (*s).ops[i].guest_ov == ov } {
             let kind = unsafe { (*s).ops[i].kind };
             let fd = unsafe { (*s).ops[i].fd };
+            if kind == OP_URING_IO {
+                unsafe {
+                    (*s).ops[i].canceled = 1;
+                    (*s).ops[i].guest_ov = ptr::null_mut();
+                    if (*s).pending_count > 0 {
+                        (*s).pending_count = (*s).pending_count.wrapping_sub(1);
+                    }
+                    complete_inline(ov, ERROR_CANCELED, 0, 0);
+                }
+                return;
+            }
             if (kind == OP_DNS_LOOKUP || kind == OP_NET_CONNECT) && fd >= 0 {
                 unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); }
             }
@@ -1078,15 +1378,42 @@ extern "C" fn abi_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usiz
         return;
     }
     let s = unsafe { state_ptr() };
+    let mut is_file = false;
     let fd: i32 = if handle <= 2 {
         handle as i32
     } else if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+        is_file = unsafe { (*s).handles[idx].kind } == HANDLE_FILE;
         unsafe { (*s).handles[idx].fd }
     } else {
         unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
         return;
     };
     let is_pos = (unsafe { (*ov).flags } & READ_FLAG_POSITIONAL) != 0;
+    if is_file && unsafe { (*s).uring.usable } != 0 {
+        let pos_off: i64 = if is_pos { unsafe { *((ov as *const u8).add(24) as *const i64) } } else { -1 };
+        if is_pos && pos_off < 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
+        if let Some(op_idx) = unsafe { alloc_op(s) } {
+            let mut sqe = empty_sqe();
+            sqe.opcode = IORING_OP_READ;
+            sqe.fd = fd;
+            sqe.addr = buf as usize as u64;
+            sqe.len = if len > 0x7fff_ffff { 0x7fff_ffff } else { len as u32 };
+            sqe.off = pos_off as u64; // u64::MAX (-1) uses current file offset in io_uring
+            sqe.user_data = URING_TAG_IO | (op_idx as u64);
+            if unsafe { uring_push_sqe(&raw mut (*s).uring, sqe) } {
+                unsafe {
+                    (*s).ops[op_idx].kind = OP_URING_IO;
+                    (*s).ops[op_idx].guest_ov = ov;
+                    (*s).ops[op_idx].fd = fd;
+                }
+                return;
+            }
+            unsafe { free_op(s, op_idx); }
+        }
+    }
     if !is_pos && handle == 0 {
         // Stdin (fd 0) is blocking by default on Linux; always poll via ppoll so timers can fire.
         if let Some(op_idx) = unsafe { alloc_op(s) } {
@@ -1141,16 +1468,44 @@ extern "C" fn abi_write(ov: *mut Overlapped, handle: u64, buf: *const u8, len: u
     }
     let s = unsafe { state_ptr() };
     let mut is_sock = false;
+    let mut is_file = false;
     let fd: i32 = if handle <= 2 {
         handle as i32
     } else if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
-        is_sock = unsafe { (*s).handles[idx].kind } == HANDLE_SOCKET;
+        let hk = unsafe { (*s).handles[idx].kind };
+        is_sock = hk == HANDLE_SOCKET;
+        is_file = hk == HANDLE_FILE;
         unsafe { (*s).handles[idx].fd }
     } else {
         unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
         return;
     };
     let is_pos = (unsafe { (*ov).flags } & WRITE_FLAG_POSITIONAL) != 0;
+    if is_file && unsafe { (*s).uring.usable } != 0 {
+        let pos_off: i64 = if is_pos { unsafe { *((ov as *const u8).add(24) as *const i64) } } else { -1 };
+        if is_pos && pos_off < 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
+        if let Some(op_idx) = unsafe { alloc_op(s) } {
+            let mut sqe = empty_sqe();
+            sqe.opcode = IORING_OP_WRITE;
+            sqe.fd = fd;
+            sqe.addr = buf as usize as u64;
+            sqe.len = if len > 0x7fff_ffff { 0x7fff_ffff } else { len as u32 };
+            sqe.off = pos_off as u64;
+            sqe.user_data = URING_TAG_IO | (op_idx as u64);
+            if unsafe { uring_push_sqe(&raw mut (*s).uring, sqe) } {
+                unsafe {
+                    (*s).ops[op_idx].kind = OP_URING_IO;
+                    (*s).ops[op_idx].guest_ov = ov;
+                    (*s).ops[op_idx].fd = fd;
+                }
+                return;
+            }
+            unsafe { free_op(s, op_idx); }
+        }
+    }
     let res = if is_pos {
         let pos_off: i64 = unsafe { *((ov as *const u8).add(24) as *const i64) };
         if pos_off < 0 {
@@ -2938,6 +3293,311 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
         i = i.wrapping_add(1);
     }
 
+    if unsafe { (*s).uring.usable } != 0 {
+        let u = unsafe { &raw mut (*s).uring };
+        let pgen = unsafe {
+            (*u).poll_gen = (*u).poll_gen.wrapping_add(1);
+            if (*u).poll_gen == 0 { (*u).poll_gen = 1; }
+            (*u).poll_gen
+        };
+        let mut has_uring_io = false;
+        let mut ui = 0usize;
+        while ui < MAX_OPS {
+            if unsafe { (*s).ops[ui].used != 0 && (*s).ops[ui].kind == OP_URING_IO } {
+                has_uring_io = true;
+                break;
+            }
+            ui += 1;
+        }
+        let mut poll_uds = [0u64; MAX_OPS];
+        let mut poll_fired = [0u8; MAX_OPS];
+        let mut poll_submitted = 0usize;
+        if !fired_any {
+            let mut pi = 0usize;
+            while pi < pfd_count {
+                let fd = unsafe { (*pfds.add(pi)).fd };
+                let ev = unsafe { (*pfds.add(pi)).events } as u16 as u32;
+                let oi = unsafe { *pfd_op_idx.add(pi) };
+                let ud = if oi == usize::MAX {
+                    URING_TAG_SIGNAL | ((pgen as u64) << 16) | (pi as u64)
+                } else {
+                    URING_TAG_POLL | ((pgen as u64) << 16) | (oi as u64)
+                };
+                let mut sqe = empty_sqe();
+                sqe.opcode = IORING_OP_POLL_ADD;
+                sqe.fd = fd;
+                sqe.op_flags = ev;
+                sqe.user_data = ud;
+                if unsafe { uring_push_sqe(u, sqe) } {
+                    poll_uds[poll_submitted] = ud;
+                    poll_submitted += 1;
+                }
+                pi += 1;
+            }
+        }
+        let mut ts = Timespec {
+            sec: (min_wait_ns / 1_000_000_000) as i64,
+            nsec: (min_wait_ns % 1_000_000_000) as i64,
+        };
+        let should_wait = !fired_any && (pfd_count > 0 || has_min_wait || has_uring_io);
+        let use_ext_arg = should_wait && has_min_wait && (unsafe { (*u).features } & IORING_FEAT_EXT_ARG) != 0;
+        if should_wait && has_min_wait && !use_ext_arg {
+            let mut tsqe = empty_sqe();
+            tsqe.opcode = IORING_OP_TIMEOUT;
+            tsqe.addr = (&raw const ts) as usize as u64;
+            tsqe.len = 1;
+            tsqe.user_data = URING_TAG_TIMEOUT | ((pgen as u64) << 16);
+            let _ = unsafe { uring_push_sqe(u, tsqe) };
+        }
+        let to_sub = unsafe { (*u).sq_pending };
+        unsafe { (*u).sq_pending = 0; }
+        let min_comp: u32 = if should_wait { 1 } else { 0 };
+        if to_sub > 0 || min_comp > 0 {
+            if use_ext_arg {
+                let ext = IoUringGetEventsArg {
+                    sigmask: 0,
+                    sigmask_sz: 0,
+                    pad: 0,
+                    ts: (&raw mut ts) as usize as u64,
+                };
+                let _ = unsafe {
+                    uring_enter(
+                        u,
+                        to_sub,
+                        min_comp,
+                        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                        (&raw const ext) as usize as u64,
+                        24,
+                    )
+                };
+            } else {
+                let flags = if min_comp > 0 { IORING_ENTER_GETEVENTS } else { 0 };
+                let _ = unsafe { uring_enter(u, to_sub, min_comp, flags, 0, 0) };
+            }
+        }
+        // Drain all completed CQEs in a single batch!
+        let mut cq_h = unsafe { ptr::read_volatile((*u).cq_head) };
+        let cq_t = unsafe { ptr::read_volatile((*u).cq_tail) };
+        unsafe { __srk_dmb(); }
+        let cq_mask = unsafe { (*u).cq_mask };
+        while cq_h != cq_t {
+            let cqe = unsafe { *(*u).cqes.add((cq_h & cq_mask) as usize) };
+            cq_h = cq_h.wrapping_add(1);
+            let tag = cqe.user_data & URING_TAG_MASK;
+            if tag == URING_TAG_IO {
+                let oi = (cqe.user_data & 0xffff) as usize;
+                if oi < MAX_OPS && unsafe { (*s).ops[oi].used != 0 && (*s).ops[oi].kind == OP_URING_IO } {
+                    let canceled = unsafe { (*s).ops[oi].canceled };
+                    let gov = unsafe { (*s).ops[oi].guest_ov };
+                    if canceled != 0 || gov.is_null() {
+                        unsafe {
+                            (*s).ops[oi].used = 0;
+                            (*s).ops[oi].kind = OP_NONE;
+                            (*s).ops[oi].canceled = 0;
+                        }
+                    } else {
+                        unsafe { free_op(s, oi); }
+                        if cqe.res < 0 {
+                            unsafe { complete_inline(gov, map_linux_errno((-cqe.res) as u32), 0, 0); }
+                        } else {
+                            unsafe { complete_inline(gov, 0, 0, cqe.res as u64); }
+                        }
+                    }
+                }
+            } else if tag == URING_TAG_SIGNAL {
+                let cgen = ((cqe.user_data >> 16) & 0xffff_ffff) as u32;
+                if cgen == pgen && cqe.res > 0 {
+                    let mut fi = 0usize;
+                    while fi < poll_submitted {
+                        if poll_uds[fi] == cqe.user_data { poll_fired[fi] = 1; break; }
+                        fi += 1;
+                    }
+                    let sfd = unsafe { (*s).signal_fd };
+                    loop {
+                        let mut sinfo = [0u8; 128];
+                        let sr = unsafe { __srk_host_syscall3(NR_READ, sfd as u64, sinfo.as_mut_ptr() as usize as u64, 128) };
+                        if sr < 4 { break; }
+                        let got_sig = unsafe { *(sinfo.as_ptr() as *const u32) };
+                        let mut si = 0usize;
+                        while si < MAX_OPS {
+                            if unsafe { (*s).ops[si].used != 0 && (*s).ops[si].kind == OP_SIGNAL_WAIT && (*s).ops[si].arg_u32 == got_sig } {
+                                let gov = unsafe { (*s).ops[si].guest_ov };
+                                unsafe { free_op(s, si); complete_inline(gov, 0, 0, 0); }
+                                break;
+                            }
+                            si += 1;
+                        }
+                    }
+                }
+            } else if tag == URING_TAG_POLL {
+                let cgen = ((cqe.user_data >> 16) & 0xffff_ffff) as u32;
+                if cgen == pgen && cqe.res > 0 {
+                    let mut fi = 0usize;
+                    while fi < poll_submitted {
+                        if poll_uds[fi] == cqe.user_data { poll_fired[fi] = 1; break; }
+                        fi += 1;
+                    }
+                    let oi = (cqe.user_data & 0xffff) as usize;
+                    if oi < MAX_OPS && unsafe { (*s).ops[oi].used } != 0 {
+                    let kind = unsafe { (*s).ops[oi].kind };
+                    let fd = unsafe { (*s).ops[oi].fd };
+                    let buf = unsafe { (*s).ops[oi].buf };
+                    let len = unsafe { (*s).ops[oi].len };
+                    let arg_u32 = unsafe { (*s).ops[oi].arg_u32 };
+                    let gov = unsafe { (*s).ops[oi].guest_ov };
+                    if kind == OP_READ_FD || kind == OP_WRITE_FD {
+                        let io_res = if kind == OP_READ_FD {
+                            unsafe { __srk_host_syscall3(NR_READ, fd as u64, buf as usize as u64, len as u64) }
+                        } else if arg_u32 != 0 {
+                            unsafe { __srk_host_syscall6(NR_SENDTO, fd as u64, buf as usize as u64, len as u64, MSG_NOSIGNAL, 0, 0) }
+                        } else {
+                            unsafe { __srk_host_syscall3(NR_WRITE, fd as u64, buf as usize as u64, len as u64) }
+                        };
+                        let e = sys_errno(io_res);
+                        if e != 11 {
+                            unsafe { free_op(s, oi); }
+                            if e != 0 { unsafe { complete_inline(gov, map_linux_errno(e), 0, 0); } }
+                            else { unsafe { complete_inline(gov, 0, 0, io_res as u64); } }
+                        }
+                    } else if kind == OP_ACCEPT {
+                        let ares = unsafe { __srk_host_syscall4(NR_ACCEPT4, fd as u64, 0, 0, (O_NONBLOCK | O_CLOEXEC) as u64) };
+                        let ae = sys_errno(ares);
+                        if ae != 11 {
+                            unsafe { free_op(s, oi); }
+                            if ae != 0 { unsafe { complete_inline(gov, map_linux_errno(ae), 0, 0); } }
+                            else {
+                                let cfd = ares as i32;
+                                match unsafe { alloc_handle(s, cfd, HANDLE_SOCKET) } {
+                                    Some(tok) => unsafe { complete_inline(gov, 0, 0, tok); },
+                                    None => unsafe { let _ = __srk_host_syscall1(NR_CLOSE, cfd as u64); complete_inline(gov, ERROR_NOMEM, 0, 0); },
+                                }
+                            }
+                        }
+                    } else if kind == OP_NET_CONNECT {
+                        let mut so_err: i32 = 0;
+                        let mut slen: u32 = 4;
+                        let _ = unsafe { __srk_host_syscall6(NR_GETSOCKOPT, fd as u64, SOL_SOCKET, SO_ERROR, (&raw mut so_err) as usize as u64, (&raw mut slen) as usize as u64, 0) };
+                        unsafe { free_op(s, oi); }
+                        if so_err != 0 {
+                            unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); complete_inline(gov, map_linux_errno(so_err as u32), 0, 0); }
+                        } else {
+                            match unsafe { alloc_handle(s, fd, HANDLE_SOCKET) } {
+                                Some(tok) => unsafe { complete_inline(gov, 0, arg_u32 as u64, tok); },
+                                None => unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); complete_inline(gov, ERROR_NOMEM, 0, 0); },
+                            }
+                        }
+                    } else if kind == OP_DNS_LOOKUP {
+                        let mut resp = [0u8; 512];
+                        let rn = unsafe { __srk_host_syscall3(NR_READ, fd as u64, resp.as_mut_ptr() as usize as u64, 512) };
+                        unsafe { let _ = __srk_host_syscall1(NR_CLOSE, fd as u64); free_op(s, oi); }
+                        if rn >= 12 {
+                            let total = unsafe { parse_dns_a_response(resp.as_ptr(), rn as usize, buf, len) };
+                            if total > 0 { unsafe { complete_inline(gov, 0, 0, total as u64); } }
+                            else { unsafe { complete_inline(gov, ERROR_NOENT, 0, 0); } }
+                        } else {
+                            unsafe { complete_inline(gov, ERROR_NOENT, 0, 0); }
+                        }
+                    } else if kind == OP_WATCH_READ {
+                        let mut raw = [0u8; 4096];
+                        let rn = unsafe { __srk_host_syscall3(NR_READ, fd as u64, raw.as_mut_ptr() as usize as u64, 4096) };
+                        if sys_errno(rn) != 11 {
+                            unsafe { free_op(s, oi); }
+                            if rn <= 0 || len < 16 {
+                                unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
+                            } else {
+                                let total = rn as usize;
+                                let mut pos = 0usize;
+                                let mut out_pos = 0usize;
+                                while pos.wrapping_add(16) <= total {
+                                    let mask = unsafe { *(raw.as_ptr().add(pos + 4) as *const u32) };
+                                    let cookie = unsafe { *(raw.as_ptr().add(pos + 8) as *const u32) };
+                                    let nfield = unsafe { *(raw.as_ptr().add(pos + 12) as *const u32) } as usize;
+                                    let rec_end = pos.wrapping_add(16).wrapping_add(nfield);
+                                    if rec_end > total { break; }
+                                    let mut ev_flags: u32 = 0;
+                                    if (mask & 0x0000_0100) != 0 { ev_flags |= 1 << 0; }
+                                    if (mask & 0x0000_0002) != 0 || (mask & 0x0000_0008) != 0 { ev_flags |= 1 << 1; }
+                                    if (mask & 0x0000_0200) != 0 { ev_flags |= 1 << 2; }
+                                    if (mask & 0x0000_0040) != 0 { ev_flags |= 1 << 3; }
+                                    if (mask & 0x0000_0080) != 0 { ev_flags |= 1 << 4; }
+                                    if (mask & 0x0000_0004) != 0 { ev_flags |= 1 << 5; }
+                                    if (mask & 0x4000_0000) != 0 { ev_flags |= 1 << 6; }
+                                    if (mask & 0x0000_4000) != 0 { ev_flags |= 1 << 31; }
+                                    if ev_flags == 0 { ev_flags = 1 << 31; }
+                                    let name_ptr = unsafe { raw.as_ptr().add(pos + 16) };
+                                    let mut plen = 0usize;
+                                    while plen < nfield && unsafe { *name_ptr.add(plen) } != 0 { plen += 1; }
+                                    let need = (16usize.wrapping_add(plen).wrapping_add(3)) & !3usize;
+                                    if out_pos.wrapping_add(need) > len { break; }
+                                    unsafe {
+                                        *(buf.add(out_pos) as *mut u32) = ev_flags;
+                                        *(buf.add(out_pos + 4) as *mut u32) = cookie;
+                                        *(buf.add(out_pos + 8) as *mut u32) = plen as u32;
+                                        *(buf.add(out_pos + 12) as *mut u32) = 0;
+                                        let mut k = 0usize;
+                                        while k < plen { *buf.add(out_pos + 16 + k) = *name_ptr.add(k); k += 1; }
+                                        while 16 + k < need { *buf.add(out_pos + 16 + k) = 0; k += 1; }
+                                    }
+                                    out_pos = out_pos.wrapping_add(need);
+                                    pos = rec_end;
+                                }
+                                if out_pos == 0 {
+                                    unsafe {
+                                        *(buf as *mut u32) = 1u32 << 31;
+                                        *(buf.add(4) as *mut u32) = 0;
+                                        *(buf.add(8) as *mut u32) = 0;
+                                        *(buf.add(12) as *mut u32) = 0;
+                                        complete_inline(gov, 0, 0, 16);
+                                    }
+                                } else {
+                                    unsafe { complete_inline(gov, 0, 0, out_pos as u64); }
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+            }
+        }
+        unsafe {
+            __srk_dmb();
+            ptr::write_volatile((*u).cq_head, cq_h);
+        }
+        // Cancel any unfired POLL_ADD SQEs so they don't accumulate in the kernel ring.
+        let mut cancel_n: u32 = 0;
+        let mut fi = 0usize;
+        while fi < poll_submitted {
+            if poll_fired[fi] == 0 {
+                let mut rsqe = empty_sqe();
+                rsqe.opcode = IORING_OP_POLL_REMOVE;
+                rsqe.addr = poll_uds[fi];
+                rsqe.user_data = URING_TAG_TIMEOUT;
+                if unsafe { uring_push_sqe(u, rsqe) } {
+                    cancel_n += 1;
+                }
+            }
+            fi += 1;
+        }
+        if cancel_n > 0 {
+            let to_sub_c = unsafe { (*u).sq_pending };
+            unsafe { (*u).sq_pending = 0; }
+            let _ = unsafe { uring_enter(u, to_sub_c, 0, 0, 0, 0) };
+        }
+        let after = monotonic_ns();
+        i = 0;
+        while i < MAX_OPS {
+            if unsafe { (*s).ops[i].used != 0 && (*s).ops[i].kind == OP_TIMER } {
+                let dl = unsafe { (*s).ops[i].deadline_ns };
+                if after >= dl {
+                    let gov = unsafe { (*s).ops[i].guest_ov };
+                    unsafe { free_op(s, i); complete_inline(gov, 0, 0, 0); }
+                }
+            }
+            i = i.wrapping_add(1);
+        }
+        return;
+    }
+
     if fired_any || (pfd_count == 0 && !has_min_wait) {
         return;
     }
@@ -3201,6 +3861,7 @@ pub extern "C" fn unix_platform_entry() -> i32 {
         (*s).signal_fd = -1;
         (*s).signal_mask = 0;
         (*s).has_saved_termios = 0;
+        uring_init(&raw mut (*s).uring, 256);
         let mut i = 0usize;
         while i < MAX_HANDLES {
             (*s).handles[i].used = 0;
