@@ -1631,21 +1631,38 @@ unsafe fn exec_fs_work_item(s: *mut PalState, op_idx: usize) {
             let is_create = (flags & OPEN_FLAG_CREATE) != 0;
             let is_excl = (flags & OPEN_FLAG_EXCL) != 0;
             let is_trunc = (flags & OPEN_FLAG_TRUNC) != 0;
-            let is_dir = (flags & OPEN_FLAG_DIRECTORY) != 0;
-            let disp = if is_create && is_excl { CREATE_NEW } else if is_create && is_trunc { CREATE_ALWAYS } else if is_create { OPEN_ALWAYS } else if is_trunc { TRUNCATE_EXISTING } else { OPEN_EXISTING };
-            let attrs = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED };
-            let cf: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
-            let h = cf(cbuf.as_ptr(), access, FILE_SHARE_ALL, ptr::null_mut(), disp, attrs, ptr::null_mut());
-            if (h as usize) == INVALID_HANDLE_VALUE {
-                err = unsafe { last_err(s) };
-            } else {
-                let mut ov_flag: u64 = 0;
-                if !is_dir && unsafe { bind_handle_iocp(s, h) } {
-                    ov_flag = 1 << 8;
+            let mut is_dir = (flags & OPEN_FLAG_DIRECTORY) != 0;
+            let gfa_raw = unsafe { (*s).p_get_file_attr_a };
+            if !is_dir && !is_create && !gfa_raw.is_null() {
+                let gfa: GetFileAttributesAFn = unsafe { core::mem::transmute(gfa_raw) };
+                let attrs = gfa(cbuf.as_ptr());
+                if attrs != u32::MAX && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    is_dir = true;
                 }
-                let app_flag: u64 = if (flags & OPEN_FLAG_APPEND) != 0 { 1 << 9 } else { 0 };
-                unsafe { (*s).ops[op_idx].handle = h; }
-                res = (if is_dir { HANDLE_DIR as u64 } else { HANDLE_FILE as u64 }) | ov_flag | app_flag;
+            }
+            if is_dir && !gfa_raw.is_null() {
+                let gfa: GetFileAttributesAFn = unsafe { core::mem::transmute(gfa_raw) };
+                let attrs = gfa(cbuf.as_ptr());
+                if attrs != u32::MAX && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                    err = ERROR_NOTDIR;
+                }
+            }
+            if err == 0 {
+                let disp = if is_create && is_excl { CREATE_NEW } else if is_create && is_trunc { CREATE_ALWAYS } else if is_create { OPEN_ALWAYS } else if is_trunc { TRUNCATE_EXISTING } else { OPEN_EXISTING };
+                let attrs = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED };
+                let cf: CreateFileAFn = unsafe { core::mem::transmute(cf_raw) };
+                let h = cf(cbuf.as_ptr(), access, FILE_SHARE_ALL, ptr::null_mut(), disp, attrs, ptr::null_mut());
+                if (h as usize) == INVALID_HANDLE_VALUE {
+                    err = unsafe { last_err(s) };
+                } else {
+                    let mut ov_flag: u64 = 0;
+                    if !is_dir && unsafe { bind_handle_iocp(s, h) } {
+                        ov_flag = 1 << 8;
+                    }
+                    let app_flag: u64 = if (flags & OPEN_FLAG_APPEND) != 0 { 1 << 9 } else { 0 };
+                    unsafe { (*s).ops[op_idx].handle = h; }
+                    res = (if is_dir { HANDLE_DIR as u64 } else { HANDLE_FILE as u64 }) | ov_flag | app_flag;
+                }
             }
         }
     } else if wk == WORK_PATH_STAT {
@@ -2603,7 +2620,15 @@ extern "C" fn abi_path_open(ov: *mut Overlapped, path: *const u8, len: usize, fl
     let is_create = (flags & OPEN_FLAG_CREATE) != 0;
     let is_excl = (flags & OPEN_FLAG_EXCL) != 0;
     let is_trunc = (flags & OPEN_FLAG_TRUNC) != 0;
-    let is_dir = (flags & OPEN_FLAG_DIRECTORY) != 0;
+    let mut is_dir = (flags & OPEN_FLAG_DIRECTORY) != 0;
+    let gfa_raw = unsafe { (*s).p_get_file_attr_a };
+    if !is_dir && !is_create && !gfa_raw.is_null() {
+        let gfa: GetFileAttributesAFn = unsafe { core::mem::transmute(gfa_raw) };
+        let attrs = gfa(cbuf.as_ptr());
+        if attrs != u32::MAX && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            is_dir = true;
+        }
+    }
     let disp = if is_create && is_excl {
         CREATE_NEW
     } else if is_create && is_trunc {
