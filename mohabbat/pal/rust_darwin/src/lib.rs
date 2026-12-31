@@ -36,6 +36,7 @@ const ERROR_NOENT: u32 = 44;
 const ERROR_NOMEM: u32 = 48;
 const ERROR_UNSUPPORTED: u32 = 52;
 const ERROR_NOTDIR: u32 = 54;
+const ERROR_NOTTY: u32 = 59;
 const ERROR_PERM: u32 = 63;
 const ERROR_PIPE: u32 = 64;
 
@@ -97,12 +98,23 @@ const OP_READ_FD: u8 = 3;
 const OP_WRITE_FD: u8 = 4;
 const OP_ACCEPT: u8 = 5;
 const OP_NET_CONNECT: u8 = 6;
+const OP_SIGNAL_WAIT: u8 = 7;
+const OP_WATCH: u8 = 8;
+const OP_SYSTEM_INFO_WAIT: u8 = 9;
 
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
+const EVFILT_VNODE: i16 = -4;
+const EVFILT_SIGNAL: i16 = -6;
 const EV_ADD: u16 = 0x0001;
 const EV_ENABLE: u16 = 0x0004;
 const EV_ONESHOT: u16 = 0x0010;
+const NOTE_VNODE_ALL: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020; // DELETE|WRITE|EXTEND|ATTRIB|RENAME
+const AT_FDCWD_DARWIN: i32 = -2;
+const AT_SYMLINK_NOFOLLOW_DARWIN: i32 = 0x0020;
+const PATH_SET_TIMES_FLAG_NOFOLLOW: u32 = 1 << 4;
+const TIOCGWINSZ_DARWIN: usize = 0x4008_7468;
+const TIOCSWINSZ_DARWIN: usize = 0x8008_7467;
 const WNOHANG: i32 = 1;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
@@ -189,6 +201,17 @@ pub type KillFn = extern "C" fn(i32, i32) -> i32;
 pub type KqueueFn = extern "C" fn() -> i32;
 pub type KeventFn = extern "C" fn(i32, *const u8, i32, *mut u8, i32, *const Timespec) -> i32;
 pub type FcntlFn = extern "C" fn(i32, i32, i32) -> i32;
+pub type UtimensatFn = extern "C" fn(i32, *const u8, *const Timespec, i32) -> i32;
+pub type SignalFn = extern "C" fn(i32, usize) -> usize;
+pub type IoctlFn = extern "C" fn(i32, usize, *mut u8) -> i32;
+pub type TcgetattrFn = extern "C" fn(i32, *mut u8) -> i32;
+pub type TcsetattrFn = extern "C" fn(i32, i32, *const u8) -> i32;
+pub type SpawnFaInitFn = extern "C" fn(*mut *mut u8) -> i32;
+pub type SpawnFaDestroyFn = extern "C" fn(*mut *mut u8) -> i32;
+pub type SpawnFaAddDup2Fn = extern "C" fn(*mut *mut u8, i32, i32) -> i32;
+pub type SpawnFaAddCloseFn = extern "C" fn(*mut *mut u8, i32) -> i32;
+pub type GetAddrInfoFn = extern "C" fn(*const u8, *const u8, *const u8, *mut *mut u8) -> i32;
+pub type FreeAddrInfoFn = extern "C" fn(*mut u8);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -458,8 +481,23 @@ struct PalState {
     p_kill: *const u8,
     p_kevent: *const u8,
     p_fcntl: *const u8,
+    p_utimensat: *const u8,
+    p_signal: *const u8,
+    p_ioctl: *const u8,
+    p_tcgetattr: *const u8,
+    p_tcsetattr: *const u8,
+    p_fa_init: *const u8,
+    p_fa_destroy: *const u8,
+    p_fa_dup2: *const u8,
+    p_fa_close: *const u8,
+    p_getaddrinfo: *const u8,
+    p_freeaddrinfo: *const u8,
     kq_fd: i32,
-    _pad_kq: i32,
+    has_saved_termios: u32,
+    saved_termios: [u8; 72],
+    has_system_info_hash: u32,
+    _pad_sys: u32,
+    system_info_hash: u64,
     next_token: u64,
     pending_count: usize,
     exited: u32,
@@ -616,6 +654,17 @@ unsafe fn find_handle_idx(s: *mut PalState, token: u64) -> Option<usize> {
         i = i.wrapping_add(1);
     }
     None
+}
+
+unsafe fn resolve_fd(s: *mut PalState, handle: u64) -> Option<i32> {
+    if handle < 3 {
+        return Some(handle as i32);
+    }
+    if let Some(idx) = unsafe { find_handle_idx(s, handle) } {
+        Some(unsafe { (*s).handles[idx].fd })
+    } else {
+        None
+    }
 }
 
 unsafe fn alloc_op(s: *mut PalState) -> Option<usize> {
@@ -1291,10 +1340,173 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
         return;
     }
+
+    // Parse optional env vars (NUL-separated until empty segment)
+    let mut env_storage = [0u8; 4096];
+    let mut env_off = 0usize;
+    let mut envp_ptrs: [*const u8; 64] = [ptr::null(); 64];
+    let mut envc = 0usize;
+    while pos < cfg_len && envc < 63 {
+        let start = pos;
+        while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
+            pos = pos.wrapping_add(1);
+        }
+        let seg = pos - start;
+        if pos < cfg_len {
+            pos = pos.wrapping_add(1);
+        }
+        if seg == 0 {
+            break;
+        }
+        if env_off.wrapping_add(seg).wrapping_add(1) > 4096 {
+            break;
+        }
+        let mut j = 0usize;
+        while j < seg {
+            env_storage[env_off + j] = unsafe { *cfg_ptr.add(start + j) };
+            j = j.wrapping_add(1);
+        }
+        env_storage[env_off + seg] = 0;
+        envp_ptrs[envc] = unsafe { env_storage.as_ptr().add(env_off) };
+        env_off = env_off.wrapping_add(seg).wrapping_add(1);
+        envc = envc.wrapping_add(1);
+    }
+    envp_ptrs[envc] = ptr::null();
+
+    // Skip optional cwd
+    if pos < cfg_len {
+        let start = pos;
+        while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
+            pos = pos.wrapping_add(1);
+        }
+        let seg = pos - start;
+        if pos < cfg_len {
+            pos = pos.wrapping_add(1);
+        }
+        if seg > 0 && pos < cfg_len && unsafe { *cfg_ptr.add(pos) } == 0 {
+            pos = pos.wrapping_add(1);
+        }
+    }
+
+    // Parse optional stdio specs (pipe / null / fd:<tok> / inherit)
+    let mut stdio_kind = [0u8; 3]; // 0=inherit, 1=pipe, 2=null, 3=fd
+    let mut stdio_fd = [0u64; 3];
+    let mut sidx = 0usize;
+    while pos < cfg_len && sidx < 3 {
+        let start = pos;
+        while pos < cfg_len && unsafe { *cfg_ptr.add(pos) } != 0 {
+            pos = pos.wrapping_add(1);
+        }
+        let seg = pos - start;
+        if pos < cfg_len {
+            pos = pos.wrapping_add(1);
+        }
+        if seg == 0 {
+            break;
+        }
+        let sp = unsafe { cfg_ptr.add(start) };
+        if seg == 4 && unsafe { *sp == b'p' && *sp.add(1) == b'i' && *sp.add(2) == b'p' && *sp.add(3) == b'e' } {
+            stdio_kind[sidx] = 1;
+        } else if seg == 4 && unsafe { *sp == b'n' && *sp.add(1) == b'u' && *sp.add(2) == b'l' && *sp.add(3) == b'l' } {
+            stdio_kind[sidx] = 2;
+        } else if seg > 3 && unsafe { *sp == b'f' && *sp.add(1) == b'd' && *sp.add(2) == b':' } {
+            stdio_kind[sidx] = 3;
+            let mut v: u64 = 0;
+            let mut k = 3usize;
+            while k < seg {
+                let b = unsafe { *sp.add(k) };
+                if b >= b'0' && b <= b'9' { v = v.wrapping_mul(10).wrapping_add((b - b'0') as u64); } else { break; }
+                k += 1;
+            }
+            stdio_fd[sidx] = v;
+        }
+        sidx += 1;
+    }
+
+    let need_fa = stdio_kind[0] != 0 || stdio_kind[1] != 0 || stdio_kind[2] != 0;
+    let mut fa_ptr: *mut u8 = ptr::null_mut();
+    let mut fa_inited = false;
+    let mut parent_fds: [i32; 3] = [-1, -1, -1];
+    let mut child_close: [i32; 4] = [-1, -1, -1, -1];
+    let mut child_close_n = 0usize;
+
+    if need_fa {
+        let init_raw = unsafe { (*s).p_fa_init };
+        let dup2_raw = unsafe { (*s).p_fa_dup2 };
+        let clfa_raw = unsafe { (*s).p_fa_close };
+        let pipe_raw = unsafe { (*s).p_pipe };
+        let open_raw = unsafe { (*s).p_open };
+        if !init_raw.is_null() && !dup2_raw.is_null() && !clfa_raw.is_null() {
+            let fa_init: SpawnFaInitFn = unsafe { core::mem::transmute(init_raw) };
+            let fa_dup2: SpawnFaAddDup2Fn = unsafe { core::mem::transmute(dup2_raw) };
+            let fa_close: SpawnFaAddCloseFn = unsafe { core::mem::transmute(clfa_raw) };
+            if fa_init(&raw mut fa_ptr) == 0 {
+                fa_inited = true;
+                let mut si = 0usize;
+                while si < 3 {
+                    if stdio_kind[si] == 1 && !pipe_raw.is_null() {
+                        let pfn: PipeFn = unsafe { core::mem::transmute(pipe_raw) };
+                        let mut fds: [i32; 2] = [-1, -1];
+                        if pfn(fds.as_mut_ptr()) == 0 {
+                            let (p_end, c_end) = if si == 0 { (fds[1], fds[0]) } else { (fds[0], fds[1]) };
+                            unsafe { set_darwin_nonblock(s, p_end); }
+                            let _ = fa_dup2(&raw mut fa_ptr, c_end, si as i32);
+                            let _ = fa_close(&raw mut fa_ptr, p_end);
+                            let _ = fa_close(&raw mut fa_ptr, c_end);
+                            parent_fds[si] = p_end;
+                            if child_close_n < 4 { child_close[child_close_n] = c_end; child_close_n += 1; }
+                        }
+                    } else if stdio_kind[si] == 2 && !open_raw.is_null() {
+                        let ofn: OpenFn = unsafe { core::mem::transmute(open_raw) };
+                        let nfd = ofn(b"/dev/null\0".as_ptr(), if si == 0 { DARWIN_O_RDONLY } else { DARWIN_O_WRONLY }, 0);
+                        if nfd >= 0 {
+                            let _ = fa_dup2(&raw mut fa_ptr, nfd, si as i32);
+                            let _ = fa_close(&raw mut fa_ptr, nfd);
+                            if child_close_n < 4 { child_close[child_close_n] = nfd; child_close_n += 1; }
+                        }
+                    } else if stdio_kind[si] == 3 {
+                        if let Some(tfd) = unsafe { resolve_fd(s, stdio_fd[si]) } {
+                            let _ = fa_dup2(&raw mut fa_ptr, tfd, si as i32);
+                        }
+                    }
+                    si += 1;
+                }
+            }
+        }
+    }
+
     let mut pid: i32 = 0;
     let ps_fn: PosixSpawnpFn = unsafe { core::mem::transmute(ps_raw) };
-    let rc = ps_fn(&raw mut pid, argv_ptrs[0], ptr::null(), ptr::null(), argv_ptrs.as_ptr(), ptr::null());
+    let fa_arg = if fa_inited { (&raw const fa_ptr) as *const u8 } else { ptr::null() };
+    let env_arg = if envc > 0 { envp_ptrs.as_ptr() } else { ptr::null() };
+    let rc = ps_fn(&raw mut pid, argv_ptrs[0], fa_arg, ptr::null(), argv_ptrs.as_ptr(), env_arg);
+
+    if fa_inited {
+        let dest_raw = unsafe { (*s).p_fa_destroy };
+        if !dest_raw.is_null() {
+            let fa_dest: SpawnFaDestroyFn = unsafe { core::mem::transmute(dest_raw) };
+            let _ = fa_dest(&raw mut fa_ptr);
+        }
+    }
+    let cl_raw = unsafe { (*s).p_close };
+    if !cl_raw.is_null() {
+        let cl_fn: CloseFn = unsafe { core::mem::transmute(cl_raw) };
+        let mut ci = 0usize;
+        while ci < child_close_n {
+            if child_close[ci] >= 0 { let _ = cl_fn(child_close[ci]); }
+            ci += 1;
+        }
+    }
+
     if rc != 0 {
+        if !cl_raw.is_null() {
+            let cl_fn: CloseFn = unsafe { core::mem::transmute(cl_raw) };
+            let mut si = 0usize;
+            while si < 3 {
+                if parent_fds[si] >= 0 { let _ = cl_fn(parent_fds[si]); }
+                si += 1;
+            }
+        }
         unsafe { complete_inline(ov, map_darwin_errno(rc), 0, 0); }
         return;
     }
@@ -1305,13 +1517,16 @@ extern "C" fn abi_process_spawn(ov: *mut Overlapped, cfg_ptr: *const u8, cfg_len
             return;
         }
     };
+    let in_tok = if parent_fds[0] >= 0 { unsafe { alloc_handle(s, parent_fds[0], HANDLE_PIPE) }.unwrap_or(0) } else { 0 };
+    let out_tok = if parent_fds[1] >= 0 { unsafe { alloc_handle(s, parent_fds[1], HANDLE_PIPE) }.unwrap_or(0) } else { 0 };
+    let err_tok = if parent_fds[2] >= 0 { unsafe { alloc_handle(s, parent_fds[2], HANDLE_PIPE) }.unwrap_or(0) } else { 0 };
     let pso = ov as *mut ProcessSpawnOverlapped;
     unsafe {
         (*pso).child_handle = proc_tok;
         (*pso).pty_handle = 0;
-        (*pso).in_handle = 0;
-        (*pso).out_handle = 0;
-        (*pso).err_handle = 0;
+        (*pso).in_handle = in_tok;
+        (*pso).out_handle = out_tok;
+        (*pso).err_handle = err_tok;
         complete_inline(ov, 0, 0, proc_tok);
     }
 }
@@ -1763,6 +1978,44 @@ extern "C" fn abi_net_accept(ov: *mut Overlapped, listener: u64) {
     }
 }
 
+extern "C" fn abi_path_set_times(
+    ov: *mut Overlapped,
+    path: *const u8,
+    len: usize,
+    at_sec: i64,
+    at_nsec: u32,
+    mt_sec: i64,
+    mt_nsec: u32,
+    flags: u32,
+) {
+    let s = unsafe { state_ptr() };
+    let raw = unsafe { (*s).p_utimensat };
+    if raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    let mut cbuf = [0u8; 4096];
+    if !unsafe { copy_c_path(path, len, cbuf.as_mut_ptr(), 4096) } {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let times = [
+        Timespec { sec: at_sec, nsec: at_nsec as i64 },
+        Timespec { sec: mt_sec, nsec: mt_nsec as i64 },
+    ];
+    let uflags = if (flags & PATH_SET_TIMES_FLAG_NOFOLLOW) != 0 {
+        AT_SYMLINK_NOFOLLOW_DARWIN
+    } else {
+        0
+    };
+    let f: UtimensatFn = unsafe { core::mem::transmute(raw) };
+    if f(AT_FDCWD_DARWIN, cbuf.as_ptr(), times.as_ptr(), uflags) == 0 {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+    } else {
+        unsafe { complete_inline(ov, last_errno(s), 0, 0); }
+    }
+}
+
 extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len: usize, out: *mut u8, cap: usize) {
     if name_ptr.is_null() || name_len == 0 || name_len > 255 || out.is_null() || cap < 13 {
         unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
@@ -1775,19 +2028,371 @@ extern "C" fn abi_net_lookup(ov: *mut Overlapped, name_ptr: *const u8, name_len:
             && *name_ptr.add(6) == b'o' && *name_ptr.add(7) == b's' && *name_ptr.add(8) == b't' };
     if is_localhost {
         ip4 = [127, 0, 0, 1];
-    } else if !unsafe { parse_ipv4(name_ptr, name_len, &mut ip4) } {
+        unsafe {
+            *(out as *mut u32) = 13;
+            *(out.add(4) as *mut u32) = 1;
+            *out.add(8) = 4;
+            *out.add(9) = ip4[0];
+            *out.add(10) = ip4[1];
+            *out.add(11) = ip4[2];
+            *out.add(12) = ip4[3];
+            complete_inline(ov, 0, 0, 13);
+        }
+        return;
+    }
+    if unsafe { parse_ipv4(name_ptr, name_len, &mut ip4) } {
+        unsafe {
+            *(out as *mut u32) = 13;
+            *(out.add(4) as *mut u32) = 1;
+            *out.add(8) = 4;
+            *out.add(9) = ip4[0];
+            *out.add(10) = ip4[1];
+            *out.add(11) = ip4[2];
+            *out.add(12) = ip4[3];
+            complete_inline(ov, 0, 0, 13);
+        }
+        return;
+    }
+    let s = unsafe { state_ptr() };
+    let gai_raw = unsafe { (*s).p_getaddrinfo };
+    let fai_raw = unsafe { (*s).p_freeaddrinfo };
+    if gai_raw.is_null() || fai_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
+        return;
+    }
+    let mut host_c = [0u8; 256];
+    let mut i = 0usize;
+    while i < name_len {
+        let b = unsafe { *name_ptr.add(i) };
+        if b == 0 {
+            unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+            return;
+        }
+        host_c[i] = b;
+        i = i.wrapping_add(1);
+    }
+    host_c[name_len] = 0;
+    // Darwin 64-bit `struct addrinfo` (48 bytes):
+    // +0 flags(i32), +4 family(i32), +8 socktype(i32), +12 protocol(i32),
+    // +16 addrlen(u32), +24 canonname(*u8), +32 addr(*u8), +40 next(*u8)
+    let mut hints = [0u8; 48];
+    unsafe {
+        *(hints.as_mut_ptr().add(4) as *mut i32) = AF_INET;
+        *(hints.as_mut_ptr().add(8) as *mut i32) = SOCK_STREAM;
+    }
+    let mut res: *mut u8 = ptr::null_mut();
+    let gai: GetAddrInfoFn = unsafe { core::mem::transmute(gai_raw) };
+    if gai(host_c.as_ptr(), ptr::null(), hints.as_ptr(), &raw mut res) != 0 || res.is_null() {
+        unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
+        return;
+    }
+    let mut pos: usize = 8;
+    let mut count: u32 = 0;
+    let mut cur = res;
+    while !cur.is_null() && pos + 5 <= cap {
+        let fam = unsafe { *(cur.add(4) as *const i32) };
+        let sa = unsafe { *(cur.add(32) as *const *const u8) };
+        if fam == AF_INET && !sa.is_null() {
+            unsafe {
+                *out.add(pos) = 4;
+                *out.add(pos + 1) = *sa.add(4);
+                *out.add(pos + 2) = *sa.add(5);
+                *out.add(pos + 3) = *sa.add(6);
+                *out.add(pos + 4) = *sa.add(7);
+            }
+            pos = pos.wrapping_add(5);
+            count = count.wrapping_add(1);
+        }
+        cur = unsafe { *(cur.add(40) as *const *mut u8) };
+    }
+    let fai: FreeAddrInfoFn = unsafe { core::mem::transmute(fai_raw) };
+    fai(res);
+    if count == 0 {
         unsafe { complete_inline(ov, ERROR_NOENT, 0, 0); }
         return;
     }
     unsafe {
-        *(out as *mut u32) = 13;
-        *(out.add(4) as *mut u32) = 1;
-        *out.add(8) = 4;
-        *out.add(9) = ip4[0];
-        *out.add(10) = ip4[1];
-        *out.add(11) = ip4[2];
-        *out.add(12) = ip4[3];
-        complete_inline(ov, 0, 0, 13);
+        *(out as *mut u32) = pos as u32;
+        *(out.add(4) as *mut u32) = count;
+        complete_inline(ov, 0, 0, pos as u64);
+    }
+}
+
+extern "C" fn abi_net_cert_verify(
+    ov: *mut Overlapped,
+    _host: *const u8,
+    _host_len: usize,
+    der: *const u8,
+    der_len: usize,
+) {
+    if der.is_null() || der_len < 4 || unsafe { *der } != 0x30 {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let host = unsafe { *host_ptr() };
+    let (load_lib, get_proc) = match (host.load_library, host.get_proc_address) {
+        (Some(l), Some(g)) => (l, g),
+        _ => {
+            unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+            return;
+        }
+    };
+    let cf = load_lib(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0".as_ptr(), RTLD_LAZY);
+    let sec = load_lib(b"/System/Library/Frameworks/Security.framework/Security\0".as_ptr(), RTLD_LAZY);
+    if cf.is_null() || sec.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    let p_cf_data = get_proc(cf, b"CFDataCreate\0".as_ptr());
+    let p_cf_rel = get_proc(cf, b"CFRelease\0".as_ptr());
+    let p_sec_cert = get_proc(sec, b"SecCertificateCreateWithData\0".as_ptr());
+    let p_sec_pol = get_proc(sec, b"SecPolicyCreateBasicX509\0".as_ptr());
+    let p_sec_trust = get_proc(sec, b"SecTrustCreateWithCertificates\0".as_ptr());
+    let p_sec_eval = get_proc(sec, b"SecTrustEvaluateWithError\0".as_ptr());
+    if p_cf_data.is_null() || p_cf_rel.is_null() || p_sec_cert.is_null() || p_sec_pol.is_null() || p_sec_trust.is_null() || p_sec_eval.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    type CfDataCreateFn = extern "C" fn(*mut u8, *const u8, isize) -> *mut u8;
+    type CfReleaseFn = extern "C" fn(*mut u8);
+    type SecCertCreateFn = extern "C" fn(*mut u8, *mut u8) -> *mut u8;
+    type SecPolicyBasicFn = extern "C" fn() -> *mut u8;
+    type SecTrustCreateFn = extern "C" fn(*mut u8, *mut u8, *mut *mut u8) -> i32;
+    type SecTrustEvalFn = extern "C" fn(*mut u8, *mut *mut u8) -> u8;
+
+    let cf_data: CfDataCreateFn = unsafe { core::mem::transmute(p_cf_data) };
+    let cf_rel: CfReleaseFn = unsafe { core::mem::transmute(p_cf_rel) };
+    let sec_cert: SecCertCreateFn = unsafe { core::mem::transmute(p_sec_cert) };
+    let sec_pol: SecPolicyBasicFn = unsafe { core::mem::transmute(p_sec_pol) };
+    let sec_trust: SecTrustCreateFn = unsafe { core::mem::transmute(p_sec_trust) };
+    let sec_eval: SecTrustEvalFn = unsafe { core::mem::transmute(p_sec_eval) };
+
+    let data = cf_data(ptr::null_mut(), der, der_len as isize);
+    if data.is_null() {
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+        return;
+    }
+    let cert = sec_cert(ptr::null_mut(), data);
+    cf_rel(data);
+    if cert.is_null() {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let pol = sec_pol();
+    let mut trust: *mut u8 = ptr::null_mut();
+    let st = sec_trust(cert, pol, &raw mut trust);
+    cf_rel(cert);
+    if !pol.is_null() { cf_rel(pol); }
+    if st != 0 || trust.is_null() {
+        unsafe { complete_inline(ov, ERROR_ACCES, 0, 0); }
+        return;
+    }
+    let mut err_ref: *mut u8 = ptr::null_mut();
+    let ok = sec_eval(trust, &raw mut err_ref) != 0;
+    if !err_ref.is_null() { cf_rel(err_ref); }
+    cf_rel(trust);
+    if ok {
+        unsafe { complete_inline(ov, 0, 0, 0); }
+    } else {
+        unsafe { complete_inline(ov, ERROR_ACCES, 0, 0); }
+    }
+}
+
+extern "C" fn abi_signal_wait(ov: *mut Overlapped, mask: u32) {
+    let s = unsafe { state_ptr() };
+    let kq = unsafe { (*s).kq_fd };
+    let ke_raw = unsafe { (*s).p_kevent };
+    if kq < 0 || ke_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    let eff_mask = if mask == 0 { (1u32 << 2) | (1u32 << 15) } else { mask };
+    let op_idx = match unsafe { alloc_op(s) } {
+        Some(i) => i,
+        None => {
+            unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+            return;
+        }
+    };
+    unsafe {
+        (*s).ops[op_idx].kind = OP_SIGNAL_WAIT;
+        (*s).ops[op_idx].guest_ov = ov;
+        (*s).ops[op_idx].arg_u32 = eff_mask;
+    }
+    let ke_fn: KeventFn = unsafe { core::mem::transmute(ke_raw) };
+    let sig_raw = unsafe { (*s).p_signal };
+    let mut bit: u32 = 1;
+    while bit < 32 {
+        if (eff_mask & (1u32 << bit)) != 0 {
+            if !sig_raw.is_null() {
+                let sig_fn: SignalFn = unsafe { core::mem::transmute(sig_raw) };
+                let _ = sig_fn(bit as i32, 1); // SIG_IGN = 1 so kqueue receives EVFILT_SIGNAL
+            }
+            let ev = Kevent {
+                ident: bit as usize,
+                filter: EVFILT_SIGNAL,
+                flags: EV_ADD | EV_ENABLE | EV_ONESHOT,
+                fflags: 0,
+                data: 0,
+                udata: op_idx.wrapping_add(1),
+            };
+            let _ = ke_fn(kq, (&raw const ev) as *const u8, 1, ptr::null_mut(), 0, ptr::null());
+        }
+        bit += 1;
+    }
+}
+
+extern "C" fn abi_watch_read(ov: *mut Overlapped, handle: u64, buf: *mut u8, len: usize) {
+    let s = unsafe { state_ptr() };
+    let kq = unsafe { (*s).kq_fd };
+    let ke_raw = unsafe { (*s).p_kevent };
+    if kq < 0 || ke_raw.is_null() {
+        unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
+        return;
+    }
+    if buf.is_null() || len < 16 {
+        unsafe { complete_inline(ov, ERROR_INVALID, 0, 0); }
+        return;
+    }
+    let fd = match unsafe { resolve_fd(s, handle) } {
+        Some(f) => f,
+        None => {
+            unsafe { complete_inline(ov, ERROR_BADF, 0, 0); }
+            return;
+        }
+    };
+    let op_idx = match unsafe { alloc_op(s) } {
+        Some(i) => i,
+        None => {
+            unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
+            return;
+        }
+    };
+    unsafe {
+        (*s).ops[op_idx].kind = OP_WATCH;
+        (*s).ops[op_idx].guest_ov = ov;
+        (*s).ops[op_idx].fd = fd;
+        (*s).ops[op_idx].buf = buf;
+        (*s).ops[op_idx].len = len;
+    }
+    let ke_fn: KeventFn = unsafe { core::mem::transmute(ke_raw) };
+    let ev = Kevent {
+        ident: fd as usize,
+        filter: EVFILT_VNODE,
+        flags: EV_ADD | EV_ENABLE | EV_ONESHOT,
+        fflags: NOTE_VNODE_ALL,
+        data: 0,
+        udata: op_idx.wrapping_add(1),
+    };
+    let _ = ke_fn(kq, (&raw const ev) as *const u8, 1, ptr::null_mut(), 0, ptr::null());
+}
+
+extern "C" fn abi_tty_set_mode(handle: u64, raw_mode: u32) {
+    let s = unsafe { state_ptr() };
+    let g_raw = unsafe { (*s).p_tcgetattr };
+    let s_raw = unsafe { (*s).p_tcsetattr };
+    if g_raw.is_null() || s_raw.is_null() {
+        return;
+    }
+    let fd = match unsafe { resolve_fd(s, handle) } {
+        Some(f) => f,
+        None => return,
+    };
+    let tcg: TcgetattrFn = unsafe { core::mem::transmute(g_raw) };
+    let tcs: TcsetattrFn = unsafe { core::mem::transmute(s_raw) };
+    let mut tio = [0u8; 72]; // Darwin struct termios is 72 bytes on 64-bit
+    if tcg(fd, tio.as_mut_ptr()) != 0 {
+        return;
+    }
+    unsafe {
+        if (*s).has_saved_termios == 0 {
+            let mut i = 0usize;
+            while i < 72 { (*s).saved_termios[i] = tio[i]; i += 1; }
+            (*s).has_saved_termios = 1;
+        }
+        if raw_mode != 0 {
+            // Darwin 64-bit termios: c_iflag(+0, u64), c_oflag(+8, u64), c_cflag(+16, u64), c_lflag(+24, u64)
+            let lflag = *(tio.as_ptr().add(24) as *const u64);
+            // Clear ECHO (0x08) | ICANON (0x100) | ISIG (0x80)
+            *(tio.as_mut_ptr().add(24) as *mut u64) = lflag & !(0x08u64 | 0x100u64 | 0x80u64);
+            let _ = tcs(fd, 0, tio.as_ptr()); // TCSANOW = 0
+        } else {
+            let _ = tcs(fd, 0, (*s).saved_termios.as_ptr());
+        }
+    }
+}
+
+extern "C" fn abi_tty_get_size(handle: u64) -> u32 {
+    let s = unsafe { state_ptr() };
+    let io_raw = unsafe { (*s).p_ioctl };
+    if io_raw.is_null() {
+        return (80 << 16) | 24;
+    }
+    let fd = match unsafe { resolve_fd(s, handle) } {
+        Some(f) => f,
+        None => return (80 << 16) | 24,
+    };
+    let ioctl: IoctlFn = unsafe { core::mem::transmute(io_raw) };
+    let mut ws = [0u16; 4]; // winsize: row, col, xpixel, ypixel
+    if ioctl(fd, TIOCGWINSZ_DARWIN, ws.as_mut_ptr() as *mut u8) != 0 {
+        return (80 << 16) | 24;
+    }
+    let cols = if ws[1] > 0 { ws[1] as u32 } else { 80 };
+    let rows = if ws[0] > 0 { ws[0] as u32 } else { 24 };
+    (cols << 16) | (rows & 0xffff)
+}
+
+extern "C" fn abi_tty_set_size(handle: u64, cols: u32, rows: u32) -> u32 {
+    if cols == 0 || rows == 0 || cols > 32767 || rows > 32767 {
+        return ERROR_INVALID;
+    }
+    let s = unsafe { state_ptr() };
+    let io_raw = unsafe { (*s).p_ioctl };
+    if io_raw.is_null() {
+        return ERROR_NOTTY;
+    }
+    let fd = match unsafe { resolve_fd(s, handle) } {
+        Some(f) => f,
+        None => return ERROR_BADF,
+    };
+    let ioctl: IoctlFn = unsafe { core::mem::transmute(io_raw) };
+    let mut ws = [rows as u16, cols as u16, 0u16, 0u16];
+    if ioctl(fd, TIOCSWINSZ_DARWIN, ws.as_mut_ptr() as *mut u8) == 0 {
+        0
+    } else {
+        ERROR_NOTTY
+    }
+}
+
+unsafe fn capture_system_info_hash(s: *mut PalState) -> u64 {
+    let raw = unsafe { (*s).p_lstat };
+    if raw.is_null() {
+        return 0;
+    }
+    let f: StatFn = unsafe { core::mem::transmute(raw) };
+    let mut st = core::mem::MaybeUninit::<DarwinStat>::uninit();
+    if f(b"/etc/localtime\0".as_ptr(), st.as_mut_ptr()) != 0 {
+        return 0;
+    }
+    let st_ref = unsafe { &*st.as_ptr() };
+    (st_ref.st_ino ^ (st_ref.mtime_sec as u64)).wrapping_mul(0x100000001b3)
+}
+
+extern "C" fn abi_system_info_wait(ov: *mut Overlapped) {
+    let s = unsafe { state_ptr() };
+    if unsafe { (*s).has_system_info_hash } == 0 {
+        unsafe {
+            (*s).system_info_hash = capture_system_info_hash(s);
+            (*s).has_system_info_hash = 1;
+        }
+    }
+    if let Some(op_idx) = unsafe { alloc_op(s) } {
+        unsafe {
+            (*s).ops[op_idx].kind = OP_SYSTEM_INFO_WAIT;
+            (*s).ops[op_idx].guest_ov = ov;
+        }
+    } else {
+        unsafe { complete_inline(ov, ERROR_NOMEM, 0, 0); }
     }
 }
 
@@ -1831,25 +2436,6 @@ extern "C" fn abi_fd_isatty(fd: u32) -> u32 {
     let f: IsattyFn = unsafe { core::mem::transmute(raw) };
     if f(fd as i32) != 0 { 1 } else { 0 }
 }
-
-extern "C" fn abi_unsup_ov_u64_m_u(ov: *mut Overlapped, _: u64, _: *mut u8, _: usize) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_set_times(ov: *mut Overlapped, _: *const u8, _: usize, _: i64, _: u32, _: i64, _: u32, _: u32) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_2p(ov: *mut Overlapped, _: *const u8, _: usize, _: *const u8, _: usize) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov(ov: *mut Overlapped) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_unsup_ov_u32(ov: *mut Overlapped, _: u32) {
-    unsafe { complete_inline(ov, ERROR_UNSUPPORTED, 0, 0); }
-}
-extern "C" fn abi_noop_u64_u32(_: u64, _: u32) {}
-extern "C" fn abi_zero_u64(_: u64) -> u32 { 0 }
-extern "C" fn abi_zero_u64_2u32(_: u64, _: u32, _: u32) -> u32 { 0 }
 
 unsafe fn poll_pending_ops(s: *mut PalState) {
     let now = unsafe { monotonic_ns(s) };
@@ -1897,6 +2483,20 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                         has_min = true;
                         min_wait_ns = 5_000_000;
                     }
+                }
+            } else if kind == OP_SYSTEM_INFO_WAIT {
+                let cur_h = unsafe { capture_system_info_hash(s) };
+                if cur_h != unsafe { (*s).system_info_hash } {
+                    let gov = unsafe { (*s).ops[i].guest_ov };
+                    unsafe {
+                        (*s).system_info_hash = cur_h;
+                        free_op(s, i);
+                        complete_inline(gov, 0, 0, 0);
+                    }
+                    fired = true;
+                } else if !has_min || min_wait_ns > 100_000_000 {
+                    has_min = true;
+                    min_wait_ns = 100_000_000;
                 }
             }
         }
@@ -1966,6 +2566,27 @@ unsafe fn poll_pending_ops(s: *mut PalState) {
                                     }
                                     unsafe { complete_inline(gov, ERROR_NOMEM, 0, 0); }
                                 }
+                            }
+                        } else if kind == OP_SIGNAL_WAIT {
+                            let sig_num = unsafe { (*ev_ptr.offset(ei)).ident } as u64;
+                            unsafe {
+                                free_op(s, oi);
+                                complete_inline(gov, 0, 0, sig_num);
+                            }
+                        } else if kind == OP_WATCH {
+                            let buf = unsafe { (*s).ops[oi].buf };
+                            let len = unsafe { (*s).ops[oi].len };
+                            unsafe { free_op(s, oi); }
+                            if !buf.is_null() && len >= 16 {
+                                unsafe {
+                                    *(buf as *mut u32) = 1u32 << 31; // WATCH_EVENT_RESCAN
+                                    *(buf.add(4) as *mut u32) = 0;
+                                    *(buf.add(8) as *mut u32) = 0;
+                                    *(buf.add(12) as *mut u32) = 0;
+                                    complete_inline(gov, 0, 0, 16);
+                                }
+                            } else {
+                                unsafe { complete_inline(gov, ERROR_IO, 0, 0); }
                             }
                         } else if kind == OP_READ_FD || kind == OP_WRITE_FD {
                             let buf = unsafe { (*s).ops[oi].buf };
@@ -2112,6 +2733,20 @@ pub extern "C" fn unix_platform_entry() -> i32 {
         (*s).p_kill = get_proc(libsys, b"kill\0".as_ptr());
         (*s).p_kevent = get_proc(libsys, b"kevent\0".as_ptr());
         (*s).p_fcntl = get_proc(libsys, b"fcntl\0".as_ptr());
+        (*s).p_utimensat = get_proc(libsys, b"utimensat\0".as_ptr());
+        (*s).p_signal = get_proc(libsys, b"signal\0".as_ptr());
+        (*s).p_ioctl = get_proc(libsys, b"ioctl\0".as_ptr());
+        (*s).p_tcgetattr = get_proc(libsys, b"tcgetattr\0".as_ptr());
+        (*s).p_tcsetattr = get_proc(libsys, b"tcsetattr\0".as_ptr());
+        (*s).p_fa_init = get_proc(libsys, b"posix_spawn_file_actions_init\0".as_ptr());
+        (*s).p_fa_destroy = get_proc(libsys, b"posix_spawn_file_actions_destroy\0".as_ptr());
+        (*s).p_fa_dup2 = get_proc(libsys, b"posix_spawn_file_actions_adddup2\0".as_ptr());
+        (*s).p_fa_close = get_proc(libsys, b"posix_spawn_file_actions_addclose\0".as_ptr());
+        (*s).p_getaddrinfo = get_proc(libsys, b"getaddrinfo\0".as_ptr());
+        (*s).p_freeaddrinfo = get_proc(libsys, b"freeaddrinfo\0".as_ptr());
+        (*s).has_saved_termios = 0;
+        (*s).has_system_info_hash = 0;
+        (*s).system_info_hash = 0;
         (*s).kq_fd = -1;
         let kq_raw = get_proc(libsys, b"kqueue\0".as_ptr());
         if !kq_raw.is_null() {
@@ -2171,25 +2806,25 @@ pub extern "C" fn unix_platform_entry() -> i32 {
             path_symlink: abi_path_symlink,
             path_readlink: abi_path_readlink,
             path_chmod: abi_path_chmod,
-            path_set_times: abi_unsup_ov_set_times,
+            path_set_times: abi_path_set_times,
             path_remove: abi_path_remove,
             path_mkdir: abi_path_mkdir,
             path_rename: abi_path_rename,
             net_open: abi_net_open,
             net_accept: abi_net_accept,
             net_lookup: abi_net_lookup,
-            net_cert_verify: abi_unsup_ov_2p,
+            net_cert_verify: abi_net_cert_verify,
             process_spawn: abi_process_spawn,
             process_pipe: abi_process_pipe,
             process_wait: abi_process_wait,
             process_signal: abi_process_signal,
-            signal_wait: abi_unsup_ov_u32,
-            tty_set_mode: abi_noop_u64_u32,
-            tty_get_size: abi_zero_u64,
-            tty_set_size: abi_zero_u64_2u32,
+            signal_wait: abi_signal_wait,
+            tty_set_mode: abi_tty_set_mode,
+            tty_get_size: abi_tty_get_size,
+            tty_set_size: abi_tty_set_size,
             fd_isatty: abi_fd_isatty,
-            system_info_wait: abi_unsup_ov,
-            watch_read: abi_unsup_ov_u64_m_u,
+            system_info_wait: abi_system_info_wait,
+            watch_read: abi_watch_read,
             node_bytes: host.node_bytes,
             node_len: host.node_len,
         };
