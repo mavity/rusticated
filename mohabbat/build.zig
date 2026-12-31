@@ -602,5 +602,36 @@ pub fn build(b: *std.Build) void {
             const install_bin = b.addInstallFile(out_bin, b.fmt("components/{s}", .{spec.out_name}));
             rust_brot_step.dependOn(&install_bin.step);
         }
+
+        const rust_zstd_step = b.step(
+            "rust-zstd-wasm",
+            "Build no_std Rust WebAssembly zstd/base122 pool decoder (zstd-rust.wasm)",
+        );
+        {
+            const cmd = b.addSystemCommand(&.{
+                "rustc",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--edition=2024",
+                "--crate-type=cdylib",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "lto=yes",
+                "-C",
+                "panic=abort",
+                "-C",
+                "strip=symbols",
+                "-o",
+            });
+            const out_wasm = cmd.addOutputFileArg("zstd-rust.wasm");
+            cmd.addFileArg(b.path("brot/rust_zstd_wasm/src/lib.rs"));
+            cmd.addFileInput(b.path("brot/rust/src/base122.rs"));
+            cmd.addFileInput(b.path("brot/rust/src/pool.rs"));
+            cmd.addFileInput(b.path("brot/rust/src/zstd_dec.rs"));
+            const install_wasm = b.addInstallFile(out_wasm, "node/zstd-rust.wasm");
+            rust_zstd_step.dependOn(&install_wasm.step);
+            rust_brot_step.dependOn(&install_wasm.step);
+        }
     }
 }

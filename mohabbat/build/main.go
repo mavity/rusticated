@@ -575,7 +575,11 @@ func Build(opts Options) (string, error) {
 			}
 		}
 
-		p, err := stageZigArtifact(filepath.Join(zigOutDir, "node", "zstd.wasm"), filepath.Join(nodeOutDir, "zstd.wasm"), 0o644)
+		zstdSrc := filepath.Join(zigOutDir, "node", "zstd.wasm")
+		if opts.RustBrot {
+			zstdSrc = filepath.Join(zigOutDir, "node", "zstd-rust.wasm")
+		}
+		p, err := stageZigArtifact(zstdSrc, filepath.Join(nodeOutDir, "zstd.wasm"), 0o644)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("zstd.wasm: %w", err))
 		} else {

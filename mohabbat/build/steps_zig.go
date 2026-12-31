@@ -162,3 +162,12 @@ func buildZigZstdWasm(nextDir, outDir string, verbose bool) (string, error) {
 	outPath := filepath.Join(outDir, "zstd.wasm")
 	return stageZigArtifact(srcPath, outPath, 0o644)
 }
+
+func buildRustZstdWasm(nextDir, outDir string, verbose bool) (string, error) {
+	if err := runZigBuild(nextDir, "rust-zstd-wasm", "", verbose); err != nil {
+		return "", err
+	}
+	srcPath := filepath.Join(nextDir, "zig-out", "node", "zstd-rust.wasm")
+	outPath := filepath.Join(outDir, "zstd.wasm")
+	return stageZigArtifact(srcPath, outPath, 0o644)
+}

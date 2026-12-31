@@ -797,9 +797,9 @@ func TestZstdWasmNodeAndBrowserHtmlE2E(t *testing.T) {
 	browserBootJs := filepath.Join(templatesDir, "browser-boot.js")
 
 	workDir := t.TempDir()
-	zstdWasmPath, err := buildZigZstdWasm(nextDir, workDir, false)
+	zstdWasmPath, err := buildRustZstdWasm(nextDir, workDir, false)
 	if err != nil {
-		t.Fatalf("buildZigZstdWasm failed: %v", err)
+		t.Fatalf("buildRustZstdWasm failed: %v", err)
 	}
 
 	hostExe := filepath.Join(workDir, "host.exe")
@@ -1204,9 +1204,9 @@ func TestZstdWasmMemoryFootprint(t *testing.T) {
 	}
 
 	workDir := t.TempDir()
-	zstdWasmPath, err := buildZigZstdWasm(nextDir, workDir, false)
+	zstdWasmPath, err := buildRustZstdWasm(nextDir, workDir, false)
 	if err != nil {
-		t.Fatalf("buildZigZstdWasm failed: %v", err)
+		t.Fatalf("buildRustZstdWasm failed: %v", err)
 	}
 
 	// Build a ~20.1 MiB pool (incompressible-ish mix + boot script) that previously
